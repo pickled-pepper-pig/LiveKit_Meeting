@@ -283,13 +283,25 @@ cd frontend && npm i && npm run dev        # http://localhost:5173
 | audio-gateway | `WS /ws/audio?subscribe=1` | 订阅 transcript 事件 |
 | audio-gateway | `WS /ws/audio` | 链路A 客户端直推 PCM |
 | audio-gateway | `WS /ws/egress?room&participant&track` | 链路B Egress 接收端 |
-| audio-gateway | `GET /transcript?room=` | 查询某会议 final 转写(Phase 1-D 落库) |
+| audio-gateway | `GET /transcript?room=` | 该房间"最近一场" final 转写(Phase 1-D 落库) |
+| audio-gateway | `GET /transcript?meetingId=` | **指定历史场次**的 final 转写(历史会议页) |
 | audio-gateway | `GET /meetings` | 会议列表(含 segmentCount) |
+| token-service | `POST /api/recording/start` | **开始录制**(需主持人) body `{room,caller,title?}` → 转发 egress-ctl |
+| token-service | `POST /api/recording/stop` | **停止录制**(需主持人) body `{room,caller}` |
+| token-service | `GET /api/recordings[?room=&meetingId=]` | 录制列表(全员可看, 转发 egress-ctl) |
+| token-service | `GET /api/recordings/:id/url` | presigned 试听 URL(全员可看) |
 | egress-ctl | `GET :7889/health` | 存活 |
 | egress-ctl | `POST :7889/api/recording/start` | 开始录制 body `{room,title?}` (Phase 1-E) |
 | egress-ctl | `POST :7889/api/recording/stop` | 停止录制 body `{room}` 或 `{egressId}` |
-| egress-ctl | `GET :7889/api/recordings[?room]` | 录制列表(completed 带 presigned 试听 URL) |
+| egress-ctl | `GET :7889/api/recordings[?room=&meetingId=]` | 录制列表(completed 带 presigned 试听 URL) |
 | egress-ctl | `GET :7889/api/recordings/:id/url` | 单条录制 presigned URL |
+
+> 前端录制统一走 token-service(:7890) 同源入口：启停由 token-service 校验
+> `caller === 房间 metadata.host` 后转发 egress-ctl(:7889)；列表/URL 全员可看。
+> `Recording.MeetingId` 记录录制所属场次(audio-gateway 的 Meeting.Id)；早期行为 NULL，
+> 历史页按 `room + 时间窗` 兜底匹配。
+> presigned URL 的 host 由 egress-ctl `.env` 的 `S3_PUBLIC_ENDPOINT` 决定，
+> 局域网其他设备要试听需把它改成宿主机 IP(localhost 只有本机能访问)。
 
 ---
 

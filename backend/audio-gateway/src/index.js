@@ -244,11 +244,27 @@ const httpServer = createServer(async (req, res) => {
     return;
   }
   // ---- Track 1: 转写查询接口 ----
+  // 两种用法:
+  //   /transcript?room=X             该房间"最近一场"(实时问答上下文用)
+  //   /transcript?meetingId=N        指定历史场次(历史会议页用); 返回该场 meeting + segments
   if (url.pathname === "/transcript") {
     const room = url.searchParams.get("room");
-    if (!room) {
+    const meetingId = url.searchParams.get("meetingId");
+    if (!room && !meetingId) {
       res.writeHead(400, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "missing room" }));
+      res.end(JSON.stringify({ error: "missing room or meetingId" }));
+      return;
+    }
+    if (meetingId) {
+      const meeting = await transcriptStore.getMeetingById(Number(meetingId));
+      if (!meeting) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: `meeting ${meetingId} not found` }));
+        return;
+      }
+      const segments = await transcriptStore.getSegments(meeting.roomName, { meetingId: meeting.id });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ room: meeting.roomName, meetingId: meeting.id, meeting, count: segments.length, segments }));
       return;
     }
     const meeting = await transcriptStore.getMeeting(room);

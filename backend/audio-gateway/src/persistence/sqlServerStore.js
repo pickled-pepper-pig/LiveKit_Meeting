@@ -253,6 +253,20 @@ export class SqlServerTranscriptStore {
     return r.recordset.length ? Number(r.recordset[0].Id) : null;
   }
 
+  /** 按 MeetingId 取该场(用于历史会议页查看任意一场, 不局限于"最近一场") */
+  async getMeetingById(meetingId) {
+    return this._run(async (pool) => {
+      const r = await pool
+        .request()
+        .input("id", sql.BigInt, Number(meetingId))
+        .query(`
+          SELECT m.Id, m.RoomName, m.Title, m.Status, m.StartedAt, m.EndedAt, m.CreatedAt,
+                 (SELECT COUNT(*) FROM dbo.MeetingParticipant mp WHERE mp.MeetingId = m.Id) AS ParticipantCount
+          FROM dbo.Meeting m WHERE m.Id = @id;`);
+      return r.recordset.length ? this._mapMeeting(r.recordset[0]) : null;
+    }, null);
+  }
+
   async _ensureParticipant(pool, meetingId, participant, displayName) {
     const r = await pool
       .request()
@@ -425,20 +439,23 @@ export class SqlServerTranscriptStore {
   }
 
   /**
-   * 查询"当前这一场"会议的转写, 按 EndMs 升序。
+   * 查询某一场会议的转写, 按 EndMs 升序。
    * 必须按 MeetingId 过滤: 同名房间会被复用(每场一行 Meeting), 只按 RoomName 查
    * 会把历次会议内容全部带出来 -> 问答/总结混入往期内容。
+   * @param {string} room
+   * @param {{ limit?: number, meetingId?: number }} [opts]
+   *   meetingId 指定场次(历史会议页查看任意一场); 不传则取该房间"最近一场"。
    */
-  async getSegments(room, { limit } = {}) {
+  async getSegments(room, { limit, meetingId } = {}) {
     return this._run(async (pool) => {
-      const meetingId = await this._currentMeetingId(pool, room);
-      if (meetingId == null) return [];
+      const mid = meetingId != null ? Number(meetingId) : await this._currentMeetingId(pool, room);
+      if (mid == null) return [];
       const tail = typeof limit === "number"
         ? ` OFFSET 0 ROWS FETCH NEXT ${Math.max(0, Math.floor(limit))} ROWS ONLY`
         : "";
       const r = await pool
         .request()
-        .input("meetingId", sql.BigInt, meetingId)
+        .input("meetingId", sql.BigInt, mid)
         .query(`
           SELECT s.* FROM dbo.TranscriptSegment s
           WHERE s.MeetingId = @meetingId

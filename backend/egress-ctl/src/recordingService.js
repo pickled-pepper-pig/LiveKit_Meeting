@@ -11,6 +11,7 @@
 //       presigned URL 用本服务可达的 endpoint(默认 http://localhost:9000)签发。
 import { S3Client, HeadBucketCommand, CreateBucketCommand, GetObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import sql from "mssql";
 
 const EGRESS_STATUS = {
   3: "completed",
@@ -107,6 +108,28 @@ export class RecordingService {
 
   // ---------------- egress 生命周期 ----------------
 
+  /**
+   * 录制归属的会议场次: 查同库 audio-gateway 维护的 Meeting 表(该房间最近一场)。
+   * 跨服务同库不同表, 只做只读查询; 查不到(表不存在/房间从未开过会)则留 NULL,
+   * 前端按 room + 时间窗兜底匹配, 不阻塞录制本身。
+   */
+  async _currentMeetingId(room) {
+    try {
+      const pool = await this.store._getPool();
+      const r = await pool
+        .request()
+        .input("room", sql.NVarChar, room)
+        .query(`
+          IF OBJECT_ID(N'dbo.Meeting', N'U') IS NULL SELECT CAST(NULL AS BIGINT) AS Id
+          ELSE SELECT TOP 1 Id FROM dbo.Meeting WHERE RoomName = @room ORDER BY StartedAt DESC, Id DESC;`);
+      const id = r.recordset[0]?.Id;
+      return id != null ? Number(id) : null;
+    } catch (err) {
+      this.log(`[recording] meetingId 解析失败(忽略, 按 room 兜底): ${err.message}`);
+      return null;
+    }
+  }
+
   async start({ room, title }) {
     if (!room) throw Object.assign(new Error("missing room"), { httpStatus: 400 });
     await this.ensureBucket();
@@ -122,9 +145,10 @@ export class RecordingService {
       { audioOnly: true }
     );
     this._expectedKey.set(info.egressId, key);
-    const id = await this.store.create({ room, egressId: info.egressId, filePath: key, title });
-    this.log(`[recording] START #${id} room=${room} egress=${info.egressId} -> s3://${this.s3cfg.bucket}/${key}`);
-    return { id, room, egressId: info.egressId, filePath: key, status: "recording" };
+    const meetingId = await this._currentMeetingId(room);
+    const id = await this.store.create({ room, meetingId, egressId: info.egressId, filePath: key, title });
+    this.log(`[recording] START #${id} room=${room} meeting=${meetingId ?? "-"} egress=${info.egressId} -> s3://${this.s3cfg.bucket}/${key}`);
+    return { id, room, meetingId, egressId: info.egressId, filePath: key, status: "recording" };
   }
 
   async stop({ room, egressId }) {

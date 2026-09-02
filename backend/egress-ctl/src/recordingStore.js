@@ -3,26 +3,38 @@
 // 记录每次录制(RoomComposite Egress -> MinIO)的生命周期:
 //   starting -> recording -> stopping -> completed / failed / aborted
 // 大音频文件存 MinIO, 表里只存对象 key 与元数据(与技术方案 §20 一致)。
+//
+// MeetingId: 录制归属的会议场次(audio-gateway 的 Meeting.Id, 同一个 livikit 库)。
+//   有它才能把"某场会议"与其录音精确关联; 早期行为 NULL, 由前端按 room 兜底匹配。
 import sql from "mssql";
 
-const DDL = `IF OBJECT_ID(N'dbo.Recording', N'U') IS NULL
-BEGIN
-  CREATE TABLE dbo.Recording (
-    Id          BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_Recording PRIMARY KEY,
-    RoomName    NVARCHAR(128)         NOT NULL,
-    EgressId    NVARCHAR(64)          NULL,
-    Status      NVARCHAR(16)          NOT NULL CONSTRAINT DF_Recording_Status DEFAULT N'starting', -- starting/recording/stopping/completed/failed/aborted
-    FilePath    NVARCHAR(512)         NULL,                  -- MinIO 对象 key
-    FileSize    BIGINT                NULL,
-    DurationMs  BIGINT                NULL,
-    Title       NVARCHAR(256)         NULL,
-    Error       NVARCHAR(1024)        NULL,
-    StartedAt   DATETIME2(3)          NOT NULL CONSTRAINT DF_Recording_StartedAt DEFAULT SYSUTCDATETIME(),
-    EndedAt     DATETIME2(3)          NULL
-  );
-  CREATE INDEX IX_Recording_Room ON dbo.Recording (RoomName, StartedAt);
-  CREATE INDEX IX_Recording_Egress ON dbo.Recording (EgressId);
-END`;
+const DDL = [
+  `IF OBJECT_ID(N'dbo.Recording', N'U') IS NULL
+   BEGIN
+     CREATE TABLE dbo.Recording (
+       Id          BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_Recording PRIMARY KEY,
+       RoomName    NVARCHAR(128)         NOT NULL,
+       EgressId    NVARCHAR(64)          NULL,
+       Status      NVARCHAR(16)          NOT NULL CONSTRAINT DF_Recording_Status DEFAULT N'starting', -- starting/recording/stopping/completed/failed/aborted
+       FilePath    NVARCHAR(512)         NULL,                  -- MinIO 对象 key
+       FileSize    BIGINT                NULL,
+       DurationMs  BIGINT                NULL,
+       Title       NVARCHAR(256)         NULL,
+       Error       NVARCHAR(1024)        NULL,
+       StartedAt   DATETIME2(3)          NOT NULL CONSTRAINT DF_Recording_StartedAt DEFAULT SYSUTCDATETIME(),
+       EndedAt     DATETIME2(3)          NULL
+     );
+     CREATE INDEX IX_Recording_Room ON dbo.Recording (RoomName, StartedAt);
+     CREATE INDEX IX_Recording_Egress ON dbo.Recording (EgressId);
+   END`,
+  // 幂等迁移: 老库补 MeetingId 列(不加外键 —— Meeting 由 audio-gateway 维护,
+  // 两服务同库不同表, 避免跨服务的删除约束)
+  `IF COL_LENGTH(N'dbo.Recording', N'MeetingId') IS NULL
+     ALTER TABLE dbo.Recording ADD MeetingId BIGINT NULL;`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Recording_Meeting' AND object_id = OBJECT_ID(N'dbo.Recording'))
+     CREATE INDEX IX_Recording_Meeting ON dbo.Recording (MeetingId, StartedAt);`,
+];
+
 
 export class RecordingStore {
   constructor(config = {}) {
@@ -61,7 +73,7 @@ export class RecordingStore {
     if (!this._ready) {
       this._ready = (async () => {
         this.pool = await new sql.ConnectionPool(this._poolConfig()).connect();
-        await this.pool.request().batch(DDL);
+        for (const stmt of DDL) await this.pool.request().batch(stmt);
         console.log(`[db] recording store ready mssql://${this.cfg.host}:${this.cfg.port}/${this.cfg.database}`);
         return this.pool;
       })().catch((err) => {
@@ -76,6 +88,7 @@ export class RecordingStore {
     return {
       id: Number(row.Id),
       roomName: row.RoomName,
+      meetingId: row.MeetingId != null ? Number(row.MeetingId) : null,
       egressId: row.EgressId,
       status: row.Status,
       filePath: row.FilePath,
@@ -89,16 +102,17 @@ export class RecordingStore {
   }
 
   /** 创建录制记录(发起 egress 成功后调用) */
-  async create({ room, egressId, filePath, title }) {
+  async create({ room, meetingId, egressId, filePath, title }) {
     const pool = await this._getPool();
     const r = await pool
       .request()
       .input("room", sql.NVarChar, room)
+      .input("meetingId", sql.BigInt, meetingId ?? null)
       .input("egressId", sql.NVarChar, egressId)
       .input("filePath", sql.NVarChar, filePath)
       .input("title", sql.NVarChar, title ?? null)
-      .query(`INSERT INTO dbo.Recording (RoomName, EgressId, FilePath, Title, Status)
-              OUTPUT inserted.Id VALUES (@room, @egressId, @filePath, @title, N'recording');`);
+      .query(`INSERT INTO dbo.Recording (RoomName, MeetingId, EgressId, FilePath, Title, Status)
+              OUTPUT inserted.Id VALUES (@room, @meetingId, @egressId, @filePath, @title, N'recording');`);
     return Number(r.recordset[0].Id);
   }
 
@@ -157,11 +171,25 @@ export class RecordingStore {
     return r.recordset.length ? this._map(r.recordset[0]) : null;
   }
 
-  async list({ room, limit = 50 } = {}) {
+  /**
+   * @param {{ room?: string, meetingId?: number, limit?: number }} [opts]
+   *   meetingId: 只看某一场会议的录音(历史会议页精确关联用)。
+   *   注意早期行 MeetingId 为 NULL, 只按 meetingId 查会漏掉它们;
+   *   历史页应拉全量后按 "meetingId 命中 或 (meetingId 为空且 room 相同且时间落在场次内)" 归组。
+   */
+  async list({ room, meetingId, limit = 200 } = {}) {
     const pool = await this._getPool();
-    const where = room ? "WHERE RoomName = @room" : "";
+    const conds = [];
     const req = pool.request().input("limit", sql.Int, limit);
-    if (room) req.input("room", sql.NVarChar, room);
+    if (room) {
+      conds.push("RoomName = @room");
+      req.input("room", sql.NVarChar, room);
+    }
+    if (meetingId != null) {
+      conds.push("MeetingId = @meetingId");
+      req.input("meetingId", sql.BigInt, Number(meetingId));
+    }
+    const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
     const r = await req.query(`SELECT TOP (@limit) * FROM dbo.Recording ${where} ORDER BY StartedAt DESC;`);
     return r.recordset.map((row) => this._map(row));
   }

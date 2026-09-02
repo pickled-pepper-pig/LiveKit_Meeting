@@ -161,16 +161,25 @@ class MemoryTranscriptStore {
     return this.current.get(room) ?? null;
   }
 
+  /** 按 MeetingId 取该场(用于历史会议页查看任意一场, 不局限于"最近一场") */
+  async getMeetingById(meetingId) {
+    return this.meetingLog.find((m) => m.id === Number(meetingId)) ?? null;
+  }
+
   /**
-   * 查询"当前这一场"会议的转写, 按 EndMs 升序。
+   * 查询某一场会议的转写, 按 EndMs 升序。
    * 必须按 meetingId 过滤: 同名房间会被复用(每场一条 Meeting),
    * 只按 room 查会把历次会议内容全部带出来 -> 问答/总结混入往期内容。
+   * @param {string} room
+   * @param {{ limit?: number, meetingId?: number }} [opts]
+   *   meetingId 指定场次(历史会议页查看任意一场); 不传则取该房间"最近一场"。
    */
-  async getSegments(room, { limit } = {}) {
-    const m = this.current.get(room);
-    if (!m) return [];
+  async getSegments(room, { limit, meetingId } = {}) {
+    const mid =
+      meetingId != null ? Number(meetingId) : this.current.get(room)?.id;
+    if (mid == null) return [];
     const rows = (this.segments.get(room) ?? [])
-      .filter((r) => r.meetingId === m.id)
+      .filter((r) => r.meetingId === mid)
       .sort((a, b) => a.endMs - b.endMs);
     return typeof limit === "number" ? rows.slice(-limit) : rows;
   }

@@ -38,6 +38,8 @@ const LLM_RETRY_DELAY_MS = Number(process.env.LLM_RETRY_DELAY_MS ?? 800);
 
 // audio-gateway HTTP(转写持久化查询); 前端跨端口不可直连, 统一经本服务代理
 const GATEWAY_HTTP = (process.env.GATEWAY_HTTP ?? "http://localhost:7882").replace(/\/$/, "");
+// egress-ctl HTTP(录制控制/录制列表); 同样经本服务代理, 并在启停接口上做主持人校验
+const EGRESS_CTL_HTTP = (process.env.EGRESS_CTL_HTTP ?? "http://localhost:7889").replace(/\/$/, "");
 // 返回给前端的最大历史条数(与问答上下文窗口一致量级)
 const HISTORY_MAX = Number(process.env.HISTORY_MAX ?? 500);
 
@@ -242,6 +244,67 @@ const server = createServer(async (req, res) => {
       console.error(`[moderate] 失败 room=${room}: ${e.message}`);
       return send(409, { error: `操作失败: ${e.message}` });
     }
+  }
+
+  // ---- 会议录制(代理 egress-ctl, 启停需主持人权限) ----
+  // 浏览器只与 token-service 同源通信, 由本服务转发到 egress-ctl(:7889):
+  //   POST /api/recording/start|stop  -> 校验 caller === 房间 host 后转发(主持人专用)
+  //   GET  /api/recordings[?room]     -> 全员可看(录制列表)
+  //   GET  /api/recordings/:id/url    -> 全员可看(presigned 试听/下载)
+  // 转发时透传 egress-ctl 的原始状态码与 JSON(409 已有录制 / 404 无进行中等语义由前端处理)。
+  if (url.pathname.startsWith("/api/recording")) {
+    const send = (code, obj) => {
+      res.writeHead(code, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(obj));
+    };
+
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    let payload = {};
+    try { payload = JSON.parse(body || "{}"); } catch { payload = {}; }
+
+    // 启停: 仅主持人(与 /api/moderate 同一套 host 校验)
+    const isControl =
+      req.method === "POST" &&
+      (url.pathname === "/api/recording/start" || url.pathname === "/api/recording/stop");
+    let forwardBody = payload;
+    if (isControl) {
+      const room = String(payload.room ?? "").trim();
+      const caller = String(payload.caller ?? "").trim();
+      if (!room || !caller) return send(400, { error: "room and caller are required" });
+      try {
+        const rsc = new RoomServiceClient(LIVEKIT_URL, API_KEY, API_SECRET);
+        const rooms = await rsc.listRooms([room]);
+        if (!rooms.length) return send(409, { error: "房间不存在(可能已无人)" });
+        let meta = {};
+        try { meta = JSON.parse(rooms[0].metadata || "{}"); } catch { meta = {}; }
+        if (!meta.host) return send(403, { error: "本场会议尚未指定主持人，暂时无法操作录制" });
+        if (meta.host !== caller) return send(403, { error: "仅主持人可开始或停止录制" });
+      } catch (e) {
+        console.error(`[recording] host 校验失败 room=${room}: ${e.message}`);
+        return send(409, { error: `校验失败: ${e.message}` });
+      }
+      // caller 只用于本服务校验, 不传给 egress-ctl(其接口无此字段)
+      const { caller: _drop, ...rest } = payload;
+      forwardBody = rest;
+    }
+
+    const target = EGRESS_CTL_HTTP + req.url;
+    try {
+      const r = await fetch(target, {
+        method: req.method,
+        headers: req.method === "POST" ? { "Content-Type": "application/json" } : undefined,
+        body: req.method === "POST" ? JSON.stringify(forwardBody) : undefined,
+        signal: AbortSignal.timeout(20000),
+      });
+      const text = await r.text();
+      res.writeHead(r.status, { "Content-Type": "application/json" });
+      res.end(text || JSON.stringify({ error: `egress-ctl 返回空响应 (HTTP ${r.status})` }));
+    } catch (e) {
+      console.error(`[recording] 转发失败 ${req.method} ${url.pathname}: ${e.message}`);
+      return send(502, { error: `录制服务不可用: ${e.message}` });
+    }
+    return;
   }
 
   // ---- 会议转写历史(代理 audio-gateway 持久化查询) ----

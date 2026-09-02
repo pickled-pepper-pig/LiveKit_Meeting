@@ -226,12 +226,14 @@ const server = createServer(async (req, res) => {
     }
     return;
   }
-  // GET /api/recordings[?room=&noUrl=1]
+  // GET /api/recordings[?room=&meetingId=&noUrl=1]
   if (req.method === "GET" && url.pathname === "/api/recordings") {
     try {
       const room = url.searchParams.get("room") ?? undefined;
+      const mid = url.searchParams.get("meetingId");
+      const meetingId = mid != null && mid !== "" ? Number(mid) : undefined;
       const withUrl = url.searchParams.get("noUrl") !== "1";
-      json(res, 200, { recordings: await recording.list({ room, withUrl }) });
+      json(res, 200, { recordings: await recording.list({ room, meetingId, withUrl }) });
     } catch (err) {
       json(res, err.httpStatus ?? 500, { error: err.message });
     }
