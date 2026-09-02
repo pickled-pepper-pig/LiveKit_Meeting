@@ -1,0 +1,518 @@
+# livikit_meeting - ASR 服务 (从 jitsi/silan-asr-service 迁移)
+#
+# 双模型:
+#   - paraformer-zh-streaming: 本地 funasr 流式推理 (partial + 静音超时 final + ct-punc 标点)
+#   - SenseVoiceSmall:         走 SiLAN 网关 OpenAI 兼容 API (/audio/transcriptions),
+#                              服务端累积整段(能量 VAD 静音切分)后识别, 只出 final
+#
+# 协议(与 audio-gateway/src/asr/asrAdapter.js 对应, JSON over 原生 WebSocket):
+#   收 {action:"start_session", room, participant, speaker_name, asr_model}
+#     -> {session_started:true, session_id}
+#   收 {action:"audio_chunk", audio:base64(pcm_s16le_16k_mono)}
+#     -> {text} partial(累积全文, 仅 paraformer)
+#     -> {processing:true} SenseVoice 识别中信号
+#     -> {segments:[{text,start,end}]} final(秒, 相对会话开始)
+#   收 {action:"end_session"} -> {transcript, segments:[...]}
+
+import asyncio
+import base64
+import io
+import json
+import logging
+import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+import wave
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+from websockets.asyncio.server import serve
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | asr | %(message)s")
+log = logging.getLogger("asr-service")
+
+
+def _load_dotenv():
+    p = Path(__file__).parent / ".env"
+    if not p.exists():
+        return
+    for line in p.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, _, v = line.partition("=")
+        k, v = k.strip(), v.strip().strip('"').strip("'")
+        if k and k not in os.environ:
+            os.environ[k] = v
+
+
+_load_dotenv()
+
+
+@dataclass
+class Cfg:
+    port: int = int(os.getenv("ASR_SERVICE_PORT", "7891"))
+    host: str = os.getenv("ASR_SERVICE_HOST", "127.0.0.1")
+    device: str = os.getenv("ASR_DEVICE", "cpu")
+    sv_api_key: str = os.getenv("SENSEVOICE_API_KEY", os.getenv("LLM_API_KEY", ""))
+    sv_base_url: str = os.getenv("SENSEVOICE_BASE_URL", "https://slapi.silan.com.cn/v1")
+    sv_model: str = os.getenv("SENSEVOICE_MODEL", "SenseVoiceSmall")
+    sv_timeout: int = int(os.getenv("SENSEVOICE_TIMEOUT", "30"))
+    punc_enabled: bool = os.getenv("PUNC_ENABLED", "true") != "false"
+
+
+CFG = Cfg()
+SR = 16000
+
+# ============================ SenseVoice API (SiLAN 网关) ============================
+
+SV_SILENCE_THRESHOLD = 0.025
+SV_SILENCE_DURATION = 1.5
+SV_MAX_BUFFER = 30.0
+SV_MIN_SEGMENT_DURATION = 0.5
+SV_MIN_TEXT_LENGTH = 4
+SV_MIN_SEGMENT_ENERGY = 0.020
+SV_SPEECH_THRESHOLD = 0.010
+SV_HALLUCINATION_KEYWORDS = (
+    "嗯对", "对不去", "就清楚", "就天", "知楚", "便宜",
+    "屁弟", "出来", "嗯嗯", "在那个", "谢谢", "你好",
+    "就是", "然后", "好的", "可以",
+)
+SV_EMOJI_RE = re.compile(r"[\U0001f600-\U0001f64f\U0001f300-\U0001f5ff\u2764\ufe0f\u2763\ufe0f❓]")
+SV_PUNCT_RE = re.compile(r"[，。？！、\s\u200b\U0001f000-\U0001ffff〈〉]")
+
+
+def call_sensevoice_api(audio_np: np.ndarray):
+    """float32 16k mono -> WAV -> POST {base}/audio/transcriptions -> text (OpenAI 兼容)"""
+    if not CFG.sv_api_key:
+        log.warning("[SenseVoice] API Key 未配置")
+        return None
+    audio_int16 = (audio_np * 32768).clip(-32768, 32767).astype(np.int16)
+    wav_buf = io.BytesIO()
+    with wave.open(wav_buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(SR)
+        wf.writeframes(audio_int16.tobytes())
+
+    boundary = "----SVBoundary" + str(int(time.time() * 1000))
+    body = b""
+    body += f"--{boundary}\r\n".encode()
+    body += b'Content-Disposition: form-data; name="file"; filename="audio.wav"\r\n'
+    body += b"Content-Type: audio/wav\r\n\r\n"
+    body += wav_buf.getvalue() + b"\r\n"
+    body += f"--{boundary}\r\n".encode()
+    body += b'Content-Disposition: form-data; name="model"\r\n\r\n'
+    body += CFG.sv_model.encode() + b"\r\n"
+    body += f"--{boundary}--\r\n".encode()
+
+    url = f"{CFG.sv_base_url}/audio/transcriptions"
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Authorization": f"Bearer {CFG.sv_api_key}",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=CFG.sv_timeout) as resp:
+            text = json.loads(resp.read().decode("utf-8")).get("text", "")
+            log.info(f"[SenseVoice] API 结果: '{text[:80]}'")
+            return text if text.strip() else None
+    except urllib.error.HTTPError as e:
+        log.error(f"[SenseVoice] API HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:300]}")
+    except Exception as e:
+        log.error(f"[SenseVoice] API 异常: {e}")
+    return None
+
+
+# ======================= 本地模型 (paraformer 流式 + ct-punc) =======================
+
+_model_lock = threading.Lock()
+_streaming_model = None
+_punc_model = None
+
+
+def get_streaming_model():
+    global _streaming_model
+    with _model_lock:
+        if _streaming_model is None:
+            from funasr import AutoModel
+
+            log.info(f"加载流式模型 paraformer-zh-streaming (device={CFG.device})…")
+            _streaming_model = AutoModel(
+                model="paraformer-zh-streaming",
+                disable_pbar=True,
+                disable_update=True,
+                device=CFG.device,
+            )
+            log.info("paraformer-zh-streaming 加载完成")
+    return _streaming_model
+
+
+def get_punc_model():
+    global _punc_model
+    if not CFG.punc_enabled:
+        return None
+    with _model_lock:
+        if _punc_model is None:
+            try:
+                from funasr import AutoModel
+
+                log.info("加载标点模型 ct-punc…")
+                _punc_model = AutoModel(
+                    model="ct-punc", disable_pbar=True, disable_update=True, device=CFG.device
+                )
+                log.info("ct-punc 加载完成")
+            except Exception as e:
+                log.warning(f"标点模型加载失败, final 文本不带标点: {e}")
+    return _punc_model
+
+
+def add_punctuation(text: str) -> str:
+    m = get_punc_model()
+    if not m or not text.strip():
+        return text
+    try:
+        res = m.generate(input=text)
+        if res:
+            return res[0].get("text", text)
+    except Exception as e:
+        log.warning(f"标点恢复失败: {e}")
+    return text
+
+
+# ============================ 会话状态 ============================
+
+# paraformer 流式参数 (与 jitsi 一致: 当前块 600ms, encoder 6s / decoder 2.4s 上下文)
+CHUNK_SIZE = [0, 10, 5]
+ENC_LOOK_BACK = 10
+DEC_LOOK_BACK = 4
+AGG_SILENCE_TIMEOUT = 3.0   # 静音 3s 判定句尾(会议场景留停顿余量)
+AGG_MAX_UTTERANCE = 60.0    # 单句最长 60s 强制切分
+
+
+def extract_delta(prev_emitted: str, new_window: str) -> str:
+    """从流式 ASR 新窗口中提取相对已发出全文的新增片段 (迁移自 jitsi aggregator)"""
+    if not new_window:
+        return ""
+    if not prev_emitted:
+        return new_window
+    max_k = min(len(prev_emitted), len(new_window))
+    for k in range(max_k, 0, -1):
+        if prev_emitted.endswith(new_window[:k]):
+            return new_window[k:]
+    return new_window
+
+
+class ParaSession:
+    """paraformer-zh-streaming: 流式推理 + delta 累积 + 静音超时句尾 + 标点"""
+
+    def __init__(self):
+        self.cache = {}
+        self.emitted = ""
+        self.samples = 0            # 已接收样本数(时间轴基准)
+        self.utter_start_sample = 0
+        self.utter_start_wall = time.time()
+        self.last_text_wall = time.time()
+
+    def feed(self, audio: np.ndarray):
+        """返回 (partial 累积全文 或 None, final段 或 None)"""
+        final = self._check_timeout_locked()
+        m = get_streaming_model()
+        res = m.generate(
+            input=audio,
+            cache=self.cache,
+            is_final=False,
+            chunk_size=CHUNK_SIZE,
+            encoder_chunk_look_back=ENC_LOOK_BACK,
+            decoder_chunk_look_back=DEC_LOOK_BACK,
+            use_itn=True,
+        )
+        text = res[0].get("text", "") if res else ""
+        self.samples += len(audio)
+        partial = None
+        if text:
+            self.emitted += extract_delta(self.emitted, text)
+            self.last_text_wall = time.time()
+            partial = self.emitted
+        return partial, final
+
+    def _check_timeout_locked(self):
+        now = time.time()
+        if not self.emitted:
+            return None
+        silence = now - self.last_text_wall
+        dur = now - self.utter_start_wall
+        if silence >= AGG_SILENCE_TIMEOUT or dur >= AGG_MAX_UTTERANCE:
+            return self._pop_final(now)
+        return None
+
+    def _pop_final(self, now: float):
+        text = add_punctuation(self.emitted)
+        seg = {
+            "text": text,
+            "start": self.utter_start_sample / SR,
+            "end": self.samples / SR,
+        }
+        self.emitted = ""
+        self.utter_start_sample = self.samples
+        self.utter_start_wall = now
+        self.last_text_wall = now
+        return seg
+
+    def on_timer(self):
+        return self._check_timeout_locked()
+
+    def flush(self):
+        """end_session: is_final 冲刷 + 收尾 final"""
+        try:
+            m = get_streaming_model()
+            res = m.generate(
+                input=np.zeros(1600, dtype=np.float32),
+                cache=self.cache,
+                is_final=True,
+                chunk_size=CHUNK_SIZE,
+                encoder_chunk_look_back=ENC_LOOK_BACK,
+                decoder_chunk_look_back=DEC_LOOK_BACK,
+                use_itn=True,
+            )
+            text = res[0].get("text", "") if res else ""
+            if text:
+                self.emitted += extract_delta(self.emitted, text)
+        except Exception as e:
+            log.warning(f"paraformer flush 失败: {e}")
+        if not self.emitted:
+            return None
+        return self._pop_final(time.time())
+
+
+class SvSession:
+    """SenseVoiceSmall: 能量 VAD 段批累积 -> 整段 API 识别"""
+
+    def __init__(self):
+        self.pcm = np.array([], dtype=np.float32)
+        self.samples = 0
+        self.seg_start_sample = 0
+        self.last_speech_wall = time.time()
+
+    def feed(self, audio: np.ndarray):
+        """返回 (processing, (segment, start_sec, end_sec) 或 None)"""
+        now = time.time()
+        energy = float(np.sqrt(np.mean(audio**2))) if audio.size else 0.0
+        is_silence = energy < SV_SILENCE_THRESHOLD
+        has_speech = energy >= SV_SPEECH_THRESHOLD
+
+        if self.pcm.size == 0:
+            if not has_speech:
+                self.samples += len(audio)
+                return False, None   # 起始静音不缓存
+            self.seg_start_sample = self.samples
+            self.last_speech_wall = now
+
+        self.pcm = np.concatenate([self.pcm, audio])
+        self.samples += len(audio)
+        if not is_silence:
+            self.last_speech_wall = now
+
+        buf_dur = len(self.pcm) / SR
+        silence_elapsed = now - self.last_speech_wall
+        should_emit = (
+            is_silence and silence_elapsed >= SV_SILENCE_DURATION and buf_dur > 0.5
+        ) or buf_dur >= SV_MAX_BUFFER
+
+        if not should_emit:
+            return (has_speech and buf_dur > 0.5), None
+
+        segment = self.pcm
+        self.pcm = np.array([], dtype=np.float32)
+        return False, (segment, self.seg_start_sample / SR, self.samples / SR)
+
+    def tail(self):
+        segment, s, e = self.pcm, self.seg_start_sample / SR, self.samples / SR
+        self.pcm = np.array([], dtype=np.float32)
+        if len(segment) < SR * 0.3:
+            return None
+        return (segment, s, e)
+
+
+def sv_recognize_filter(segment):
+    """帧级语音占比过滤 + API 识别 + 去 emoji + 幻觉过滤; 返回文本或 None"""
+    if len(segment) < SR * SV_MIN_SEGMENT_DURATION:
+        return None
+    frame = int(SR * 0.03)
+    n = len(segment) // frame
+    if n > 0:
+        frames = segment[: n * frame].reshape(n, frame)
+        rms = np.sqrt(np.mean(frames**2, axis=1))
+        speech_ratio = float(np.sum(rms >= SV_SPEECH_THRESHOLD) / n)
+    else:
+        speech_ratio = 0.0
+    seg_rms = float(np.sqrt(np.mean(segment**2))) if segment.size else 0.0
+    if seg_rms < SV_MIN_SEGMENT_ENERGY or speech_ratio < 0.3:
+        log.info(f"[SenseVoice] 低语音占比片段跳过 rms={seg_rms:.4f} ratio={speech_ratio:.2f}")
+        return None
+    text = call_sensevoice_api(segment)
+    if not text:
+        return None
+    text = SV_EMOJI_RE.sub("", text).strip()
+    clean = SV_PUNCT_RE.sub("", text).strip()
+    if len(clean) < SV_MIN_TEXT_LENGTH:
+        return None
+    if len(clean) <= 5 and any(kw in clean for kw in SV_HALLUCINATION_KEYWORDS):
+        log.info(f"[SenseVoice] 幻觉碎片过滤: '{clean}'")
+        return None
+    return text
+
+
+# ============================ WebSocket 服务 ============================
+
+# funasr 模型推理串行化(单线程保证顺序 + 模型线程安全); SenseVoice API 是 I/O 用独立池
+_infer_ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="funasr")
+_sv_ex = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sv-api")
+
+sessions = {}          # sid -> {"ws", "kind", "st", "model", "label"}
+sessions_lock = threading.Lock()
+
+
+async def run_infer(ex, fn, *args):
+    return await asyncio.get_running_loop().run_in_executor(ex, fn, *args)
+
+
+async def send(ws, obj):
+    try:
+        await ws.send(json.dumps(obj, ensure_ascii=False))
+    except Exception:
+        pass
+
+
+async def _timer_loop():
+    """paraformer 静音超时句尾检测(会议场景说话停顿时模型不再返回文本, 需定时收尾)"""
+    while True:
+        await asyncio.sleep(0.5)
+        for sid, sess in list(sessions.items()):
+            if sess.get("kind") != "para":
+                continue
+            try:
+                seg = await run_infer(_infer_ex, sess["st"].on_timer)
+                if seg and seg.get("text"):
+                    await send(sess["ws"], {"segments": [seg]})
+                    log.info(f"[agg-final] {sid} {sess.get('label')}: '{seg['text'][:60]}'")
+            except Exception as e:
+                log.warning(f"timer check {sid} 失败: {e}")
+
+
+async def handle_conn(ws):
+    sid = uuid.uuid4().hex[:12]
+    sess = None
+    log.info(f"session {sid} 已连接")
+    try:
+        async for raw in ws:
+            try:
+                msg = json.loads(raw)
+            except Exception:
+                continue
+            action = msg.get("action")
+
+            if action == "start_session":
+                model = msg.get("asr_model") or "paraformer-zh-streaming"
+                kind = "sv" if model == "SenseVoiceSmall" else "para"
+                st = SvSession() if kind == "sv" else ParaSession()
+                sess = {
+                    "kind": kind,
+                    "st": st,
+                    "model": model,
+                    "label": msg.get("speaker_name") or msg.get("participant") or "",
+                    "ws": ws,
+                }
+                with sessions_lock:
+                    sessions[sid] = sess
+                log.info(
+                    f"session {sid} start model={model} room={msg.get('room')} participant={msg.get('participant')}"
+                )
+                await send(ws, {"session_started": True, "session_id": sid})
+
+            elif action == "audio_chunk":
+                if not sess:
+                    continue
+                b64 = msg.get("audio")
+                if not b64:
+                    continue
+                audio = np.frombuffer(base64.b64decode(b64), dtype=np.int16).astype(np.float32) / 32768.0
+
+                if sess["kind"] == "para":
+                    partial, final = await run_infer(_infer_ex, sess["st"].feed, audio)
+                    if partial:
+                        await send(ws, {"text": partial})
+                    if final and final.get("text"):
+                        await send(ws, {"segments": [final]})
+                        log.info(f"[para-final] {sid} {sess['label']}: '{final['text'][:60]}'")
+                else:
+                    processing, fin = await run_infer(_infer_ex, sess["st"].feed, audio)
+                    if processing:
+                        await send(ws, {"processing": True})
+                    if fin:
+                        segment, s, e = fin
+                        text = await run_infer(_sv_ex, sv_recognize_filter, segment)
+                        if text:
+                            await send(ws, {"segments": [{"text": text, "start": s, "end": e}]})
+                            log.info(f"[sv-final] {sid} {sess['label']}: '{text[:60]}'")
+
+            elif action == "end_session":
+                segments = []
+                if sess:
+                    if sess["kind"] == "para":
+                        seg = await run_infer(_infer_ex, sess["st"].flush)
+                        if seg and seg.get("text"):
+                            segments.append(seg)
+                    else:
+                        t = sess["st"].tail()
+                        if t:
+                            segment, s, e = t
+                            text = await run_infer(_sv_ex, sv_recognize_filter, segment)
+                            if text:
+                                segments.append({"text": text, "start": s, "end": e})
+                await send(ws, {
+                    "transcript": " ".join(s["text"] for s in segments),
+                    "segments": segments,
+                    "session_id": sid,
+                })
+                with sessions_lock:
+                    sessions.pop(sid, None)
+                sess = None
+                log.info(f"session {sid} end_session 完成 segments={len(segments)}")
+
+    except Exception as e:
+        log.warning(f"session {sid} 连接异常: {e}")
+    finally:
+        with sessions_lock:
+            sessions.pop(sid, None)
+        log.info(f"session {sid} 已断开")
+
+
+async def main():
+    async with serve(handle_conn, CFG.host, CFG.port, max_size=16 * 1024 * 1024):
+        log.info(
+            f"ASR 服务监听 ws://{CFG.host}:{CFG.port} "
+            f"(SenseVoice API={CFG.sv_base_url} model={CFG.sv_model} key={'ok' if CFG.sv_api_key else 'MISSING!'})"
+        )
+        try:
+            # 预热 paraformer + ct-punc, 避免首个 final 被模型加载卡住(曾致 end_session 超时)
+            await run_infer(_infer_ex, get_streaming_model)
+            await run_infer(_infer_ex, get_punc_model)
+        except Exception as e:
+            log.error(f"模型预热失败(首 session 会重试): {e}")
+        asyncio.ensure_future(_timer_loop())
+        await asyncio.Future()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

@@ -1,0 +1,131 @@
+-- ============================================================================
+-- livikit_meeting - Phase 1-D 转写持久化初始化脚本 (SQL Server / Azure SQL Edge)
+-- 目标库: 公司 SQL Server (生产) / Azure SQL Edge (本地 arm64 开发)
+--
+-- 执行方式:
+--   sqlcmd -S <host>,<port> -U <user> -P <pwd> -i init.sql
+--   (或用 SSMS / Azure Data Studio 打开执行)
+--
+-- 说明:
+--   1) 本脚本创建数据库 livikit 及 Meeting / MeetingParticipant / TranscriptSegment 三张表,
+--      与 gateway 侧 SqlServerTranscriptStore / MemoryTranscriptStore 字段一一对应。
+--   2) gateway 首次连接时也会自动幂等执行同构的建库/建表逻辑,
+--      本脚本用于手动预先初始化、交给 DBA 评审或临时查询。
+--   3) 幂等: 库存在则跳过建库, 表存在则跳过建表, 可重复执行。
+-- ============================================================================
+
+IF DB_ID(N'livikit') IS NULL
+    CREATE DATABASE [livikit];
+GO
+
+USE [livikit];
+GO
+
+-- ----------------------------------------------------------------------------
+-- 1. 会议 (Meeting)
+--    一次入会会话 = 一行; 同名房间可复用 -> 一个 RoomName 允许多行(每场一条)
+-- ----------------------------------------------------------------------------
+IF OBJECT_ID(N'dbo.Meeting', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.Meeting (
+        Id          BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_Meeting PRIMARY KEY,
+        RoomName    NVARCHAR(128)         NOT NULL,                    -- LiveKit room 名
+        Title       NVARCHAR(256)         NULL,                        -- 会议标题(后续业务层可填)
+        Status      NVARCHAR(16)          NOT NULL CONSTRAINT DF_Meeting_Status DEFAULT N'active', -- active/ended
+        StartedAt   DATETIME2(3)          NOT NULL CONSTRAINT DF_Meeting_StartedAt DEFAULT SYSUTCDATETIME(),
+        EndedAt     DATETIME2(3)          NULL,
+        CreatedAt   DATETIME2(3)          NOT NULL CONSTRAINT DF_Meeting_CreatedAt DEFAULT SYSUTCDATETIME()
+    );
+    CREATE INDEX IX_Meeting_Room_Started ON dbo.Meeting (RoomName, StartedAt);
+    CREATE INDEX IX_Meeting_Status ON dbo.Meeting (Status, StartedAt);
+END
+GO
+
+-- 历史库存在 UQ_Meeting_RoomName UNIQUE(RoomName): 会让同名房间永远复用同一场会议,
+-- 隔天复用房间名会把历次会议内容并入同一场(问答/总结混入历史内容), 必须删除。
+IF EXISTS (SELECT 1 FROM sys.key_constraints WHERE name = N'UQ_Meeting_RoomName' AND parent_object_id = OBJECT_ID(N'dbo.Meeting'))
+    ALTER TABLE dbo.Meeting DROP CONSTRAINT UQ_Meeting_RoomName;
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Meeting_Room_Started' AND object_id = OBJECT_ID(N'dbo.Meeting'))
+    CREATE INDEX IX_Meeting_Room_Started ON dbo.Meeting (RoomName, StartedAt);
+GO
+
+-- ----------------------------------------------------------------------------
+-- 2. 参会者 (MeetingParticipant)
+--    会议内出现过的采集端参与者; (MeetingId, Participant) 唯一
+-- ----------------------------------------------------------------------------
+IF OBJECT_ID(N'dbo.MeetingParticipant', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.MeetingParticipant (
+        Id            BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_MeetingParticipant PRIMARY KEY,
+        MeetingId     BIGINT                NOT NULL CONSTRAINT FK_MP_Meeting REFERENCES dbo.Meeting(Id),
+        Participant   NVARCHAR(128)         NOT NULL,                  -- LiveKit identity (采集端)
+        DisplayName   NVARCHAR(128)         NULL,                      -- 展示名(可空)
+        JoinedAt      DATETIME2(3)          NOT NULL CONSTRAINT DF_MP_JoinedAt DEFAULT SYSUTCDATETIME(),
+        LeftAt        DATETIME2(3)          NULL,
+        CONSTRAINT UQ_MP_Meeting_Participant UNIQUE (MeetingId, Participant)
+    );
+    CREATE INDEX IX_MP_MeetingId ON dbo.MeetingParticipant (MeetingId);
+END
+GO
+
+-- ----------------------------------------------------------------------------
+-- 3. 转写段 (TranscriptSegment)  -- 核心表
+--    每一条 final 转写段 = 一行; partial 不落库(实时预览, 会被 final 覆盖)
+--    字段与 gateway transcript 事件一一对应
+-- ----------------------------------------------------------------------------
+IF OBJECT_ID(N'dbo.TranscriptSegment', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.TranscriptSegment (
+        Id                BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_TranscriptSegment PRIMARY KEY,
+        MeetingId         BIGINT                NOT NULL CONSTRAINT FK_TS_Meeting REFERENCES dbo.Meeting(Id),
+        -- 归属: Participant=采集端(哪台设备的麦克风), Speaker=真实说话人(P1-C 声纹覆盖后)
+        Participant       NVARCHAR(128)         NOT NULL,
+        Speaker           NVARCHAR(128)         NOT NULL,
+        SpeakerOverridden BIT                   NOT NULL CONSTRAINT DF_TS_SpeakerOverridden DEFAULT 0, -- 1=已被声纹校正覆盖
+        -- 链路与引擎
+        Link              NVARCHAR(4)           NOT NULL CONSTRAINT DF_TS_Link DEFAULT N'A',           -- A/B
+        EngineSessionId   NVARCHAR(64)          NULL,                                                  -- funasr session_id
+        -- 内容与时间
+        Text              NVARCHAR(MAX)         NOT NULL,               -- 转写文本(UTF-16, 中文无损)
+        StartMs           BIGINT                NOT NULL,               -- 相对会话开始(毫秒)
+        EndMs             BIGINT                NOT NULL,
+        AsrModel          NVARCHAR(64)          NULL,                   -- 如 funasr-paraformer-zh-streaming+offline
+        LatencyMs         INT                   NULL,                   -- 送达 ASR 到出结果的延迟
+        -- P1-C 声纹匹配信息(可空, 诊断用)
+        SpkSimSelf        FLOAT                 NULL,
+        SpkSimOther       FLOAT                 NULL,
+        SpkSimOtherName   NVARCHAR(128)         NULL,
+        -- 落库时间
+        CreatedAt         DATETIME2(3)          NOT NULL CONSTRAINT DF_TS_CreatedAt DEFAULT SYSUTCDATETIME()
+    );
+    -- 按会议+时间查转写(复盘/导出)
+    CREATE INDEX IX_TS_Meeting_EndMs ON dbo.TranscriptSegment (MeetingId, EndMs);
+    -- 按说话人查(统计发言)
+    CREATE INDEX IX_TS_Speaker ON dbo.TranscriptSegment (Speaker, CreatedAt);
+END
+GO
+
+-- ----------------------------------------------------------------------------
+-- 4. 录制 (Recording)  -- Phase 1-E
+--    每次录制(RoomComposite Egress -> MinIO 混音音频)一行; 大文件存 MinIO, 表存元数据
+-- ----------------------------------------------------------------------------
+IF OBJECT_ID(N'dbo.Recording', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.Recording (
+        Id          BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_Recording PRIMARY KEY,
+        RoomName    NVARCHAR(128)         NOT NULL,
+        EgressId    NVARCHAR(64)          NULL,
+        Status      NVARCHAR(16)          NOT NULL CONSTRAINT DF_Recording_Status DEFAULT N'starting', -- starting/recording/stopping/completed/failed/aborted
+        FilePath    NVARCHAR(512)         NULL,                  -- MinIO 对象 key
+        FileSize    BIGINT                NULL,
+        DurationMs  BIGINT                NULL,
+        Title       NVARCHAR(256)         NULL,
+        Error       NVARCHAR(1024)        NULL,
+        StartedAt   DATETIME2(3)          NOT NULL CONSTRAINT DF_Recording_StartedAt DEFAULT SYSUTCDATETIME(),
+        EndedAt     DATETIME2(3)          NULL
+    );
+    CREATE INDEX IX_Recording_Room ON dbo.Recording (RoomName, StartedAt);
+    CREATE INDEX IX_Recording_Egress ON dbo.Recording (EgressId);
+END
+GO

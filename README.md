@@ -1,0 +1,307 @@
+# livikit_meeting
+
+企业私有化智能会议系统（Web 优先）。基于《企业私有化智能会议系统技术方案 v1.0》。
+
+**不修改 `funasr_meeting`**。ASR 能力通过 API/WebSocket 调用（Phase 1 起）。
+
+---
+
+## 当前项目状态
+
+**Phase 0 POC：✅ COMPLETE（2026-08-31）**
+
+Phase 0 的两个核心风险点均已完成实机验证：
+
+1. 每个 Participant 可以稳定获取独立、连续、可正确归属、经过 Web AEC 处理的 PCM。
+2. 客户端直推（链路 A）与 LiveKit Track Egress（链路 B）均已打通并完成 PCM 对照验证。
+
+因此项目正式进入 **Phase 1：真实 ASR 接入与最终音频架构落地**。
+
+### Phase 0 最终结论
+
+| 风险点 | 结果 |
+|---|---|
+| 每个 Participant 获取独立 Track | ✅ |
+| Track → Participant Identity 正确归属 | ✅ |
+| PCM 连续稳定输出 | ✅ |
+| 链路 A：浏览器 AEC → PCM → Gateway | ✅ |
+| 链路 B：LiveKit → Track Egress → Gateway → PCM | ✅ |
+| A/B 两路可同时工作 | ✅ |
+| A/B PCM 对照 | ✅ |
+| Web AEC 有效性验证 | ✅ |
+| 44.1k / 48k → 16k 归一化 | ✅ |
+| mute/unmute 联动 | ✅ |
+| 跨设备实机验证 | ✅ |
+| 服务 daemon 化 | ✅ |
+| Windows 网络问题处理 | ✅ |
+
+> **关键工程结论 1**：两条链路的媒体链路本身已被验证可行，真正剩下的不是"能不能拿到 PCM"，而是"最终生产架构选择 A、B 还是混合"。
+> **关键工程结论 2**：LiveKit Track Egress **并不能解决** Web AEC 的头几秒收敛问题——B 取到的仍是发布后的 AEC 音轨。→ **AEC 双讲/门控应作为独立问题处理**，不能靠换链路 B 自然解决。
+
+### Phase 1 路线图
+
+```
+Phase 0（✅ 完成，2026-08-31）
+   ↓
+Phase 1-A：真实 ASR 接入（✅ 完成）
+   ↓
+Phase 1-B：VAD / 双讲 / AEC 门控（✅ 完成）
+   ↓
+Phase 1-C：Speaker Transcript 完整链路（✅ 完成）
+   ↓
+Phase 1-D：转写持久化（✅ 完成，final 落 SQL Server，见 backend/audio-gateway/src/persistence/）
+   ↓
+Phase 1-E：录制 / MinIO / Egress（✅ 完成，RoomComposite 混音音频→MinIO，见 backend/egress-ctl）
+   ↓
+Phase 1-F：会议业务能力
+   ↓
+生产化
+```
+
+> **Phase 1-D 说明**：`DB_ENABLED=true` 时 final 转写落 SQL Server（Meeting/MeetingParticipant/TranscriptSegment），
+> 未配置回退内存实现；本地开发用 Azure SQL Edge（arm64 原生，compose 的 `mssql-dev`），生产改 `.env` 的 `DB_*` 即可切公司库。
+>
+> **Phase 1-E 说明**：录制控制 API 在 egress-ctl(:7889)：
+> `POST /api/recording/start|stop`（手动触发，RoomCompositeEgress audioOnly→MP3 落 MinIO bucket=egress）、
+> `GET /api/recordings[?room]`（列表，completed 带 presigned 试听 URL）、`GET /api/recordings/:id/url`。
+> egress_ended webhook 自动收尾 Recording 表（路径/大小/时长/终态）。
+> 自动化验证：`node backend/egress-ctl/tests/test_t1e_realmedia.mjs`（双 bot 入会→录制→下载→频谱校验双路混音 9/9 通过）。
+
+**Phase 1-A 首要事项**：把 Fake ASR 替换为对 `funasr_meeting` 的 API/WebSocket 调用，继续遵守"**不修改 `funasr_meeting`，由 `livikit_meeting` 通过 API/WebSocket 调用**"的原则。
+
+### Phase 1 架构决策：不再是 A vs B，而是按用途分工
+
+Phase 0 实验表明两条链路各有价值，最终架构按"用途"分工而非二选一：
+
+- **链路 A（客户端直推）→ 实时 ASR**：延迟最低、已含浏览器 AEC、不依赖 Egress 节点、可直接控制 mute/capture。
+- **链路 B（Track Egress）→ 录制 / 服务端媒体**：服务端集中获取、不依赖客户端 AudioWorklet 上行、适合后续录制与媒体处理。
+
+```
+                    LiveKit
+                       │
+          ┌────────────┴────────────┐
+          │                         │
+      链路 A                      链路 B
+   AEC后实时PCM                Track Egress
+          │                         │
+          ▼                         ▼
+      实时 ASR                  录制/服务端媒体
+          │
+          ▼
+     Speaker Transcript
+```
+
+> **AEC 双讲/门控策略作为独立问题在 Phase 1-B 处理**，不依赖 A/B 的分工方式。
+
+---
+
+## Phase 0 目标
+
+只验证两个最高风险点，**不接真实 ASR**：
+
+> 1. 能否从会议中的每个 Participant **稳定获取独立、连续、可正确归属、经过 AEC 处理的 PCM**？
+> 2. **Track Egress(链路B)** 与 **客户端直推(链路A)** 两条路，PCM 是否一致？
+
+两条链路的对照结果决定最终架构（LiveKit Egress 或客户端直推，或混合）。
+
+### 两条音轨链路
+
+```
+                         ┌──────────────────────────────┐
+ 浏览器 getUserMedia       │        audio-gateway          │
+ AEC/NS/AGC —─→ LiveKit ──┤  /ws/audio  (链路A 订阅+字幕)   │
+                   │      │  /ws/egress (链路B TrackEgress)│
+                   └──────┤  Fake ASR → Speaker Transcript│
+文档 §7.3: ASR 必须吃 AEC 处理后音轨                        └──────────────────────────────┘
+```
+
+- **链路A**：浏览器对"发布给 LiveKit 的同一路 AEC 处理音轨"做 AudioWorklet → Int16 PCM → WebSocket 直推 `audio-gateway`。
+- **链路B**：`egress-ctl`（Webhook 事件驱动）在参与者发布音频 track 时对其发起 LiveKit Track Egress，`audio-gateway /ws/egress` 接收 raw PCM（`pcm_s16le`，通常 48kHz）。
+- **采样率解耦**：`audio-gateway` 内置 Audio Normalizer，把链路A(浏览器 48k/44.1k) 与链路B(Egress 48k) 统一归一到 **16kHz mono PCM s16le** 再进 VAD/ASR，不依赖上游采样率。
+
+> **链路B 状态（如实拆分）**
+> - **B1：Gateway Egress 接收端 `/ws/egress` + 事件驱动发起端 ✅**（gateway 层已验证，egress-ctl 可启动）
+> - **B2：真实 LiveKit → Track Egress → Gateway → PCM ✅ 2026-08-31 验证通过**
+>   - 触发链：track_published(webhook) → StartTrackEgress → egress 节点入会 → WebSocket 推 PCM → gateway `/ws/egress`
+>   - 依据：gateway `/stats` 链路B active=2（Alice/Bob），bytes 持续增长（614KB→12.5MB），实时 PCM 到达
+>   - 关键修复（B2 前置）：livekit.yaml 必须配 `redis`（egress 调度依赖 psrpc/redis 节点注册）；track.type 是枚举数字(0=AUDIO/1=VIDEO)
+
+---
+
+## Phase 0 验证记录（2026-08-31 收尾）
+
+> 以下为 Phase 0 期间的实际验证记录，均已 ✅ 完成，作为历史基线保留，不再属于待办。
+
+### P0-1 ~ P0-4 验证记录
+
+| 优先级 | 事项 | 状态 |
+|---|---|---|
+| **P0-1** | **AEC 对照实验**（外放 vs 麦克风，比较 A/B 两路 avgAmplitude/levelDb/VAD/误识别） | ✅ 已执行（30%/50% 真机外放已测；结论：Web AEC 可用但**头几秒收敛延迟必漏** → 详见下方「P0-1 实验报告」） |
+| P0-2 | 44.1k / 48k 真机采样率验证 | ✅ 已验证：Alice48(48000) / Alice44(44100) 真机均归一化到 16k 出 transcript |
+| P0-3 | mute/unmute 联动验证 | ✅ 已验证：静音 → LiveKit 远端静音 + 链路A 停推 + 链路B `muted=true`，字幕停；取消静音恢复 |
+| P0-4 | 稳定性收尾 | ✅ 已验证：服务 daemon 化、dist 重建流程；Windows(192.0.37.227 非 169.254 / UDP 50000-50100 放行) 双端互联正常 |
+
+### 架构决策过程（历史）
+
+```
+        ┌── B2 跑通？──→ Track Egress 是否稳定 ──→ 是 → 比较 A / B → AEC 实验 → 定 A/B/混合
+        │                                        └── 否 → 以 A 为主
+        └────────────────────────────────────────────────────────┘
+```
+
+> **决策结果（2026-08-31 已定）**：见顶部「Phase 1 架构决策」——A/B 按用途分工（A→实时 ASR，B→录制/服务端媒体），**不再二选一**。Phase 0 已完成，进入 Phase 1。
+
+---
+
+### P0-1 AEC 对照实验报告（真机，30% / 50% 外放）
+
+> 实验环境：本机 Mac=`Alice`（链路A 采集 AEC 后音轨，外放），远端 Windows=`Far`（播放**人声**）。48k 采集 → gateway 归一化 16k。`tests/monitor_aec.mjs` 实时抓取 A/B 两路电平。
+
+**基线（场景1，耳机）**：正常说话 峰值>10000、平均 -16~-26dB；停顿/底噪 峰值<3500、平均 -30~-35dB。→ 说话级判据：峰值>10000、平均≥-20dB。
+
+**30% 外放误触发（前 ~15 秒，6+ 条说话级）**
+
+| 时间 | 峰值 | 平均电平 |
+|---|---|---|
+| 16:13:25 | 10610 | -23.1dB |
+| 16:13:31 | 10082 | -22.5dB |
+| 16:13:32 | 14839 | -22.6dB |
+| 16:13:33 | 10172 | -23.7dB |
+| 16:13:35 | 32023 | -17.6dB |
+| 16:13:37 | 16185 | -18.1dB |
+| 16:13:44 | 11739 | -22.6dB |
+
+→ 之后链路A 降到 -26~-33dB 不再误触发，**收敛 ≈ 15s**。
+
+**50% 外放误触发（头 ~3 秒，削波级）**
+
+| 时间 | 峰值 | 平均电平 |
+|---|---|---|
+| 16:21:06 | 32765（削波） | -15.4dB |
+| 16:21:07 | 32765（削波） | -17.8dB |
+| 16:21:07 | 11333 | -19.9dB |
+| 16:21:08 | 32765（削波） | -13.4dB |
+| 16:21:08 | 17325 | -19.3dB |
+
+→ 之后急降到 -27~-30dB 不再误触发，**收敛 ≈ 3~5s**。
+
+**30% vs 50% 对比**：音量越大初始泄漏越严重（30% 说话级 → 50% 削波级，满格>30000 由 1 条→3 条）；但 AEC 收敛也越快（50% ~3-5s vs 30% ~15s，大参考信号让回声路径估计更快）。
+
+**实验结论**
+1. 音量越大，初始泄漏越狠：50% 外放下 Web AEC 头几秒基本失效（削波级误触发）。
+2. AEC 收敛速度与音量正相关；收敛后两档音量均压回底噪级（-27~-33dB），不再误触发。
+3. **共性短板**：无论音量，远端先开口的**头几秒必漏**，右侧会冒假字幕。
+4. **对 A/B 决策**：链路A 与链路B 承载同一路 AEC 后音轨（A=浏览器直推，B=LiveKit egress 取发布音频），此收敛延迟**两路同样继承**，选 B 不能规避；需在链路A/服务端加 **VAD 双讲检测 / 门控**（远端活跃时压低本地触发）弥补。
+
+---
+
+## 目录
+
+```
+livikit_meeting/
+├── infra/livekit/          # LiveKit Server + Egress + Redis + MinIO + PostgreSQL (docker compose)
+├── backend/
+│   ├── token-service/      # 签发 LiveKit token (用户名+room), 端口 7890
+│   ├── audio-gateway/      # 接收 A/B 两链路 PCM + Fake ASR + Speaker Transcript, 端口 7882
+│   └── egress-ctl/         # 对房间内每路音轨发起 Track Egress -> gateway, 端口 7889
+├── frontend/               # React + LiveKit 会议 UI (进房/音视频/字幕/AEC 采集), 端口 5173
+├── scripts/                # 后台启动/停止/状态/build-frontend (daemon 化)
+└── docs/
+```
+
+---
+
+## 快速启动
+
+### 1) 基础设施（LiveKit + Egress + 依赖）
+
+```bash
+cd infra/livekit
+docker compose up -d livekit livekit-redis minio postgres
+docker compose up -d egress        # 链路B需要; egress 通过 redis 发现 livekit
+```
+
+> 首次启动会拉镜像。egress 需 minio 就绪。
+
+### 2) 后端（daemon 化，后台常驻，不占用终端）
+
+```bash
+# 首次：给每个后端装依赖
+cd backend/token-service && npm i
+cd backend/audio-gateway && npm i
+cd backend/egress-ctl && npm i
+
+# 以后：一键启动/停止/查看（后台 nohup + PID + logs/）
+./scripts/start-all.sh          # 启动 token/gateway/egress-ctl/plain-frontend/wss-proxy
+./scripts/status.sh             # 查看运行状态与端口
+./scripts/stop-all.sh           # 停止全部
+./scripts/start-all.sh gateway  # 也可只启单个
+```
+
+> 链路B 需在 livekit.yaml 的 `webhook.urls` 配置 `http://host.docker.internal:7889/webhook`。
+> 日志在 `logs/<name>.log`。
+
+### 3) 前端
+
+```bash
+# 开发模式（热更新）
+cd frontend && npm i && npm run dev        # http://localhost:5173
+
+# 或构建产物（dist），由 plain-frontend(:8080) 托管，免 CA 跨设备时走 SSH 隧道访问
+./scripts/build-frontend.sh                # 改完前端代码后执行即可，无需重启服务
+```
+
+打开多个浏览器窗口（或隐身窗口），用不同姓名（Alice/Bob）加入同一会议室。
+
+---
+
+## 验证清单（Phase 0，全部 ✅；对应技术方案 §34 POC Checklist 子集）
+
+| 项目 | 怎么验证 |
+|---|---|
+| 每人独立 Track | 会议 UI 显示多路远端音视频；gateway `/stats` 出现对应 participant |
+| Track→Participant Identity | gateway transcript 中的 participantName 与入会姓名一致 |
+| Track 持续 PCM 输出 | gateway `/stats` 中 A/B 链路 bytes 持续增长 |
+| mute/unmute | ✅ 已验证：前端点静音 → 链路A 停推不再出 transcript、链路B 收到 `{muted:true}`；取消静音恢复 |
+| 耳机采集 | ✅ 已验证：耳机基线电平正常（说话 峰值>10000/-16~-26dB；停顿 <3500/-30~-35dB），无回声（P0-1） |
+| 外放 50/70% | ✅ 已验证（30%/50%）：远端人声外放时本地**头几秒误触发**（30% 说话级、50% 削波级），收敛后压回底噪（P0-1） |
+| AEC 对照 | ✅ 已验证：A/B 两路电平一致（同一路 AEC 后音轨）；AEC 存在收敛延迟短板（P0-1） |
+| 采样率解耦 | ✅ 已验证：链路A 48k(Alice48) 与 44.1k(Alice44) 真机均产出 transcript（gateway 归一化到 16k） |
+
+> transcript 面板只显示 Fake ASR 的输出（占位文本 + 电平）。真实识别在 Phase 1 接入。
+> 已用自动化测试验证：链路A/B 各推独立 participant 的模拟 PCM → 各自产出 transcript；44.1k 输入亦通过归一化。
+
+---
+
+## API/端点速查
+
+| 服务 | 端点 | 说明 |
+|---|---|---|
+| token-service | `POST /api/token` | body `{room,identity}` → `{token,serverUrl}` |
+| audio-gateway | `GET /health` | 存活 |
+| audio-gateway | `GET /stats` | 两链路 bytes/packets/active |
+| audio-gateway | `WS /ws/audio?subscribe=1` | 订阅 transcript 事件 |
+| audio-gateway | `WS /ws/audio` | 链路A 客户端直推 PCM |
+| audio-gateway | `WS /ws/egress?room&participant&track` | 链路B Egress 接收端 |
+| audio-gateway | `GET /transcript?room=` | 查询某会议 final 转写(Phase 1-D 落库) |
+| audio-gateway | `GET /meetings` | 会议列表(含 segmentCount) |
+| egress-ctl | `GET :7889/health` | 存活 |
+| egress-ctl | `POST :7889/api/recording/start` | 开始录制 body `{room,title?}` (Phase 1-E) |
+| egress-ctl | `POST :7889/api/recording/stop` | 停止录制 body `{room}` 或 `{egressId}` |
+| egress-ctl | `GET :7889/api/recordings[?room]` | 录制列表(completed 带 presigned 试听 URL) |
+| egress-ctl | `GET :7889/api/recordings/:id/url` | 单条录制 presigned URL |
+
+---
+
+## 环境变量
+
+参见 `.env.example`。Phase 0 用 devkey/devsecret；生产环境替换为强密钥并关闭 CORS 宽松设置。
+
+---
+
+## 已知边界（如实记录）
+
+- **链路B 现状**：B1（`/ws/egress` 接收端 + Webhook 事件驱动发起端）已就绪；**B2（真实 LiveKit → Track Egress → Gateway → PCM）已于 2026-08-31 在 seminar-aec 多人房间验证通过**（见上方"链路B 状态"）。前置坑：livekit server 必须配置与 egress 共享的 redis，否则 StartTrackEgress 会因找不到 egress 节点而超时。
+- **Track Egress → WebSocket → PCM** 是官方支持的 [Track egress](https://docs.livekit.io/transport/media/ingress-egress/egress/track.md)，但需在目标 LiveKit/Egress 版本上确认行为。
+- 链路A 与测试端统一使用**固定 256 字节 header**（JSON 左对齐、尾部 0 填充）+ PCM，网关按此解析，不再截断（曾因 32 字节 header 丢失每帧 sampleRate/seq）。
+- Fake ASR 只做媒体链路打通，不做识别。VAD 为能量阈值（Phase 1 换 FunASR/Silero）。

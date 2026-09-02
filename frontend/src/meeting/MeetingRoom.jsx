@@ -1,0 +1,1770 @@
+// livikit_meeting - MeetingRoom (Jitsi 式交互)
+// 交互对齐 Jitsi:
+//   - 视频即主角: 全屏舞台; 演讲者模式(大画面模糊铺满 + 顶部横排缩略条) / 画廊模式
+//   - 顶栏与底部工具栏悬停浮现、空闲 3.5s 自动隐藏(连鼠标指针一起藏)
+//   - 瓦片悬停出现 pin 钉选; 钉选者优先作为大画面; 新共享自动接管焦点
+//   - 工具栏: 静音/摄像头/共享/聊天/举手/参会者/字幕/布局/⋯菜单/挂断
+//   - ⋯ 菜单: 邀请 / 布局 / 全屏 / 快捷键; 快捷键: M V Shift+H L F Esc
+// 数据链路(不动): livekit-client 进会发布订阅 + 链路A PCM 直推 gateway + 字幕面板
+import React, { useEffect, useRef, useState, useCallback, useMemo } from "react";
+import silanLogo from "../assets/silan.png";
+import {
+  Room,
+  RoomEvent,
+  LocalAudioTrack,
+  createLocalScreenTracks,
+} from "livekit-client";
+import { AudioCaptureLinkA } from "../core/audio/audioCaptureLinkA.js";
+import { TranscriptClient } from "../core/audio/transcriptClient.js";
+import DeviceSettings from "./DeviceSettings.jsx";
+
+async function fetchToken(room, identity) {
+  const res = await fetch("/api/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ room, identity }),
+  });
+  if (!res.ok) throw new Error("token fetch failed");
+  return res.json(); // { token, serverUrl }
+}
+
+// livekit-client 未从顶层导出 TrackSource 枚举, 这里用其协议字符串值
+const SRC_SCREEN = "screen_share";
+
+// 麦克风配置: 显式开启 浏览器 AEC/NS/AGC, 单声道 (技术方案 §7.2)
+const AUDIO_CONSTRAINTS = {
+  echoCancellation: true,
+  noiseSuppression: true,
+  autoGainControl: true,
+  channelCount: 1,
+};
+
+// 头像色板(Jitsi 用身份哈希取色, 同一人各处颜色一致)
+const AV_COLORS = ["#4a69bd", "#6ab04c", "#e58e26", "#c23616", "#8e44ad", "#1289a7", "#d980fa", "#38ada9"];
+function avColor(name) {
+  let h = 0;
+  for (let i = 0; i < (name || "").length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
+  return AV_COLORS[h % AV_COLORS.length];
+}
+const avInitial = (name) => (name || "?").trim().slice(0, 1).toUpperCase();
+
+// 可选识别模型(会议室顶栏切换, 会议级共享)
+const ASR_MODELS = [
+  { value: "SenseVoiceSmall", name: "SenseVoice-Small", desc: "段批处理｜CER 3.8%｜适合高准度纪要" },
+  { value: "paraformer-zh-streaming", name: "Paraformer-zh-streaming", desc: "流式 chunk｜CER 5.1%｜低延迟字幕" },
+];
+
+// 右侧面板宽度: 默认 340, 可拖拽范围 300~560, 且不挤掉视频区(至少留 480)
+const SIDE_W_DEFAULT = 340;
+const SIDE_W_MIN = 300;
+const SIDE_W_MAX = 560;
+const clampSideW = (w) => {
+  const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
+  const max = Math.min(SIDE_W_MAX, Math.max(SIDE_W_MIN, vw - 480));
+  return Math.round(Math.min(Math.max(w, SIDE_W_MIN), max));
+};
+
+export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnInit = true, camOn: camOnInit = true }) {
+  // webAudioMix=false(SDK 默认值): 远端音频走 <audio> 元素直出, 由 RemoteAudioSink 显式挂载。
+  // (若开启 webAudioMix, 元素会被强制静音并依赖 AudioContext, 是"没声音"的常见根因)
+  const roomRef = useRef(new Room({ webAudioMix: false }));
+  const linkARef = useRef(null);
+  // publishTrack 返回的本地音轨 publication, 静音按钮直接用它 (不能用 getTrackPublication("mic"))
+  const audioPubRef = useRef(null);
+  const camPubRef = useRef(null);        // 摄像头 publication(开关用 mute/unmute)
+  const screenPubRef = useRef(null);     // 屏幕共享 publication
+  const [localVideo, setLocalVideo] = useState(null);
+  const [camOn, setCamOn] = useState(camOnInit); // 创建页可选择入会时不带摄像头
+  const [sharing, setSharing] = useState(false);
+  // 本地共享开始时间(通过 attributes 广播, 全员按同一规则选出同一个焦点)
+  const sharingAtRef = useRef(0);
+  const [state, setState] = useState("");
+  const [transcripts, setTranscripts] = useState([]);
+  const [muted, setMuted] = useState(!micOnInit); // 创建页可选择入会时闭麦
+  const [subInfo, setSubInfo] = useState({ connected: false, received: 0 });
+  // ---- 会议级共享状态(LiveKit 房间元数据为唯一事实源, 全员实时同步) ----
+  //   aiTranscribe: AI 转写开关(只控链路A/ASR, 不影响麦克风发布)
+  //   asrModel:     识别模型(会议内可切换, 切换后链路A 以新模型重连)
+  //   host:         主持人 identity(第一个入会者声明, 先到先得)
+  // 本地初值取 localStorage, 入会后以房间元数据为准。
+  const [aiTranscribe, setAiTranscribe] = useState(() => localStorage.getItem("lm_ai_transcribe") !== "0");
+  const aiOnRef = useRef(aiTranscribe);
+  aiOnRef.current = aiTranscribe;
+  const [asrModel, setAsrModel] = useState(() => localStorage.getItem("lm_asr_model") || "SenseVoiceSmall");
+  const asrModelRef = useRef(asrModel);
+  asrModelRef.current = asrModel;
+  const [hostIdentity, setHostIdentity] = useState(null);
+  const hostRef = useRef(null);
+  hostRef.current = hostIdentity;
+  const isHost = !!hostIdentity && hostIdentity === identity;
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  // 会议已结束(主持人离开 / 主持人主动结束): 全员提示后回创建页
+  const [meetingEnded, setMeetingEnded] = useState(false);
+  const meetingEndedRef = useRef(false);
+  const [endedReason, setEndedReason] = useState("会议已结束");
+  const onLeaveRef = useRef(onLeave);
+  onLeaveRef.current = onLeave;
+  const hostLeaveTimer = useRef(null);
+  // 本端选择的扬声器(新挂载的远端 <audio> 也要设 sinkId, 故用 state 驱动)
+  const [sinkId, setSinkId] = useState("");
+
+  const endMeeting = useCallback((reason) => {
+    if (meetingEndedRef.current) return;
+    meetingEndedRef.current = true;
+    setEndedReason(reason || "会议已结束");
+    try { linkARef.current?.stop(); } catch {}
+    setMeetingEnded(true);
+    // 展示提示 1.8s 后自动回到创建页
+    setTimeout(() => onLeaveRef.current?.(), 1800);
+  }, []);
+  const endMeetingRef = useRef(endMeeting);
+  endMeetingRef.current = endMeeting;
+
+  // 主持人管控参会人(闭麦/开麦、关/开视频) —— 经 token-service /api/moderate
+  // (服务端校验 caller 必须是房间 host; 被控端 livekit-client 收到远程 mute 后
+  //  自动静音本地轨道并经 TrackMuted/Unmuted 全员同步 UI)
+  const moderateFailedRef = useRef(false);
+  const hostModerate = useCallback(async (target, patch) => {
+    if (moderateFailedRef.current) {
+      setState("管控服务未就绪(请重新构建/重启 token-service)");
+      setTimeout(() => setState(""), 3000);
+      return;
+    }
+    try {
+      const r = await fetch("/api/moderate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ room: roomName, caller: identity, target, ...patch }),
+      });
+      const j = await r.json().catch(() => ({}));
+      // 仅"接口不存在"(旧版 token-service 无此端点)才标记服务未就绪;
+      // 业务性 404(目标不在会/无对应轨道)只提示本次失败, 不影响后续点击
+      if (r.status === 404 && (j.error === "not found" || !j.error)) {
+        moderateFailedRef.current = true;
+        setState("管控服务未就绪(请重新构建/重启 token-service)");
+        setTimeout(() => setState(""), 3000);
+        return;
+      }
+      if (!r.ok) {
+        setState(j.error || `管控失败(HTTP ${r.status})`);
+        setTimeout(() => setState(""), 3000);
+      }
+    } catch (e) {
+      setState(`管控请求失败: ${e.message}`);
+      setTimeout(() => setState(""), 3000);
+    }
+  }, [roomName, identity]);
+
+  // 房间元数据 -> 本地应用(两个 apply 的 ref 在下方定义后赋值, 避免声明顺序问题)
+  const applyAiTranscribeRef = useRef(null);
+  const applyAsrModelRef = useRef(null);
+
+  // 应用房间元数据(入会读取 + roomMetadataChanged 事件共用)
+  // ignoreEnded: 入会初始读取时为 true —— 上一场会议遗留的 ended 标记由服务端
+  // 在本次入会 seed/claimHost 请求中清除, 本地不应据此结束本场会议
+  const applyRoomMeta = useCallback((meta, self, ignoreEnded = false) => {
+    try {
+      if (!ignoreEnded && meta?.ended === true) {
+        endMeetingRef.current?.("会议已结束(主持人结束)");
+        return;
+      }
+      if (typeof meta?.aiTranscribe === "boolean") applyAiTranscribeRef.current?.(meta.aiTranscribe, false);
+      if (typeof meta?.asrModel === "string" && meta.asrModel) applyAsrModelRef.current?.(meta.asrModel, false);
+      setHostIdentity(typeof meta?.host === "string" && meta.host ? meta.host : self);
+    } catch {}
+  }, []);
+  const applyRoomMetaRef = useRef(applyRoomMeta);
+  applyRoomMetaRef.current = applyRoomMeta;
+
+  // 应用/广播 AI 转写开关。
+  //   broadcast=true  -> 本地切换, 写入房间元数据(经 LiveKit 广播全员, 含之后入会者)
+  //   broadcast=false -> 由房间元数据变更驱动(其他端改的), 只本地应用不再广播
+  const applyAiTranscribe = useCallback(async (next, broadcast) => {
+    next = !!next;
+    if (next !== aiOnRef.current) {
+      aiOnRef.current = next;
+      setAiTranscribe(next);
+      localStorage.setItem("lm_ai_transcribe", next ? "1" : "0");
+      const linkA = linkARef.current;
+      const pub = audioPubRef.current;
+      if (linkA) {
+        if (next) {
+          if (!pub?.track?.isMuted) await linkA.start().catch((e) => console.error("[linkA] start failed", e));
+        } else {
+          linkA.stop(); // 关闭转写只停链路A(ASR), 麦克风发布不受影响
+        }
+      }
+    }
+    if (broadcast) {
+      try {
+        await fetch("/api/room-state", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ room: roomName, aiTranscribe: next }),
+        });
+      } catch (e) {
+        console.warn("[ai] 广播转写开关失败:", e.message);
+      }
+    }
+  }, [roomName]);
+  const applyAiRef = useRef(applyAiTranscribe);
+  applyAiRef.current = applyAiTranscribe;
+  applyAiTranscribeRef.current = applyAiTranscribe;
+
+  // 应用/广播识别模型(会议级): 链路A 正在采集时用新模型重连(网关会重建 ASR session)
+  const applyAsrModel = useCallback(async (next, broadcast) => {
+    next = String(next || "").trim();
+    if (!next) return;
+    if (next !== asrModelRef.current) {
+      asrModelRef.current = next;
+      setAsrModel(next);
+      localStorage.setItem("lm_asr_model", next);
+      const linkA = linkARef.current;
+      if (linkA?.isRunning) {
+        await linkA.setAsrModel(next).catch((e) => console.error("[linkA] setAsrModel failed", e));
+      }
+    }
+    if (broadcast) {
+      try {
+        await fetch("/api/room-state", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ room: roomName, asrModel: next }),
+        });
+      } catch (e) {
+        console.warn("[ai] 广播识别模型失败:", e.message);
+      }
+    }
+  }, [roomName]);
+  const applyModelRef = useRef(applyAsrModel);
+  applyModelRef.current = applyAsrModel;
+  applyAsrModelRef.current = applyAsrModel;
+
+  // ---- Jitsi 式交互状态 ----
+  const [remotes, setRemotes] = useState([]);       // {identity, tracks, handRaised, sharingAt}
+  const [chat, setChat] = useState([]);             // {from, text, ts}
+  const [chatInput, setChatInput] = useState("");
+  const [unread, setUnread] = useState(0);
+  const [handRaised, setHandRaised] = useState(false);
+  const [panel, setPanel] = useState(null);         // null | caption | chat | people | qa
+  // 面板停靠模式: true=视频区收窄与面板并排展示; false=面板悬浮覆盖在视频上
+  const [docked, setDocked] = useState(false);
+  // 右侧面板宽度(可拖拽左边缘调整, 记忆上次选择)
+  const [sideWidth, setSideWidth] = useState(() => clampSideW(Number(localStorage.getItem("lm_side_w")) || 340));
+  const [sideResizing, setSideResizing] = useState(false);
+
+  // 拖拽调整面板宽度: 左边缘手柄(指针捕获, 支持触屏)
+  const startSideResize = useCallback((e) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = sideWidth;
+    setSideResizing(true);
+    const onMove = (ev) => setSideWidth(clampSideW(startW + (startX - ev.clientX)));
+    const onUp = () => {
+      setSideResizing(false);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp, { once: true });
+  }, [sideWidth]);
+
+  // 双击手柄恢复默认宽度
+  const resetSideWidth = useCallback(() => {
+    setSideWidth(SIDE_W_DEFAULT);
+    localStorage.setItem("lm_side_w", String(SIDE_W_DEFAULT));
+  }, []);
+
+  // 宽度落盘(拖拽结束后); 视口变窄时收敛宽度避免挤掉视频区
+  useEffect(() => {
+    if (!sideResizing) localStorage.setItem("lm_side_w", String(sideWidth));
+  }, [sideWidth, sideResizing]);
+  useEffect(() => {
+    const onResize = () => setSideWidth((w) => clampSideW(w));
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  // ---- 会议纪要问答(经 token-service /api/qa 调 LLM, 复用 jitsi 总结接口逻辑) ----
+  const [qaList, setQaList] = useState([]);         // {q, a, ts, pending}
+  const [qaInput, setQaInput] = useState("");
+  const [qaLoading, setQaLoading] = useState(false);
+  const [joinedAt] = useState(() => Date.now());
+  const [now, setNow] = useState(() => Date.now());
+  const [layout, setLayout] = useState("speaker");  // speaker | gallery
+  const [pinnedKey, setPinnedKey] = useState(null); // 钉选的视觉流 key
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [showKbd, setShowKbd] = useState(false);
+  const [isFull, setIsFull] = useState(false);
+  const [chromeShown, setChromeShown] = useState(true);
+  const chromeTimer = useRef(null);
+  // 设备设置弹层 + 当前麦克风设置(设备/降噪开关, 设备切换后同步链路A)
+  const [devSettingsOpen, setDevSettingsOpen] = useState(false);
+  const [micSettings, setMicSettings] = useState({ ...AUDIO_CONSTRAINTS });
+  // dominant speaker(自动焦点): 当前主说话人 identity
+  const [dominantIdentity, setDominantIdentity] = useState(null);
+  const [localSpeaking, setLocalSpeaking] = useState(false);
+  // 远端音频能否播放(false = 被浏览器自动播放策略拦截, 顶栏出现提示)
+  const [audioBlocked, setAudioBlocked] = useState(false);
+  // 已挂载的远端 <audio> 元素池(用于手势后统一重试播放)
+  const audioElsRef = useRef(new Set());
+  const lastRetryRef = useRef(0);
+
+  // 重试播放所有远端音频元素。livekit-client 不会自动把远端音轨挂到元素上
+  // (由 RemoteAudioSink 显式挂载), 且挂载时的自动 play() 可能被自动播放策略拦截,
+  // 故在任意用户手势 / 回到前台 / 新轨道订阅时统一重试。
+  const retryAudio = useCallback(() => {
+    // 节流: keydown 会随按键重复高频触发
+    const t = Date.now();
+    if (t - lastRetryRef.current < 300) return;
+    lastRetryRef.current = t;
+    // startAudio: 恢复 SDK 侧音频状态(iOS 需要它创建静音元素解锁播放)
+    try { roomRef.current.startAudio?.()?.catch?.(() => {}); } catch {}
+    const els = Array.from(audioElsRef.current);
+    if (!els.length) return;
+    Promise.allSettled(els.map((el) => el.play() ?? Promise.resolve())).then((rs) => {
+      setAudioBlocked(
+        rs.some((r) => r.status === "rejected" && r.reason?.name === "NotAllowedError")
+      );
+    });
+  }, []);
+
+  const registerAudioEl = useCallback((el, on) => {
+    if (!el) return;
+    if (!on) { audioElsRef.current.delete(el); return; }
+    audioElsRef.current.add(el);
+    // 新元素立即尝试一次(attach 内的 play 可能已被更早的手势授权, 此处兜住时序)
+    Promise.resolve(el.play()).then(() => setAudioBlocked(false)).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    const onGesture = () => retryAudio();
+    const onVisible = () => { if (!document.hidden) retryAudio(); };
+    document.addEventListener("click", onGesture, true);
+    document.addEventListener("keydown", onGesture, true);
+    document.addEventListener("touchstart", onGesture, true);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      document.removeEventListener("click", onGesture, true);
+      document.removeEventListener("keydown", onGesture, true);
+      document.removeEventListener("touchstart", onGesture, true);
+      document.removeEventListener("visibilitychange", onVisible);
+      audioElsRef.current.clear();
+    };
+  }, [retryAudio]);
+
+  // 会议计时(顶部时钟)
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  const clock = useMemo(() => {
+    const s = Math.max(0, Math.floor((now - joinedAt) / 1000));
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+    const mm = String(m).padStart(2, "0"), ss = String(sec).padStart(2, "0");
+    return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+  }, [now, joinedAt]);
+
+  // chrome 自动隐藏: 鼠标移动显示, 空闲 3.5s 隐藏(打开面板/菜单/弹窗时常驻)
+  const wake = useCallback(() => {
+    setChromeShown(true);
+    clearTimeout(chromeTimer.current);
+    chromeTimer.current = setTimeout(() => setChromeShown(false), 3500);
+  }, []);
+  useEffect(() => {
+    wake();
+    window.addEventListener("mousemove", wake);
+    window.addEventListener("keydown", wake);
+    return () => {
+      window.removeEventListener("mousemove", wake);
+      window.removeEventListener("keydown", wake);
+      clearTimeout(chromeTimer.current);
+    };
+  }, [wake]);
+  const chromeHidden = !chromeShown && !panel && !moreOpen && !showKbd && !devSettingsOpen && !state;
+
+  const refreshRemotes = useCallback((r) => {
+    const list = [];
+    for (const p of r.remoteParticipants.values()) {
+      list.push({
+        identity: p.identity,
+        tracks: Array.from(p.trackPublications.values()),
+        handRaised: !!p.attributes?.handRaised,
+        // 共享开始时间(由共享者通过 attributes 广播): 全员按同一规则选焦点
+        sharingAt: Number(p.attributes?.sharingAt || 0),
+      });
+    }
+    setRemotes(list);
+  }, []);
+
+  useEffect(() => {
+    const room = roomRef.current;
+    let cancelled = false;
+
+    const onChange = () => refreshRemotes(room);
+    const onData = (payload, participant) => {
+      try {
+        const msg = JSON.parse(new TextDecoder().decode(payload));
+        if (msg.type === "chat") {
+          setChat((prev) => [...prev.slice(-199), { from: participant?.identity ?? "?", text: String(msg.text ?? "").slice(0, 2000), ts: Date.now() }]);
+          setUnread((u) => u + 1);
+        } else if (msg.type === "moderate" && !participant && Array.isArray(msg.cmds)) {
+          // 主持人管控(服务端定向下发, participant 为空): 真正静音/恢复本地轨道并同步 UI
+          for (const c of msg.cmds) {
+            if (c.kind === "audio") {
+              const pub = audioPubRef.current;
+              if (pub?.track) {
+                (c.muted ? pub.track.mute() : pub.track.unmute()).catch(() => {});
+                setMuted(!!c.muted);
+                if (c.muted) linkARef.current?.stop(); // 静音期间不再产出转写
+                else if (aiOnRef.current) linkARef.current?.start().catch(() => {});
+              }
+            } else if (c.kind === "video") {
+              const pub = camPubRef.current;
+              if (pub?.track) {
+                (c.muted ? pub.track.mute() : pub.track.unmute()).catch(() => {});
+                setCamOn(!c.muted);
+              }
+            }
+          }
+        }
+      } catch {}
+    };
+    const onAttrs = () => refreshRemotes(room);
+    // 房间元数据变更 -> 同步会议级共享状态(转写开关/识别模型/主持人)
+    const onRoomMeta = (metadata) => {
+      let m = {};
+      try { m = JSON.parse(metadata || "{}"); } catch {}
+      applyRoomMetaRef.current?.(m, room.localParticipant.identity);
+    };
+
+    // 本地轨道被(主持人经服务端)远程静音/取消静音 -> 同步本地工具栏 UI
+    // 只处理本地参与者: RoomEvent.TrackMuted 对远端轨道静音也会触发,
+    // 否则主持人管控他人时会误改自己的麦/视频按钮状态
+    const selfIdentity = room.localParticipant.identity;
+    const onLocalTrackMute = (pub, participant) => {
+      if (participant && participant.identity !== selfIdentity) {
+        refreshRemotes(room); // 主持人管控他人后, 刷新列表里的对方图标状态
+        return;
+      }
+      if (pub?.kind === "audio") setMuted(!!pub.track?.isMuted);
+      else if (pub?.kind === "video") setCamOn(!pub.track?.isMuted);
+    };
+
+    // 主持人离开 -> 会议对所有人结束(回到创建页)
+    // 15s 宽限: 主持人刷新页面/瞬时断线需要重新加载页面+重连+重新发布轨道,
+    // 3.5s 会误判为离开把全员踢出; 主持人重连回来(onParticipantBack)即取消倒计时。
+    const onParticipantLeft = (p) => {
+      refreshRemotes(room);
+      if (p?.identity && hostRef.current && p.identity === hostRef.current && !meetingEndedRef.current) {
+        clearTimeout(hostLeaveTimer.current);
+        setState(`主持人已离开，等待重新连接…`);
+        hostLeaveTimer.current = setTimeout(() => {
+          setState("");
+          endMeetingRef.current?.("主持人已离开，会议结束");
+        }, 15000);
+      }
+    };
+    const onParticipantBack = (p) => {
+      onChange();
+      if (p?.identity && hostRef.current && p.identity === hostRef.current) {
+        clearTimeout(hostLeaveTimer.current); // 主持人重连回来了 -> 会议继续
+        setState("");
+      }
+    };
+
+    // dominant speaker: 缓存最新主说话人 identity(供焦点计算使用)
+    const dominantRef = { current: null };
+    const dominantTimer = { current: null };
+    const onActiveSpeakers = (speakers) => {
+      const list = (speakers || []).filter((p) => p.isSpeaking !== false);
+      const ids = list.map((p) => p.identity);
+      setLocalSpeaking(ids.includes(room.localParticipant.identity));
+      // 防抖: 主说话人保持稳定 800ms 才切焦点, 避免双人交替说话时画面来回跳
+      const next = ids[0] ?? null;
+      if (next === dominantRef.current) return;
+      clearTimeout(dominantTimer.current);
+      if (!next) {
+        dominantTimer.current = setTimeout(() => {
+          dominantRef.current = null;
+          setDominantIdentity(null);
+        }, 1200); // 无人说话 1.2s 后清除(期间保留上一个, 防停顿闪回)
+        return;
+      }
+      clearTimeout(dominantTimer.current);
+      dominantTimer.current = setTimeout(() => {
+        dominantRef.current = next;
+        setDominantIdentity(next);
+      }, 800);
+    };
+
+    room
+      .on(RoomEvent.TrackSubscribed, onChange)
+      .on(RoomEvent.TrackUnsubscribed, onChange)
+      .on(RoomEvent.TrackPublished, onChange)
+      .on(RoomEvent.ParticipantConnected, onParticipantBack)
+      .on(RoomEvent.ParticipantDisconnected, onParticipantLeft)
+      .on(RoomEvent.DataReceived, onData)
+      .on(RoomEvent.ParticipantAttributesChanged, onAttrs)
+      .on(RoomEvent.RoomMetadataChanged, onRoomMeta)
+      .on(RoomEvent.ActiveSpeakersChanged, onActiveSpeakers)
+      .on(RoomEvent.TrackMuted, onLocalTrackMute)
+      .on(RoomEvent.TrackUnmuted, onLocalTrackMute);
+
+    (async () => {
+      try {
+        setState("正在申请 token…");
+        const { token, serverUrl } = await fetchToken(roomName, identity);
+        if (cancelled) return;
+
+        setState("正在获取麦克风/摄像头…");
+        // 关键: 先拿到 浏览器 AEC/NS/AGC 处理后的音频轨道, 发布 + 采集用同一条
+        // getUserMedia 仅在安全上下文(HTTPS 或 localhost)可用; http://IP 访问时 mediaDevices 为 undefined
+        if (!navigator.mediaDevices?.getUserMedia) {
+          throw new Error(
+            "当前页面不是安全上下文(HTTPS/localhost)，浏览器拒绝麦克风权限。请在 http://localhost:8080 访问，或为本机配置 HTTPS 后用局域网 IP 访问。"
+          );
+        }
+        // 创建页选择「不开视频」时不申请摄像头(摄像头灯不亮), 会中开启时再获取
+        const micStream = await navigator.mediaDevices.getUserMedia({
+          audio: AUDIO_CONSTRAINTS,
+          video: camOnInit ? { width: 1280, height: 720, aspectRatio: 16 / 9 } : false,
+        });
+        if (cancelled) {
+          micStream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        const nativeAudioTrack = micStream.getAudioTracks()[0];
+        const localVideoTrack = micStream.getVideoTracks()[0];
+        // 包成 livekit LocalAudioTrack(仍持有同一原生轨道, 保留 AEC)
+        const localAudioTrack = nativeAudioTrack
+          ? new LocalAudioTrack(nativeAudioTrack, nativeAudioTrack.getConstraints(), true)
+          : null;
+
+        setState("连接 LiveKit…");
+        await room.connect(serverUrl, token);
+
+        // 会议级共享状态同步: 房间元数据存在则以其为准(全员一致);
+        // 同时声明主持人(服务端先到先得, 房间已有 host 则不覆盖 -> 第一个入会的人是主持人)。
+        // seed 仅在服务端发现房间尚未设置该状态时生效(避免本地缓存覆盖会议已有状态)。
+        let meta = {};
+        try { meta = JSON.parse(room.metadata || "{}"); } catch { meta = {}; }
+        // ignoreEnded=true: 上一场遗留的 ended 标记不作数(本次入会请求会清除它)
+        applyRoomMetaRef.current?.(meta, identity, true);
+        try {
+          const r = await fetch("/api/room-state", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              room: roomName,
+              claimHost: identity,
+              seed: { aiTranscribe: aiOnRef.current, asrModel: asrModelRef.current },
+            }),
+          });
+          const rj = await r.json().catch(() => ({}));
+          if (r.ok && rj && (typeof rj.aiTranscribe === "boolean" || rj.asrModel || rj.host)) {
+            applyRoomMetaRef.current?.(rj, identity);
+          }
+        } catch {}
+
+        setState("发布音视频…");
+        if (localAudioTrack) {
+          audioPubRef.current = await room.localParticipant.publishTrack(localAudioTrack);
+          // 创建页选择「不开麦」入会: 轨道照常发布但置静音(会中可随时打开)
+          if (!micOnInit) await localAudioTrack.mute().catch(() => {});
+        }
+        if (localVideoTrack) {
+          camPubRef.current = await room.localParticipant.publishTrack(localVideoTrack);
+          setLocalVideo(localVideoTrack);
+          // 创建页选择「不开视频」入会: 同上
+          if (!camOnInit) await localVideoTrack.mute().catch(() => {});
+        }
+
+        // ---- 链路A: 对同一路 AEC 处理音轨做 PCM 采集直推 gateway ----
+        setState("启动链路A…");
+        linkARef.current = new AudioCaptureLinkA(nativeAudioTrack, {
+          room: roomName,
+          participant: identity,
+          gatewayWsUrl: AudioCaptureLinkA.wsUrlFromLocation(),
+          asrModel: asrModelRef.current,
+        });
+        // AI 转写关闭时不启动链路A(轨道引用已记录, 打开时再启动); 闭麦入会同样不启动
+        if (aiOnRef.current && micOnInit) await linkARef.current.start();
+        // 房间内还没人设置过开关 -> 把本端默认值写入房间元数据, 供之后入会者同步
+        else if (!room.metadata) applyAiRef.current(aiOnRef.current, true);
+        if (cancelled) return;
+
+        setState("");
+        refreshRemotes(room);
+      } catch (err) {
+        console.error(err);
+        setState(`错误: ${err.message}`);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      clearTimeout(dominantTimer.current);
+      clearTimeout(hostLeaveTimer.current);
+      if (linkARef.current) { linkARef.current.stop(); linkARef.current = null; }
+      room.disconnect().catch(() => {});
+    };
+  }, [roomName, identity, refreshRemotes]);
+
+  // 订阅 transcript
+  useEffect(() => {
+    const tc = new TranscriptClient((evt) => {
+      // P1-A: 字幕只走链路A(真实ASR), 过滤掉链路B 等非 A 来源, 保证面板干净
+      if (evt.link && evt.link !== "A") return;
+      setTranscripts((prev) => {
+        // partial(识别中/正在处理)是瞬时提示, 每人只保留最新一条:
+        //   - 按 participant 清理(不能按 trackId —— ASR session 重建会换 trackId,
+        //     旧 session 的 processing partial 会永远卡在"正在处理…"变成幽灵条目)
+        //   - 该人产出 final 时, 其未完成的 partial 提示一并清除
+        const rest = prev.filter(
+          (t) => !(t.kind === "partial" && t.participantName === evt.participantName)
+        );
+        return [...rest.slice(-299), evt];
+      });
+    }, (connected, received) => setSubInfo({ connected, received }));
+    tc.start();
+    return () => tc.stop();
+  }, []);
+
+  const toggleMute = useCallback(async () => {
+    const pub = audioPubRef.current;
+    const linkA = linkARef.current;
+    if (!pub?.track) return;
+    // livekit-client v2.x 本地轨道用 mute()/unmute()(异步)
+    if (pub.track.isMuted) {
+      await pub.track.unmute();
+      if (aiOnRef.current) linkA?.start().catch((e) => console.error("[linkA] restart failed", e));
+    } else {
+      await pub.track.mute();
+      linkA?.stop(); // 静音者不应再产出 transcript
+    }
+    setMuted(pub.track.isMuted);
+    // 记住入会习惯: 创建页麦克风开关按最近一次状态展示
+    localStorage.setItem("lm_join_mic", pub.track.isMuted ? "0" : "1");
+  }, []);
+
+  // AI 转写开关(顶栏按钮): 本地启停链路A + 写入房间元数据广播全员
+  const toggleAiTranscribe = useCallback(() => {
+    applyAiRef.current(!aiOnRef.current, true);
+  }, []);
+
+  const toggleCam = useCallback(async () => {
+    const room = roomRef.current;
+    // 入会时选了「不开视频」: 首次开启才申请摄像头并发布
+    if (!camPubRef.current?.track) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { width: 1280, height: 720, aspectRatio: 16 / 9 },
+        });
+        const vt = stream.getVideoTracks()[0];
+        if (!vt) throw new Error("未获取到摄像头轨道");
+        const pub = await room.localParticipant.publishTrack(vt);
+        camPubRef.current = pub;
+        setLocalVideo(vt);
+        setCamOn(true);
+        localStorage.setItem("lm_join_cam", "1");
+      } catch (e) {
+        console.error("[cam] acquire failed", e);
+        setState(`摄像头开启失败: ${e.message}`);
+        setTimeout(() => setState(""), 4000);
+      }
+      return;
+    }
+    const pub = camPubRef.current;
+    if (pub.track.isMuted) await pub.track.unmute();
+    else await pub.track.mute();
+    setCamOn(!pub.track.isMuted);
+    // 记住入会习惯: 创建页摄像头开关按最近一次状态展示
+    localStorage.setItem("lm_join_cam", pub.track.isMuted ? "0" : "1");
+  }, []);
+
+  // ---- 设备设置(麦克风/降噪/扬声器/摄像头) ----
+  // 麦克风或降噪开关变化: restartTrack 重新获取音轨(保留浏览器 AEC/NS/AGC),
+  // 再用 replaceTrack 同步重建链路A, 保证 ASR 消费新轨道的 PCM。
+  const applyMicChange = useCallback(async (settings) => {
+    const pub = audioPubRef.current;
+    const linkA = linkARef.current;
+    if (!pub?.track) return;
+    const wasMuted = pub.track.isMuted;
+    const constraints = { ...AUDIO_CONSTRAINTS, ...settings };
+    await pub.track.restartTrack(constraints); // 失败会抛错, 由弹层回退选择
+    const newTrack = pub.track.mediaStreamTrack;
+    // 未在采集(静音)时 replaceTrack 只更新轨道引用, 取消静音时以新轨道启动
+    await linkA?.replaceTrack(newTrack);
+    if (wasMuted) await pub.track.mute();
+    setMicSettings(constraints);
+  }, []);
+
+  const applyCamChange = useCallback(async (deviceId) => {
+    await roomRef.current.switchActiveDevice("videoinput", deviceId);
+  }, []);
+
+  const applySpeakerChange = useCallback(async (deviceId) => {
+    // SDK 会对所有已挂载的远端音频元素 setSinkId; 失败(如 Safari 不支持)则抛错由面板回退
+    await roomRef.current.switchActiveDevice("audiooutput", deviceId);
+    // 成功后记录: 之后新订阅的远端音频元素挂载时同样应用该输出设备
+    setSinkId(deviceId || "");
+  }, []);
+
+  // ---- 屏幕共享 ----
+  // 焦点规则(Jitsi 语义): 所有"正在共享"的人里取共享开始时间最新的一个,
+  // 开始时间通过 participant attributes(sharingAt) 广播, 全员算出的焦点一致。
+  const stopShare = useCallback(async () => {
+    const room = roomRef.current;
+    const pub = screenPubRef.current;
+    if (!pub) return;
+    screenPubRef.current = null;
+    sharingAtRef.current = 0;
+    setSharing(false);
+    try {
+      await room.localParticipant.setAttributes({ sharingAt: "" });
+    } catch {}
+    try { await room.localParticipant.unpublishTrack(pub.track); } catch {}
+  }, []);
+
+  const startShare = useCallback(async () => {
+    const room = roomRef.current;
+    if (screenPubRef.current) return;
+    let tracks;
+    try {
+      // 共享不带系统音频(会议声音走麦克风链路, 避免回声路径复杂化)
+      // 注意: livekit-client 2.22.x 的 createLocalScreenTracks 直接返回 Array<LocalTrack>
+      const res = await createLocalScreenTracks({ audio: false });
+      tracks = Array.isArray(res) ? res : (res?.videoTracks ?? []);
+    } catch (err) {
+      console.warn("[share] capture cancelled/failed", err);
+      return; // 用户在浏览器选择框点了取消, 不打扰
+    }
+    const vt = tracks.find((t) => t.kind === "video") ?? tracks[0];
+    if (!vt) {
+      console.error("[share] no video track", res);
+      setState("共享屏幕失败：未获取到视频轨道");
+      setTimeout(() => setState(""), 4000);
+      tracks.forEach((t) => t.stop?.());
+      return;
+    }
+    try {
+      const pub = await room.localParticipant.publishTrack(vt, {
+        source: SRC_SCREEN,
+        name: "screen",
+      });
+      screenPubRef.current = pub;
+      setSharing(true);
+      // 广播开始时间, 供全员(含自己)按"最新共享"统一选焦点
+      sharingAtRef.current = Date.now();
+      try {
+        await room.localParticipant.setAttributes({ sharingAt: String(sharingAtRef.current) });
+      } catch {}
+      // 用户从浏览器 UI 停止共享 -> 自动下架
+      vt.mediaStreamTrack?.addEventListener("ended", () => stopShare());
+    } catch (err) {
+      console.error("[share] publish failed", err);
+      setState(`共享屏幕失败: ${err.message}`);
+      setTimeout(() => setState(""), 5000);
+      vt.stop?.();
+    }
+  }, [stopShare]);
+
+  // ---- 聊天 (DataChannel, token 已带 canPublishData) ----
+  // 注意: livekit-client 2.x 的 API 是 localParticipant.publishData(data, {reliable}),
+  //       不存在 sendData / {kind: "reliable"}
+  const sendChat = useCallback(async (e) => {
+    e.preventDefault();
+    const text = chatInput.trim();
+    if (!text) return;
+    const room = roomRef.current;
+    try {
+      await room.localParticipant.publishData(
+        new TextEncoder().encode(JSON.stringify({ type: "chat", text })),
+        { reliable: true }
+      );
+      setChat((prev) => [...prev.slice(-199), { from: identity, text, ts: Date.now() }]);
+      setChatInput("");
+    } catch (err) {
+      console.warn("[chat] send failed", err);
+    }
+  }, [chatInput, identity]);
+
+  // ---- 会议纪要问答/总结 ----
+  // 已确认字幕(final)口径: subInfo.received 是原始事件数(流式 partial 一句话几十条),
+  // 面板只展示 final, UI 统计一律用 final, 避免"已收251条却只见几条"的困惑
+  const finalTranscripts = useMemo(
+    () => transcripts.filter((t) => t.kind !== "partial" && t.text),
+    [transcripts]
+  );
+  // 服务端转写历史(整场会议的持久化记录). 实时字幕只含"本页面打开后"收到的事件,
+  // 刷新/晚入会会缺前半段, 故问答上下文 = 历史 ∪ 实时(按 发言人+文本+时间 去重)。
+  const [history, setHistory] = useState([]);
+  const loadHistory = useCallback(async () => {
+    try {
+      const res = await fetch(`/api/transcript-history?room=${encodeURIComponent(roomName)}`);
+      if (!res.ok) return null;
+      const data = await res.json();
+      const segs = Array.isArray(data?.segments) ? data.segments : [];
+      setHistory(segs);
+      return segs;
+    } catch {
+      return null;
+    }
+  }, [roomName]);
+  useEffect(() => {
+    loadHistory();
+  }, [loadHistory]);
+
+  // 打开问答面板时刷新一次(把期间产生的转写补进上下文)
+  useEffect(() => {
+    if (panel === "qa") loadHistory();
+  }, [panel, loadHistory]);
+
+  // 问答上下文: 历史 + 实时 去重合并, 按时间升序(纯函数, 便于提问时用最新历史)
+  const mergeContext = useCallback((segs, finals) => {
+    const map = new Map();
+    for (const s of segs ?? []) {
+      if (!s?.text) continue;
+      const who = s.speaker || s.participant || "unknown";
+      map.set(`${who}|${s.text}|${Math.round(s.endMs || 0)}`, { sender: who, text: s.text, ts: s.endMs || 0 });
+    }
+    for (const t of finals ?? []) {
+      const who = t.participantName || "unknown";
+      map.set(`${who}|${t.text}|${Math.round(t.endMs || 0)}`, { sender: who, text: t.text, ts: t.endMs || Date.now() });
+    }
+    return [...map.values()].sort((a, b) => a.ts - b.ts);
+  }, []);
+
+  const qaContext = useMemo(
+    () => mergeContext(history, finalTranscripts),
+    [history, finalTranscripts, mergeContext]
+  );
+
+  // 发过言的人(供问答-观点总结选人)
+  const speakers = useMemo(() => {
+    const s = new Set();
+    for (const it of qaContext) s.add(it.sender);
+    return [...s];
+  }, [qaContext]);
+
+  // 把会议转写上下文连同问题发给 /api/qa(token-service 代理 LLM)
+  // speaker 非空时只把该发言人的字幕作为上下文 -> "观点总结"
+  const askQA = useCallback(async (question, speaker = null) => {
+    const q = String(question ?? "").trim();
+    if (!q || qaLoading) return;
+    // 提问前先补一次历史(用返回值而非 state, 避免闭包里拿到旧值)
+    const fresh = (await loadHistory()) ?? history;
+    let msgs = mergeContext(fresh, finalTranscripts);
+    if (speaker) msgs = msgs.filter((it) => it.sender === speaker);
+    const tsIdx = qaList.length;
+    setQaList((prev) => [...prev, { q, a: "", ts: Date.now(), pending: true }]);
+    setQaInput("");
+    setQaLoading(true);
+    try {
+      const res = await fetch("/api/qa", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          room: roomName,
+          question: q,
+          messages: msgs.slice(-500).map((it) => ({
+            sender: it.sender,
+            text: it.text,
+            ts: it.ts || Date.now(),
+          })),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      const answer = res.ok ? data.answer : (data.error || `请求失败(HTTP ${res.status})`);
+      setQaList((prev) => prev.map((it, i) => (i === tsIdx ? { ...it, a: answer, pending: false } : it)));
+    } catch (e) {
+      setQaList((prev) => prev.map((it, i) => (i === tsIdx ? { ...it, a: `网络错误: ${e.message}`, pending: false } : it)));
+    } finally {
+      setQaLoading(false);
+    }
+  }, [history, finalTranscripts, qaList.length, qaLoading, roomName, loadHistory, mergeContext]);
+
+  const togglePanel = useCallback((p) => {
+    setPanel((cur) => (cur === p ? null : p));
+    setMoreOpen(false);
+    if (p === "chat") setUnread(0);
+  }, []);
+
+  // ---- 举手 (participant attributes, 对新加入者也同步) ----
+  const toggleHand = useCallback(async () => {
+    const room = roomRef.current;
+    const next = !handRaised;
+    setHandRaised(next);
+    try {
+      await room.localParticipant.setAttributes({ handRaised: next ? String(Date.now()) : "" });
+    } catch (err) {
+      console.warn("[hand] setAttributes failed", err);
+    }
+  }, [handRaised]);
+
+  const invite = useCallback(async () => {
+    setMoreOpen(false);
+    const url = `${location.origin}${location.pathname}?room=${encodeURIComponent(roomName)}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setState("邀请链接已复制到剪贴板");
+    } catch {
+      setState(`邀请链接: ${url}`);
+    }
+    setTimeout(() => setState(""), 2500);
+  }, [roomName]);
+
+  // ---- 全屏 ----
+  const toggleFullscreen = useCallback(() => {
+    setMoreOpen(false);
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    else document.documentElement.requestFullscreen().catch(() => {});
+  }, []);
+  useEffect(() => {
+    const onFs = () => setIsFull(!!document.fullscreenElement);
+    document.addEventListener("fullscreenchange", onFs);
+    return () => document.removeEventListener("fullscreenchange", onFs);
+  }, []);
+
+  // ---- 快捷键 (Jitsi 风格): M 静音 / V 摄像头 / Shift+H 举手 / L 布局 / F 全屏 / Esc 关闭 ----
+  useEffect(() => {
+    const onKey = (e) => {
+      const t = e.target;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) {
+        if (e.key === "Escape") t.blur();
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "Escape") {
+        if (devSettingsOpen) setDevSettingsOpen(false);
+        else if (showKbd) setShowKbd(false);
+        else if (moreOpen) setMoreOpen(false);
+        else if (panel) setPanel(null);
+        return;
+      }
+      const k = e.key.toLowerCase();
+      if (k === "m") toggleMute();
+      else if (k === "v") toggleCam();
+      else if (e.shiftKey && k === "h") toggleHand();
+      else if (k === "l") setLayout((l) => (l === "speaker" ? "gallery" : "speaker"));
+      else if (k === "f") toggleFullscreen();
+      else return;
+      e.preventDefault();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [toggleMute, toggleCam, toggleHand, toggleFullscreen, showKbd, moreOpen, panel, devSettingsOpen]);
+
+  const allHands = [
+    ...(handRaised ? [{ identity, color: avColor(identity) }] : []),
+    ...remotes.filter((r) => r.handRaised).map((r) => ({ identity: r.identity, color: avColor(r.identity) })),
+  ];
+
+  // ---- 视觉流条目(画廊/filmstrip/焦点 统一数据源) ----
+  const isScreen = (t) => t.kind === "video" && t.source === SRC_SCREEN && t.isSubscribed && t.track;
+  const camOf = (r) =>
+    r.tracks.find((t) => t.kind === "video" && t.source !== SRC_SCREEN && t.isSubscribed && t.track && !t.track.isMuted);
+  const micMutedOf = (r) => !!r.tracks.find((t) => t.kind === "audio" && t.isSubscribed && t.track?.isMuted);
+
+  const entries = [];
+  // 自己: 摄像头 + 共享
+  entries.push({
+    key: `${identity}:c`, identity, self: true,
+    track: camOn && localVideo ? localVideo : null,
+    hand: handRaised, micMuted: muted, sharing, speaking: localSpeaking,
+  });
+  if (screenPubRef.current?.track) {
+    entries.push({ key: `${identity}:s`, identity, self: true, screen: true, track: screenPubRef.current.track, hand: handRaised, micMuted: muted, sharing: true, sharingAt: sharingAtRef.current || 0, speaking: localSpeaking });
+  }
+  for (const r of remotes) {
+    const cam = camOf(r);
+    const speaking = dominantIdentity === r.identity;
+    // 远端音轨需显式挂到 <audio> 才会发声(livekit-client 不自动挂载) -> RemoteAudioSink 消费
+    const audioPub = r.tracks.find((t) => t.kind === "audio" && t.isSubscribed && t.track);
+    entries.push({ key: `${r.identity}:c`, identity: r.identity, track: cam ? cam.track : null, audioTrack: audioPub?.track ?? null, hand: r.handRaised, micMuted: micMutedOf(r), sharing: false, speaking });
+    const st = r.tracks.find(isScreen);
+    if (st) entries.push({ key: `${r.identity}:s`, identity: r.identity, screen: true, track: st.track, hand: r.handRaised, micMuted: micMutedOf(r), sharing: true, sharingAt: r.sharingAt || 0, speaking });
+  }
+
+  // 焦点优先级: 钉选 > 共享中(Jitsi 语义, 全员一致) > 主说话人(自动) > 首个远端 > 自己
+  const sharers = entries.filter((e) => e.screen);
+  const latestSharer = sharers.length
+    ? sharers.reduce((a, b) =>
+        b.sharingAt > a.sharingAt || (b.sharingAt === a.sharingAt && b.identity > a.identity) ? b : a
+      )
+    : null;
+  const dominantEntry = dominantIdentity
+    ? entries.find((e) => e.identity === dominantIdentity && !e.screen)
+    : null;
+  const focus =
+    entries.find((e) => e.key === pinnedKey) ??
+    latestSharer ??
+    dominantEntry ??
+    entries.find((e) => !e.self && e.track) ??
+    entries[0];
+
+  // 有人开始新共享 -> 清除钉选, 全员焦点回到共享内容(Jitsi 行为)
+  const prevSharersRef = useRef("");
+  useEffect(() => {
+    const cur = sharers.map((s) => s.key).join(",");
+    if (prevSharersRef.current && cur !== prevSharersRef.current && sharers.length > 0) {
+      const pinnedIsSharer = sharers.some((s) => s.key === pinnedKey);
+      if (!pinnedIsSharer) setPinnedKey(null);
+    }
+    prevSharersRef.current = cur;
+  }, [sharers.map((s) => s.key).join(","), pinnedKey]);
+
+  const togglePin = useCallback((key) => {
+    setPinnedKey((cur) => (cur === key ? null : key));
+  }, []);
+
+  const galleryItems = entries;
+  // 钉钉式: 顶部一排展示全员(含大画面成员)
+  const stripItems = entries;
+
+  return (
+    <div
+      className={`meet${chromeHidden ? " chrome-hide" : ""}${panel && docked ? " docked" : ""}${sideResizing ? " side-resizing" : ""}`}
+      style={{ "--side-w": `${sideWidth}px` }}
+    >
+      {meetingEnded && (
+        <div className="ended-mask">
+          <div className="ended-card">
+            <div className="ended-icon">🚪</div>
+            <div className="ended-title">{endedReason}</div>
+            <div className="ended-sub">正在返回会议创建页…</div>
+          </div>
+        </div>
+      )}
+      <div className="grad-top" />
+      <div className="grad-bottom" />
+
+      {/* 远端音频必须显式挂到 <audio> 元素才会发声(livekit-client 不自动挂载) */}
+      <RemoteAudioSink entries={entries} sinkId={sinkId} onEl={registerAudioEl} />
+
+      {/* 被浏览器自动播放策略拦截时提示(点任意处即可恢复, 见 retryAudio 兜底) */}
+      {audioBlocked && (
+        <div className="audio-blocked-pill">🔇 浏览器已拦截声音，点击页面任意处解除</div>
+      )}
+
+      {/* 顶部信息条(悬停浮现) */}
+      <header className="topbar">
+        <img className="brand" src={silanLogo} alt="SiLan" title="SiLan" />
+        <div className="center">
+          <span className="pill">
+            <span className="room-name">{roomName}</span>
+            {hostIdentity && (
+              <span className="host-badge" title={`主持人: ${hostIdentity}`}>👑 {hostIdentity === identity ? "我" : hostIdentity}</span>
+            )}
+            <span className="clock">{clock}</span>
+          </span>
+          {state && <span className="pill state">{state}</span>}
+        </div>
+        <div className="right">
+          {allHands.length > 0 && (
+            <span className="hands-pill" title="有人举手">✋ {allHands.map((h) => h.identity).join("、")}</span>
+          )}
+          {/* AI 听记组合控件: 转写开关 + 识别模型(均为会议级共享, 切换全员同步) */}
+          <div className={`ai-pill${aiTranscribe ? " on" : ""}`}>
+            <button
+              className="ai-part"
+              title={aiTranscribe ? "AI 实时转写进行中，点击关闭" : "AI 转写已关闭，点击开启实时字幕"}
+              onClick={toggleAiTranscribe}
+            >
+              <span className="ai-dot" />
+              AI转写
+              <span className="ai-switch" aria-hidden="true"><i /></span>
+            </button>
+            <span className="ai-sep" />
+            <div className="model-wrap">
+              {/* AI 转写未开启时模型不可选(置灰) */}
+              <button
+                className="ai-part model-toggle"
+                disabled={!aiTranscribe}
+                title={aiTranscribe ? "识别模型(全员同步)" : "请先开启 AI 转写"}
+                onClick={() => setModelMenuOpen((o) => !o)}
+              >
+                🎙 {asrModel === "SenseVoiceSmall" ? "SenseVoice" : "Paraformer"}
+                <span className={`pj-chevron ${modelMenuOpen ? "open" : ""}`}>
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <polyline points="6 9 12 15 18 9" />
+                  </svg>
+                </span>
+              </button>
+              {modelMenuOpen && aiTranscribe && (
+                <div className="model-menu">
+                  {ASR_MODELS.map((m) => (
+                    <button
+                      key={m.value}
+                      className={`model-option${asrModel === m.value ? " active" : ""}`}
+                      onClick={() => { setModelMenuOpen(false); applyModelRef.current(m.value, true); }}
+                    >
+                      <span className="model-name">{m.name}</span>
+                      <span className="model-desc">{m.desc}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+          <button className="icon-btn" title="邀请他人" onClick={invite}><InviteIcon /></button>
+        </div>
+      </header>
+
+      {/* 舞台 */}
+      <main className={`stage ${layout}`}>
+        {layout === "speaker" && focus && (
+          <Spotlight
+            entry={focus}
+            hasStrip={stripItems.length > 0}
+            pinned={pinnedKey === focus.key}
+            onUnpin={() => setPinnedKey(null)}
+          />
+        )}
+
+        {layout === "gallery" && (
+          <div className="grid">
+            {galleryItems.map((e) => (
+              <Tile
+                key={e.key}
+                entry={e}
+                pinned={pinnedKey === e.key}
+                onPin={() => {
+                  if (pinnedKey !== e.key) {
+                    setPinnedKey(e.key);
+                    setLayout("speaker"); // 画廊单击: 钉选并跳转大画面
+                  } else {
+                    setPinnedKey(null);
+                  }
+                }}
+              />
+            ))}
+          </div>
+        )}
+      </main>
+
+      {/* filmstrip(演讲者模式顶部横排缩略条, 点选=钉选) */}
+      {layout === "speaker" && stripItems.length > 0 && (
+        <aside className="filmstrip">
+          {stripItems.map((e) => (
+            <Tile key={e.key} entry={e} strip pinned={pinnedKey === e.key} onPin={() => togglePin(e.key)} />
+          ))}
+        </aside>
+      )}
+
+      {/* 底部悬浮工具栏 */}
+      <nav className="toolbar">
+        <div className="mic-wrap">
+          <Tb title={`静音 (M)`} label={muted ? "已静音" : "静音"} onClick={toggleMute} off={muted} alert={muted}>
+            {muted ? <MicOffIcon /> : <MicIcon />}
+          </Tb>
+          <button className="dev-gear" title="设备设置(麦克风/扬声器/降噪)" onClick={() => setDevSettingsOpen((v) => !v)}>
+            <CaretUpIcon size={12} />
+          </button>
+          {devSettingsOpen && (
+            <DeviceSettings
+              room={roomRef.current}
+              audioPub={audioPubRef.current}
+              micSettings={micSettings}
+              onMicChange={applyMicChange}
+              onSpeakerChange={applySpeakerChange}
+              onClose={() => setDevSettingsOpen(false)}
+            />
+          )}
+        </div>
+        <Tb title={`摄像头 (V)`} label={camOn ? "摄像头" : "已关闭"} onClick={toggleCam} off={!camOn} alert={!camOn}>
+          {camOn ? <CamIcon /> : <CamOffIcon />}
+        </Tb>
+        <Tb title={sharing ? "停止共享屏幕" : "共享屏幕"} label={sharing ? "停止共享" : "共享"} onClick={sharing ? stopShare : startShare} on={sharing}>
+          <ScreenIcon />
+        </Tb>
+        <Tb title="聊天" label="聊天" onClick={() => togglePanel("chat")} on={panel === "chat"}>
+          <ChatIcon />
+          {unread > 0 && panel !== "chat" && <span className="dot">{unread > 9 ? "9+" : unread}</span>}
+        </Tb>
+        <Tb title={`举手 (Shift+H)`} label={handRaised ? "已举手" : "举手"} onClick={toggleHand} on={handRaised} alert={handRaised}>
+          <HandIcon />
+        </Tb>
+        <Tb title="参会者" label="参会者" onClick={() => togglePanel("people")} on={panel === "people"}>
+          <PeopleIcon />
+        </Tb>
+        <Tb title="实时字幕" label="字幕" onClick={() => togglePanel("caption")} on={panel === "caption"}>
+          <CaptionIcon />
+          {finalTranscripts.length > 0 && panel !== "caption" && <span className="dot green">{finalTranscripts.length > 9 ? "9+" : finalTranscripts.length}</span>}
+        </Tb>
+        <Tb title={`切换布局 (L)`} label="布局" onClick={() => setLayout((l) => (l === "speaker" ? "gallery" : "speaker"))}>
+          <LayoutIcon />
+        </Tb>
+        <div className="more-wrap">
+          <Tb title="更多" label="更多" onClick={() => setMoreOpen((v) => !v)} on={moreOpen}>
+            <MoreIcon />
+          </Tb>
+          {moreOpen && (
+            <div className="more-menu">
+              <button className="menu-row" onClick={invite}><InviteIcon size={17} /> 邀请他人</button>
+              <button className="menu-row" onClick={() => { setDevSettingsOpen((v) => !v); setMoreOpen(false); }}>
+                <GearIcon size={17} /> 设备设置
+              </button>
+              <button className="menu-row" onClick={() => { setLayout((l) => (l === "speaker" ? "gallery" : "speaker")); setMoreOpen(false); }}>
+                <LayoutIcon size={17} /> 切换为{layout === "speaker" ? "画廊" : "演讲者"}视图
+              </button>
+              <button className="menu-row" onClick={toggleFullscreen}><FullIcon size={17} /> {isFull ? "退出全屏" : "进入全屏"}</button>
+              <div className="menu-sep" />
+              <button className="menu-row" onClick={() => { setShowKbd(true); setMoreOpen(false); }}><KbdIcon size={17} /> 查看快捷键</button>
+            </div>
+          )}
+        </div>
+        <Tb title="离开会议" label="结束会议" onClick={onLeave} danger>
+          <PhoneIcon />
+        </Tb>
+      </nav>
+
+      {/* 快捷键弹窗 */}
+      {showKbd && (
+        <div className="modal-mask" onClick={() => setShowKbd(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              快捷键
+              <button className="icon-btn" onClick={() => setShowKbd(false)}><CloseIcon /></button>
+            </div>
+            <div className="modal-body">
+              <div className="kbd-row"><span>静音 / 取消静音</span><kbd>M</kbd></div>
+              <div className="kbd-row"><span>开启 / 关闭摄像头</span><kbd>V</kbd></div>
+              <div className="kbd-row"><span>举手 / 放下手</span><kbd>Shift + H</kbd></div>
+              <div className="kbd-row"><span>切换布局(演讲者/画廊)</span><kbd>L</kbd></div>
+              <div className="kbd-row"><span>进入 / 退出全屏</span><kbd>F</kbd></div>
+              <div className="kbd-row"><span>关闭弹窗 / 面板</span><kbd>Esc</kbd></div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 右侧滑出面板 */}
+      {panel && (
+        <aside className="side">
+          {/* 左边缘拖拽手柄: 拖动调整面板宽度, 双击恢复默认 */}
+          <div
+            className="side-resizer"
+            role="separator"
+            aria-orientation="vertical"
+            title="拖动调整面板宽度（双击恢复默认）"
+            onPointerDown={startSideResize}
+            onDoubleClick={resetSideWidth}
+          />
+          <div className="side-head">
+            <div className="tabs">
+              <button className={`tab ${panel === "caption" ? "active" : ""}`} onClick={() => togglePanel("caption")}>字幕</button>
+              <button className={`tab ${panel === "qa" ? "active" : ""}`} onClick={() => togglePanel("qa")}>问答</button>
+              <button className={`tab ${panel === "chat" ? "active" : ""}`} onClick={() => togglePanel("chat")}>
+                聊天{unread > 0 && panel !== "chat" ? <span className="tab-badge">{unread}</span> : null}
+              </button>
+              <button className={`tab ${panel === "people" ? "active" : ""}`} onClick={() => togglePanel("people")}>参会者</button>
+            </div>
+            <button
+              className={`icon-btn${docked ? " on" : ""}`}
+              title={docked ? "切换为悬浮覆盖视频" : "停靠到右侧(视频与面板并排显示)"}
+              onClick={() => setDocked((d) => !d)}
+            >
+              <DockIcon />
+            </button>
+            <button className="icon-btn" title="关闭" onClick={() => setPanel(null)}><CloseIcon /></button>
+          </div>
+
+          {panel === "caption" && (
+            <div className="side-body">
+              <div className="hint" style={{ marginTop: 0, marginBottom: 12, color: subInfo.connected ? "#3ddc84" : "#e59" }}>
+                {subInfo.connected ? `字幕通道已连接 · 已确认 ${finalTranscripts.length} 条` : "字幕通道未连接/重连中"}
+              </div>
+              <TranscriptPanel items={transcripts} aiOn={aiTranscribe} />
+            </div>
+          )}
+
+          {panel === "chat" && (
+            <>
+              <div className="side-body">
+                {chat.length === 0 ? (
+                  <div className="hint">还没有消息。<br /></div>
+                ) : (
+                  <div className="chat-list">
+                    {chat.map((m, i) => (
+                      <div className="chat-msg" key={i}>
+                        <div className="who">
+                          <span className="avatar sm" style={{ background: avColor(m.from) }}>{avInitial(m.from)}</span>
+                          <b style={{ color: m.from === identity ? "#9db4ff" : undefined }}>{m.from}</b>
+                          <span className="t">{new Date(m.ts).toLocaleTimeString()}</span>
+                        </div>
+                        <div className="body">{m.text}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <form className="chat-form" onSubmit={sendChat}>
+                <input value={chatInput} onChange={(e) => setChatInput(e.target.value)} placeholder="发送消息…" />
+                <button className="primary" type="submit">发送</button>
+              </form>
+            </>
+          )}
+
+          {panel === "qa" && (
+            <>
+              <div className="side-body qa-chat">
+                {qaList.length === 0 ? (
+                  <div className="qa-welcome">
+                    <div className="qa-welcome-hi">
+                      👋 嗨，这里是会议AI，可以实时总结会议内容，回答各种会议相关问题
+                    </div>
+                    <button className="qa-quick" disabled={qaLoading} onClick={() => askQA("请生成本次会议的总结。")}>
+                      📝 总结会议内容：快速回顾会议
+                      <span className="qa-quick-sub">基于本场会议 {qaContext.length} 条转写记录</span>
+                    </button>
+                    {speakers.length > 0 ? (
+                      <div className="qa-quick qa-quick-speakers">
+                        🙋 观点总结：选择发言人，总结其观点与立场
+                        <div className="qa-spk-row">
+                          {speakers.map((s) => (
+                            <button key={s} className="qa-spk-chip" disabled={qaLoading} title={`总结 ${s} 的观点`}
+                              onClick={() => askQA(`请只总结「${s}」在本次会议中的观点和立场。`, s)}>
+                              {s}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="qa-quick qa-quick-off">🙋 观点总结：有人发言后可总结其观点</div>
+                    )}
+                    <div className="qa-quick qa-quick-off">💬 也可以直接在下方输入问题，例如：这次会议决定了什么？</div>
+                  </div>
+                ) : (
+                  <div className="qa-msgs">
+                    {qaList.map((it, i) => (
+                      <div key={i} className="qa-turn">
+                        <div className="qa-msg qa-msg-user">
+                          <div className="qa-bubble qa-bubble-user">{it.q}</div>
+                        </div>
+                        <div className="qa-msg qa-msg-ai">
+                          <div className="qa-bubble qa-bubble-ai">
+                            {it.pending ? <span className="qa-thinking">思考中…</span> : <Markdown md={it.a} />}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* 底部输入卡: 渐变描边 + 快捷指令 chips + 圆形发送(图1 风格) */}
+              <form className="qa-composer" onSubmit={(e) => { e.preventDefault(); askQA(qaInput); }}>
+                <div className="qa-composer-box">
+                  <div className="qa-composer-inner">
+                    <textarea
+                      className="qa-input"
+                      rows={2}
+                      value={qaInput}
+                      onChange={(e) => setQaInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        // Enter 发送, Shift+Enter 换行
+                        if (e.key === "Enter" && !e.shiftKey) {
+                          e.preventDefault();
+                          if (!qaLoading && qaInput.trim()) askQA(qaInput);
+                        }
+                      }}
+                      placeholder="输入你感兴趣的内容"
+                      disabled={qaLoading}
+                    />
+                    <div className="qa-composer-bar">
+                      <button type="button" className="qa-chip" disabled={qaLoading} onClick={() => askQA("请生成本次会议的总结。")}>
+                        📝 总结会议
+                      </button>
+                      {speakers.length > 0
+                        ? speakers.map((s) => (
+                            <button key={s} type="button" className="qa-chip" disabled={qaLoading} title={`总结 ${s} 的观点`}
+                              onClick={() => askQA(`请只总结「${s}」在本次会议中的观点和立场。`, s)}>
+                              🙋 {s}
+                            </button>
+                          ))
+                        : <span className="qa-chip qa-chip-off">🙋 观点总结</span>}
+                      <button className="qa-send" type="submit" disabled={qaLoading || !qaInput.trim()} title="发送">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                          <line x1="22" y1="2" x2="11" y2="13" />
+                          <polygon points="22 2 15 22 11 13 2 9 22 2" />
+                        </svg>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </form>
+            </>
+          )}
+
+          {panel === "people" && (
+            <div className="side-body">
+              {isHost && (
+                <div className="mod-hint">你是主持人：可对其他参会人闭麦 / 关闭视频</div>
+              )}
+              <PeopleRow name={identity} me hand={handRaised} mic={muted} cam={camOn} sharing={sharing} color={avColor(identity)} host={isHost} />
+              {remotes.map((r) => (
+                <PeopleRow
+                  key={r.identity}
+                  name={r.identity}
+                  hand={r.handRaised}
+                  mic={micMutedOf(r)}
+                  cam={!!camOf(r)}
+                  sharing={r.tracks.some((t) => isScreen(t))}
+                  color={avColor(r.identity)}
+                  host={hostIdentity === r.identity}
+                  // 主持人: 直接点击该行的麦/摄像头图标即可管控
+                  onToggleMic={isHost ? () => hostModerate(r.identity, { muteAudio: !micMutedOf(r) }) : undefined}
+                  onToggleCam={isHost ? () => hostModerate(r.identity, { muteVideo: !!camOf(r) }) : undefined}
+                />
+              ))}
+              <div style={{ marginTop: 14 }}>
+                <button onClick={invite} style={{ width: "100%" }}>🔗 复制邀请链接</button>
+              </div>
+            </div>
+          )}
+        </aside>
+      )}
+    </div>
+  );
+}
+
+/* ---------------- 舞台组件 ---------------- */
+
+// 演讲者大画面: 轨道自身模糊铺底 + 清晰前景(Jitsi 式无黑边体验)
+// hasStrip: 顶部有 filmstrip 时, 钉选按钮下移避开缩略条
+function Spotlight({ entry, hasStrip, pinned, onUnpin }) {
+  const isOff = !entry.track || (entry.track.isMuted && !entry.screen);
+  return (
+    <div className="spot-wrap">
+      {!isOff && (
+        <>
+          <video className="spot-bg" autoPlay playsInline muted />
+          <video className="spot-fg" autoPlay playsInline muted={!!entry.self} />
+        </>
+      )}
+      {isOff && (
+        <div className="spot-avatar">
+          <div className="avatar xl" style={{ background: avColor(entry.identity) }}>{avInitial(entry.identity)}</div>
+        </div>
+      )}
+      <VideoTwin track={!isOff ? entry.track : null} muted={!!entry.self} sel=".spot-bg" sel2=".spot-fg" />
+      <span className="tag">
+        {entry.screen ? <><ScreenIcon size={13} /> {entry.identity} 正在共享屏幕</> :
+          <>
+            {entry.micMuted ? <MicOffIcon size={13} /> : <MicIcon size={13} />}
+            {entry.identity}{entry.self ? "（我）" : ""}
+          </>}
+      </span>
+      {entry.screen && entry.self && (
+        <span className="tag warn">若画面发黑: Chrome 会隐藏"正在共享的本标签页", 请改共享其他窗口/整个屏幕</span>
+      )}
+      {entry.hand && <span className="hand-badge">✋</span>}
+      {pinned && (
+        <button className="pin-btn pinned-on" style={{ opacity: 1, top: hasStrip ? 170 : 66, right: 10 }} title="取消钉选" onClick={onUnpin}>
+          <PinIcon size={15} />
+        </button>
+      )}
+    </div>
+  );
+}
+
+// 把同一条轨道 attach 到主画面+模糊背景两个 <video>(兄弟节点, 从父容器查询)
+function VideoTwin({ track, muted, sel, sel2 }) {
+  const hostRef = useRef(null);
+  useEffect(() => {
+    if (!track || !hostRef.current) return undefined;
+    const root = hostRef.current.parentElement;
+    const vids = [root?.querySelector(sel), root?.querySelector(sel2)].filter(Boolean);
+    const els = vids.map((el) => (typeof track.attach === "function" ? track.attach(el) : attachFallback(el, track)));
+    vids.forEach((el) => { if (muted) el.muted = true; });
+    return () => els.forEach((el, i) => (track.detach ? track.detach(vids[i]) : (vids[i].srcObject = null)));
+  }, [track, muted]);
+  return <span ref={hostRef} style={{ display: "none" }} />;
+}
+
+function Tile({ entry, strip, pinned, onPin }) {
+  const isOff = !entry.track || (entry.track.isMuted && !entry.screen);
+  return (
+    <div
+      className={`tile${strip ? " fs-tile" : ""}${pinned ? " pinned" : ""}${entry.speaking ? " speaking" : ""}`}
+      title={strip ? "点击设为大画面" : "单击钉选为大画面"}
+      onClick={onPin}
+    >
+      {isOff ? (
+        <div className="avatar-box">
+          <div className={`avatar ${strip ? "md" : "lg"}`} style={{ background: avColor(entry.identity) }}>
+            {avInitial(entry.identity)}
+          </div>
+        </div>
+      ) : (
+        <VideoView track={entry.track} muted={!!entry.self} />
+      )}
+      {!strip && (
+        <button
+          className={`pin-btn${pinned ? " pinned-on" : ""}`}
+          title={pinned ? "取消钉选" : "钉选(设为大画面)"}
+          onClick={(e) => { e.stopPropagation(); onPin(); }}
+        >
+          <PinIcon size={15} />
+        </button>
+      )}
+      {entry.hand && <span className="hand-badge">✋</span>}
+      <span className="tag">
+        {entry.screen ? <ScreenIcon size={12} /> : entry.micMuted ? <MicOffIcon size={12} /> : <MicIcon size={12} />}
+        {entry.identity}{entry.self ? "（我）" : ""}
+      </span>
+    </div>
+  );
+}
+
+function Tb({ title, onClick, off, on, alert, danger, label, children }) {
+  const cls = ["tb"];
+  if (danger) cls.push("danger-pill");
+  else if (off) cls.push("alert");
+  else if (on) cls.push("on");
+  if (alert && !off) cls.push("alert");
+  return (
+    <button className={cls.join(" ")} title={title} aria-label={title} onClick={onClick}>
+      {children}
+      {label && <span className="tb-label">{label}</span>}
+    </button>
+  );
+}
+
+function PeopleRow({ name, me, hand, mic, cam, sharing, color, host, onToggleMic, onToggleCam }) {
+  return (
+    <div className="p-row">
+      <span className="avatar md" style={{ background: color }}>{avInitial(name)}</span>
+      <span className="name">
+        {name}{me ? "（我）" : ""}
+        {host && <span className="host-tag" title="主持人">👑 主持人</span>}
+      </span>
+      <span className="st">
+        {hand && <span title="举手">✋</span>}
+        {sharing && <span title="共享屏幕"><ScreenIcon size={15} /></span>}
+        {onToggleMic ? (
+          <button
+            className={`st-btn${mic ? " off" : ""}`}
+            title={mic ? "点击允许其开启麦克风" : "点击要求其闭麦"}
+            onClick={onToggleMic}
+          >
+            {mic ? <MicOffIcon size={15} /> : <MicIcon size={15} />}
+          </button>
+        ) : (
+          <span title={mic ? "麦克风已关" : "麦克风开启"}>{mic ? <MicOffIcon size={15} /> : <MicIcon size={15} />}</span>
+        )}
+        {onToggleCam ? (
+          <button
+            className={`st-btn${cam ? "" : " off"}`}
+            title={cam ? "点击要求其关闭摄像头" : "点击允许其开启摄像头"}
+            onClick={onToggleCam}
+          >
+            {cam ? <CamIcon size={15} /> : <CamOffIcon size={15} />}
+          </button>
+        ) : (
+          <span title={cam ? "摄像头开启" : "摄像头已关"}>{cam ? <CamIcon size={15} /> : <CamOffIcon size={15} />}</span>
+        )}
+      </span>
+    </div>
+  );
+}
+
+function attachFallback(el, track) {
+  const raw = track.mediaStreamTrack ?? track;
+  el.srcObject = new MediaStream([raw]);
+  el.play().catch(() => {});
+  return el;
+}
+
+/**
+ * 远端音频挂载: livekit-client 要求应用显式把音频轨 attach 到媒体元素, 否则不会发声。
+ * 每个远端音轨挂到一个离屏 <audio>; 元素注册回上层用于「用户手势后重试播放」。
+ */
+function RemoteAudioSink({ entries, sinkId, onEl }) {
+  const tracks = entries
+    .filter((e) => !e.self && e.audioTrack)
+    .map((e) => ({ key: e.key, track: e.audioTrack }));
+  if (tracks.length === 0) return null;
+  return (
+    <div className="audio-sink" aria-hidden="true">
+      {tracks.map((t) => (
+        <AudioEl key={t.key} track={t.track} sinkId={sinkId} onEl={onEl} />
+      ))}
+    </div>
+  );
+}
+
+function AudioEl({ track, sinkId, onEl }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || !track) return undefined;
+    // attach 会置 autoplay 并调用 play(); 被自动播放策略拦截时由 retryAudio 兜底重试
+    if (typeof track.attach === "function") {
+      track.attach(el);
+    } else {
+      attachFallback(el, track);
+    }
+    onEl?.(el, true);
+    return () => {
+      onEl?.(el, false);
+      if (track.detach) track.detach(el);
+      else el.srcObject = null;
+    };
+  }, [track, onEl]);
+  // 切换输出设备: 直接对元素 setSinkId(Safari 不支持, 忽略即可 —— 声音走系统默认输出)
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || typeof el.setSinkId !== "function") return;
+    el.setSinkId(sinkId || "default").catch(() => {});
+  }, [sinkId]);
+  return <audio ref={ref} autoPlay />;
+}
+
+function VideoView({ track, muted }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || !track) return;
+    // 优先用 LiveKit 官方 attach(处理 muted/autoplay/replaceTrack 时序), 回退手工 srcObject
+    if (typeof track.attach === "function") {
+      track.attach(el);
+      if (muted) el.muted = true;
+      return () => track.detach?.(el);
+    }
+    return attachFallback(el, track) && (() => { el.srcObject = null; });
+  }, [track, muted]);
+  return <video ref={ref} autoPlay playsInline muted={!!muted} />;
+}
+
+function TranscriptPanel({ items, aiOn }) {
+  if (items.length === 0) {
+    return (
+      <div className="hint">
+        暂无转写。
+        {!aiOn && <div>AI 转写当前已关闭，请点击顶栏「AI转写」开启后再试。</div>}
+        <div>若已开启，请说话或让远端说话。</div>
+      </div>
+    );
+  }
+  const latBadge = (it) =>
+    it.latencyMs != null ? (
+      <span style={{ color: it.latencyMs < 800 ? "#3ddc84" : it.latencyMs < 2500 ? "#f2c94c" : "#ff6b6b" }}>
+        · {it.latencyMs}ms
+      </span>
+    ) : null;
+  const finals = items.filter((it) => it.kind !== "partial");
+  const liveMap = new Map();
+  for (const it of items) {
+    if (it.kind === "partial") liveMap.set(`${it.participantName}:${it.trackId || it.link || "?"}`, it);
+  }
+  const live = [...liveMap.values()];
+  return (
+    <div>
+      {finals.map((it, idx) => (
+        <div className="seg" key={idx}>
+          <div className="head">
+            <b>{it.participantName}</b>
+            <span>
+              {new Date(it.endMs).toLocaleTimeString()}
+              {latBadge(it)}
+              {it.asrModel ? ` · ${it.asrModel}` : ""}
+            </span>
+          </div>
+          <div className="txt">{it.text}</div>
+        </div>
+      ))}
+      {live.map((it, idx) => (
+        <div className="seg live" key={`live-${idx}`}>
+          <div className="head">
+            <b style={{ color: "#9db4ff" }}>{it.participantName}</b>
+            <span>{it.isProcessing ? "正在处理…" : "识别中…"}{latBadge(it)}</span>
+          </div>
+          <div className="txt">{it.isProcessing ? "…" : `${it.text}…`}</div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/* ---------------- 会议总结 Markdown 渲染(轻量, 移植自 jitsi MessageList) ---------------- */
+// 支持: ### 标题 / - 列表 / - [ ] 待办 / **加粗**。先转义 HTML 再注入, 避免 XSS。
+function mdInline(s) {
+  const esc = s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+  return esc.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
+}
+function Markdown({ md }) {
+  const lines = (md || "").split("\n");
+  const blocks = [];
+  let list = [];
+  let key = 0;
+  const flush = () => {
+    if (!list.length) return;
+    blocks.push(
+      <ul className="qa-ul" key={key++}>
+        {list.map((item, i) => (
+          <li
+            key={i}
+            className={
+              /^\[[xX]\]/.test(item)
+                ? "qa-li checked"
+                : /^\[[ ]\]/.test(item)
+                  ? "qa-li todo"
+                  : "qa-li"
+            }
+            dangerouslySetInnerHTML={{ __html: mdInline(item.replace(/^\[[xX ]\]\s*/, "")) }}
+          />
+        ))}
+      </ul>
+    );
+    list = [];
+  };
+  for (const raw of lines) {
+    const line = raw.trimEnd();
+    if (line.startsWith("### ")) {
+      flush();
+      blocks.push(<h4 className="qa-h" key={key++}>{line.slice(4)}</h4>);
+    } else if (/^- (\[[xX ]\]\s*)?/.test(line)) {
+      list.push(line.slice(2));
+    } else if (line === "") {
+      flush();
+    } else {
+      flush();
+      blocks.push(<p className="qa-p" key={key++} dangerouslySetInnerHTML={{ __html: mdInline(line) }} />);
+    }
+  }
+  flush();
+  return <div className="qa-md">{blocks}</div>;
+}
+
+/* ---------------- 内联 SVG 图标(继承 currentColor) ---------------- */
+const svg = (size, d, extra) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+    {d}
+    {extra}
+  </svg>
+);
+const MicIcon = ({ size = 20 }) => svg(size, <><path d="M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z" /><path d="M19 10v1a7 7 0 0 1-14 0v-1" /><line x1="12" y1="18" x2="12" y2="22" /></>);
+const MicOffIcon = ({ size = 20 }) => svg(size, <><path d="M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 4.6 2.5" /><path d="M19 10v1a7 7 0 0 1-10.9 5.8" /><line x1="12" y1="18" x2="12" y2="22" /><line x1="3" y1="3" x2="21" y2="21" /></>);
+const CamIcon = ({ size = 20 }) => svg(size, <><rect x="2" y="6" width="13" height="12" rx="2" /><path d="M15 10l6-3v10l-6-3z" /></>);
+const CamOffIcon = ({ size = 20 }) => svg(size, <><path d="M15 10l6-3v10l-4-2" /><path d="M2 8a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z" /><line x1="3" y1="3" x2="21" y2="21" /></>);
+const ScreenIcon = ({ size = 20 }) => svg(size, <><rect x="2" y="4" width="20" height="13" rx="2" /><line x1="9" y1="21" x2="15" y2="21" /><path d="M12 11V7m0 0l-2 2m2-2l2 2" /></>);
+const ChatIcon = ({ size = 20 }) => svg(size, <><path d="M21 12a8 8 0 0 1-8 8H8l-4 3v-4.5A8 8 0 1 1 21 12z" /></>);
+const HandIcon = ({ size = 20 }) => svg(size, <><path d="M8 12V4.5a1.5 1.5 0 0 1 3 0V11" /><path d="M11 11V3.5a1.5 1.5 0 0 1 3 0V11" /><path d="M14 11.5V5.5a1.5 1.5 0 0 1 3 0V13" /><path d="M8 12v-1a1.5 1.5 0 0 0-3 0v3a7 7 0 0 0 7 7h1a6 6 0 0 0 6-6" /></>);
+const PeopleIcon = ({ size = 20 }) => svg(size, <><circle cx="9" cy="8" r="3.2" /><path d="M2.5 20a6.5 6.5 0 0 1 13 0" /><path d="M16 5.5a3.2 3.2 0 0 1 0 6.2" /><path d="M17.5 20a6.5 6.5 0 0 0-2.2-4.9" /></>);
+const CaptionIcon = ({ size = 20 }) => svg(size, <><rect x="2" y="5" width="20" height="14" rx="2" /><path d="M7 13.5a2.5 2.5 0 1 1 0-3" /><path d="M16 13.5a2.5 2.5 0 1 1 0-3" /></>);
+const InviteIcon = ({ size = 18 }) => svg(size, <><circle cx="9" cy="8" r="3.2" /><path d="M2.5 19a6.5 6.5 0 0 1 13 0" /><line x1="19" y1="7" x2="19" y2="13" /><line x1="16" y1="10" x2="22" y2="10" /></>);
+const PhoneIcon = ({ size = 20 }) => svg(size, <><path d="M4.5 4.5h3.2l1.3 3.6-2 1.4a11 11 0 0 0 5.5 5.5l1.4-2 3.6 1.3v3.2a1.5 1.5 0 0 1-1.7 1.5A15.5 15.5 0 0 1 3 6.2 1.5 1.5 0 0 1 4.5 4.5z" transform="rotate(135 12 12)" /></>);
+const CloseIcon = ({ size = 18 }) => svg(size, <><line x1="5" y1="5" x2="19" y2="19" /><line x1="19" y1="5" x2="5" y2="19" /></>);
+const MoreIcon = ({ size = 20 }) => svg(size, <><circle cx="5" cy="12" r="1.4" fill="currentColor" /><circle cx="12" cy="12" r="1.4" fill="currentColor" /><circle cx="19" cy="12" r="1.4" fill="currentColor" /></>);
+const LayoutIcon = ({ size = 20 }) => svg(size, <><rect x="3" y="4" width="8" height="7" rx="1.5" /><rect x="13" y="4" width="8" height="7" rx="1.5" /><rect x="3" y="13" width="8" height="7" rx="1.5" /><rect x="13" y="13" width="8" height="7" rx="1.5" /></>);
+const PinIcon = ({ size = 16 }) => svg(size, <><path d="M12 16v6" /><path d="M8 4h8l-1 6 3 2H6l3-2-1-6z" /></>);
+const FullIcon = ({ size = 17 }) => svg(size, <><path d="M4 9V4h5" /><path d="M20 9V4h-5" /><path d="M4 15v5h5" /><path d="M20 15v5h-5" /></>);
+const KbdIcon = ({ size = 17 }) => svg(size, <><rect x="2" y="6" width="20" height="12" rx="2" /><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8" /></>);
+const GearIcon = ({ size = 17 }) => svg(size, <><circle cx="12" cy="12" r="3.2" /><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.01a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.01a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.55 1z" /></>);
+const CaretUpIcon = ({ size = 14 }) => svg(size, <polyline points="5 14 12 8 19 14" />);
+const DockIcon = ({ size = 18 }) => svg(size, <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M14 4v16" /><rect x="14" y="4" width="7" height="16" rx="1" fill="currentColor" fillOpacity=".45" stroke="none" /></>);

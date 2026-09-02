@@ -1,0 +1,267 @@
+// 单个 participant 的 ASR Session 状态机 (backend/asr-service 原生 WebSocket 协议)
+//
+// 职责:
+//   1) 持有 asr-service 的一个 WS 连接(一个连接=一个 session)
+//   2) 16k mono s16le PCM -> 按 chunkSamples 攒包 -> base64 audio_chunk
+//   3) partial/final/processing 归一化为可广播的 transcript 事件(onEvent)
+//   4) 断线重连: 记录 session_id / disconnect_time / reconnect_time / lost_audio_duration,
+//      断线期间缓冲音频(上限 RECONNECT_BUFFER_MS), 重连后补发
+//
+// 生命周期: start() -> (connecting -> connected) -> feedPcm()* -> end() -> closed
+// 状态: idle / connecting / connected / reconnecting / closing / closed
+
+import { createAsrAdapter } from "./asrAdapter.js";
+
+const CHUNK_SAMPLES_DEFAULT = 9600; // 600ms @16k, 与 paraformer chunk_stride(10*960) 对齐
+const RECONNECT_BUFFER_MS = 2000;   // 断线期间最多缓冲 2s 音频
+const RECONNECT_DELAYS = [1000, 2000, 4000, 8000];
+export const END_FLUSH_MS = 15000;  // end_session 后等待 finalize 结果的时间(SenseVoice 尾段 API 识别可能耗时 10s+)
+
+export class ParticipantAsrSession {
+  constructor({ room, participant, url, chunkSamples, asrModel, onEvent, log }) {
+    this.room = room;
+    this.participant = participant;
+    this.url = url;
+    this.chunkSamples = chunkSamples || CHUNK_SAMPLES_DEFAULT;
+    this.asrModel = asrModel || "SenseVoiceSmall";
+    this.onEvent = onEvent; // (evt) => void, evt 直接可广播给订阅者
+    this.log = log || (() => {});
+
+    this.state = "idle";
+    this.adapter = null;
+    this.sessionId = null;
+    this.connected = false;
+    this.sessionStartWallMs = 0;
+    this.disconnectTime = 0;
+    this.reconnectAttempt = 0;
+    this.closed = false;
+    this.timer = null;
+    this.lastInterimText = "";
+
+    this.chunkBuf = Buffer.alloc(0);
+    this.pendingAudio = [];
+    this.pendingSamples = 0;
+    // 最近一次实际送达到 ASR 的 PCM 时刻(实机联调测 首字/partial/final 延迟)
+    this.lastPcmMs = 0;
+  }
+
+  start() {
+    if (this.state !== "idle") return;
+    this.closed = false;
+    this._connect();
+  }
+
+  _connect() {
+    if (this.closed) return;
+    this.state = "connecting";
+    this.adapter = createAsrAdapter({
+      url: this.url,
+      onOpen: () => {
+        this.adapter.startSession({
+          room: this.room,
+          participant: this.participant,
+          speakerName: this.participant,
+          asrModel: this.asrModel,
+        });
+        this.sessionStartWallMs = Date.now();
+      },
+      onMessage: (data) => this._onMessage(data),
+      onError: (err) => this.log(`[asr:${this.room}:${this.participant}] connect_error ${err.message}`),
+      onClose: (code) => this._onDisconnected(`ws_close_${code}`),
+    });
+  }
+
+  _onMessage(data) {
+    if (!data || typeof data !== "object") return;
+
+    // start_session ack
+    if (data.session_started) {
+      this.sessionId = data.session_id;
+      this.state = "connected";
+      this.connected = true;
+
+      if (this.pendingSamples > 0 || this.disconnectTime > 0) {
+        const lostMs = this.disconnectTime ? Date.now() - this.disconnectTime : 0;
+        this.log(
+          `[asr:${this.room}:${this.participant}] RECONNECTED session=${this.sessionId} lost_audio_ms=${Math.round(lostMs)} flush_pending_ms=${Math.round(this.pendingSamples / 16)}`
+        );
+        this._flushPending();
+      } else {
+        this.log(`[asr:${this.room}:${this.participant}] CONNECTED session=${this.sessionId} model=${this.asrModel}`);
+      }
+      this.disconnectTime = 0;
+      this.reconnectAttempt = 0;
+      return;
+    }
+
+    // SenseVoice 识别中信号(有人在说话, 音频积累中还没触发整段识别)
+    if (data.processing) {
+      this.onEvent(this._evt("partial", {
+        text: "",
+        isProcessing: true,
+        startMs: this.sessionStartWallMs,
+        endMs: Date.now(),
+        isFinal: false,
+        asrModel: this.asrModel,
+        latencyMs: this._latencyMs(),
+      }));
+      return;
+    }
+
+    // interim partial(paraformer 流式累积全文)
+    if (typeof data.text === "string" && data.text) {
+      if (data.text !== this.lastInterimText) {
+        this.lastInterimText = data.text;
+        this.onEvent(this._evt("partial", {
+          text: data.text,
+          startMs: this.sessionStartWallMs,
+          endMs: Date.now(),
+          isFinal: false,
+          asrModel: this.asrModel,
+          latencyMs: this._latencyMs(),
+        }));
+      }
+      return;
+    }
+
+    // final segments (audio_chunk 回推 或 end_session 回推)
+    if (Array.isArray(data.segments)) {
+      for (const seg of data.segments) {
+        if (!seg || !seg.text) continue;
+        this.onEvent(this._evt("final", {
+          text: seg.text,
+          startMs: this.sessionStartWallMs + (seg.start || 0) * 1000,
+          endMs: this.sessionStartWallMs + (seg.end || 0) * 1000,
+          isFinal: true,
+          asrModel: this.asrModel,
+          latencyMs: this._latencyMs(),
+          seg: { start: seg.start, end: seg.end },
+          participantName: this.participant,
+        }));
+      }
+      // end_session 的 finalize 响应(带 transcript 字段): 结果已收, 立即销毁, 不必等满冲洗窗口
+      if (this.state === "closing") {
+        this._destroy();
+      }
+      return;
+    }
+
+    if (data.error) {
+      this.log(`[asr:${this.room}:${this.participant}] error ${data.error}`);
+    }
+  }
+
+  _evt(kind, extra) {
+    return {
+      type: "transcript",
+      kind,
+      link: "A",
+      room: this.room,
+      participant: this.participant,
+      participantName: this.participant,
+      trackId: `asr-${this.sessionId ?? "?"}`,
+      engineSessionId: this.sessionId,
+      ...extra,
+    };
+  }
+
+  // 音频进网关(送达 ASR)到结果产出的延迟
+  _latencyMs() {
+    if (!this.lastPcmMs) return 0;
+    return Math.max(0, Date.now() - this.lastPcmMs);
+  }
+
+  feedPcm(pcm16kS16le) {
+    if (this.state === "closing" || this.state === "closed") return;
+
+    if (!this.connected) {
+      // 断线期间缓冲(上限 RECONNECT_BUFFER_MS), 超出丢弃
+      if (this.pendingSamples < (RECONNECT_BUFFER_MS / 1000) * 16000) {
+        this.pendingAudio.push(pcm16kS16le);
+        this.pendingSamples += pcm16kS16le.length / 2;
+      }
+      return;
+    }
+
+    this.chunkBuf = Buffer.concat([this.chunkBuf, pcm16kS16le]);
+    const chunkBytes = this.chunkSamples * 2;
+    while (this.chunkBuf.length >= chunkBytes) {
+      const chunk = this.chunkBuf.subarray(0, chunkBytes);
+      this.chunkBuf = this.chunkBuf.subarray(chunkBytes);
+      this.adapter.sendAudio(chunk.toString("base64"));
+      this.lastPcmMs = Date.now();
+    }
+  }
+
+  _flushPending() {
+    for (const b of this.pendingAudio) {
+      this.adapter.sendAudio(b.toString("base64"));
+      this.lastPcmMs = Date.now();
+    }
+    this.pendingAudio = [];
+    this.pendingSamples = 0;
+  }
+
+  _onDisconnected(reason) {
+    this.connected = false;
+    this.disconnectTime = Date.now();
+    this.sessionId = null;
+    this.lastInterimText = "";
+
+    if (this.closed || this.state === "closing" || this.state === "closed") return;
+
+    this.log(`[asr:${this.room}:${this.participant}] DISCONNECTED reason=${reason}`);
+
+    if (this.reconnectAttempt >= RECONNECT_DELAYS.length) {
+      this.log(`[asr:${this.room}:${this.participant}] RECONNECT_FAILED give_up`);
+      this.onEvent({ type: "asr_status", status: "session_failed", room: this.room, participant: this.participant });
+      this._destroy();
+      return;
+    }
+
+    const delay = RECONNECT_DELAYS[this.reconnectAttempt++];
+    this.log(`[asr:${this.room}:${this.participant}] RECONNECTING in ${delay}ms (attempt ${this.reconnectAttempt})`);
+    this.state = "reconnecting";
+    this.timer = setTimeout(() => this._connect(), delay);
+  }
+
+  end() {
+    if (this.state === "closing" || this.state === "closed") return;
+    this.state = "closing";
+    if (this.adapter && this.connected) {
+      try {
+        this.adapter.endSession();
+      } catch {}
+    }
+    // 等待 end_session 的 final 结果推完后再销毁
+    this.timer = setTimeout(() => this._destroy(), END_FLUSH_MS);
+  }
+
+  _destroy() {
+    if (this.state === "closed") return;
+    this.state = "closed";
+    this.closed = true;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    if (this.adapter) {
+      try {
+        this.adapter.close();
+      } catch {}
+      this.adapter = null;
+    }
+    this.log(`[asr:${this.room}:${this.participant}] session closed`);
+  }
+
+  stats() {
+    return {
+      room: this.room,
+      participant: this.participant,
+      state: this.state,
+      sessionId: this.sessionId,
+      connected: this.connected,
+      asrModel: this.asrModel,
+    };
+  }
+}

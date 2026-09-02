@@ -1,0 +1,22 @@
+node_modules/
+dist/
+build/
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+*.log
+.DS_Store
+*.pcm
+*.wav
+*.mp4
+*.webm
+coverage/
+.tmp/
+.run/
+logs/
+
+# 本地自签证书(mkcert), 不入库
+certs/
+*.pem

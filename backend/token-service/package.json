@@ -1,0 +1,12 @@
+{
+  "name": "livikit-token-service",
+  "version": "0.1.0",
+  "description": "livikit_meeting Phase 0 - 签发 LiveKit Access Token (用户名+room)",
+  "type": "module",
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "livekit-server-sdk": "^2.8.1"
+  }
+}

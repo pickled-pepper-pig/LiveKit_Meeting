@@ -1,0 +1,88 @@
+# livikit_meeting - infra/livekit 编排
+# 启动: docker compose -f infra/livekit/docker-compose.yml up -d
+# Phase 0 组件: LiveKit Server (SFU) + Redis + MinIO (Egress 落盘) + PostgreSQL
+# Egress 另行启停 (见下)，用于链路B的验证。
+
+services:
+  livekit:
+    image: livekit/livekit-server:v1.9
+    command: --config /etc/livekit.yaml
+    ports:
+      - "7880:7880"          # WebSocket (信令)
+      - "7881:7881"          # RTC TCP
+      - "50000-50100:50000-50100/udp"   # RTC UDP
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+
+  # ---- TLS 终结说明 ----
+  # LiveKit v1.9 主服务器不支持原生 tls。
+  # 本地跨设备验证用本机 Node 代理: node infra/livekit/wss-proxy.cjs (见该文件注释)
+  # 生产环境可改用 Caddy/nginx 反代终结 wss (此 compose 不含反代服务, 避免离线拉取失败)
+
+  livekit-redis:
+    image: redis:7-alpine
+    command: redis-server
+    ports:
+      - "6380:6379"
+
+  # ---- 链路B依赖：Egress 把音轨落盘/转发 ----
+  # 按需启动: docker compose -f infra/livekit/docker-compose.yml up -d egress
+  egress:
+    image: livekit/egress:latest
+    depends_on:
+      - livekit
+      - livekit-redis
+      - minio
+    volumes:
+      - ./egress.yaml:/etc/egress.yaml:ro
+    environment:
+      # 新版 egress entrypoint 不转发 --config 参数, 用环境变量指定配置
+      EGRESS_CONFIG_FILE: /etc/egress.yaml
+    ports:
+      - "7888:7888"          # health
+    restart: unless-stopped
+
+  # ---- 对象存储 (Egress 输出 + 会议录制) ----
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: livikitmgmt
+      MINIO_ROOT_PASSWORD: livikitmgmt_secret
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio-data:/data
+
+  # ---- PostgreSQL (会议/参会者/Transcript 元数据，Phase 1 起使用) ----
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: livikit
+      POSTGRES_PASSWORD: livikit_secret
+      POSTGRES_DB: livikit
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+
+  # ---- SQL Server (Phase 1-D 转写持久化；本地开发用 Azure SQL Edge, arm64 原生) ----
+  # 生产/公司库: 不启动本服务, 在 backend/audio-gateway/.env 填真实 DB_HOST/DB_PORT/DB_USER/DB_PASSWORD
+  # 即可(表结构由 gateway 首次连接自动幂等创建, 或用 sql/init.sql 手动初始化)。
+  # 启动: docker compose -f infra/livekit/docker-compose.yml up -d mssql-dev
+  mssql-dev:
+    image: mcr.microsoft.com/azure-sql-edge:latest
+    environment:
+      ACCEPT_EULA: "1"
+      MSSQL_SA_PASSWORD: "YourStrong@Passw0rd"
+      MSSQL_PID: Developer
+    ports:
+      - "1433:1433"
+    volumes:
+      - mssql-data:/var/opt/mssql
+
+volumes:
+  minio-data:
+  pg-data:
+  mssql-data:

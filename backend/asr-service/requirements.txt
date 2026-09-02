@@ -1,0 +1,9 @@
+# 迁移自 jitsi/silan-asr-service (SenseVoiceSmall + paraformer-zh-streaming)
+# 环境依赖与 funasr_meeting 同构: 系统 python3 直接可跑
+funasr>=1.3
+modelscope
+numpy
+websockets>=15.0
+# torch/torchaudio 由环境提供(conda/brew), 不在此固定版本
+# torch
+# torchaudio

@@ -1,0 +1,14 @@
+# livikit_meeting - Phase 0 根编排
+# 启动: docker compose -f infra/livekit/docker-compose.yml up -d
+# 说明: 根目录此文件仅作为聚合入口，具体服务定义见 infra 下各模块。
+# 当前 Phase 0 实际服务定义在 infra/livekit/docker-compose.yml。
+
+name: livikit_meeting
+
+services:
+  # 占位：真正的服务在 infra/livekit/docker-compose.yml
+  # 使用方式:
+  #   docker compose -f infra/livekit/docker-compose.yml up -d
+  placeholder:
+    image: busybox
+    entrypoint: ["echo", "see infra/livekit/docker-compose.yml"]

@@ -1,0 +1,210 @@
+// livikit_meeting - 免 CA 跨设备验证用纯 HTTP 前端服务 (配合 SSH 隧道)
+// 背景: 第二台设备(尤其 Windows)给每个用户装 CA 不可行; 且浏览器只对 localhost 放行麦克风
+//       (安全上下文), http://IP 会拒绝 getUserMedia。
+// 方案: 第二台设备用 SSH 端口转发把本机 localhost:<port> 指到这台 Mac 的该服务,
+//       浏览器打开 http://localhost:<port> -> 天然安全上下文, 全程免 CA。
+// 本服务职责(全部走单端口同源):
+//   1) 静态托管 frontend/dist
+//   2) /api/*    -> 代理到 token-service(7890); 并把返回的 serverUrl 改写为
+//                  浏览器实际访问的同源地址(避免浏览器直连 LiveKit IP 被
+//                  Chrome PNA/网络策略拦截 -> "could not establish signal connection: Failed to fetch")
+//   3) /rtc*     -> HTTP(PSRPC fetch 信令)与 WebSocket 升级 都转发到 LiveKit(7880),
+//                  使信令与页面同源, 远端设备只需一条隧道
+//   4) /ws/audio -> WebSocket 转发到 audio-gateway(7882), 支撑链路A PCM 直推 + 字幕订阅
+// 运行:
+//   NODE_PATH=/Users/apple/Projects/silan/meeting/livikit_meeting/backend/audio-gateway/node_modules \
+//     node infra/livekit/plain-frontend.cjs
+const http = require("node:http");
+const net = require("node:net");
+const fs = require("node:fs");
+const path = require("node:path");
+const { WebSocketServer, WebSocket } = require("ws");
+
+const PORT = Number(process.env.PLAIN_FRONTEND_PORT ?? 8080);
+const DIST = path.join(__dirname, "..", "..", "frontend", "dist");
+const TOKEN_API = process.env.TOKEN_API ?? "http://localhost:7890";
+const GATEWAY_WS = process.env.GATEWAY_WS ?? "ws://localhost:7882";
+const LIVEKIT_HTTP = process.env.LIVEKIT_HTTP ?? "http://127.0.0.1:7880";
+const LIVEKIT_PORT = Number(process.env.LIVEKIT_PORT ?? 7880);
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript",
+  ".css": "text/css",
+  ".json": "application/json",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "application/octet-stream",
+  ".woff2": "font/woff2",
+  ".map": "application/json",
+};
+
+const server = http.createServer((req, res) => {
+  const urlPath = req.url.split("?")[0];
+
+  // 1) API 代理 -> token-service
+  //    /api/token 额外把响应里的 serverUrl 改写为同源地址(浏览器用什么 host 访问, 就用什么 host 连信令)
+  if (urlPath.startsWith("/api/")) {
+    const apiTarget = new URL(TOKEN_API);
+    const proxyReq = http.request(
+      TOKEN_API + req.url,
+      {
+        method: req.method,
+        headers: {
+          ...req.headers,
+          host: apiTarget.host,
+          "x-livekit-insecure": "1",
+        },
+      },
+      (proxyRes) => {
+        const isToken = urlPath === "/api/token";
+        if (!isToken) {
+          res.writeHead(proxyRes.statusCode, { ...proxyRes.headers, "Access-Control-Allow-Origin": "*" });
+          proxyRes.pipe(res);
+          return;
+        }
+        let body = "";
+        proxyRes.on("data", (c) => (body += c));
+        proxyRes.on("end", () => {
+          try {
+            const obj = JSON.parse(body);
+            const host = req.headers.host || `localhost:${PORT}`;
+            obj.serverUrl = `ws://${host}`; // 同源信令: livekit-client 会把 ws->http 走 /rtc* 代理
+            body = JSON.stringify(obj);
+          } catch {}
+          res.writeHead(200, {
+            "Content-Type": "application/json",
+            "Access-Control-Allow-Origin": "*",
+            "Content-Length": Buffer.byteLength(body),
+          });
+          res.end(body);
+        });
+      }
+    );
+    proxyReq.on("error", () => {
+      res.writeHead(502, { "Content-Type": "text/plain" });
+      res.end("bad gateway");
+    });
+    req.pipe(proxyReq);
+    return;
+  }
+
+  // 2) LiveKit PSRPC 信令代理: POST /rtc... (fetch 信令) -> 7880
+  //    livekit-client v2 默认 fetch(PSRPC) 建信令, 必须与页面同源以避开 PNA/CORS
+  if (urlPath.startsWith("/rtc")) {
+    const target = new URL(LIVEKIT_HTTP);
+    const proxyReq = http.request(
+      LIVEKIT_HTTP + req.url,
+      {
+        method: req.method,
+        headers: { ...req.headers, host: target.host },
+      },
+      (proxyRes) => {
+        res.writeHead(proxyRes.statusCode, proxyRes.headers);
+        proxyRes.pipe(res);
+      }
+    );
+    proxyReq.on("error", (e) => {
+      res.writeHead(502, { "Content-Type": "text/plain" });
+      res.end("bad gateway: " + e.message);
+    });
+    req.pipe(proxyReq);
+    return;
+  }
+
+  // 3) 静态托管 dist (SPA fallback 到 index.html)
+  //    缓存策略: index.html 不缓存(每次校验), 带 hash 的 assets 长缓存.
+  //    否则重新构建后浏览器启发式缓存旧 index.html -> 引用已被删除的旧 hash 产物 -> 界面停留在旧版
+  let p = path.join(DIST, urlPath === "/" ? "index.html" : urlPath);
+  try {
+    if (!fs.statSync(p).isFile()) p = path.join(DIST, "index.html");
+  } catch {
+    p = path.join(DIST, "index.html");
+  }
+  const headers = { "Content-Type": MIME[path.extname(p)] || "application/octet-stream" };
+  if (p.startsWith(path.join(DIST, "assets"))) {
+    headers["Cache-Control"] = "public, max-age=31536000, immutable";
+  } else {
+    headers["Cache-Control"] = "no-cache";
+  }
+  res.writeHead(200, headers);
+  fs.createReadStream(p).pipe(res);
+});
+
+// 4) WebSocket 升级分发: /ws/audio -> gateway; /rtc* -> LiveKit(原始 TCP 管道, 保留握手)
+const wss = new WebSocketServer({ noServer: true });
+
+server.on("upgrade", (req, socket, head) => {
+  const urlPath = req.url.split("?")[0];
+
+  if (urlPath === "/ws/audio") {
+    wss.handleUpgrade(req, socket, head, (client) => handleAudioClient(client, req));
+    return;
+  }
+
+  if (urlPath.startsWith("/rtc")) {
+    // 信令 WS(客户端回退路径/RTC over TCP 场景): 重建升级请求原样透传到 LiveKit
+    const upstream = net.connect(LIVEKIT_PORT, "127.0.0.1", () => {
+      const headerLines = Object.entries(req.headers)
+        .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(", ") : v}`)
+        .join("\r\n");
+      upstream.write(`GET ${req.url} HTTP/1.1\r\n${headerLines}\r\n\r\n`);
+      if (head && head.length) upstream.write(head);
+      socket.pipe(upstream);
+      upstream.pipe(socket);
+    });
+    const die = () => {
+      socket.destroy();
+      upstream.destroy();
+    };
+    upstream.on("error", die);
+    socket.on("error", die);
+    socket.on("close", () => upstream.destroy());
+    return;
+  }
+
+  socket.destroy();
+});
+
+function handleAudioClient(client, req) {
+  console.log(`[pf] /ws/audio connect: ${req.url}`);
+  const q = req.url.includes("?") ? req.url.slice(req.url.indexOf("?")) : "";
+  const upstream = new WebSocket(GATEWAY_WS + "/ws/audio" + q);
+  let closed = false;
+  // 修复竞态: upstream 未就绪前客户端(链路A)可能已发送注册帧/PCM,
+  // 若此时直接丢弃会导致 gateway 永远收不到 identity 注册。
+  const pending = [];
+  const closeBoth = () => {
+    if (closed) return;
+    closed = true;
+    try { client.close(); } catch {}
+    try { upstream.close(); } catch {}
+  };
+  client.on("message", (d) => {
+    if (upstream.readyState === WebSocket.OPEN) upstream.send(d);
+    else pending.push(d); // upstream 连接中先缓存, open 后统一 flush
+  });
+  client.on("close", () => {
+    console.log(`[pf] client close: ${req.url}`);
+    closeBoth(); // 必须关闭 upstream, 否则 gateway 侧残留僵尸订阅/计数
+  });
+  client.on("error", closeBoth);
+  upstream.on("open", () => {
+    console.log(`[pf] upstream open: ${req.url}`);
+    for (const d of pending) upstream.send(d);
+    pending.length = 0;
+  });
+  // 关键: 转发时必须保留帧类型(isBinary)。ws 库 message 回调默认给 Buffer,
+  // 若直接 client.send(Buffer) 会转成二进制帧, 浏览器端 evt.data 变成 Blob,
+  // JSON.parse(Blob) 失败 -> 字幕订阅永久收不到(命令行测试却正常, 因为 Node 里 Buffer 可隐式转字符串)。
+  upstream.on("message", (d, isBinary) => { if (client.readyState === WebSocket.OPEN) client.send(d, { binary: isBinary }); });
+  upstream.on("close", closeBoth);
+  upstream.on("error", closeBoth);
+}
+
+server.listen(PORT, "0.0.0.0", () => {
+  console.log(`[plain-frontend] http://0.0.0.0:${PORT} (dist=${DIST})`);
+  console.log(`  /api/*    -> ${TOKEN_API} (token 的 serverUrl 改写为同源)`);
+  console.log(`  /rtc*     -> ${LIVEKIT_HTTP} (LiveKit 信令: PSRPC fetch + WS 升级)`);
+  console.log(`  /ws/audio -> ${GATEWAY_WS}/ws/audio`);
+});

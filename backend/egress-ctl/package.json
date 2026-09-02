@@ -1,0 +1,16 @@
+{
+  "name": "livikit-egress-ctl",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "livikit_meeting Phase 0 - 链路B: 对 LiveKit 房间内每路音频 track 发起 Track Egress 到 audio-gateway",
+  "scripts": {
+    "start": "node src/index.mjs"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1124.0",
+    "@aws-sdk/s3-request-presigner": "^3.1124.0",
+    "@livekit/rtc-node": "^0.13.34",
+    "livekit-server-sdk": "^2.8.1",
+    "mssql": "^11.0.1"
+  }
+}

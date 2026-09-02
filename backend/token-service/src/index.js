@@ -1,0 +1,419 @@
+// livikit_meeting Phase 0 - Token Service
+// 作用：
+//   1) 为前端签发 LiveKit Access Token（用户名 + room）。
+//   2) /api/qa —— 会议纪要问答/总结：把前端传来的转写记录 + 问题发给 LLM
+//      （复用 jitsi/silan-asr-service 的 SiLAN 网关 OpenAI 兼容 chat/completions 与提示词）。
+// SSO/OIDC 后置到 Phase 5，本服务仅做最小签发。
+//
+// 启动: npm start  (依赖 .env 中 LIVEKIT_API_KEY / LIVEKIT_API_SECRET / LIVEKIT_URL)
+import { AccessToken, RoomServiceClient, DataPacket_Kind } from "livekit-server-sdk";
+import { createServer } from "node:http";
+import { readFileSync, existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+
+// 加载本服务目录下的 .env（LLM_API_KEY 等，密钥复用 jitsi/silan-asr-service）
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+(function loadDotenv() {
+  const f = path.join(__dirname, "..", ".env");
+  if (!existsSync(f)) return;
+  for (const line of readFileSync(f, "utf8").split("\n")) {
+    const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
+    if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2];
+  }
+})();
+
+// ---- LLM 配置（与 jitsi/silan-asr-service/app/llm_service 保持一致） ----
+const LLM_API_KEY = process.env.LLM_API_KEY ?? "";
+const LLM_BASE_URL = process.env.LLM_BASE_URL ?? "https://slapi.silan.com.cn/v1";
+const LLM_MODEL = process.env.LLM_MODEL ?? "deepseek-v4-flash";
+const LLM_TEMPERATURE = Number(process.env.LLM_TEMPERATURE ?? 0.3);
+const LLM_MAX_TOKENS = Number(process.env.LLM_MAX_TOKENS ?? 4096);
+const LLM_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT ?? 60) * 1000;
+// 输入文本最大字符数（约 2 万汉字，留足输出空间）
+const LLM_MAX_INPUT_CHARS = Number(process.env.LLM_MAX_INPUT_CHARS ?? 60000);
+// LLM 网关偶发 5xx/网络抖动, 失败后重试次数(含首次)与退避
+const LLM_RETRIES = Number(process.env.LLM_RETRIES ?? 2);
+const LLM_RETRY_DELAY_MS = Number(process.env.LLM_RETRY_DELAY_MS ?? 800);
+
+// audio-gateway HTTP(转写持久化查询); 前端跨端口不可直连, 统一经本服务代理
+const GATEWAY_HTTP = (process.env.GATEWAY_HTTP ?? "http://localhost:7882").replace(/\/$/, "");
+// 返回给前端的最大历史条数(与问答上下文窗口一致量级)
+const HISTORY_MAX = Number(process.env.HISTORY_MAX ?? 500);
+
+const PORT = Number(process.env.TOKEN_SERVICE_PORT ?? 7890); // 7881 留给 LiveKit RTC TCP
+const API_KEY = process.env.LIVEKIT_API_KEY ?? "devkey";
+const API_SECRET = process.env.LIVEKIT_API_SECRET ?? "devsecret_please_change_in_production";
+// 默认 serverUrl (HTTPS 客户端): 经 wss 代理终结 TLS
+const LIVEKIT_URL = process.env.LIVEKIT_URL ?? "ws://localhost:7880";
+// 明文 ws serverUrl (免 CA 隧道客户端): 请求带 X-Livekit-Insecure: 1 时返回
+const LIVEKIT_INSECURE_URL =
+  process.env.LIVEKIT_INSECURE_URL ?? "ws://192.0.36.195:7880";
+
+const server = createServer(async (req, res) => {
+  // CORS
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  if (req.method === "OPTIONS") {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  const url = new URL(req.url, `http://${req.headers.host}`);
+
+  if (url.pathname === "/api/token" && req.method === "POST") {
+    // body: { room: string, identity: string }
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    let payload = {};
+    try {
+      payload = JSON.parse(body || "{}");
+    } catch {
+      payload = {};
+    }
+
+    const room = String(payload.room ?? "").trim();
+    const identity = String(payload.identity ?? "").trim();
+    if (!room || !identity) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "room and identity are required" }));
+      return;
+    }
+
+    const at = new AccessToken(API_KEY, API_SECRET, {
+      identity,
+      // Phase 0: 允许订阅/发布音视频与数据
+      ttl: "6h",
+    });
+    at.addGrant({
+      room,
+      roomJoin: true,
+      canPublish: true,
+      canPublishData: true,
+      canSubscribe: true,
+    });
+
+    const token = await at.toJwt();
+    // 免 CA 隧道(localhost 纯 HTTP)客户端无法用 wss(证书不可信), 由 plain-frontend 转发时
+    // 带上 X-Livekit-Insecure: 1, 这里改回明文 ws 直连 LiveKit
+    const serverUrl =
+      String(req.headers["x-livekit-insecure"] ?? "") === "1"
+        ? LIVEKIT_INSECURE_URL
+        : LIVEKIT_URL;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ token, serverUrl, identity, room }));
+    return;
+  }
+
+  // ---- 会议共享状态(房间级, 经 LiveKit 房间元数据广播全员) ----
+  // body 支持部分更新: { room, aiTranscribe?: bool, asrModel?: string, claimHost?: identity }
+  //   claimHost: 主持人声明, 先到先得(房间已有 host 则不覆盖)
+  // 房间内所有客户端通过 RoomEvent.RoomMetadataChanged 实时同步(含之后入会者)。
+  if (url.pathname === "/api/room-state" && req.method === "POST") {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    let payload = {};
+    try { payload = JSON.parse(body || "{}"); } catch { payload = {}; }
+    const room = String(payload.room ?? "").trim();
+    const send = (code, obj) => {
+      res.writeHead(code, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(obj));
+    };
+    if (!room) return send(400, { error: "room is required" });
+    try {
+      const rsc = new RoomServiceClient(LIVEKIT_URL, API_KEY, API_SECRET);
+      // 读取现有元数据并合并(避免各字段互相覆盖)
+      const rooms = await rsc.listRooms([room]);
+      if (!rooms.length) return send(409, { error: "房间不存在(可能已无人)" });
+      let meta = {};
+      try { meta = JSON.parse(rooms[0].metadata || "{}"); } catch { meta = {}; }
+      // 新一轮会议(入会时带 seed/claimHost 的请求)清除上一场结束时遗留的标记,
+      // 否则结束后 5 分钟内(房间未因 empty_timeout 销毁)重开同名会议会被立即踢出
+      if (meta.ended && (payload.seed || payload.claimHost)) {
+        delete meta.ended;
+        delete meta.host;
+      }
+      if (typeof payload.aiTranscribe === "boolean") meta.aiTranscribe = payload.aiTranscribe;
+      if (typeof payload.asrModel === "string" && payload.asrModel) meta.asrModel = payload.asrModel.slice(0, 64);
+      if (payload.claimHost && !meta.host) meta.host = String(payload.claimHost).slice(0, 128);
+      // seed: 新入会者的本地默认值, 仅在房间尚未设置时生效(不覆盖已有会议状态)
+      if (payload.seed && typeof payload.seed === "object") {
+        if (typeof meta.aiTranscribe !== "boolean" && typeof payload.seed.aiTranscribe === "boolean") meta.aiTranscribe = payload.seed.aiTranscribe;
+        if (!meta.asrModel && typeof payload.seed.asrModel === "string" && payload.seed.asrModel) meta.asrModel = payload.seed.asrModel.slice(0, 64);
+      }
+      await rsc.updateRoomMetadata(room, JSON.stringify(meta));
+      return send(200, { ok: true, room, ...meta });
+    } catch (e) {
+      console.error(`[room-state] 更新失败 room=${room}: ${e.message}`);
+      return send(409, { error: `房间不可用(可能无人): ${e.message}` });
+    }
+  }
+
+  // ---- 主持人管控(校验 caller === 房间元数据 host) ----
+  // body: { room, caller, target, muteAudio?: bool, muteVideo?: bool, end?: bool }
+  //   muteAudio/muteVideo: true=强制关闭目标麦/摄像头, false=允许目标自行开启
+  //     (经 RoomServiceClient.mutePublishedTrack; livekit-client 收到后静默关轨并
+  //      触发 TrackMuted/TrackUnmuted, 被控端与其余人 UI 自动同步)
+  //   end: 主持人结束会议 -> 房间元数据标记 ended=true(全员检测后退出回创建页)
+  if (url.pathname === "/api/moderate" && req.method === "POST") {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    let payload = {};
+    try { payload = JSON.parse(body || "{}"); } catch { payload = {}; }
+    const room = String(payload.room ?? "").trim();
+    const caller = String(payload.caller ?? "").trim();
+    const target = String(payload.target ?? "").trim();
+    const send = (code, obj) => {
+      res.writeHead(code, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(obj));
+    };
+    if (!room || !caller) return send(400, { error: "room and caller are required" });
+    try {
+      const rsc = new RoomServiceClient(LIVEKIT_URL, API_KEY, API_SECRET);
+      const rooms = await rsc.listRooms([room]);
+      if (!rooms.length) return send(409, { error: "房间不存在(可能已无人)" });
+      let meta = {};
+      try { meta = JSON.parse(rooms[0].metadata || "{}"); } catch { meta = {}; }
+      if (meta.host !== caller) return send(403, { error: "仅主持人可执行此操作" });
+
+      // 结束会议: 标记元数据(全员经 RoomMetadataChanged 感知后退出)
+      if (payload.end === true) {
+        meta.ended = true;
+        await rsc.updateRoomMetadata(room, JSON.stringify(meta));
+        return send(200, { ok: true, ended: true });
+      }
+
+      if (!target) return send(400, { error: "target is required" });
+      if (target === caller) return send(400, { error: "不能管控自己" });
+      const wantAudio = typeof payload.muteAudio === "boolean" ? payload.muteAudio : null;
+      const wantVideo = typeof payload.muteVideo === "boolean" ? payload.muteVideo : null;
+      if (wantAudio === null && wantVideo === null) return send(400, { error: "muteAudio or muteVideo is required" });
+
+      const participants = await rsc.listParticipants(room);
+      const tp = participants.find((p) => p.identity === target);
+      if (!tp) return send(404, { error: `目标不在会议中: ${target}` });
+
+      const done = [];
+      const cmds = [];
+      // 实测: livekit-server-sdk 的 TrackInfo 直接属性访问时 type/source 为数字枚举
+      // (kind 字段不存在=undefined; toJSON 时才会转成 "AUDIO"/"UNKNOWN" 字符串)。
+      //   TrackType:  AUDIO=0  VIDEO=1  DATA=2
+      //   TrackSource: UNKNOWN=0 CAMERA=1 MICROPHONE=2 SCREEN_SHARE=3 SCREEN_SHARE_AUDIO=4
+      // 浏览器发布常不带 source(=UNKNOWN), 故按 type 判定, 再显式排除屏幕共享。
+      const TYPES = ["AUDIO", "VIDEO", "DATA"];
+      const SRCS = ["UNKNOWN", "CAMERA", "MICROPHONE", "SCREEN_SHARE", "SCREEN_SHARE_AUDIO"];
+      const asName = (v, names) =>
+        typeof v === "number" ? (names[v] ?? "UNKNOWN") : String(v ?? "UNKNOWN").toUpperCase();
+      for (const trk of tp.tracks || []) {
+        if (!trk.sid) continue;
+        const type = asName(trk.type, TYPES);
+        const source = asName(trk.source, SRCS);
+        if (wantAudio !== null && type === "AUDIO" && source !== "SCREEN_SHARE_AUDIO") {
+          await rsc.mutePublishedTrack(room, target, trk.sid, wantAudio);
+          done.push({ sid: trk.sid, kind: "audio", muted: wantAudio });
+          cmds.push({ kind: "audio", muted: wantAudio });
+        } else if (wantVideo !== null && type === "VIDEO" && source !== "SCREEN_SHARE") {
+          await rsc.mutePublishedTrack(room, target, trk.sid, wantVideo);
+          done.push({ sid: trk.sid, kind: "video", muted: wantVideo });
+          cmds.push({ kind: "video", muted: wantVideo });
+        }
+      }
+      if (!done.length) return send(404, { error: "未找到目标的对应轨道(可能未发布麦克风/摄像头)" });
+
+      // mutePublishedTrack 只让服务端停止转发, 被控端本地轨道状态/UI 不会变化,
+      // 因此再定向下发一条控制帧, 由被控端真正执行 track.mute()/unmute() 并同步 UI。
+      if (cmds.length) {
+        try {
+          await rsc.sendData(
+            room,
+            new TextEncoder().encode(JSON.stringify({ type: "moderate", cmds })),
+            DataPacket_Kind.RELIABLE,
+            { destinationSids: [tp.sid] }
+          );
+        } catch (e) {
+          console.warn(`[moderate] 下发控制帧失败(已由服务端静音轨道): ${e.message}`);
+        }
+      }
+      console.log(`[moderate] ${caller} -> ${target}: ${JSON.stringify(done)}`);
+      return send(200, { ok: true, done });
+    } catch (e) {
+      console.error(`[moderate] 失败 room=${room}: ${e.message}`);
+      return send(409, { error: `操作失败: ${e.message}` });
+    }
+  }
+
+  // ---- 会议转写历史(代理 audio-gateway 持久化查询) ----
+  // 前端实时字幕只含"本页面打开后"收到的事件, 总结/问答需整场记录时向本接口取。
+  // resp: { room, count, segments: [{ participant, speaker, text, startMs, endMs }] }
+  if (url.pathname === "/api/transcript-history" && req.method === "GET") {
+    const room = String(url.searchParams.get("room") ?? "").trim();
+    const send = (code, obj) => {
+      res.writeHead(code, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(obj));
+    };
+    if (!room) return send(400, { error: "room is required" });
+    try {
+      const r = await fetch(`${GATEWAY_HTTP}/transcript?room=${encodeURIComponent(room)}`, {
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!r.ok) return send(502, { error: `gateway HTTP ${r.status}` });
+      const data = await r.json();
+      const segments = (Array.isArray(data?.segments) ? data.segments : [])
+        // 只取链路A(真实 ASR); 链路B 是 A/B 对照用的 Fake, 不应混进纪要上下文
+        .filter((s) => String(s.link ?? "A") === "A")
+        .slice(-HISTORY_MAX)
+        .map((s) => ({
+          participant: s.participant ?? "",
+          speaker: s.speaker ?? s.participant ?? "",
+          text: String(s.text ?? ""),
+          startMs: Number(s.startMs) || 0,
+          endMs: Number(s.endMs) || 0,
+        }));
+      return send(200, { room, count: segments.length, segments });
+    } catch (e) {
+      console.error(`[transcript-history] 拉取失败 room=${room}: ${e.message}`);
+      return send(502, { error: `转写历史不可用: ${e.message}` });
+    }
+  }
+
+  // ---- 会议纪要问答/总结 ----
+  // body: { room, question, messages: [{ sender, text, ts }] }
+  // resp: { answer }  (Markdown 文本)
+  if (url.pathname === "/api/qa" && req.method === "POST") {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    let payload = {};
+    try {
+      payload = JSON.parse(body || "{}");
+    } catch {
+      payload = {};
+    }
+    const question = String(payload.question ?? "").trim();
+    const messages = Array.isArray(payload.messages) ? payload.messages : [];
+
+    const send = (code, obj) => {
+      res.writeHead(code, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(obj));
+    };
+    if (!messages.length) return send(200, { answer: "本次会议暂无转写内容，无法回答。" });
+    if (!LLM_API_KEY) return send(500, { error: "LLM_API_KEY 未配置（backend/token-service/.env）" });
+
+    try {
+      const answer = await callLlm(question, messages);
+      return send(200, { answer });
+    } catch (e) {
+      console.error(`[qa] LLM 调用失败: ${e.message}`);
+      return send(502, { error: `LLM 调用失败: ${e.message}` });
+    }
+  }
+
+  res.writeHead(404, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ error: "not found" }));
+});
+
+// ---- 会议总结系统提示词（复用 jitsi/silan-asr-service/app/llm_service） ----
+const SYSTEM_PROMPT = `你是一个专业的会议纪要助手。你可以：
+1. 根据会议的转写文本，回答关于会议内容的任何问题（谁说了什么、某个议题的结论、待办事项等）。
+2. 当用户请求总结时，生成结构清晰的会议总结。
+
+## 总结时的输出格式（Markdown）
+
+### 会议概览
+- **时间范围**：[开始时间] - [结束时间]
+- **参与人数**：[N] 人
+- **发言条数**：[N] 条
+
+### 关键议题
+（列出会议讨论的主要议题，每个议题 1-2 句话概括）
+
+### 重要结论
+（列出会议达成的共识或决定）
+
+### 待办事项
+（列出需要跟进的任务，格式：- [ ] 任务内容 @负责人）
+如果无法确定负责人，省略 @负责人 部分。
+
+## 注意事项
+1. 只基于转写内容回答，不要编造未提及的信息；转写中没有的内容请明确说明"会议记录中未提及"
+2. 保持客观中立的语气
+3. 如果转写内容太少或无实质内容，直接回复"本次会议转写内容较少，无法生成有效总结。"
+4. 回答简洁，用 Markdown 格式`;
+
+// 将转写记录格式化为 LLM 输入；超长时从后往前保留最近的消息
+function buildUserPrompt(question, messages) {
+  let total = 0;
+  let truncated = false;
+  const selected = [];
+  for (const msg of [...messages].reverse()) {
+    const ts = Number(msg.ts) || Date.now();
+    const line = `[${new Date(ts).toLocaleTimeString("zh-CN", { hour12: false })}] ${msg.sender || "unknown"}：${msg.text || ""}`;
+    total += line.length;
+    if (total > LLM_MAX_INPUT_CHARS) {
+      truncated = true;
+      break;
+    }
+    selected.push(line);
+  }
+  selected.reverse();
+
+  const parts = ["以下是会议的实时转写记录：\n"];
+  if (truncated) parts.push(`（会议记录较长，仅保留最近 ${selected.length} 条发言）\n`);
+  parts.push(selected.join("\n"));
+  parts.push(`\n用户的问题：${question || "请生成本次会议的总结。"}`);
+  return parts.join("\n");
+}
+
+async function callLlmOnce(question, messages) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), LLM_TIMEOUT_MS);
+  try {
+    const resp = await fetch(`${LLM_BASE_URL}/chat/completions`, {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: {
+        Authorization: `Bearer ${LLM_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: LLM_MODEL,
+        messages: [
+          { role: "system", content: SYSTEM_PROMPT },
+          { role: "user", content: buildUserPrompt(question, messages) },
+        ],
+        temperature: LLM_TEMPERATURE,
+        max_tokens: LLM_MAX_TOKENS,
+      }),
+    });
+    if (!resp.ok) {
+      const text = await resp.text().catch(() => "");
+      throw Object.assign(new Error(`HTTP ${resp.status} ${text.slice(0, 200)}`), { status: resp.status });
+    }
+    const data = await resp.json();
+    return String(data?.choices?.[0]?.message?.content ?? "").trim() || "（模型未返回内容）";
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// SiLAN 网关偶发 5xx / 网络抖动: 5xx、429 与网络类错误做退避重试; 4xx 直接失败
+async function callLlm(question, messages) {
+  let lastErr;
+  for (let i = 0; i < Math.max(1, LLM_RETRIES); i++) {
+    try {
+      return await callLlmOnce(question, messages);
+    } catch (e) {
+      lastErr = e;
+      const retryable = !e.status || e.status >= 500 || e.status === 429;
+      if (!retryable || i === LLM_RETRIES - 1) break;
+      console.warn(`[qa] LLM 调用失败(第 ${i + 1} 次), 退避后重试: ${e.message}`);
+      await new Promise((r) => setTimeout(r, LLM_RETRY_DELAY_MS * (i + 1)));
+    }
+  }
+  throw lastErr;
+}
+
+server.listen(PORT, () => {
+  console.log(`[token-service] listening on http://localhost:${PORT} (livekit: ${LIVEKIT_URL})`);
+});

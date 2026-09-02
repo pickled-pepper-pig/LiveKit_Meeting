@@ -1,0 +1,37 @@
+# LiveKit Server 配置 (自托管)
+# 对应 PHASE0 链路A/B 的 SFU 基础。
+# 参考: https://docs.livekit.io/home/self-hosting/deployment/
+
+port: 7880
+bind_addresses:
+  - ""
+rtc:
+  tcp_port: 7881
+  port_range_start: 50000
+  port_range_end: 50100
+  use_external_ip: false
+  # Docker bridge 下默认上报容器内网 IP, 跨设备不可达; 显式指定宿主机 IP
+  node_ip: 192.0.36.195
+room:
+  # 每个房间最大参会者（POC）
+  max_participants: 20
+  empty_timeout: 300
+  # 允许服务端(主持人经 /api/moderate)远程解除静音 -> "允许开麦/开视频"
+  enable_remote_unmute: true
+keys:
+  # 与 .env 的 LIVEKIT_API_KEY / LIVEKIT_API_SECRET 对应
+  devkey: devsecret_please_change_in_production
+webhook:
+  api_key: devkey
+  urls:
+    # 链路B事件驱动: LiveKit -> egress-ctl (webhook receiver)
+    # egress-ctl 跑在宿主机时用 host.docker.internal; 若也容器化则用服务名
+    - http://host.docker.internal:7889/webhook
+logging:
+  level: info
+  json: false
+
+# Egress 调度必需: livekit 服务器需与 egress 节点共享同一 redis
+# (服务名见 docker-compose.yml 的 livekit-redis, 容器内端口 6379)
+redis:
+  address: livekit-redis:6379
