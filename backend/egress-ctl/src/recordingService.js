@@ -177,9 +177,13 @@ export class RecordingService {
     return { id: rec.id, status: "stopping", note: "egress 停止指令已发出, 文件落盘后自动置为 completed" };
   }
 
-  /** 录制列表, completed 的带 presigned 试听 URL */
-  async list({ room, withUrl = true } = {}) {
-    const rows = await this.store.list({ room });
+  /**
+   * 录制列表, completed 的带 presigned 试听 URL。
+   * @param {{ room?: string, meetingId?: number, withUrl?: boolean }} [opts]
+   *   meetingId 透传给 store 做 SQL 层过滤(历史会议页按场次取录音)。
+   */
+  async list({ room, meetingId, withUrl = true } = {}) {
+    const rows = await this.store.list({ room, meetingId });
     for (const r of rows) {
       if (withUrl && r.status === "completed" && r.filePath) {
         try {

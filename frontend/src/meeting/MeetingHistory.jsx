@@ -126,7 +126,17 @@ export default function MeetingHistory({ onBack }) {
 
   useEffect(() => { load(); }, [load]);
 
-  const recByMeeting = useMemo(() => groupRecordingsByMeeting(meetings, recordings), [meetings, recordings]);
+  const grouping = useMemo(() => groupRecordingsByMeeting(meetings, recordings), [meetings, recordings]);
+  const recByMeeting = grouping.byMeeting;
+  // 未关联任何会议场次的录音(只录制没开 AI 转写的会议没有 Meeting 记录), 按房间归组兜底展示
+  const orphanRooms = useMemo(() => {
+    const map = new Map();
+    for (const r of grouping.orphans) {
+      if (!map.has(r.roomName)) map.set(r.roomName, []);
+      map.get(r.roomName).push(r);
+    }
+    return [...map.entries()];
+  }, [grouping]);
   const shown = useMemo(() => {
     const q = filter.trim().toLowerCase();
     if (!q) return meetings;
@@ -155,7 +165,7 @@ export default function MeetingHistory({ onBack }) {
 
         {loading && <div className="hint">加载中…</div>}
         {error && <div className="hint" style={{ color: "var(--warn)" }}>加载失败：{error}（audio-gateway / egress-ctl 是否已启动？）</div>}
-        {!loading && !error && shown.length === 0 && (
+        {!loading && !error && shown.length === 0 && orphanRooms.length === 0 && (
           <div className="hint">还没有会议记录。开一场会并开启 AI 转写后，这里就会出现会议场次、转写与录音。</div>
         )}
 
@@ -199,6 +209,43 @@ export default function MeetingHistory({ onBack }) {
             );
           })}
         </div>
+
+        {/* 未关联会议场次的录音: 只录制没开 AI 转写的会议不会生成 Meeting 场次,
+            单独兜底展示, 避免录音"录了但在历史页找不到" */}
+        {orphanRooms.length > 0 && (
+          <div className="hist-orphan">
+            <div className="hist-section-title">仅有录音、无转写记录的会议</div>
+            <div className="hint hist-orphan-tip">
+              这些录音所在会议未开启 AI 转写，因此没有转写场次记录，仅可按房间查看录音。
+            </div>
+            <div className="hist-list">
+              {orphanRooms.map(([roomName, recs]) => {
+                const key = `room:${roomName}`;
+                const expanded = expandedId === key;
+                return (
+                  <div className={`hist-item${expanded ? " expanded" : ""}`} key={key}>
+                    <button className="hist-item-head" onClick={() => setExpandedId(expanded ? null : key)}>
+                      <div className="hist-item-title">
+                        <b className="hist-room">{roomName}</b>
+                        <span className="hist-status">仅录音</span>
+                      </div>
+                      <div className="hist-item-meta">
+                        <span>{fmtShortTime(recs[0]?.startedAt)}</span>
+                        <span>· {recs.length} 段录音</span>
+                        <span className="hist-caret">{expanded ? "▲" : "▼"}</span>
+                      </div>
+                    </button>
+                    {expanded && (
+                      <div className="hist-item-body">
+                        {recs.map((r) => <RecordingItem key={r.id} rec={r} />)}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

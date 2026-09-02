@@ -79,12 +79,18 @@ export const getMeetingTranscript = (meetingId) =>
 
 /**
  * 把录音归到对应会议场次。
- * 优先精确匹配 meetingId; 早期录音该列为 NULL, 退回"同房间 + 开始时间落在场次时间窗内"。
+ * 优先精确匹配 meetingId; 早期行该列为 NULL, 退回"同房间 + 开始时间落在场次时间窗内"。
+ *
+ * 两者都匹配不上时进 orphans 而不是丢弃 —— Meeting 场次只在链路A(AI 转写)注册参会者时
+ * 创建, "只录制没开转写"的会议根本没有场次记录, 直接丢弃会让录音在历史页凭空消失。
+ *
  * @param {Array} meetings /api/meetings 结果
  * @param {Array} recordings /api/recordings 结果
+ * @returns {{ byMeeting: Map<number, Array>, orphans: Array }}
  */
 export function groupRecordingsByMeeting(meetings, recordings) {
   const byMeeting = new Map((meetings ?? []).map((m) => [m.id, []]));
+  const orphans = [];
   const ts = (v) => (v ? new Date(v).getTime() : NaN);
   for (const r of recordings ?? []) {
     let hit = r.meetingId != null ? byMeeting.get(r.meetingId) : null;
@@ -92,7 +98,7 @@ export function groupRecordingsByMeeting(meetings, recordings) {
       const t = ts(r.startedAt);
       for (const m of meetings ?? []) {
         if (m.roomName !== r.roomName) continue;
-        // 结束时间未知(会议仍 active)时用开始时间兜底, 宽松 24h
+        // 结束时间未知(会议仍 active)时放宽 24h, 避免录制收尾略晚于场次结束时间就漏配
         const start = ts(m.startedAt);
         const end = m.endedAt ? ts(m.endedAt) : start + 24 * 3600 * 1000;
         if (t >= start - 60_000 && t <= end + 60_000) {
@@ -102,8 +108,9 @@ export function groupRecordingsByMeeting(meetings, recordings) {
       }
     }
     if (hit) hit.push(r);
+    else orphans.push(r);
   }
-  return byMeeting;
+  return { byMeeting, orphans };
 }
 
 // ---------------- 展示格式化 ----------------

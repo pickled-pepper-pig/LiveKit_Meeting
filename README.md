@@ -83,6 +83,9 @@ Phase 1-F：会议业务能力
 > `GET /api/recordings[?room]`（列表，completed 带 presigned 试听 URL）、`GET /api/recordings/:id/url`。
 > egress_ended webhook 自动收尾 Recording 表（路径/大小/时长/终态）。
 > 自动化验证：`node backend/egress-ctl/tests/test_t1e_realmedia.mjs`（双 bot 入会→录制→下载→频谱校验双路混音 9/9 通过）。
+> Phase 1-F 前端链路验证（走 token-service :7890 同源入口，覆盖权限/状态机/场次关联）：
+> - `node backend/egress-ctl/tests/test_recording_api.mjs`（20 项：403/400/409、录制→stopping→completed、presigned 下载、多场次转写不串场）
+> - `node backend/egress-ctl/tests/test_recording_meeting_link.mjs`（5 项：Recording.MeetingId 回填与按场次过滤）
 
 **Phase 1-A 首要事项**：把 Fake ASR 替换为对 `funasr_meeting` 的 API/WebSocket 调用，继续遵守"**不修改 `funasr_meeting`，由 `livikit_meeting` 通过 API/WebSocket 调用**"的原则。
 

@@ -1289,3 +1289,5 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
 }
 .hist-rec-head { display: flex; align-items: center; gap: 7px; font-size: 12.5px; min-width: 0; }
 .hist-seg-list { max-height: 420px; overflow: auto; padding-right: 4px; }
+.hist-orphan { margin-top: 18px; padding-top: 4px; border-top: 1px solid var(--border); }
+.hist-orphan-tip { font-size: 12px; margin-bottom: 10px; }

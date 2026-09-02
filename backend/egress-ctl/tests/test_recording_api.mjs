@@ -1,0 +1,134 @@
+// Phase 1-F 录制闭环回归: 经 token-service(:7890 前端同源入口) 走完
+//   主持人校验 -> 开始 -> 重复开始 -> 列表 -> 停止 -> 轮询终态 -> presigned 下载 -> 场次关联
+//
+// 前置: livekit-server(7880) + egress + MinIO + mssql-dev + token-service(7890)
+//       + audio-gateway(7882) + egress-ctl(7889) 均已启动
+// 用法: node tests/test_recording_api.mjs
+//
+// 与 test_t1e_realmedia.mjs 的区别: 那个直接打 egress-ctl(:7889) 验证媒体本身;
+// 本脚本验证前端实际调用的链路(token-service 转发 + 权限 + 场次关联)。
+import { spawn } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const API = "http://localhost:7890";      // 前端同源入口
+const GATEWAY = "http://localhost:7882";  // 场次/转写
+const ROOM = `room-ui-${Date.now()}`;
+const RECORD_SEC = 12;
+
+let pass = 0, fail = 0;
+const ok = (name, cond, extra = "") => {
+  if (cond) { pass++; console.log(`  PASS  ${name}${extra ? " — " + extra : ""}`); }
+  else { fail++; console.log(`  FAIL  ${name}${extra ? " — " + extra : ""}`); }
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function call(method, p, body) {
+  const r = await fetch(API + p, {
+    method,
+    headers: body ? { "Content-Type": "application/json" } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  return { status: r.status, json: await r.json().catch(() => ({})) };
+}
+
+setTimeout(() => { console.log("WATCHDOG timeout"); process.exit(2); }, 180000);
+
+const botPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "audio_bot.mjs");
+function startBot(identity, secs, freq) {
+  const p = spawn("node", [botPath, ROOM, identity, String(secs), String(freq)], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  p.stderr.on("data", (d) => process.stdout.write(`    [${identity}!] ${d}`));
+  return p;
+}
+
+console.log(`\n== 录制闭环 ${ROOM} ==`);
+// bot 时长需覆盖"入会 -> 录制 -> 停止 -> 落盘"整个窗口
+startBot("Host", 70, 440);
+startBot("Guest", 70, 700);
+await sleep(5000);
+
+try {
+  // 1. 主持人声明
+  let r = await call("POST", "/api/room-state", { room: ROOM, claimHost: "Host" });
+  ok("claimHost -> host=Host", r.status === 200 && r.json.host === "Host", `host=${r.json.host}`);
+
+  // 2. 非主持人启停 -> 403
+  r = await call("POST", "/api/recording/start", { room: ROOM, caller: "Guest" });
+  ok("非主持人开始录制 -> 403", r.status === 403, `status=${r.status} ${r.json.error || ""}`);
+
+  // 3. 缺 caller -> 400
+  r = await call("POST", "/api/recording/start", { room: ROOM });
+  ok("缺 caller -> 400", r.status === 400, `status=${r.status}`);
+
+  // 4. 主持人开始录制
+  r = await call("POST", "/api/recording/start", { room: ROOM, caller: "Host", title: "UI闭环验证" });
+  const egressId = r.json.egressId;
+  ok("主持人开始录制 -> 200 recording", r.status === 200 && r.json.status === "recording", `status=${r.json.status} ${r.json.error || ""}`);
+  ok("start 返回 meetingId 字段(可为 null)", "meetingId" in r.json, `meetingId=${r.json.meetingId}`);
+
+  // 5. 重复开始 -> 409
+  r = await call("POST", "/api/recording/start", { room: ROOM, caller: "Host" });
+  ok("重复开始 -> 409", r.status === 409, `status=${r.status} ${r.json.error || ""}`);
+
+  await sleep(RECORD_SEC * 1000);
+
+  // 6. 录制中列表(全员可看, 无需 caller)
+  r = await call("GET", `/api/recordings?room=${ROOM}`);
+  const row = (r.json.recordings ?? [])[0];
+  ok("列表可见录制中记录", r.status === 200 && row?.status === "recording" && row?.egressId === egressId,
+    `status=${row?.status}`);
+
+  // 7. 主持人停止
+  r = await call("POST", "/api/recording/stop", { room: ROOM, caller: "Host" });
+  ok("主持人停止 -> 200 stopping", r.status === 200 && r.json.status === "stopping", `status=${r.json.status}`);
+
+  // 8. 轮询到终态(webhook 异步写入)
+  let done = null;
+  for (let i = 0; i < 30; i++) {
+    await sleep(2000);
+    const l = await call("GET", `/api/recordings?room=${ROOM}`);
+    const cur = (l.json.recordings ?? []).find((x) => x.egressId === egressId);
+    if (cur && !["starting", "recording", "stopping"].includes(cur.status)) { done = cur; break; }
+  }
+  ok("webhook 收尾到 completed", done?.status === "completed", `status=${done?.status} error=${done?.error ?? ""}`);
+  ok("落盘文件大小 > 0", (done?.fileSize ?? 0) > 1000, `size=${done?.fileSize}`);
+  ok("时长 > 0", (done?.durationMs ?? 0) > 1000, `durationMs=${done?.durationMs}`);
+  ok("completed 自带 presigned downloadUrl", /^https?:\/\//.test(done?.downloadUrl ?? ""), done?.urlError ?? "");
+
+  // 9. presigned 可直接下载
+  if (done?.downloadUrl) {
+    const d = await fetch(done.downloadUrl);
+    const buf = Buffer.from(await d.arrayBuffer());
+    ok("presigned 可下载且非空", d.status === 200 && buf.length > 1000, `HTTP ${d.status} ${buf.length}B`);
+  }
+
+  // 10. 单独取 URL 端点
+  r = await call("GET", `/api/recordings/${done?.id ?? 0}/url`);
+  ok("单条 presigned URL -> 200", r.status === 200 && /^https?:\/\//.test(r.json.url ?? ""), `ttl=${r.json.ttlSec}`);
+
+  // 11. 场次关联
+  //     Meeting 场次由 audio-gateway 在链路A(AI 转写)注册参会者时创建。
+  //     本房间只有纯音频 bot、未走链路A -> 没有场次是合法结果, 对应 start 返回
+  //     meetingId=null, 由前端"未关联会议场次"分组兜底展示。
+  const ms = await call("GET", "/api/meetings");
+  const all = ms.json.meetings ?? [];
+  ok("会议列表可列出(全员可看)", ms.status === 200 && Array.isArray(all), `共 ${all.length} 场`);
+  ok("无链路A 房间 -> 无场次且 recording.meetingId=null",
+    !all.some((m) => m.roomName === ROOM) && done?.meetingId == null, `meetingId=${done?.meetingId}`);
+
+  // 真实历史数据(seminar-aec 同名房间多场): 按 meetingId 取到的必须恰好是该场条数,
+  // 不得混入同名房间其它场次 —— 这是场次精确关联的核心回归。
+  const samples = all.filter((m) => m.segmentCount > 0).slice(0, 3);
+  ok("存在可验证的多场次历史数据", samples.length >= 2, `样本=${samples.length}`);
+  for (const m of samples) {
+    const t = await call("GET", `/api/transcript-history?meetingId=${m.id}`);
+    ok(`场次 #${m.id}(${m.roomName}) 转写条数与列表一致`,
+      t.status === 200 && t.json.count === m.segmentCount, `列表=${m.segmentCount} 实际=${t.json.count}`);
+  }
+  ok("不存在的场次 -> 404", (await call("GET", "/api/transcript-history?meetingId=999999")).status === 404);
+} finally {
+  console.log(`\n结果: ${pass} passed, ${fail} failed`);
+  process.exit(fail ? 1 : 0);
+}
