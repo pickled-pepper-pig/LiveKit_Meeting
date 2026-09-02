@@ -1,10 +1,10 @@
 // 会议录制状态 Hook
 //
 // 职责:
-//   1. 入会时拉一次录制列表 —— 恢复"别人(主持人)已经开启的录制"状态, 刷新页面/晚入会也能看到;
-//   2. 有进行中录制时每 5s 轮询, 直到状态进入终态(egress_ended webhook 是异步写入的);
-//   3. 录制计时本地每秒推进(不依赖轮询频率);
-//   4. 启停错误原文透出(403 非主持人 / 409 已有录制 / 房间无人等语义由后端给出)。
+//   1. 常驻轮询录制列表 —— 空闲 15s(发现他人已开启的录制, 刷新页面/晚入会也能看到),
+//      有进行中录制时 5s(等 egress_ended webhook 把 stopping 收敛成 completed);
+//   2. 录制计时本地每秒推进(不依赖轮询频率);
+//   3. 启停错误原文透出(403 非主持人 / 409 已有录制 / 房间无人等语义由后端给出)。
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   activeRecording,
@@ -14,7 +14,8 @@ import {
   stopRecording as apiStop,
 } from "../core/api/recording.js";
 
-const POLL_MS = 5000;
+const POLL_MS = 5000;       // 有进行中录制: 等 egress_ended webhook 写终态
+const IDLE_POLL_MS = 15000; // 空闲: 用于发现他人(主持人)开启的录制
 
 export default function useRecording({ roomName, identity, isHost, notify }) {
   const [recordings, setRecordings] = useState([]);
@@ -24,6 +25,7 @@ export default function useRecording({ roomName, identity, isHost, notify }) {
   const mountedRef = useRef(true);
   const notifyRef = useRef(notify);
   notifyRef.current = notify;
+  const servedDownRef = useRef(false); // 录制服务不可用只提示一次, 避免轮询刷屏
 
   useEffect(() => () => { mountedRef.current = false; }, []);
 
@@ -31,6 +33,7 @@ export default function useRecording({ roomName, identity, isHost, notify }) {
     try {
       const list = await listRecordings({ room: roomName });
       if (!mountedRef.current) return null;
+      servedDownRef.current = false;
       setRecordings(list);
       const cur = activeRecording(list);
       setActive((prev) => {
@@ -40,31 +43,39 @@ export default function useRecording({ roomName, identity, isHost, notify }) {
       });
       return list;
     } catch (e) {
-      // 录制服务未起(egress-ctl 未部署)属可容忍状态: 面板内提示, 不打断会议
-      if (mountedRef.current && e.status !== undefined) {
+      // 录制服务未起(egress-ctl 未部署)属可容忍状态: 提示一次即可,
+      // 常驻轮询下每次失败都 toast 会变成刷屏
+      if (mountedRef.current && e.status !== undefined && !servedDownRef.current) {
+        servedDownRef.current = true;
         notifyRef.current?.(`录制服务不可用: ${e.message}`);
       }
       return null;
     }
   }, [roomName]);
 
-  // 入会拉一次 + 有进行中录制时轮询到终态
+  // 常驻轮询: 进行中 5s(等 webhook 写终态), 空闲 15s(发现他人开启的录制)。
+  //
+  // 注意不能写成"仅在发现进行中录制时才续期"的自终止递归 —— 那样若进页面时
+  // 没有录制, 链条跑完第一次就永久终止, 之后点「停止」也永远停在「处理中」
+  // 不会自动变「已完成」。这里每次 tick 后都无条件重新排期, active 变化时
+  // (依赖里带上它)effect 重建并把间隔切到 POLL_MS。
   useEffect(() => {
     let stopped = false;
     let timer = null;
-    const run = async () => {
-      const list = await refresh();
-      if (stopped) return;
-      if (list && activeRecording(list)) {
-        timer = setTimeout(run, POLL_MS);
-      }
+    const schedule = () => {
+      timer = setTimeout(tick, active ? POLL_MS : IDLE_POLL_MS);
     };
-    run();
+    const tick = async () => {
+      if (stopped) return;
+      await refresh();
+      schedule();
+    };
+    tick(); // 首次立即拉一次
     return () => {
       stopped = true;
       if (timer) clearTimeout(timer);
     };
-  }, [refresh]);
+  }, [refresh, active]);
 
   // 录制计时(仅进行中才需要每秒重绘)
   useEffect(() => {

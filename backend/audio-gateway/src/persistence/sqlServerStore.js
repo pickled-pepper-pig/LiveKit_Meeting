@@ -464,10 +464,17 @@ export class SqlServerTranscriptStore {
     }, []);
   }
 
-  async listMeetings() {
+  /**
+   * 会议场次列表(倒序)。
+   * @param {{ limit?: number }} [opts] 上限保护: 历史页首屏用, 场次随时间无限增长。
+   */
+  async listMeetings({ limit = 200 } = {}) {
     return this._run(async (pool) => {
-      const r = await pool.request().query(`
-        SELECT m.Id, m.RoomName, m.Title, m.Status, m.StartedAt, m.EndedAt, m.CreatedAt,
+      const r = await pool
+        .request()
+        .input("limit", sql.Int, Math.max(1, Math.floor(limit)))
+        .query(`
+        SELECT TOP (@limit) m.Id, m.RoomName, m.Title, m.Status, m.StartedAt, m.EndedAt, m.CreatedAt,
                (SELECT COUNT(*) FROM dbo.TranscriptSegment s WHERE s.MeetingId = m.Id) AS SegmentCount
         FROM dbo.Meeting m
         ORDER BY m.StartedAt DESC;`);
