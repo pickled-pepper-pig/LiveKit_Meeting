@@ -1,8 +1,9 @@
 // livikit_meeting - App 根
-// 未进房: 「会议纪要助手」进房页(房间名+骰子 / 用户名)
-// 已进房: 渲染 MeetingRoom(识别模型/AI转写 均在会议室内控制, 会议级同步)
+// 三态视图(不引入路由库): join(创建/入会页) | meeting(会议室) | history(历史会议)
+//   识别模型/AI转写 在会议室内控制(会议级同步); 历史会议列出各场次转写与录音
 import React, { useState } from "react";
 import MeetingRoom from "./meeting/MeetingRoom.jsx";
+import MeetingHistory from "./meeting/MeetingHistory.jsx";
 import silanLogo from "./assets/silan.png";
 
 // 随机生成 10 位小写字母+数字组合的房间名
@@ -30,11 +31,12 @@ export default function App() {
       return "";
     }
   });
-  const [joined, setJoined] = useState(() => {
+  // 当前视图: join | meeting | history(?identity= 时直接入会)
+  const [view, setView] = useState(() => {
     try {
-      return !!new URLSearchParams(location.search).get("identity");
+      return new URLSearchParams(location.search).get("identity") ? "meeting" : "join";
     } catch {
-      return false;
+      return "join";
     }
   });
   // 入会设备开关(钉钉式): 默认开, 记忆上次选择
@@ -50,19 +52,23 @@ export default function App() {
     setIdentity(name);
     // 记住用户名, 下次进入创建页直接回填
     localStorage.setItem("lm_identity", name);
-    setJoined(true);
+    setView("meeting");
   };
 
-  if (joined) {
+  if (view === "meeting") {
     return (
       <MeetingRoom
         roomName={roomName}
         identity={identity}
         micOn={micOn}
         camOn={camOn}
-        onLeave={() => setJoined(false)}
+        onLeave={() => setView("join")}
       />
     );
+  }
+
+  if (view === "history") {
+    return <MeetingHistory onBack={() => setView("join")} />;
   }
 
   return (
@@ -144,6 +150,9 @@ export default function App() {
         </div>
 
         <button className="primary pj-join-btn" type="submit">创建会议</button>
+        <button className="pj-history-btn" type="button" onClick={() => setView("history")}>
+          📚 查看历史会议与录音
+        </button>
 
         <div className="pj-tips">
           <div className="pj-tips-title">使用说明</div>

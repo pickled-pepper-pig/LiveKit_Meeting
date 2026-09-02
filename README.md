@@ -54,9 +54,26 @@ Phase 1-D：转写持久化（✅ 完成，final 落 SQL Server，见 backend/au
 Phase 1-E：录制 / MinIO / Egress（✅ 完成，RoomComposite 混音音频→MinIO，见 backend/egress-ctl）
    ↓
 Phase 1-F：会议业务能力
+   ├── 聊天 / 举手 / 屏幕共享 / 主持人管控 / 会议结束       ✅
+   ├── AI 转写开关 + 模型热切 + 字幕 + 问答总结             ✅
+   ├── 录制前端 UI（顶栏胶囊 + 录制面板，仅主持人可启停）    ✅
+   ├── 历史会议页（各场次转写 + 录音试听/下载）              ✅
+   ├── 转写导出（txt/vtt/srt）                              ⬜
+   ├── 会议回放（转写↔音频时间轴联动）                      ⬜
+   └── 认证 / SSO / RBAC（当前 identity 自由填，无鉴权）     ⬜
    ↓
 生产化
 ```
+
+> **Phase 1-F 录制闭环说明**：
+> - 录制权限：**列表/试听/下载全员可看，启停仅主持人**（token-service 校验 `caller === 房间 metadata.host` 后转发 egress-ctl）。
+> - 顶栏录制胶囊常驻：未录制时是入口按钮；录制中显示红点呼吸 + 计时；`stopping` 显示黄色"处理中"。
+>   `stop` 只推进到 `stopping`，终态由 `egress_ended` webhook 异步写入 → 前端每 5s 轮询到终态。
+> - 入会即拉一次录制列表，可恢复"他人已开启的录制"状态（刷新页面/晚入会同样可见）。
+> - 历史会议页：会议场次（`/api/meetings`）+ 该场转写（`/api/transcript-history?meetingId=`）
+>   + 该场录音（`Recording.MeetingId` 精确匹配，早期 NULL 行按房间+时间窗兜底）。
+> - **presigned URL 跨设备**：`downloadUrl` 的 host 由 egress-ctl `.env` 的 `S3_PUBLIC_ENDPOINT` 决定，
+>   默认 `http://localhost:9000` 只有本机能试听；局域网其他设备需改成宿主机 IP。
 
 > **Phase 1-D 说明**：`DB_ENABLED=true` 时 final 转写落 SQL Server（Meeting/MeetingParticipant/TranscriptSegment），
 > 未配置回退内存实现；本地开发用 Azure SQL Edge（arm64 原生，compose 的 `mssql-dev`），生产改 `.env` 的 `DB_*` 即可切公司库。
@@ -290,6 +307,8 @@ cd frontend && npm i && npm run dev        # http://localhost:5173
 | token-service | `POST /api/recording/stop` | **停止录制**(需主持人) body `{room,caller}` |
 | token-service | `GET /api/recordings[?room=&meetingId=]` | 录制列表(全员可看, 转发 egress-ctl) |
 | token-service | `GET /api/recordings/:id/url` | presigned 试听 URL(全员可看) |
+| token-service | `GET /api/meetings` | 历史会议场次列表(转发 gateway /meetings) |
+| token-service | `GET /api/transcript-history?room=｜?meetingId=` | 转写历史(房间最近一场 / 指定历史场次) |
 | egress-ctl | `GET :7889/health` | 存活 |
 | egress-ctl | `POST :7889/api/recording/start` | 开始录制 body `{room,title?}` (Phase 1-E) |
 | egress-ctl | `POST :7889/api/recording/stop` | 停止录制 body `{room}` 或 `{egressId}` |

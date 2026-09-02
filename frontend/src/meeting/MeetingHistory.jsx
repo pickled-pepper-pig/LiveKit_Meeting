@@ -1,0 +1,205 @@
+// 历史会议页
+//
+// 数据源:
+//   /api/meetings                    会议场次(audio-gateway Meeting 表, 含转写条数)
+//   /api/recordings                  全部录音(egress-ctl Recording 表)
+//   /api/transcript-history?meetingId=  点开某场时按需加载该场转写
+//
+// 录音归属场次: 优先 Recording.MeetingId; 早期行为 NULL 时按"同房间+时间窗"兜底
+// (见 recording.js 的 groupRecordingsByMeeting)。
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import silanLogo from "../assets/silan.png";
+import {
+  REC_STATUS,
+  fmtClock,
+  fmtDuration,
+  fmtShortTime,
+  fmtSize,
+  fmtTime,
+  getMeetingTranscript,
+  getRecordingUrl,
+  groupRecordingsByMeeting,
+  listMeetings,
+  listRecordings,
+} from "../core/api/recording.js";
+
+const toneVar = (tone) =>
+  tone === "live" ? "var(--danger)"
+    : tone === "warn" ? "var(--warn)"
+      : tone === "ok" ? "#3ddc84"
+        : "var(--muted)";
+
+function MeetingTranscript({ meetingId }) {
+  const [state, setState] = useState({ loading: true, error: null, segments: [] });
+
+  useEffect(() => {
+    let alive = true;
+    setState({ loading: true, error: null, segments: [] });
+    getMeetingTranscript(meetingId)
+      .then((d) => alive && setState({ loading: false, error: null, segments: d.segments ?? [] }))
+      .catch((e) => alive && setState({ loading: false, error: e.message, segments: [] }));
+    return () => { alive = false; };
+  }, [meetingId]);
+
+  if (state.loading) return <div className="hint">转写加载中…</div>;
+  if (state.error) return <div className="hint" style={{ color: "var(--warn)" }}>转写加载失败：{state.error}</div>;
+  if (state.segments.length === 0) return <div className="hint">本场会议没有转写记录（可能未开启 AI 转写）。</div>;
+  return (
+    <div className="hist-seg-list">
+      {state.segments.map((s, i) => (
+        <div className="seg" key={i}>
+          <div className="head">
+            <b>{s.speaker || s.participant}</b>
+            <span>{s.createdAt ? fmtShortTime(s.createdAt) : ""}</span>
+          </div>
+          <div className="txt">{s.text}</div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function RecordingItem({ rec }) {
+  const conf = REC_STATUS[rec.status] ?? { label: rec.status, tone: "muted" };
+  const [url, setUrl] = useState(rec.downloadUrl ?? null);
+  const [err, setErr] = useState(null);
+  const playable = rec.status === "completed" && !!rec.filePath;
+
+  const retry = useCallback(async () => {
+    try {
+      const d = await getRecordingUrl(rec.id);
+      setUrl(d.url);
+      setErr(null);
+    } catch (e) {
+      setErr(e.message);
+    }
+  }, [rec.id]);
+
+  return (
+    <div className="hist-rec">
+      <div className="hist-rec-head">
+        <span className="rec-dot" style={{ background: toneVar(conf.tone) }} />
+        <b>{fmtShortTime(rec.startedAt)}</b>
+        <span className="rec-meta">
+          {rec.title ? `${rec.title} · ` : ""}
+          {rec.durationMs != null ? fmtClock(rec.durationMs) : conf.label}
+          {rec.fileSize ? ` · ${fmtSize(rec.fileSize)}` : ""}
+        </span>
+        <span style={{ color: toneVar(conf.tone) }}>{conf.label}</span>
+      </div>
+      {playable && (
+        <div className="rec-player">
+          {url ? (
+            <audio controls preload="none" src={url} onError={() => setErr("音频加载失败（链接可能已过期）")} />
+          ) : (
+            <button className="rec-retry" onClick={retry}>获取试听链接</button>
+          )}
+          {url && <a className="rec-dl" href={url} download target="_blank" rel="noreferrer" title="下载录音">⬇</a>}
+        </div>
+      )}
+      {(rec.error || err) && <div className="rec-err"><span>{rec.error ? `失败原因：${rec.error}` : err}</span></div>}
+    </div>
+  );
+}
+
+export default function MeetingHistory({ onBack }) {
+  const [meetings, setMeetings] = useState([]);
+  const [recordings, setRecordings] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+  const [expandedId, setExpandedId] = useState(null);
+  const [filter, setFilter] = useState("");
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [ms, rs] = await Promise.all([listMeetings(), listRecordings()]);
+      setMeetings(ms);
+      setRecordings(rs);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => { load(); }, [load]);
+
+  const recByMeeting = useMemo(() => groupRecordingsByMeeting(meetings, recordings), [meetings, recordings]);
+  const shown = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    if (!q) return meetings;
+    return meetings.filter((m) => (m.roomName || "").toLowerCase().includes(q) || (m.title || "").toLowerCase().includes(q));
+  }, [meetings, filter]);
+
+  return (
+    <div className="hist-wrap">
+      <div className="hist-card">
+        <div className="hist-head">
+          <div className="pj-brand">
+            <img className="pj-logo" src={silanLogo} alt="SiLan" title="SiLan" />
+            <h1>历史会议</h1>
+          </div>
+          <div className="hist-head-actions">
+            <input
+              className="hist-filter"
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              placeholder="按房间名筛选…"
+            />
+            <button onClick={load}>刷新</button>
+            <button className="primary" onClick={onBack}>返回创建会议</button>
+          </div>
+        </div>
+
+        {loading && <div className="hint">加载中…</div>}
+        {error && <div className="hint" style={{ color: "var(--warn)" }}>加载失败：{error}（audio-gateway / egress-ctl 是否已启动？）</div>}
+        {!loading && !error && shown.length === 0 && (
+          <div className="hint">还没有会议记录。开一场会并开启 AI 转写后，这里就会出现会议场次、转写与录音。</div>
+        )}
+
+        <div className="hist-list">
+          {shown.map((m) => {
+            const recs = recByMeeting.get(m.id) ?? [];
+            const expanded = expandedId === m.id;
+            const dur = fmtDuration(m.startedAt, m.endedAt);
+            return (
+              <div className={`hist-item${expanded ? " expanded" : ""}`} key={m.id}>
+                <button className="hist-item-head" onClick={() => setExpandedId(expanded ? null : m.id)}>
+                  <div className="hist-item-title">
+                    <b>{m.title || m.roomName}</b>
+                    {m.title && m.roomName !== m.title && <span className="hist-room">{m.roomName}</span>}
+                    <span className={`hist-status ${m.status === "active" ? "active" : ""}`}>
+                      {m.status === "active" ? "进行中" : "已结束"}
+                    </span>
+                  </div>
+                  <div className="hist-item-meta">
+                    <span>{fmtTime(m.startedAt)}</span>
+                    {dur && <span>· {dur}</span>}
+                    <span>· {m.segmentCount} 条转写</span>
+                    <span>· {recs.length} 段录音</span>
+                    <span className="hist-caret">{expanded ? "▲" : "▼"}</span>
+                  </div>
+                </button>
+
+                {expanded && (
+                  <div className="hist-item-body">
+                    <div className="hist-section-title">录音</div>
+                    {recs.length === 0 ? (
+                      <div className="hint">本场会议没有录音。</div>
+                    ) : (
+                      recs.map((r) => <RecordingItem key={r.id} rec={r} />)
+                    )}
+                    <div className="hist-section-title">转写</div>
+                    <MeetingTranscript meetingId={m.id} />
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
