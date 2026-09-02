@@ -17,6 +17,9 @@ import {
 import { AudioCaptureLinkA } from "../core/audio/audioCaptureLinkA.js";
 import { TranscriptClient } from "../core/audio/transcriptClient.js";
 import DeviceSettings from "./DeviceSettings.jsx";
+import RecordingPanel from "./RecordingPanel.jsx";
+import useRecording from "./useRecording.js";
+import { fmtClock } from "../core/api/recording.js";
 
 async function fetchToken(room, identity) {
   const res = await fetch("/api/token", {
@@ -284,6 +287,13 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
+  // ---- 会议录制(状态/启停/轮询见 useRecording) ----
+  const notifyToast = useCallback((msg) => {
+    setState(msg);
+    setTimeout(() => setState(""), 3500);
+  }, []);
+  const recording = useRecording({ roomName, identity, isHost, notify: notifyToast });
+
   // ---- 会议纪要问答(经 token-service /api/qa 调 LLM, 复用 jitsi 总结接口逻辑) ----
   const [qaList, setQaList] = useState([]);         // {q, a, ts, pending}
   const [qaInput, setQaInput] = useState("");
@@ -1107,6 +1117,19 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
               )}
             </div>
           </div>
+          {/* 录制胶囊(常驻顶栏): 未录制=入口按钮; 录制中=红点+计时; 点击展开录制面板 */}
+          <button
+            className={`rec-pill${recording.active ? ` on ${recording.active.status}` : ""}`}
+            title={
+              recording.active
+                ? "会议录制中，点击查看录音列表"
+                : isHost ? "开始录制本次会议音频" : "录制（仅主持人可开始，点击查看录音）"
+            }
+            onClick={() => togglePanel("recording")}
+          >
+            <span className="rec-pill-dot" />
+            {recording.active ? fmtClock(recording.elapsedMs) : "录制"}
+          </button>
           <button className="icon-btn" title="邀请他人" onClick={invite}><InviteIcon /></button>
         </div>
       </header>
@@ -1259,6 +1282,9 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
                 聊天{unread > 0 && panel !== "chat" ? <span className="tab-badge">{unread}</span> : null}
               </button>
               <button className={`tab ${panel === "people" ? "active" : ""}`} onClick={() => togglePanel("people")}>参会者</button>
+              <button className={`tab ${panel === "recording" ? "active" : ""}`} onClick={() => togglePanel("recording")}>
+                录制{recording.active && panel !== "recording" ? <span className="tab-rec-dot" /> : null}
+              </button>
             </div>
             <button
               className={`icon-btn${docked ? " on" : ""}`}
@@ -1421,6 +1447,20 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
               <div style={{ marginTop: 14 }}>
                 <button onClick={invite} style={{ width: "100%" }}>🔗 复制邀请链接</button>
               </div>
+            </div>
+          )}
+          {panel === "recording" && (
+            <div className="side-body">
+              <RecordingPanel
+                active={recording.active}
+                elapsedMs={recording.elapsedMs}
+                recordings={recording.recordings}
+                isHost={isHost}
+                busy={recording.busy}
+                onStart={recording.start}
+                onStop={recording.stop}
+                onRefresh={recording.refresh}
+              />
             </div>
           )}
         </aside>

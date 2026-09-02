@@ -1,0 +1,160 @@
+// 会议录制 / 历史会议 API 封装
+//
+// 前端只与 token-service(:7890, 与页面同源)通信, 由其转发:
+//   /api/recording/*  -> egress-ctl(:7889)   启停需主持人(token-service 侧校验)
+//   /api/recordings*  -> egress-ctl(:7889)   全员可看
+//   /api/meetings     -> audio-gateway(:7882) 会议场次列表
+//   /api/transcript-history?meetingId= -> gateway 指定场次转写
+//
+// 录制状态机(egress-ctl): starting -> recording -> stopping -> completed | failed | aborted
+// 注意 stop 只把状态推进到 stopping, 终态由 LiveKit egress_ended webhook 异步写入,
+// 因此调用 stop 后必须继续轮询列表, 不能据响应判定"录制已完成"。
+
+/** 录制状态展示配置: label 文案 / tone 语义色 / live 是否属于"进行中" */
+export const REC_STATUS = {
+  starting: { label: "启动中", tone: "warn", live: true },
+  recording: { label: "录制中", tone: "live", live: true },
+  stopping: { label: "处理中", tone: "warn", live: true },
+  completed: { label: "已完成", tone: "ok", live: false },
+  failed: { label: "录制失败", tone: "danger", live: false },
+  aborted: { label: "已中止", tone: "danger", live: false },
+};
+
+export const recStatusLabel = (s) => REC_STATUS[s]?.label ?? s;
+export const isRecordingLive = (s) => !!REC_STATUS[s]?.live;
+
+/** 进行中的录制(用于恢复"别人已开的录制"状态) */
+export const activeRecording = (list) =>
+  (list ?? []).find((r) => isRecordingLive(r.status)) ?? null;
+
+async function req(path, { method = "GET", body, timeout = 20000 } = {}) {
+  const r = await fetch(path, {
+    method,
+    headers: body ? { "Content-Type": "application/json" } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(timeout),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const err = new Error(data?.error || `HTTP ${r.status}`);
+    err.status = r.status;
+    throw err;
+  }
+  return data;
+}
+
+// ---------------- 录制控制(需主持人) ----------------
+
+export const startRecording = ({ room, caller, title }) =>
+  req("/api/recording/start", { method: "POST", body: { room, caller, title } });
+
+export const stopRecording = ({ room, caller }) =>
+  req("/api/recording/stop", { method: "POST", body: { room, caller } });
+
+// ---------------- 录制查询(全员) ----------------
+
+/** @param {{ room?: string, meetingId?: number }} [f] */
+export async function listRecordings(f = {}) {
+  const q = new URLSearchParams();
+  if (f.room) q.set("room", f.room);
+  if (f.meetingId != null) q.set("meetingId", String(f.meetingId));
+  const d = await req(`/api/recordings?${q}`);
+  return d.recordings ?? [];
+}
+
+/** presigned URL 兜底(列表里的 downloadUrl 过期时用, TTL 3600s) */
+export const getRecordingUrl = (id) => req(`/api/recordings/${id}/url`);
+
+// ---------------- 历史会议 ----------------
+
+/** 会议场次列表 @returns {Promise<Array>} */
+export async function listMeetings() {
+  const d = await req("/api/meetings");
+  return d.meetings ?? [];
+}
+
+/** 指定场次的转写 @returns {Promise<{room,meetingId,meeting,count,segments}>} */
+export const getMeetingTranscript = (meetingId) =>
+  req(`/api/transcript-history?meetingId=${encodeURIComponent(meetingId)}`);
+
+/**
+ * 把录音归到对应会议场次。
+ * 优先精确匹配 meetingId; 早期录音该列为 NULL, 退回"同房间 + 开始时间落在场次时间窗内"。
+ * @param {Array} meetings /api/meetings 结果
+ * @param {Array} recordings /api/recordings 结果
+ */
+export function groupRecordingsByMeeting(meetings, recordings) {
+  const byMeeting = new Map((meetings ?? []).map((m) => [m.id, []]));
+  const ts = (v) => (v ? new Date(v).getTime() : NaN);
+  for (const r of recordings ?? []) {
+    let hit = r.meetingId != null ? byMeeting.get(r.meetingId) : null;
+    if (!hit) {
+      const t = ts(r.startedAt);
+      for (const m of meetings ?? []) {
+        if (m.roomName !== r.roomName) continue;
+        // 结束时间未知(会议仍 active)时用开始时间兜底, 宽松 24h
+        const start = ts(m.startedAt);
+        const end = m.endedAt ? ts(m.endedAt) : start + 24 * 3600 * 1000;
+        if (t >= start - 60_000 && t <= end + 60_000) {
+          hit = byMeeting.get(m.id);
+          break;
+        }
+      }
+    }
+    if (hit) hit.push(r);
+  }
+  return byMeeting;
+}
+
+// ---------------- 展示格式化 ----------------
+
+/** 毫秒 -> h:mm:ss / mm:ss */
+export function fmtClock(ms) {
+  if (!Number.isFinite(ms) || ms < 0) ms = 0;
+  const s = Math.floor(ms / 1000);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const ss = String(s % 60).padStart(2, "0");
+  return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${ss}` : `${String(m).padStart(2, "0")}:${ss}`;
+}
+
+/** ISO 字符串 -> 已录制时长(本地每秒推进) */
+export const elapsedFrom = (iso) => {
+  const t = iso ? new Date(iso).getTime() : NaN;
+  return Number.isFinite(t) ? Math.max(0, Date.now() - t) : 0;
+};
+
+/** 会议时长(开始→结束; 未结束返回 null) */
+export function fmtDuration(startIso, endIso) {
+  const a = startIso ? new Date(startIso).getTime() : NaN;
+  const b = endIso ? new Date(endIso).getTime() : NaN;
+  if (!Number.isFinite(a) || !Number.isFinite(b) || b < a) return null;
+  const mins = Math.round((b - a) / 60000);
+  if (mins < 1) return "不足 1 分钟";
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return h > 0 ? `${h} 小时 ${m} 分钟` : `${m} 分钟`;
+}
+
+export function fmtSize(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  const units = ["B", "KB", "MB", "GB"];
+  let v = bytes, i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v >= 10 || i === 0 ? Math.round(v) : v.toFixed(1)}${units[i]}`;
+}
+
+export const fmtTime = (iso) => {
+  const t = iso ? new Date(iso) : null;
+  return t && !Number.isNaN(t.getTime()) ? t.toLocaleString() : "—";
+};
+
+export const fmtShortTime = (iso) => {
+  const t = iso ? new Date(iso) : null;
+  if (!t || Number.isNaN(t.getTime())) return "—";
+  const today = new Date();
+  const sameDay = t.toDateString() === today.toDateString();
+  const time = t.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (sameDay) return `今天 ${time}`;
+  return `${String(t.getMonth() + 1).padStart(2, "0")}-${String(t.getDate()).padStart(2, "0")} ${time}`;
+};

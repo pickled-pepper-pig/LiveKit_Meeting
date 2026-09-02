@@ -309,36 +309,64 @@ const server = createServer(async (req, res) => {
 
   // ---- 会议转写历史(代理 audio-gateway 持久化查询) ----
   // 前端实时字幕只含"本页面打开后"收到的事件, 总结/问答需整场记录时向本接口取。
+  // 支持两种定位: ?room=X(该房间最近一场) / ?meetingId=N(指定历史场次, 历史会议页)
   // resp: { room, count, segments: [{ participant, speaker, text, startMs, endMs }] }
   if (url.pathname === "/api/transcript-history" && req.method === "GET") {
     const room = String(url.searchParams.get("room") ?? "").trim();
+    const meetingId = String(url.searchParams.get("meetingId") ?? "").trim();
     const send = (code, obj) => {
       res.writeHead(code, { "Content-Type": "application/json" });
       res.end(JSON.stringify(obj));
     };
-    if (!room) return send(400, { error: "room is required" });
+    if (!room && !meetingId) return send(400, { error: "room or meetingId is required" });
+    // 只取链路A(真实 ASR); 链路B 是 A/B 对照用的 Fake, 不应混进纪要上下文
+    const pick = (data) => (Array.isArray(data?.segments) ? data.segments : [])
+      .filter((s) => String(s.link ?? "A") === "A")
+      .slice(-HISTORY_MAX)
+      .map((s) => ({
+        participant: s.participant ?? "",
+        speaker: s.speaker ?? s.participant ?? "",
+        text: String(s.text ?? ""),
+        startMs: Number(s.startMs) || 0,
+        endMs: Number(s.endMs) || 0,
+        createdAt: s.createdAt ?? null,
+      }));
     try {
+      if (meetingId) {
+        const r = await fetch(`${GATEWAY_HTTP}/transcript?meetingId=${encodeURIComponent(meetingId)}`, {
+          signal: AbortSignal.timeout(8000),
+        });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) return send(r.status === 404 ? 404 : 502, { error: data?.error ?? `gateway HTTP ${r.status}` });
+        const segments = pick(data);
+        return send(200, { room: data.room, meetingId: data.meetingId, meeting: data.meeting ?? null, count: segments.length, segments });
+      }
       const r = await fetch(`${GATEWAY_HTTP}/transcript?room=${encodeURIComponent(room)}`, {
         signal: AbortSignal.timeout(5000),
       });
       if (!r.ok) return send(502, { error: `gateway HTTP ${r.status}` });
-      const data = await r.json();
-      const segments = (Array.isArray(data?.segments) ? data.segments : [])
-        // 只取链路A(真实 ASR); 链路B 是 A/B 对照用的 Fake, 不应混进纪要上下文
-        .filter((s) => String(s.link ?? "A") === "A")
-        .slice(-HISTORY_MAX)
-        .map((s) => ({
-          participant: s.participant ?? "",
-          speaker: s.speaker ?? s.participant ?? "",
-          text: String(s.text ?? ""),
-          startMs: Number(s.startMs) || 0,
-          endMs: Number(s.endMs) || 0,
-        }));
+      const segments = pick(await r.json());
       return send(200, { room, count: segments.length, segments });
     } catch (e) {
-      console.error(`[transcript-history] 拉取失败 room=${room}: ${e.message}`);
+      console.error(`[transcript-history] 拉取失败 room=${room} meeting=${meetingId}: ${e.message}`);
       return send(502, { error: `转写历史不可用: ${e.message}` });
     }
+  }
+
+  // ---- 历史会议列表(代理 audio-gateway /meetings, 全员可看) ----
+  // resp: { meetings: [{ id, roomName, title, status, startedAt, endedAt, segmentCount }] }
+  if (url.pathname === "/api/meetings" && req.method === "GET") {
+    try {
+      const r = await fetch(`${GATEWAY_HTTP}/meetings`, { signal: AbortSignal.timeout(8000) });
+      const data = await r.json().catch(() => ({}));
+      res.writeHead(r.ok ? 200 : 502, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(r.ok ? data : { error: data?.error ?? `gateway HTTP ${r.status}` }));
+    } catch (e) {
+      console.error(`[meetings] 拉取失败: ${e.message}`);
+      res.writeHead(502, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: `会议列表不可用: ${e.message}` }));
+    }
+    return;
   }
 
   // ---- 会议纪要问答/总结 ----
