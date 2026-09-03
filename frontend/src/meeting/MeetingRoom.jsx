@@ -18,6 +18,7 @@ import { AudioCaptureLinkA } from "../core/audio/audioCaptureLinkA.js";
 import { TranscriptClient } from "../core/audio/transcriptClient.js";
 import DeviceSettings from "./DeviceSettings.jsx";
 import RecordingPanel from "./RecordingPanel.jsx";
+import TourModal from "./TourModal.jsx";
 import ConfirmDialog from "./ConfirmDialog.jsx";
 import useRecording from "./useRecording.js";
 import { fmtClock } from "../core/api/recording.js";
@@ -30,6 +31,18 @@ async function fetchToken(room, identity) {
   });
   if (!res.ok) throw new Error("token fetch failed");
   return res.json(); // { token, serverUrl }
+}
+
+// 采集实际生效设置上报(排障用): 各内核满足 AEC 约束的方式不同, 光看代码无法知道
+// 某台设备本次到底有没有真的做回声消除。上报失败不影响会议, 静默忽略。
+function reportCaptureSettings(room, identity, info) {
+  if (!info) return;
+  fetch("/api/capture-report", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ room, identity, ...info }),
+    keepalive: true,
+  }).catch(() => {});
 }
 
 // livekit-client 未从顶层导出 TrackSource 枚举, 这里用其协议字符串值
@@ -71,6 +84,55 @@ const clampSideW = (w) => {
 // 聊天弹幕(左下角浮层)停留时长; 需与 index.css 中 danmaku-life 动画时长一致
 const DANMAKU_MS = 6000;
 
+// 采集正常但无字幕时的提示阈值。
+// 两个电平门限对齐识别服务的丢弃判据(asr-service/server.py, 均可用环境变量覆盖):
+//   SV_SPEECH_THRESHOLD   = 0.010 固定 —— 帧能量低于此值算静音
+//   SV_MIN_SPEECH_RATIO   = 0.3   —— 语音帧占比不足则片段被丢
+//   SV_MIN_SEGMENT_ENERGY = 0.020 —— 整段 RMS 低于此值直接丢弃
+// 即峰值长期低于 0.010 时无论说多久都不会出字; 0.010~0.020 之间则高度依赖说话是否连贯。
+const CAP_NO_TEXT_MS = 20000;
+const CAP_LEVEL_SILENT = 0.0035;
+const CAP_LEVEL_QUIET = 0.020;
+const CAP_PCT = (v) => `${Math.round(v * 1000) / 10}%`;
+
+// 本端"正在说话"的判定(驱动头像呼吸动画)。
+// 不能用 LiveKit 的 ActiveSpeakersChanged: 那是服务端按音量算的, 本机输入电平实测只有
+// 正常值的十分之一(rms 0.003~0.006), 服务端根本不认为我们在说话 -> 动画永远不亮。
+// 这里直接用 AudioWorklet 每 ~100ms 上报的窗口 RMS: 静音时实测 ~0.0009, 说话时 0.01~0.03,
+// 门限 0.006 落在两者之间留足余量; 停说后再维持 900ms, 避免句间停顿导致动画一闪一闪。
+const SPEAK_LEVEL_ON = 0.006;
+const SPEAK_HOLD_MS = 900;
+
+// 头像液态团(blob)的电平归一化参数。
+// 本端 worklet 报的是窗口 RMS: 静音实测 ~0.0009, 说话 0.01~0.03, 故按 [0.006, 0.035] 拉成 0..1。
+// 远端 LiveKit 的 audioLevel 已经归一化到 0..1, 但人声常落在 0.05~0.6, 直接映射会显得"没在动"。
+// 两者都再开一次方: 人耳/人眼对响度的感知近似对数, 线性映射下小声音几乎看不出起伏。
+const SELF_LEVEL_FULL = 0.035;
+const REMOTE_LEVEL_GAIN = 1.6;
+const SELF_STALE_MS = 400;    // worklet 每 100ms 报一次, 400ms 没新值=链路停了的
+const REMOTE_STALE_MS = 1500; // LiveKit 的电平随 ActiveSpeakers 下发, 比 worklet 稀疏得多
+const LEVEL_SMOOTH = 0.35;    // 每 100ms 向目标值靠拢的比例(消除跳变)
+
+function selfLevelFromRms(rms) {
+  const x = (rms - SPEAK_LEVEL_ON) / (SELF_LEVEL_FULL - SPEAK_LEVEL_ON);
+  return x <= 0 ? 0 : x >= 1 ? 1 : Math.sqrt(x);
+}
+function remoteLevel(v) {
+  const x = Math.min(1, (v || 0) * REMOTE_LEVEL_GAIN);
+  return Math.sqrt(x);
+}
+
+// 液态团的 6 颗水滴: a=初始角度, k=该颗的距离系数。
+// 角度均分但距离系数刻意不均分, 否则同一音量下六颗会围成一个规整圆环(失去熔接感)。
+const BLOB_SATELLITES = [
+  { a: 0, k: 1 },
+  { a: 55, k: 0.78 },
+  { a: 112, k: 0.93 },
+  { a: 178, k: 0.7 },
+  { a: 236, k: 1 },
+  { a: 300, k: 0.82 },
+];
+
 export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnInit = true, camOn: camOnInit = true }) {
   // webAudioMix=false(SDK 默认值): 远端音频走 <audio> 元素直出, 由 RemoteAudioSink 显式挂载。
   // (若开启 webAudioMix, 元素会被强制静音并依赖 AudioContext, 是"没声音"的常见根因)
@@ -80,6 +142,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   const audioPubRef = useRef(null);
   const camPubRef = useRef(null);        // 摄像头 publication(开=发布, 关=unpublish+stop 释放设备)
   const screenPubRef = useRef(null);     // 屏幕共享 publication
+  const rootRef = useRef(null);          // 根节点: 供电平 rAF 循环查找 .av-orb
   const [localVideo, setLocalVideo] = useState(null);
   const [camOn, setCamOn] = useState(camOnInit); // 创建页可选择入会时不带摄像头
   const [sharing, setSharing] = useState(false);
@@ -93,12 +156,28 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   const [linkAStatus, setLinkAStatus] = useState("connected");
   // ASR 服务侧异常提示(容量满/会话中断), 恢复出字后自动清除
   const [asrNotice, setAsrNotice] = useState("");
+  // 本端采集异常提示: {level:"warn"|"error", text} | null
+  // 上行一切正常但长时间不出字幕时, 用客户端实测电平告诉用户真正的原因(输入音过低/选错设备),
+  // 否则用户只会以为"这台浏览器的字幕坏了"。自己产出 final 后自动清除。
+  const [capNotice, setCapNotice] = useState(null);
+  // 输入电平峰值(由 AudioWorklet 每 ~100ms 上报, 按评估窗口清零)
+  const inputLevelRef = useRef({ peak: 0, lastAt: 0 });
+  // 每个参与者的头像液态团电平: identity -> { v: 归一化 0..1, at: 采样时刻 }
+  // 刻意不用 state: 本端每 100ms 更新一次, 放进 React state 会重渲染整个舞台。
+  // 由下方 rAF 循环读取后直接写成 .av-orb 的 CSS 变量 --lv。
+  const levelsRef = useRef(new Map());
+  // 本端说话状态的电平驱动源(见 SPEAK_LEVEL_ON 注释): 最近一次"够响"的时刻 + 映射出的布尔
+  const lastLoudAtRef = useRef(0);
+  const [selfSpeakingByLevel, setSelfSpeakingByLevel] = useState(false);
+  // 自己上一次产出 final 的时刻: 判定"长时间没出字幕"的起点
+  const lastSelfFinalRef = useRef(Date.now());
   // ---- 会议级共享状态(LiveKit 房间元数据为唯一事实源, 全员实时同步) ----
   //   aiTranscribe: AI 转写开关(只控链路A/ASR, 不影响麦克风发布)
   //   asrModel:     识别模型(会议内可切换, 切换后链路A 以新模型重连)
   //   host:         主持人 identity(第一个入会者声明, 先到先得)
-  // 本地初值取 localStorage, 入会后以房间元数据为准。
-  const [aiTranscribe, setAiTranscribe] = useState(() => localStorage.getItem("lm_ai_transcribe") !== "0");
+  // AI 转写默认关闭: 新建会议不再自动开启转写(用户手动点「AI转写」才开)。
+  // 入会后以房间元数据为准 —— 加入已有会议时他人已开启的转写会照常同步过来。
+  const [aiTranscribe, setAiTranscribe] = useState(false);
   const aiOnRef = useRef(aiTranscribe);
   aiOnRef.current = aiTranscribe;
   const [asrModel, setAsrModel] = useState(() => localStorage.getItem("lm_asr_model") || "SenseVoiceSmall");
@@ -206,6 +285,8 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   const applyAsrModelRef = useRef(null);
   // 本轮会话起点(ms, 来自房间元数据 sessionStart): 录制列表按它过滤同名房间上一场的录音
   const [sessionStartMs, setSessionStartMs] = useState(null);
+  // LiveKit 房间创建时刻(ms): 房间重建即刷新, 不受上一场元数据残留影响, 是最可靠的分界
+  const [roomCreatedAtMs, setRoomCreatedAtMs] = useState(null);
 
   // 应用房间元数据(入会读取 + roomMetadataChanged 事件共用)
   // ignoreEnded: 入会初始读取时为 true —— 上一场会议遗留的 ended 标记由服务端
@@ -238,7 +319,6 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     if (next !== aiOnRef.current) {
       aiOnRef.current = next;
       setAiTranscribe(next);
-      localStorage.setItem("lm_ai_transcribe", next ? "1" : "0");
       const linkA = linkARef.current;
       const pub = audioPubRef.current;
       if (linkA) {
@@ -356,7 +436,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   }, []);
   const recording = useRecording({
     roomName, identity, isHost, notify: notifyToast,
-    meeting: currentMeeting, sessionStartMs,
+    meeting: currentMeeting, sessionStartMs, roomCreatedAtMs,
   });
 
   // ---- 会议纪要问答(经 token-service /api/qa 调 LLM, 复用 jitsi 总结接口逻辑) ----
@@ -369,6 +449,9 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   const [pinnedKey, setPinnedKey] = useState(null); // 钉选的视觉流 key
   const [moreOpen, setMoreOpen] = useState(false);
   const [showKbd, setShowKbd] = useState(false);
+  // 功能分步引导: 首次进入会议室自动弹一次(localStorage 记录), 顶栏 ? 可随时重开
+  // 步骤进度由 TourModal 内部维护(每次打开都是全新挂载, 自然回到第一步)
+  const [tourOpen, setTourOpen] = useState(false);
   const [isFull, setIsFull] = useState(false);
   const [chromeShown, setChromeShown] = useState(true);
   const chromeTimer = useRef(null);
@@ -377,7 +460,10 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   const [micSettings, setMicSettings] = useState({ ...AUDIO_CONSTRAINTS });
   // dominant speaker(自动焦点): 当前主说话人 identity
   const [dominantIdentity, setDominantIdentity] = useState(null);
-  const [localSpeaking, setLocalSpeaking] = useState(false);
+  // 当前正在说话的所有 identity(描边/头像波纹用)。
+  // 必须与 dominantIdentity 分开: 后者带 800ms 防抖 + 1.2s 延迟清除(为了焦点不来回跳),
+  // 直接拿来画高亮会让人说话后半秒才亮、停一秒才灭。
+  const [speakingIds, setSpeakingIds] = useState(() => new Set());
   // 远端音频能否播放(false = 被浏览器自动播放策略拦截, 顶栏出现提示)
   const [audioBlocked, setAudioBlocked] = useState(false);
   // 已挂载的远端 <audio> 元素池(用于手势后统一重试播放)
@@ -455,7 +541,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       clearTimeout(chromeTimer.current);
     };
   }, [wake]);
-  const chromeHidden = !chromeShown && !panel && !moreOpen && !showKbd && !devSettingsOpen && !state;
+  const chromeHidden = !chromeShown && !panel && !moreOpen && !showKbd && !devSettingsOpen && !state && !tourOpen;
 
   const refreshRemotes = useCallback((r) => {
     const list = [];
@@ -554,9 +640,22 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     const dominantRef = { current: null };
     const dominantTimer = { current: null };
     const onActiveSpeakers = (speakers) => {
-      const list = (speakers || []).filter((p) => p.isSpeaking !== false);
+      const arr = speakers || [];
+      // 头像液态团: LiveKit 随本事件下发每个参与者的归一化音量(0..1),
+      // 用它驱动远端水滴 —— 远端没有我们的采集数据, 这是唯一的电平来源。
+      const now = Date.now();
+      for (const p of arr) {
+        if (!p?.identity) continue;
+        levelsRef.current.set(p.identity, { v: remoteLevel(p.audioLevel), at: now });
+      }
+      const list = arr.filter((p) => p.isSpeaking !== false);
       const ids = list.map((p) => p.identity);
-      setLocalSpeaking(ids.includes(room.localParticipant.identity));
+      // 高亮用即时集合(不防抖), 停 speak 立刻灭。
+      // 内容相同必须返回原引用: 本事件约每 300ms 触发一次, 每次给新 Set 会持续重渲染整个舞台。
+      setSpeakingIds((cur) => {
+        if (cur.size === ids.length && ids.every((id) => cur.has(id))) return cur;
+        return new Set(ids);
+      });
       // 防抖: 主说话人保持稳定 800ms 才切焦点, 避免双人交替说话时画面来回跳
       const next = ids[0] ?? null;
       if (next === dominantRef.current) return;
@@ -639,6 +738,11 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
             }),
           });
           const rj = await r.json().catch(() => ({}));
+          // 房间创建时刻: 独立于 aiTranscribe/asrModel/host 是否返回, 必须解析
+          if (typeof rj?.roomCreatedAt === "string") {
+            const t = new Date(rj.roomCreatedAt).getTime();
+            if (Number.isFinite(t)) setRoomCreatedAtMs(t);
+          }
           if (r.ok && rj && (typeof rj.aiTranscribe === "boolean" || rj.asrModel || rj.host)) {
             applyRoomMetaRef.current?.(rj, identity);
           }
@@ -666,6 +770,19 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
           asrModel: asrModelRef.current,
           // 上行 WS 断线时让字幕面板可见地提示(不重连成功前用户必须能感知字幕已中断)
           onStatus: (s) => setLinkAStatus(s),
+          // 采集实际生效设置: 控制台日志 + 上报服务端, 排障时能直接看出这台设备的 AEC 状态
+          onTrackSettings: (info) => reportCaptureSettings(roomName, identity, info),
+          // 输入电平: 1) 供字幕面板判断"麦克风没信号 / 输入音过小"
+          //           2) 记录"够响"时刻 -> 驱动本端"正在说话"动画(见下方 effect)
+          //           3) 换算成 0..1 写入 levelsRef -> 驱动本端头像液态团
+          onInputLevel: (rms) => {
+            const now = Date.now();
+            const w = inputLevelRef.current;
+            if (rms > w.peak) w.peak = rms;
+            w.lastAt = now;
+            if (rms >= SPEAK_LEVEL_ON) lastLoudAtRef.current = now;
+            levelsRef.current.set(identity, { v: selfLevelFromRms(rms), at: now });
+          },
         });
         // AI 转写关闭时不启动链路A(轨道引用已记录, 打开时再启动); 闭麦入会同样不启动
         if (aiOnRef.current && micOnInit) await linkARef.current.start();
@@ -708,7 +825,11 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
         return [...rest.slice(-299), evt];
       });
       // 我自己的字幕恢复产出 -> 清掉 ASR 异常提示
-      if (evt.participantName === identity && evt.kind === "final") setAsrNotice("");
+      if (evt.participantName === identity && evt.kind === "final") {
+        setAsrNotice("");
+        lastSelfFinalRef.current = Date.now();
+        setCapNotice(null);
+      }
     }, (connected, received) => setSubInfo({ connected, received }), (msg) => {
       if (msg?.type !== "asr_status") return;
       // 识别模型热切换: 网关已把旧模型积压的音频冲刷成 final(先于本事件到达),
@@ -753,6 +874,98 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     tc.start();
     return () => tc.stop();
   }, []);
+
+  // 本端"正在说话"(电平驱动): 把 lastLoudAtRef 映射成布尔。
+  // 必须放在独立 effect 里 —— onInputLevel 回调建在空依赖的入会 effect 内, 闭包读不到最新 state。
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setSelfSpeakingByLevel(Date.now() - lastLoudAtRef.current < SPEAK_HOLD_MS);
+    }, 250);
+    return () => clearInterval(timer);
+  }, []);
+
+  // 头像液态团: 把 levelsRef 里的目标电平平滑后写进 DOM(CSS 变量 --lv)。
+  // 用 rAF 而不是 state: 水滴要跟得上嘴, 但每 16ms 一次 setState 会重渲染整个舞台。
+  // 这里只改一个自定义属性, 重排/重绘都限制在那一个合成层内。
+  // 过期值必须归零: 本端停止上报(关转写/闭麦)或远端不再出现在 ActiveSpeakers 里时,
+  // 若不判过期, 水滴会永远停在最后一次的形状上。
+  useEffect(() => {
+    let raf = 0;
+    let last = performance.now();
+    const shown = new Map(); // identity -> 当前显示值(平滑中间态)
+    const tick = (now) => {
+      raf = requestAnimationFrame(tick);
+      const dt = Math.min(200, now - last);
+      last = now;
+      const t = Date.now();
+      const host = rootRef.current;
+      if (!host) return;
+      const orbs = host.querySelectorAll(".av-orb[data-identity]");
+      for (const el of orbs) {
+        const id = el.dataset.identity;
+        const rec = levelsRef.current.get(id);
+        const staleMs = id === identity ? SELF_STALE_MS : REMOTE_STALE_MS;
+        const target = rec && t - rec.at <= staleMs ? rec.v : 0;
+        const prev = shown.get(id) ?? 0;
+        // 指数平滑: 统一折算到 100ms 基准, 帧率变化时手感一致
+        const k = 1 - Math.pow(1 - LEVEL_SMOOTH, dt / 100);
+        const v = prev + (target - prev) * k;
+        shown.set(id, v);
+        el.style.setProperty("--lv", v.toFixed(3));
+      }
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [identity]);
+
+  // 采集正常但迟迟不出字幕 -> 用实测输入电平给出可读的原因。
+  // 判据是「音频上行链路一切正常」: 转写开着 + 没闭麦 + WS 已连 + 采集在跑。
+  // 这种状态下服务端仍不出字, 绝大多数是被识别侧的质量过滤丢弃(片段过短/过轻),
+  // 而不是浏览器不支持 —— 提示必须指向输入音与输入设备, 否则用户会误判成浏览器问题。
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const linkA = linkARef.current;
+      const now = Date.now();
+      if (
+        !aiOnRef.current || muted || linkAStatus !== "connected" ||
+        !linkA?.isRunning || !subInfo.connected
+      ) {
+        inputLevelRef.current = { peak: 0, lastAt: 0 };
+        lastSelfFinalRef.current = now; // 恢复采集后重新计时, 不拿旧时刻立刻报错
+        setCapNotice((prev) => (prev ? null : prev));
+        return;
+      }
+      if (now - lastSelfFinalRef.current < CAP_NO_TEXT_MS) return;
+      const w = inputLevelRef.current;
+      // 清掉已消费的窗口, 下一次评估只看新数据
+      const peak = w.peak;
+      const reported = w.lastAt && now - w.lastAt < 3000;
+      inputLevelRef.current = { peak: 0, lastAt: w.lastAt };
+      // 采集在跑却一条电平都没有 -> worklet 没产出(设备被占用/系统权限异常)
+      if (!reported) {
+        setCapNotice({
+          level: "error",
+          text: "字幕一直没有结果：本端没有采集到任何音频。请检查麦克风是否被其他应用占用，或到「设备设置」重新选择输入设备。",
+        });
+      } else if (peak < CAP_LEVEL_SILENT) {
+        setCapNotice({
+          level: "error",
+          text: `字幕一直没有结果：麦克风几乎没有声音（峰值 ${CAP_PCT(peak)}）。请确认输入设备选对了，并调高系统输入音量后对着麦克风说几句。`,
+        });
+      } else if (peak < CAP_LEVEL_QUIET) {
+        setCapNotice({
+          level: "warn",
+          text: `字幕一直没有结果：输入音量太小（峰值 ${CAP_PCT(peak)}），语音片段会被识别服务当作噪声丢弃。请调高系统输入音量，或离麦克风近一些。`,
+        });
+      } else {
+        setCapNotice({
+          level: "warn",
+          text: "已开启 AI 转写，但本端还没有出现字幕。请确认正在说话、且输入设备选择正确（识别服务会丢弃过短或过轻的语音片段）。",
+        });
+      }
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [muted, linkAStatus, subInfo.connected]);
 
   const toggleMute = useCallback(async () => {
     const pub = audioPubRef.current;
@@ -1063,6 +1276,41 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     setTimeout(() => setState(""), 2500);
   }, [roomName]);
 
+  // ---- 功能分步引导 ----
+  // 首次进入会议室自动弹一次; 引导期间切到该步对应的面板, 让用户边看边试。
+  // 自动开启转写等"有副作用"的动作不替用户做, 由卡片内按钮触发。
+  // 步骤进度由 TourModal 内部维护(条件渲染 -> 每次打开都是全新挂载, 自然回到第一步)
+  const openTour = useCallback(() => setTourOpen(true), []);
+  const closeTour = useCallback(() => {
+    setTourOpen(false);
+    try { localStorage.setItem("lm_tour_seen", "1"); } catch {}
+  }, []);
+  // 引导切到该步对应面板并停靠(视频与面板并排, 左侧留给引导卡片);
+  // 无面板的步骤(welcome/done)不动已有面板 —— 从顶栏重开引导时不该关掉用户
+  // 正开着的面板。
+  const tourOnStep = useCallback((step) => {
+    if (step?.panel) {
+      setPanel(step.panel);
+      setDocked(true);
+    }
+  }, []);
+  const tourOnAction = useCallback((key) => {
+    if (key === "ai") {
+      if (!aiOnRef.current) toggleAiTranscribe();
+      setPanel("caption");
+    } else if (key === "invite") {
+      invite();
+    }
+  }, [invite, toggleAiTranscribe]);
+  // 首次进入自动弹出: 延迟 1.2s 等入会 UI(连接/发布)稳定后再弹, 避免与加载提示抢视线
+  useEffect(() => {
+    let seen = null;
+    try { seen = localStorage.getItem("lm_tour_seen"); } catch { return undefined; }
+    if (seen === "1") return undefined;
+    const t = setTimeout(() => setTourOpen(true), 1200);
+    return () => clearTimeout(t);
+  }, []);
+
   // ---- 全屏 ----
   const toggleFullscreen = useCallback(() => {
     setMoreOpen(false);
@@ -1085,6 +1333,8 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       }
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === "Escape") {
+        // 引导打开时 Esc 交给 TourModal 处理(只退出引导, 保留它切出来的面板)
+        if (tourOpen) return;
         if (devSettingsOpen) setDevSettingsOpen(false);
         else if (showKbd) setShowKbd(false);
         else if (moreOpen) setMoreOpen(false);
@@ -1102,7 +1352,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [toggleMute, toggleCam, toggleHand, toggleFullscreen, showKbd, moreOpen, panel, devSettingsOpen]);
+  }, [toggleMute, toggleCam, toggleHand, toggleFullscreen, showKbd, moreOpen, panel, devSettingsOpen, tourOpen]);
 
   const allHands = [
     ...(handRaised ? [{ identity, color: avColor(identity) }] : []),
@@ -1117,17 +1367,22 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
 
   const entries = [];
   // 自己: 摄像头 + 共享
+  // 本端说话 = 服务端判定(ActiveSpeakersChanged) ∪ 本地电平判定。
+  // 本地电平来自链路A的 worklet, 只在 AI 转写开启时存在; 服务端判定则对低电平设备失灵。
+  // 两个信号取并集, 任一命中即算在说话(远端只能用服务端判定, 没有我们的采集数据)。
+  const selfSpeaking = speakingIds.has(identity) || selfSpeakingByLevel;
   entries.push({
     key: `${identity}:c`, identity, self: true,
     track: camOn && localVideo ? localVideo : null,
-    hand: handRaised, micMuted: muted, sharing, speaking: localSpeaking,
+    hand: handRaised, micMuted: muted, sharing, speaking: selfSpeaking,
   });
   if (screenPubRef.current?.track) {
-    entries.push({ key: `${identity}:s`, identity, self: true, screen: true, track: screenPubRef.current.track, hand: handRaised, micMuted: muted, sharing: true, sharingAt: sharingAtRef.current || 0, speaking: localSpeaking });
+    entries.push({ key: `${identity}:s`, identity, self: true, screen: true, track: screenPubRef.current.track, hand: handRaised, micMuted: muted, sharing: true, sharingAt: sharingAtRef.current || 0, speaking: selfSpeaking });
   }
   for (const r of remotes) {
     const cam = camOf(r);
-    const speaking = dominantIdentity === r.identity;
+    // 高亮用即时说话集合; 焦点(dominantIdentity)另有防抖, 两者互不影响
+    const speaking = speakingIds.has(r.identity);
     // 远端音轨需显式挂到 <audio> 才会发声(livekit-client 不自动挂载) -> RemoteAudioSink 消费
     const audioPub = r.tracks.find((t) => t.kind === "audio" && t.isSubscribed && t.track);
     entries.push({ key: `${r.identity}:c`, identity: r.identity, track: cam ? cam.track : null, audioTrack: audioPub?.track ?? null, hand: r.handRaised, micMuted: micMutedOf(r), sharing: false, speaking });
@@ -1174,8 +1429,23 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   return (
     <div
       className={`meet${chromeHidden ? " chrome-hide" : ""}${panel && docked ? " docked" : ""}${sideResizing ? " side-resizing" : ""}`}
+      ref={rootRef}
       style={{ "--side-w": `${sideWidth}px` }}
     >
+      {/* gooey 滤镜宿主: 整个应用只挂一份, 供所有 .av-goo 的 filter: url(#goo) 引用 */}
+      <svg className="goo-defs" aria-hidden="true" focusable="false">
+        <defs>
+          <filter id="goo">
+            <feGaussianBlur in="SourceGraphic" stdDeviation="10" result="blur" />
+            <feColorMatrix
+              in="blur"
+              mode="matrix"
+              values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 22 -11"
+              result="goo"
+            />
+          </filter>
+        </defs>
+      </svg>
       {meetingEnded && (
         <div className="ended-mask">
           <div className="ended-card">
@@ -1214,7 +1484,8 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
             <span className="hands-pill" title="有人举手">✋ {allHands.map((h) => h.identity).join("、")}</span>
           )}
           {/* AI 听记组合控件: 转写开关 + 识别模型(均为会议级共享, 切换全员同步) */}
-          <div className={`ai-pill${aiTranscribe ? " on" : ""}`}>
+          {/* data-tour=ai-transcribe 圈住整组(开关+模型), 引导时一并高亮 */}
+          <div className={`ai-pill${aiTranscribe ? " on" : ""}`} data-tour="ai-transcribe">
             <button
               className="ai-part"
               title={aiTranscribe ? "AI 实时转写进行中，点击关闭" : "AI 转写已关闭，点击开启实时字幕"}
@@ -1259,6 +1530,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
           {/* 录制胶囊(常驻顶栏): 未录制=入口按钮; 录制中=红点+计时; 点击展开录制面板 */}
           <button
             className={`rec-pill${recording.active ? ` on ${recording.active.status}` : ""}`}
+            data-tour="record"
             title={
               recording.active
                 ? "会议录制中，点击查看录音列表"
@@ -1269,7 +1541,8 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
             <span className="rec-pill-dot" />
             {recording.active ? fmtClock(recording.elapsedMs) : "录制"}
           </button>
-          <button className="icon-btn" title="邀请他人" onClick={invite}><InviteIcon /></button>
+          <button className="icon-btn" data-tour="invite" title="邀请他人" onClick={invite}><InviteIcon /></button>
+          <button className="icon-btn tour-btn" data-tour="tour-replay" title="功能引导（首次进入自动播放）" onClick={openTour}>?</button>
         </div>
       </header>
 
@@ -1457,8 +1730,8 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
           <div className="side-head">
             <div className="tabs">
               <button className={`tab ${panel === "caption" ? "active" : ""}`} onClick={() => togglePanel("caption")}>字幕</button>
-              <button className={`tab ${panel === "qa" ? "active" : ""}`} onClick={() => togglePanel("qa")}>问答</button>
-              <button className={`tab ${panel === "chat" ? "active" : ""}`} onClick={() => togglePanel("chat")}>
+              <button className={`tab ${panel === "qa" ? "active" : ""}`} data-tour="tab-qa" onClick={() => togglePanel("qa")}>问答</button>
+              <button className={`tab ${panel === "chat" ? "active" : ""}`} data-tour="tab-chat" onClick={() => togglePanel("chat")}>
                 聊天{unread > 0 && panel !== "chat" ? <span className="tab-badge">{unread}</span> : null}
               </button>
               <button className={`tab ${panel === "people" ? "active" : ""}`} onClick={() => togglePanel("people")}>参会者</button>
@@ -1488,6 +1761,18 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
               )}
               {asrNotice && (
                 <div className="hint" style={{ marginTop: 0, marginBottom: 12, color: "#e5b03d" }}>{asrNotice}</div>
+              )}
+              {capNotice && (
+                <div
+                  className="hint"
+                  style={{
+                    marginTop: 0,
+                    marginBottom: 12,
+                    color: capNotice.level === "error" ? "#ff5d5d" : "#e5b03d",
+                  }}
+                >
+                  {capNotice.text}
+                </div>
               )}
               <TranscriptPanel items={transcripts} aiOn={aiTranscribe} />
             </div>
@@ -1657,6 +1942,11 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
           )}
         </aside>
       )}
+
+      {/* 功能分步引导(遮罩不拦截点击, 右侧面板仍可操作) */}
+      {tourOpen && (
+        <TourModal onClose={closeTour} onStep={tourOnStep} onAction={tourOnAction} />
+      )}
     </div>
   );
 }
@@ -1677,7 +1967,17 @@ function Spotlight({ entry, hasStrip, pinned, onUnpin }) {
       )}
       {isOff && (
         <div className="spot-avatar">
-          <div className="avatar xl" style={{ background: avColor(entry.identity) }}>{avInitial(entry.identity)}</div>
+          <div className="av-orb" data-identity={entry.identity} style={{ "--av-c": avColor(entry.identity) }}>
+            {/* 液态团: 中心一团 + 6 颗水滴。--a 决定初始角度, --k 决定各自游出的远近,
+                两者错开才能让团在音量起伏时熔接、撕裂成不同形状, 而不是一个规整的环。 */}
+            <div className="av-goo" aria-hidden="true">
+              <i className="core" />
+              {BLOB_SATELLITES.map((s, i) => (
+                <i key={i} className="s" style={{ "--a": `${s.a}deg`, "--k": s.k }} />
+              ))}
+            </div>
+            <div className="avatar xl" style={{ background: avColor(entry.identity) }}>{avInitial(entry.identity)}</div>
+          </div>
         </div>
       )}
       <VideoTwin track={!isOff ? entry.track : null} muted={!!entry.self} sel=".spot-bg" sel2=".spot-fg" />

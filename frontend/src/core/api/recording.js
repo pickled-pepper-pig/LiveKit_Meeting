@@ -30,22 +30,24 @@ export const activeRecording = (list) =>
 /**
  * 把"本房间录音"限定到当前会议(房间名会被复用, 只按 room 查会带出历次录音)。
  *
- * 分界时间取以下两者中较新者:
- *   - sessionStartMs —— 本轮会话起点(房间元数据, 首位入会者 claimHost 时写入, 全员共享;
- *     上一场点了"结束会议"后重开会重新计; 全员直接关页面则房间未清, 沿用旧值)
- *   - meeting.startedAt —— 当前场次开始时间(仅 status!=='ended'; idle 宽限期外重开会新建场次)
+ * 分界 = max(roomCreatedAtMs, sessionStartMs) —— 两者都只在"本轮会议开始"时产生,
+ * 全员一致:
+ *   - roomCreatedAtMs: LiveKit 房间创建时刻。房间因 empty_timeout 销毁后重建即刷新,
+ *     不依赖上一场是否点了"结束会议"(直接关页面时房间还活 5 分钟, 元数据会残留)
+ *   - sessionStartMs : 服务端在新一轮首位入会者声明主持人时写入房间元数据
+ * 注意不能用 meeting.startedAt 参与分界: 那是 AI 转写场次开始时间, 可能晚于本场
+ * 内更早的录音, 会把本轮自己的录音误过滤掉(它只用于 meetingId 精确匹配)。
  * 都拿不到 -> 不过滤, 退回全量(该房间无任何本轮依据)。
- * 保留规则: 进行中的录制始终保留(别人先开的必须可见);
- *   meetingId 精确命中当前场次, 或开始时间不早于分界(容差 1 分钟)即保留
- *   —— 后者覆盖"发起录制时场次尚未注册、meetingId 被归到上一场"的错归场景。
+ *
+ * 保留规则:
+ *   - 进行中的录制始终保留(别人先开的必须可见)
+ *   - meetingId 精确命中当前场次 -> 保留(覆盖"录制先发起、场次后注册导致
+ *     meetingId 归到上一场"的错归场景之外的正常归属)
+ *   - 开始时间不早于分界(容差 1 分钟) -> 保留
  */
-export function filterCurrentMeet(recordings, { meeting, sessionStartMs } = {}) {
+export function filterCurrentMeet(recordings, { meeting, sessionStartMs, roomCreatedAtMs } = {}) {
   const list = recordings ?? [];
-  const activeStart =
-    meeting && meeting.status !== "ended" && meeting.startedAt
-      ? new Date(meeting.startedAt).getTime()
-      : NaN;
-  const cands = [sessionStartMs, activeStart].filter((v) => Number.isFinite(v));
+  const cands = [roomCreatedAtMs, sessionStartMs].filter((v) => Number.isFinite(v));
   if (!cands.length) return list;
   const win = Math.max(...cands) - 60_000;
   return list.filter((r) => {

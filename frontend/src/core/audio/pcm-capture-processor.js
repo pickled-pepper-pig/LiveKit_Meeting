@@ -14,6 +14,15 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
     this.buffer = new Int16Array(0);
     this.frameCount = 0;
 
+    // 电平统计: 每 ~100ms 向主线程报一次窗口 RMS。
+    // 用途不是音频处理, 而是让 UI 能区分"没人说话/输入音过小"与"链路坏了":
+    // 输入音过小时片段会被 ASR 侧的质量过滤整段丢弃, 用户看到的只是"字幕永远不出来"。
+    // 100ms(10Hz)是按"驱动头像动画"定的: 500ms 一档动画会明显跟不上嘴。
+    // UI 侧(inputLevelRef)取的是窗口内峰值, 报得勤只会让它更准。
+    this.levelWindowSamples = Math.max(1, Math.round(this.sampleRate * 0.1));
+    this._sumSq = 0;
+    this._samples = 0;
+
     this.port.onmessage = (evt) => {
       if (evt.data === "flush") {
         this.flush();
@@ -56,6 +65,16 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
         const v = ch[i];
         const s = v < -1 ? -1 : v > 1 ? 1 : v;
         append[i] = (s * 32767) | 0;
+        this._sumSq += s * s;
+      }
+      this._samples += ch.length;
+      if (this._samples >= this.levelWindowSamples) {
+        this.port.postMessage({
+          type: "level",
+          rms: Math.sqrt(this._sumSq / this._samples),
+        });
+        this._sumSq = 0;
+        this._samples = 0;
       }
       const merged = new Int16Array(this.buffer.length + append.length);
       merged.set(this.buffer, 0);

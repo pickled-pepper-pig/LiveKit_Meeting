@@ -19,7 +19,10 @@ import {
 const POLL_MS = 5000;       // 有进行中录制: 等 egress_ended webhook 写终态
 const IDLE_POLL_MS = 15000; // 空闲: 用于发现他人(主持人)开启的录制
 
-export default function useRecording({ roomName, identity, isHost, notify, meeting = null, sessionStartMs = null }) {
+export default function useRecording({
+  roomName, identity, isHost, notify,
+  meeting = null, sessionStartMs = null, roomCreatedAtMs = null,
+}) {
   const [recordings, setRecordings] = useState([]);
   const [active, setActive] = useState(null);   // 进行中的录制行(starting/recording/stopping)
   const [busy, setBusy] = useState(false);      // 启停/删除请求进行中
@@ -32,6 +35,8 @@ export default function useRecording({ roomName, identity, isHost, notify, meeti
   meetingRef.current = meeting;
   const sessionStartRef = useRef(sessionStartMs);
   sessionStartRef.current = sessionStartMs;
+  const roomCreatedAtRef = useRef(roomCreatedAtMs);
+  roomCreatedAtRef.current = roomCreatedAtMs;
   const servedDownRef = useRef(false); // 录制服务不可用只提示一次, 避免轮询刷屏
   // stopping 期间定格的时长(见下方 effect 注释)
   const frozenForRef = useRef(null);
@@ -46,14 +51,20 @@ export default function useRecording({ roomName, identity, isHost, notify, meeti
       servedDownRef.current = false;
       // 展示列表限定到本轮会议(房间名会被复用, 新会议不该看到上一场的录音);
       // active 检测基于全量, 上一场残留在 stopping 的录制也要能被发现并收敛
-      setRecordings(filterCurrentMeet(list, { meeting: meetingRef.current, sessionStartMs: sessionStartRef.current }));
+      const visible = filterCurrentMeet(list, {
+        meeting: meetingRef.current,
+        sessionStartMs: sessionStartRef.current,
+        roomCreatedAtMs: roomCreatedAtRef.current,
+      });
+      setRecordings(visible);
       const cur = activeRecording(list);
       setActive((prev) => {
         // 状态未变则复用旧引用, 避免每秒计时被无关数据打断
         if (prev && cur && prev.id === cur.id && prev.status === cur.status) return prev;
         return cur;
       });
-      return list;
+      // 返回本轮计数, 供手动刷新给出确切反馈(计数不必等列表重渲染)
+      return { total: list.length, shown: visible.length };
     } catch (e) {
       // 录制服务未起(egress-ctl 未部署)属可容忍状态: 提示一次即可,
       // 常驻轮询下每次失败都 toast 会变成刷屏
@@ -71,7 +82,7 @@ export default function useRecording({ roomName, identity, isHost, notify, meeti
   // 没有录制, 链条跑完第一次就永久终止, 之后点「停止」也永远停在「处理中」
   // 不会自动变「已完成」。这里每次 tick 后都无条件重新排期, active 变化时
   // (依赖里带上它)effect 重建并把间隔切到 POLL_MS。
-  // meetingId / sessionStartMs 变化(当前场次、会话起点异步就绪)时立即重拉,
+  // meetingId / sessionStartMs / roomCreatedAtMs 变化(当前场次、本轮分界异步就绪)时立即重拉,
   // 保证列表按本轮会议过滤生效。
   useEffect(() => {
     let stopped = false;
@@ -89,7 +100,7 @@ export default function useRecording({ roomName, identity, isHost, notify, meeti
       stopped = true;
       if (timer) clearTimeout(timer);
     };
-  }, [refresh, active, meeting?.id, sessionStartMs]);
+  }, [refresh, active, meeting?.id, sessionStartMs, roomCreatedAtMs]);
 
   // 每秒重绘计时 —— 仅 recording 状态需要; stopping 已定格, 不必再重绘。
   useEffect(() => {

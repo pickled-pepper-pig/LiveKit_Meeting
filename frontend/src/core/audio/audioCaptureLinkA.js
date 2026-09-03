@@ -11,6 +11,33 @@
 //        └─> AudioContext(mediaStreamTrack) -> AudioWorklet -> Int16 PCM
 //                 -> WebSocket -> audio-gateway
 
+/**
+ * 采集能力探测(入会前调用)。
+ * 不支持的浏览器不会自己报错, 只会表现为"字幕永远出不来" —— 必须显式探测并明确告知。
+ * @returns {{aecSupported:boolean, workletSupported:boolean, missing:string[]}}
+ */
+export function probeCaptureSupport() {
+  const missing = [];
+  // getSupportedConstraints: 判断浏览器是否"认得" echoCancellation 这个约束。
+  // 注意它只表示能否理解该约束, 不代表本次采集一定消除了回声(质量与内核实现有关, 见 getSettings 上报)。
+  let aecSupported = false;
+  try {
+    aecSupported = Boolean(navigator.mediaDevices?.getSupportedConstraints?.().echoCancellation);
+  } catch {
+    aecSupported = false;
+  }
+  if (!aecSupported) missing.push("回声消除(AEC)");
+  // 非安全上下文下 mediaDevices 本身为 undefined, 这条由调用方原有的安全上下文检查负责
+  if (!navigator.mediaDevices?.getUserMedia) missing.push("麦克风采集(getUserMedia)");
+  // 链路A 依赖 AudioWorklet 抓 PCM; 缺失则字幕上行完全不可用(老版 Safari / IE 内核双核浏览器)
+  const workletSupported =
+    typeof AudioWorkletNode !== "undefined" &&
+    typeof AudioContext !== "undefined" &&
+    "audioWorklet" in AudioContext.prototype;
+  if (!workletSupported) missing.push("音频采集(AudioWorklet)");
+  return { aecSupported, workletSupported, missing };
+}
+
 export class AudioCaptureLinkA {
   /**
    * @param {MediaStreamTrack} localAudioTrack 已处理、将发布的音轨
@@ -25,10 +52,20 @@ export class AudioCaptureLinkA {
     // 首页选择的识别模型: SenseVoiceSmall | paraformer-zh-streaming (透传给 gateway)
     this.asrModel = opts.asrModel || "SenseVoiceSmall";
     this.onStatus = opts.onStatus || (() => {});
+    // 采集实际生效设置回调(info|null): 供上层打日志/排障用
+    this.onTrackSettings = opts.onTrackSettings || (() => {});
+    // 输入电平回调(rms 0..1, 每 ~500ms 一次): 供 UI 判断"麦克风基本没信号/输入音过小"
+    this.onInputLevel = opts.onInputLevel || (() => {});
     this._ws = null;
     this._ctx = null;
     this._node = null;
     this._running = false;
+    // 代际号: stop() 递增, 使启动进行中的 start() 在 await 回来后能察觉"已被停止", 不再复活链路
+    this._gen = 0;
+    // 进行中的 start() promise: 并发重入时复用, 防止双 context/双 worklet 同时向同一条 WS 发帧
+    this._starting = null;
+    // 上一次采集设置快照: 内容未变则不重复日志/上报(频繁静音切换会刷屏)
+    this._lastSettingsSig = null;
     this._seq = 0;
     // WS 断线重连: 指数退避 1s/2s/4s/8s, 之后保持 8s 无限重试。
     // 网关重启/网络抖动都会掐断 WS, 不重连则本端字幕从此静默死亡
@@ -67,12 +104,41 @@ export class AudioCaptureLinkA {
     }
   }
 
+  /**
+   * 启动采集。
+   * 并发保护(调用点有 4 处: 入会、静音切换、远程解除静音、设备切换):
+   * _running 只在全部就绪后才置 true, 单靠它做守卫时两次 start() 会同时穿过
+   * (中间隔着 await), 结果建出两套 ctx+worklet 往同一条 WS 发同一份 PCM
+   * -> 网关收到重复音频, 字幕重复/错乱; 且被覆盖的旧 ctx 再也 close 不掉。
+   */
   async start() {
     if (this._running) return;
-    await this._connect(true);
-    await this._startWorklet();
-    this._running = true;
-    console.log("[linkA] capture started");
+    if (this._starting) return this._starting;
+    const gen = this._gen;
+    const starting = (async () => {
+      await this._connect(true);
+      if (gen !== this._gen) return; // start 期间被 stop 了: 不建 worklet
+      try {
+        await this._startWorklet();
+      } catch (e) {
+        // 采集图构建失败(如 worklet 脚本 404 / CSP 拦截)时必须整套回收:
+        // 已建立的 WS 不关 -> 网关侧 roomALinks 计数虚高, 该房间会议永远判不了结束
+        this.stop();
+        throw e;
+      }
+      if (gen !== this._gen) return;
+      this._running = true;
+      console.log("[linkA] capture started");
+    })();
+    this._starting = starting;
+    try {
+      await starting;
+    } finally {
+      // 只清自己: 期间可能发生 stop()+start(), 不能把新一轮的 _starting 抹掉
+      if (this._starting === starting) this._starting = null;
+    }
+    // 若因 stop 而提前退出, 由 stop() 负责关掉已建立的 WS; 抛出以告知调用方未启动成功
+    if (gen !== this._gen) throw new Error("capture stopped during start");
   }
 
   /**
@@ -91,6 +157,15 @@ export class AudioCaptureLinkA {
       const ws = new WebSocket(this.gatewayWsUrl);
       this._ws = ws; // 立即持有, stop() 也能关闭 CONNECTING 中的连接
       let settled = false;
+      const fail = (msg) => {
+        if (settled) return;
+        settled = true;
+        this._pendingConnectFail = null;
+        reject(new Error(msg));
+      };
+      // stop() 会摘掉 onclose 再 close(防误判为意外断线去重连), 那样本 Promise 将永久挂起,
+      // 连带 await 它的 start()/replaceTrack 卡死 —— 这里留一个唤醒钩子给 stop()
+      if (first) this._pendingConnectFail = () => fail("capture stopped before connect");
       ws.binaryType = "arraybuffer";
       ws.onopen = () => {
         // 首帧: JSON 注册(重连后 gateway 侧会重建 ASR session)
@@ -104,17 +179,18 @@ export class AudioCaptureLinkA {
           asrModel: this.asrModel,
         }));
         settled = true;
+        this._pendingConnectFail = null;
         this._reconnectAttempt = 0;
         this.onStatus("connected");
         resolve();
       };
       ws.onerror = () => {
-        if (first && !settled) { settled = true; reject(new Error("ws linkA error")); }
+        if (first) fail("ws linkA error");
         // 重连路径: 紧随其后会触发 onclose, 统一在那里调度下次重试
       };
       ws.onclose = () => {
         if (this._ws === ws) this._ws = null;
-        if (first && !settled) { settled = true; reject(new Error("ws linkA closed")); }
+        if (first) fail("ws linkA closed");
         this._scheduleReconnect();
       };
     });
@@ -135,13 +211,100 @@ export class AudioCaptureLinkA {
     }, delay);
   }
 
+  /**
+   * 创建采集用 AudioContext。
+   * 指定 sampleRate 只是"偏好": 个别内核/设备不接受 48000(会抛 NotSupportedError),
+   * 不做兜底则整条字幕链路静默失败(用户只看到"字幕一直没出来")。
+   * 退回不指定采样率即用设备原生值 —— 网关按每帧 header 里的 sampleRate 归一化
+   * (normalizer.js), 44.1k 等任意值都能正确重采样到 16k, 因此降级是安全的。
+   * 同步修正 this._sr: 重连时的注册帧要上报真实采集值(首帧注册先于此处, 值可能仍为请求值,
+   * 但网关每帧都会用 header 里的真实采样率覆盖, 故只影响一行注册日志的显示)。
+   */
+  _createContext() {
+    this._ctxFallback = false; // 每次(重)建都重新判定, 否则 replaceTrack 后报告带旧值
+    // AudioContext 压根不存在(老内核/IE 内核双核浏览器)时直接抛明确错误:
+    // 若交给下面的 catch, 会先打出"48000Hz 不可用"的误导日志, 再抛一个 ReferenceError
+    if (typeof AudioContext === "undefined") {
+      throw new Error("当前浏览器不支持 Web Audio (AudioContext), 无法采集语音");
+    }
+    try {
+      return new AudioContext({ sampleRate: this._sr });
+    } catch (e) {
+      // 能走到这说明确实是"这个采样率不被接受"; 其余失败(如实例数达上限)由下面的裸构造再抛
+      this._ctxFallback = true;
+      console.warn(
+        `[linkA] AudioContext(${this._sr}Hz) 不可用, 回退设备原生采样率: ${e?.message ?? e}`
+      );
+      const ctx = new AudioContext();
+      this._sr = ctx.sampleRate;
+      return ctx;
+    }
+  }
+
+  /**
+   * 记录本次采集"实际生效"的音频处理设置。
+   * getUserMedia 的约束只是请求, 各内核满足方式不同; getSettings() 返回的才是这台
+   * 设备本次真正生效的值。外放出现假字幕时, 它是唯一能立刻区分
+   * "这台设备根本没做回声消除" 与 "我们网关的门控在压回声" 的证据。
+   */
+  _logTrackSettings() {
+    let s = null;
+    let ua = "?";
+    try {
+      s = this.track?.getSettings?.() ?? null;
+      // UA 也放在 try 内: 非浏览器环境(冒烟测试/SSR)下 navigator 可能不存在,
+      // 而本方法处于 start() 的 await 链上, 抛错会连带打断采集
+      ua = navigator.userAgent ?? "?";
+    } catch (e) {
+      console.warn(`[linkA] getSettings 读取失败: ${e?.message ?? e}`);
+    }
+    // sampleRate 不在 getSettings 的规范字段集内(各内核私有), 以 AudioContext 实际值为准
+    const info = {
+      browser: ua,
+      echoCancellation: s?.echoCancellation ?? null,
+      noiseSuppression: s?.noiseSuppression ?? null,
+      autoGainControl: s?.autoGainControl ?? null,
+      channelCount: s?.channelCount ?? null,
+      sampleRate: this._ctx?.sampleRate ?? null,
+      ctxFallback: Boolean(this._ctxFallback),
+      // 非 running 意味着 worklet 不会产出任何 PCM(字幕必然不出), 排障时必看
+      ctxState: this._ctx?.state ?? null,
+      // 实际用到的输入设备。AEC/NS/AGC 在 Safari 上 getSettings 不回报(NS/AGC 干脆不支持),
+      // 于是"同样的音频换个浏览器就小 30 倍"这类问题只能靠比对输入源定位。
+      // 注意: label **不在** getSettings 的字段集里(实测恒为 undefined), 设备名只能取 track.label;
+      // deviceId 是按 origin 加盐哈希的, 同一浏览器可自比, 跨浏览器对同一麦克风值不同, 不可对照。
+      deviceId: s?.deviceId ?? null,
+      deviceLabel: this.track?.label ?? null,
+    };
+    // 频繁静音/切设备会反复走到这里; 内容没变就不再刷日志、不再发请求
+    const sig = JSON.stringify(info);
+    if (sig === this._lastSettingsSig) return;
+    this._lastSettingsSig = sig;
+    console.log(
+      `[linkA] 采集实际生效: AEC=${info.echoCancellation} NS=${info.noiseSuppression} ` +
+        `AGC=${info.autoGainControl} ch=${info.channelCount} ctx=${info.sampleRate}Hz ` +
+        `state=${info.ctxState} ` +
+        `input=${info.deviceLabel ?? "?"}(${String(info.deviceId ?? "?").slice(0, 8)})` +
+        `${info.ctxFallback ? "（已回退设备原生采样率）" : ""}`
+    );
+    this.onTrackSettings(info);
+  }
+
   async _startWorklet() {
     // 复用与 LiveKit 相同的已处理音轨
     const stream = new MediaStream([this.track]);
-    const ctx = new AudioContext({ sampleRate: this._sr });
+    const ctx = this._createContext();
+    // 立刻持有: 否则 addModule 之后任何一步抛错, stop() 都拿不到它 -> context 泄漏
+    // (Chrome 每页上限 6 个, 泄漏满后此后每次入会都建不出 context)
+    this._ctx = ctx;
     await ctx.audioWorklet.addModule(
       new URL("./pcm-capture-processor.js", import.meta.url)
     );
+    // 自动播放策略下新建的 context 会是 suspended, 此时 worklet 的 process() 根本不执行:
+    // 一条 PCM 都不会发, 而日志看着一切正常 —— 必须显式拉起并报告状态
+    if (ctx.state !== "running") {
+      await ctx.resume().catch(() => {});
+    }
     const src = ctx.createMediaStreamSource(stream);
     this._node = new AudioWorkletNode(ctx, "pcm-capture", {
       numberOfInputs: 1,
@@ -153,12 +316,16 @@ export class AudioCaptureLinkA {
     src.connect(this._node);
 
     this._node.port.onmessage = (evt) => {
-      if (evt.data && evt.data.type === "pcm") {
-        const int16 = new Int16Array(evt.data.data);
-        this._sendFrame(int16, evt.data.sampleRate);
+      const d = evt.data;
+      if (!d) return;
+      if (d.type === "pcm") {
+        this._sendFrame(new Int16Array(d.data), d.sampleRate);
+      } else if (d.type === "level") {
+        // 直接透传(约 2Hz): 是否节流、如何展示由上层决定
+        this.onInputLevel(d.rms);
       }
     };
-    this._ctx = ctx;
+    this._logTrackSettings();
   }
 
   /**
@@ -168,6 +335,9 @@ export class AudioCaptureLinkA {
    * @param {MediaStreamTrack} newTrack
    */
   async replaceTrack(newTrack) {
+    // 启动进行中先等它结束(成败都无所谓): 直接 stop 会让进行中的 start 作废,
+    // 而 wasRunning 此刻还是 false -> 不会重启, 结果停在"用户以为在采集"的死状态
+    if (this._starting) await this._starting.catch(() => {});
     const wasRunning = this._running;
     this.stop();
     this.track = newTrack;
@@ -202,6 +372,8 @@ export class AudioCaptureLinkA {
 
   stop() {
     this._running = false;
+    this._gen++; // 作废进行中的 start()(它在 await 回来后比对代际自行退出, WS 由下面关闭)
+    this._lastSettingsSig = null; // 下次采集重新报告一次, 不受上次快照抑制
     if (this._reconnectTimer) {
       clearTimeout(this._reconnectTimer);
       this._reconnectTimer = null;
@@ -219,6 +391,10 @@ export class AudioCaptureLinkA {
       this._ws.onclose = null;
       this._ws.close();
     }
+    // 唤醒仍在等首帧连接的 start()(onclose 已被摘掉, 不会再触发 reject)
+    const wake = this._pendingConnectFail;
+    this._pendingConnectFail = null;
+    if (wake) wake();
     this._node = null;
     this._ctx = null;
     this._ws = null;

@@ -559,9 +559,24 @@ button.pj-join-btn.primary:active { transform: translateY(1px); box-shadow: 0 4p
 }
 .tile video { width: 100%; height: 100%; object-fit: contain; display: block; }
 .tile.pinned { box-shadow: 0 0 0 2px var(--accent); }
-/* 主说话人高亮(Jitsi: 说话时绿色描边) */
-.tile.speaking { box-shadow: 0 0 0 2.5px #27ae60; }
-.tile.speaking.pinned { box-shadow: 0 0 0 2.5px #27ae60, 0 0 0 5px var(--accent); }
+/* 说话者高亮(仿钉钉): 品牌蓝呼吸光边。
+   动画只作用于 ::after 的 opacity(可交给合成层), 不逐帧重绘 box-shadow;
+   光边画在瓦片内侧边缘, 与 .pinned 的外圈描边(box-shadow)互不遮挡。 */
+.tile.speaking::after {
+  content: "";
+  position: absolute; inset: 0;
+  border-radius: inherit;
+  border: 2px solid var(--accent);
+  box-shadow:
+    0 0 12px rgba(0, 164, 224, .55),
+    inset 0 0 10px rgba(0, 164, 224, .28);
+  animation: tile-breath 1.6s ease-in-out infinite;
+  pointer-events: none;
+}
+@keyframes tile-breath {
+  0%, 100% { opacity: .35; }
+  50%      { opacity: 1; }
+}
 .tile .tag {
   position: absolute; left: 8px; bottom: 8px;
   display: flex; align-items: center; gap: 5px;
@@ -613,6 +628,60 @@ button.pj-join-btn.primary:active { transform: translateY(1px); box-shadow: 0 4p
 .avatar.xl { width: 168px; height: 168px; font-size: 64px; }
 .avatar.md { width: 40px; height: 40px; font-size: 16px; }
 .avatar.sm { width: 20px; height: 20px; font-size: 11px; }
+
+/* 正在说话: 大画面头像背后一圈"液态团"(gooey blob)。
+   原理: 一层圆点容器套 SVG 高斯模糊 + alpha 对比滤镜(#goo), 相邻圆点会像水银一样熔成
+   一片、拉开时又断成水滴 —— 业界语音 Agent(OpenAI Realtime 那类)的常见做法。
+   关键:
+   - 水滴半径/大小全由 --lv(0..1 真实音量, JS 每 100ms 写入)用 calc 驱动, 不是固定节奏的假动画;
+   - 只有 transform/opacity 参与动画, 整组缓慢自转让水滴绕头像游动;
+   - 只在大画面用: SVG filter 开销不小, 画廊里几十个小头像各挂一个不划算,
+     小头像继续用 .tile.speaking 的描边。
+   数值按 .avatar.xl(168px) 定: 圆盘半径 84, 静止时水滴藏在盘内(看不见), 随音量游出盘外。 */
+.av-orb { position: relative; }
+.av-orb > .avatar { position: relative; z-index: 1; }  /* 团在字母背后 */
+.av-goo {
+  /* 几何以 .av-orb(=168px 圆盘) 为基准: inset -34% 后盒子边长 282px, 半宽 141。
+     水滴 lv=1 时: 距离 109 + 半径 31 = 外沿 140 < 141, 刚好不被滤镜区裁掉;
+     lv=0 时:      距离 62 + 半径 14 = 外沿 76 < 圆盘半径 84, 完全藏进盘内(看不见)。 */
+  --r0: 62px;   /* lv=0 时水滴离圆心的距离 */
+  --dr: 47px;   /* lv=1 时额外游出的距离 */
+  position: absolute;
+  inset: -34%;                  /* 给滤镜留出边缘余量, 否则团会被裁掉 */
+  filter: url(#goo);
+  opacity: calc(.06 + var(--lv, 0) * .9);
+  animation: orb-spin 9s linear infinite;
+  pointer-events: none;
+  will-change: opacity;
+}
+.av-goo i {
+  position: absolute; left: 50%; top: 50%;
+  border-radius: 50%;
+  display: block;
+}
+.av-goo .core {
+  /* lv=0 时收到 144px(< 圆盘 168)完全藏进盘内, lv=1 时涨到 198 形成一圈熔接光环 */
+  width: 64%; height: 64%;
+  margin: -32% 0 0 -32%;
+  background: var(--av-c, var(--accent));
+  transform: scale(calc(.8 + var(--lv, 0) * .3));
+}
+.av-goo .s {
+  /* 半径 31px: 最大游出距离 109 + 31 = 140, 不越过滤镜盒半宽 141 */
+  width: 22%; height: 22%;
+  margin: -11% 0 0 -11%;
+  background: var(--av-s, #35c8ff);
+  transform: rotate(var(--a)) translate(calc((var(--r0) + var(--lv, 0) * var(--dr)) * var(--k)))
+             scale(calc(.45 + var(--lv, 0) * .55));
+}
+@keyframes orb-spin { to { transform: rotate(360deg); } }
+/* SVG 滤镜定义宿主: 只为承载 <defs>, 不占位 */
+.goo-defs { position: absolute; width: 0; height: 0; overflow: hidden; }
+/* 无障碍: 关动画时水滴不自转, 但仍随音量涨缩(由 JS 驱动, 不属于 CSS 动画) */
+@media (prefers-reduced-motion: reduce) {
+  .av-goo { animation: none; }
+  .tile.speaking::after { animation: none; opacity: 1; }
+}
 
 /* 演讲者模式: 主画面铺满(模糊背景铺底 + 清晰前景, 消除黑边空感) */
 .spot-wrap {
@@ -1231,6 +1300,113 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
   .danmaku { animation: none; }
 }
 
+/* ============================================================
+ * 功能分步引导(会议室 · 聚光灯式)
+ * 交互约定: 遮罩用高亮框的巨型 box-shadow "挖孔"压暗其余区域, 全程 pointer-events:none
+ * —— 被圈住的真实按钮可直接点击, 用户边看说明边操作。
+ * 位置由 TourModal 测量目标元素([data-tour=xxx])后以内联样式写入。
+ * ============================================================ */
+/* 遮罩/高亮/卡片一律 fixed: 与 getBoundingClientRect 同为视口坐标, 无需换算
+   .meet 的偏移(fixed 不受其 overflow:hidden 裁切, 故卡片位置由组件夹在视口内)。 */
+.tour-mask {
+  /* z 高于右侧面板(.side 为 20): 无论被圈元素在顶栏还是面板标签上, 光圈都可见。
+     pointer-events:none 让压暗纯视觉 —— 面板标签、顶栏按钮照常可点。 */
+  position: fixed; inset: 0; z-index: 110;
+  pointer-events: none;
+  overflow: hidden;
+}
+/* 挖孔: 自身透明, 靠超大扩散阴影盖住整个视口 */
+.tour-spot {
+  position: absolute;
+  border-radius: 12px;
+  box-shadow: 0 0 0 9999px rgba(6, 8, 12, .62);
+  transition: top .2s ease, left .2s ease, width .2s ease, height .2s ease;
+}
+/* 呼吸光圈: 两层错开扩散, 把注意力引到目标上 */
+.tour-ring {
+  position: absolute;
+  border-radius: 12px;
+  border: 2px solid var(--accent);
+  animation: tour-pulse 1.8s ease-out infinite;
+  transition: top .2s ease, left .2s ease, width .2s ease, height .2s ease;
+}
+@keyframes tour-pulse {
+  0%   { box-shadow: 0 0 0 0 rgba(0, 164, 224, .55), 0 0 0 0 rgba(0, 164, 224, .3); }
+  70%  { box-shadow: 0 0 0 12px rgba(0, 164, 224, 0), 0 0 0 22px rgba(0, 164, 224, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(0, 164, 224, 0), 0 0 0 0 rgba(0, 164, 224, 0); }
+}
+/* 找不到目标元素时: 整屏均匀压暗, 卡片居中 */
+.tour-spot-full {
+  position: absolute; inset: 0;
+  background: rgba(6, 8, 12, .62);
+}
+
+.tour-card {
+  position: fixed; z-index: 112;
+  width: 336px;
+  background: var(--panel, rgba(26, 30, 36, .98));
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 18px 18px 14px;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, .6);
+  transition: left .2s ease, top .2s ease, opacity .18s ease;
+}
+/* 指向箭头: 贴卡片对应边, 沿边滑动到正对目标(--ax/--ay 由组件给出) */
+.tour-arrow {
+  position: absolute; width: 11px; height: 11px;
+  background: var(--panel, #1c2024);
+  border: 1px solid var(--border);
+  transform: translate(-50%, -50%) rotate(45deg);
+}
+.tour-card[data-place="bottom"] .tour-arrow { top: 0; left: var(--ax); border-right: none; border-bottom: none; }
+.tour-card[data-place="top"] .tour-arrow { top: 100%; left: var(--ax); border-left: none; border-top: none; }
+.tour-card[data-place="left"] .tour-arrow { left: 100%; top: var(--ay); border-left: none; border-bottom: none; }
+.tour-card[data-place="right"] .tour-arrow { left: 0; top: var(--ay); border-right: none; border-top: none; }
+.tour-card[data-place="center"] .tour-arrow { display: none; }
+
+.tour-close {
+  position: absolute; top: 8px; right: 10px;
+  width: 24px; height: 24px; border-radius: 6px;
+  background: transparent; color: var(--muted); font-size: 12px;
+  display: grid; place-items: center; padding: 0;
+}
+.tour-close:hover { background: var(--hover); color: #fff; }
+.tour-icon { font-size: 26px; line-height: 1; margin-bottom: 8px; }
+.tour-title { font-size: 15.5px; font-weight: 600; color: var(--fg); margin-bottom: 7px; padding-right: 20px; }
+.tour-desc { font-size: 12.5px; line-height: 1.7; color: #cfd4da; }
+.tour-tip {
+  margin-top: 9px; font-size: 11.5px; color: var(--muted);
+  border-left: 2px solid var(--accent); padding-left: 8px;
+}
+.tour-act { margin-top: 11px; width: 100%; font-size: 12.5px; }
+.tour-foot {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; margin-top: 14px; padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.tour-dots { display: flex; align-items: center; gap: 5px; }
+.tour-dot {
+  width: 6px; height: 6px; padding: 0; border-radius: 50%;
+  background: var(--border); border: none;
+  transition: background .15s, width .15s;
+}
+.tour-dot.on { background: var(--accent); width: 16px; border-radius: 4px; }
+.tour-btns { display: flex; align-items: center; gap: 7px; }
+.tour-btns button { font-size: 12px; padding: 5px 11px; }
+.tour-skip { background: transparent; color: var(--muted); }
+.tour-skip:hover { color: var(--fg); }
+/* 顶栏「?」重开入口: 与相邻 icon-btn 同尺寸, 只调字形 */
+.tour-btn { font-size: 15px; font-weight: 700; color: var(--muted); }
+.tour-btn:hover { color: var(--accent); }
+@media (prefers-reduced-motion: reduce) {
+  /* 关掉呼吸扩散与位移动画, 只留静态光圈 */
+  .tour-ring { animation: none; box-shadow: 0 0 0 3px rgba(0, 164, 224, .35); }
+  .tour-spot, .tour-ring, .tour-card { transition: none; }
+}
+@media (max-width: 560px) {
+  .tour-card { width: calc(100vw - 24px); }
+}
+
 .badge-vp {
   color: var(--warn); font-size: 11px;
   border: 1px solid var(--warn);
@@ -1295,18 +1471,31 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
 }
 .rec-refresh {
   display: inline-flex; align-items: center; gap: 5px;
-  padding: 3px 10px; font-size: 12px; background: transparent; color: var(--accent);
+  padding: 4px 11px; font-size: 12px;
+  background: transparent; color: var(--accent);
+  border: 1px solid var(--accent); border-radius: 999px;
+  transition: background .15s, opacity .15s;
 }
 .rec-refresh:hover { background: var(--panel-2); }
-.rec-refresh:disabled { opacity: .7; }
+.rec-refresh:disabled { opacity: .8; cursor: progress; }
+.rec-refresh.spinning { background: var(--accent); color: #0b1020; }
 .rec-refresh-ic { flex: none; transition: transform .2s; }
 .rec-refresh.spinning .rec-refresh-ic { animation: rec-refresh-spin .8s linear infinite; }
 @keyframes rec-refresh-spin { to { transform: rotate(360deg); } }
+.rec-refresh-hint {
+  font-size: 12px; color: var(--accent);
+  padding: 5px 9px; border-radius: 8px;
+  background: rgba(90, 160, 255, .1); border: 1px solid rgba(90, 160, 255, .25);
+  animation: rec-hint-in .2s ease-out;
+}
+@keyframes rec-hint-in { from { opacity: 0; transform: translateY(-3px); } }
 @media (prefers-reduced-motion: reduce) {
   .rec-refresh.spinning .rec-refresh-ic { animation-duration: 2.4s; }
+  .rec-refresh-hint { animation: none; }
 }
 
-.rec-list { display: flex; flex-direction: column; gap: 10px; }
+.rec-list { display: flex; flex-direction: column; gap: 10px; transition: opacity .2s; }
+.rec-list.refreshing { opacity: .45; }
 .rec-row {
   border: 1px solid var(--border);
   border-radius: 10px;

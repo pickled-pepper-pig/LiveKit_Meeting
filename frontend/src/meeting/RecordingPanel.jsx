@@ -8,7 +8,7 @@
 //
 // 删除: 二次确认后删除记录 + MinIO 文件; 进行中的录音不提供删除(后端也会拒),
 // 面板内的删除按钮仅主持人可见(token-service 会再校验一次)。
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import ConfirmDialog from "./ConfirmDialog.jsx";
 import useSignedAudioUrl from "./useSignedAudioUrl.js";
 import {
@@ -25,6 +25,8 @@ const toneVar = (tone) =>
     : tone === "warn" ? "var(--warn)"
       : tone === "ok" ? "#3ddc84"
         : "var(--muted)";
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** 删除确认框里展示的关键信息, 让操作对象明确到"哪一段录音" */
 export function RecordingBrief({ rec }) {
@@ -139,17 +141,30 @@ export default function RecordingPanel({
   onConfirmDelete,
   onRefresh,
 }) {
-  // 手动刷新: 按钮转圈作为反馈(refresh 是 async, 期间禁止重复点)
+  // 手动刷新反馈: 按钮转圈+文案变化、列表短暂置灰、完成后一行"已更新"提示。
+  // 只在请求期间反馈, 轮询自动刷新不打扰。
   const [refreshing, setRefreshing] = useState(false);
+  const [refreshMsg, setRefreshMsg] = useState("");
   const doRefresh = async () => {
     if (refreshing) return;
     setRefreshing(true);
-    try {
-      await onRefresh?.();
-    } finally {
-      setRefreshing(false);
+    setRefreshMsg("");
+    // 与请求并发下限 600ms: 本地接口常 <100ms 返回, 不加下限转圈一闪而过等于没反馈
+    const [res] = await Promise.all([Promise.resolve(onRefresh?.()), sleep(600)]);
+    setRefreshing(false);
+    // 失败(refresh 内部已 toast 并返回 null)时不报"已更新", 避免与错误提示矛盾
+    if (res) {
+      const hidden = res.total - res.shown;
+      setRefreshMsg(hidden > 0
+        ? `已更新 · 本轮 ${res.shown} 条(已隐藏上一场 ${hidden} 条)`
+        : `已更新 · 本轮录音 ${res.shown} 条`);
     }
   };
+  useEffect(() => {
+    if (!refreshMsg) return undefined;
+    const t = setTimeout(() => setRefreshMsg(""), 4000);
+    return () => clearTimeout(t);
+  }, [refreshMsg]);
   return (
     <div className="rec-panel">
       {/* 当前录制 + 启停 */}
@@ -203,17 +218,18 @@ export default function RecordingPanel({
           disabled={refreshing}
           title="立即重新拉取本房间录音列表"
         >
-          <svg className="rec-refresh-ic" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden="true">
+          <svg className="rec-refresh-ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden="true">
             <path d="M20 11a8 8 0 1 0-2.3 6" />
             <path d="M20 4v7h-7" />
           </svg>
-          刷新
+          {refreshing ? "刷新中…" : "刷新"}
         </button>
       </div>
+      {refreshMsg && <div className="rec-refresh-hint">{refreshMsg}</div>}
       {recordings.length === 0 ? (
         <div className="hint">还没有录音。主持人点「开始录制」后，会议全部音频会混音存成 MP3。</div>
       ) : (
-        <div className="rec-list">
+        <div className={`rec-list${refreshing ? " refreshing" : ""}`}>
           {recordings.map((r) => (
             <RecordingRow
               key={r.id}
