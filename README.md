@@ -434,8 +434,13 @@ cd frontend && npm i && npm run dev        # http://localhost:5173
 | egress-ctl | `GET :7889/api/recordings/:id/url` | 单条录制 presigned URL |
 | egress-ctl | `DELETE :7889/api/recordings/:id` | 删除录制(MinIO 对象 + 库行); 权限由 token-service 校验 |
 
-> ⚠️ egress-ctl(:7889) 自身不做鉴权, "仅主持人"依赖 token-service 代理层校验;
-> 生产部署须确保 7889 不对客户端网络可达(仅本机/内网) —— 真权限(SSO+RBAC)属 Phase 5。
+> ⚠️ egress-ctl(:7889) 与 audio-gateway(:7882) 已启用**内部共享密钥鉴权**（Phase 5-A）：
+> 除 `/health`（及 egress-ctl 的 `/webhook`，走 LiveKit JWT 验签）外，上表所有直连接口
+> 都必须带 `x-internal-token: $INTERNAL_TOKEN`（WS 握手用 `?internal_token=`）。
+> token 配置在仓库根 `.env`，由 token-service / plain-frontend / vite dev proxy 在服务端注入，
+> 浏览器不持有；**未配置 `INTERNAL_TOKEN` 时退回全开放**（仅本机开发，启动日志会告警）。
+> 密钥不替代网络隔离：生产仍须确保 7882/7889 不对客户端可达。真权限(SSO+RBAC)属 Phase 5 后续。
+> "仅主持人"这类业务权限仍由 token-service 代理层校验。
 
 > 前端录制统一走 token-service(:7890) 同源入口：启停由 token-service 校验
 > `caller === 房间 metadata.host` 后转发 egress-ctl(:7889)；列表/URL 全员可看。
@@ -449,6 +454,8 @@ cd frontend && npm i && npm run dev        # http://localhost:5173
 ## 环境变量
 
 参见 `.env.example`。Phase 0 用 devkey/devsecret；生产环境替换为强密钥并关闭 CORS 宽松设置。
+
+两个跨服务共享配置放**仓库根 `.env`**（各 node 服务先读自身目录再读仓库根）：`INTERNAL_TOKEN`（:7882/:7889 内部共享密钥，留空=全开放，仅本机开发）、`ALLOWED_ORIGINS`（:7890 的 CORS 白名单，逗号分隔，留空=不限制）。生成密钥：`node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"`。
 
 ---
 

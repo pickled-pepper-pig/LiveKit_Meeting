@@ -38,7 +38,14 @@ start_one() {
     echo "[warn] $name 端口 $port 被占用(pid $holder), 跳过。若是终端里的开发服务请先停掉再 start。"; return
   fi
 
-  ( cd "$dir" && nohup $cmd >"$LOG_DIR/$name.log" 2>&1 & echo $! >"$RUN_DIR/$name.pid" )
+  # 追加而非覆盖: 重启丢历史日志会让"上一场会议为什么没出字幕"这类问题无从排查
+  # (注意: 日志只增不减, 长期运行需自行轮转/清理)
+  # 后台任务必须写成"简单命令"再取 $!: 若写成 `cd d && nohup cmd &`,
+  # bash 会把整个 && 列表 fork 成一个 job, $! 记到的是包装子 shell 而非 node 本身,
+  # status.sh 据此判活就会误报(曾出现 pid 记成 start-all.sh 自己 / 已退出的 941)。
+  ( cd "$dir" || exit 1
+    nohup $cmd >>"$LOG_DIR/$name.log" 2>&1 &
+    echo $! >"$RUN_DIR/$name.pid" )
   echo "[ok]   $name 已后台启动 -> logs/$name.log (pid $(cat "$RUN_DIR/$name.pid"))"
 }
 
