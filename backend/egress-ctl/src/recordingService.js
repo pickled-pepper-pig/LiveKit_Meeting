@@ -119,9 +119,14 @@ export class RecordingService {
   // ---------------- egress 生命周期 ----------------
 
   /**
-   * 录制归属的会议场次: 查同库 audio-gateway 维护的 Meeting 表(该房间最近一场)。
+   * 录制归属的会议场次: 查同库 audio-gateway 维护的 Meeting 表(该房间**进行中**的一场)。
    * 跨服务同库不同表, 只做只读查询; 查不到(表不存在/房间从未开过会)则留 NULL,
    * 前端按 room + 时间窗兜底匹配, 不阻塞录制本身。
+   *
+   * 必须限定 Status='active': 只按 StartedAt 取最近一场时, 上一场已 ended 但本场尚未
+   * 注册链路A(录制早于转写开启)时, 录制会被归到已结束的上一场 —— 实测出现过相差 51
+   * 分钟的错归(会议 08:32 结束, 09:23 的录音挂到那场), 历史页因此显示错场录音。
+   * 宁可留 NULL 让前端按时间窗兜底, 也不能错归。
    */
   async _currentMeetingId(room) {
     try {
@@ -131,7 +136,7 @@ export class RecordingService {
         .input("room", sql.NVarChar, room)
         .query(`
           IF OBJECT_ID(N'dbo.Meeting', N'U') IS NULL SELECT CAST(NULL AS BIGINT) AS Id
-          ELSE SELECT TOP 1 Id FROM dbo.Meeting WHERE RoomName = @room ORDER BY StartedAt DESC, Id DESC;`);
+          ELSE SELECT TOP 1 Id FROM dbo.Meeting WHERE RoomName = @room AND Status = N'active' ORDER BY StartedAt DESC, Id DESC;`);
       const id = r.recordset[0]?.Id;
       return id != null ? Number(id) : null;
     } catch (err) {

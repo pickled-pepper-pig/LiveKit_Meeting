@@ -85,6 +85,26 @@ try {
 
   await call("POST", "/api/recording/stop", { room: ROOM, caller: "Host" });
 
+  // ---- 回归: 上一场已 ended 时不得把新录制错归到它 ----
+  // 真实成因: 录制早于 AI 转写开启时, 本场还没有 active 场次, 若只按 StartedAt 取
+  // 最近一场, 录制就挂到了已结束的上一场(实测错开 51 分钟)。正确行为是留 NULL。
+  await pool.request()
+    .input("room", sql.NVarChar, ROOM)
+    .query(`UPDATE dbo.Meeting SET Status = N'ended' WHERE RoomName = @room;`);
+  // 等上一段录制收敛(否则 409 已有进行中录制)
+  for (let i = 0; i < 40; i++) {
+    const l = await call("GET", `/api/recordings?room=${ROOM}`);
+    const busy = (l.json.recordings ?? []).some((r) => ["starting", "recording", "stopping"].includes(r.status));
+    if (!busy) break;
+    await sleep(1000);
+  }
+
+  const r2 = await call("POST", "/api/recording/start", { room: ROOM, caller: "Host", title: "无进行中场次" });
+  ok("上一场 ended 后仍可开始录制", r2.status === 200, `status=${r2.status} ${r2.json.error ?? ""}`);
+  ok("错归防护: ended 场次不得被回填, meetingId 留 NULL",
+    r2.json.meetingId == null, `meetingId=${r2.json.meetingId}`);
+  await call("POST", "/api/recording/stop", { room: ROOM, caller: "Host" });
+
   // 清理本脚本造出的场次(Meeting 表无外键引用它; Recording 行保留作为演示数据)
   await pool.request()
     .input("room", sql.NVarChar, ROOM)
