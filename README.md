@@ -98,6 +98,32 @@ Phase 1-F：会议业务能力
 > txt/srt 带 BOM（记事本/VLC 中文不乱码）、VTT 转义 `<>` 与 `&`。
 > 导出走 `?all=1` 取整场：默认 `HISTORY_MAX=500` 是为 LLM 问答上下文设的窗口，长会议直接导会被悄悄截掉开头。
 
+> **Phase 1 收尾：稳定性与自愈（2026-09-03）**：
+> - **录制状态机对账（A1）**：终态不再只依赖 `egress_ended` webhook（fire-and-forget，丢一条 recording/stopping
+>   就永久卡死 → 同房间开不了新录也删不掉的死锁）。egress-ctl 启动 5s 后补扫 + 每 60s 周期对账
+>   （`RECONCILE_INTERVAL_MS`/`RECONCILE_GRACE_MS` 可配）：LiveKit 侧已终态 → 用其 fileResults 补收尾；
+>   查无此 egress 且超时 → 判 failed；仍在跑 → 不动。另有 `POST /api/recording/force-fail`（人工终止）
+>   与 `POST /api/recording/reconcile`（手动触发）。Recording 表补 `UpdatedAt` 列做陈旧判定（SQL 端 DATEDIFF，免时区坑）。
+>   验证：`node backend/egress-ctl/tests/test_recording_reconcile.mjs`（24 项：真实重启丢 webhook、
+>   卡死 409→对账补 completed→再开录 200、误杀防护、force-fail 逃生口）。
+> - **ASR session 名额回收与自愈（A3）**：重连耗尽 give_up 的 session 即时从 manager 摘除释放
+>   `ASR_MAX_SESSIONS` 名额（此前永久占位 → 后续参与者全部 capacity_exceeded）；closed 不再被"复用"；
+>   音频帧发现 session 缺失时自动重建（5s 冷却）。验证：`node backend/audio-gateway/tests/test_asr_session_recovery.mjs`（16 项）。
+> - **前端链路A 断线重连（A2）**：上行 WS 指数退避重连（1/2/4/8s 封顶 8s 无限重试，重连自动重发注册帧）；
+>   字幕面板可见提示「上行断开重连中 / 多次失败字幕暂停」；订阅通道同策略退避；
+>   capacity_exceeded/session_failed 只对当事本人提示。验证：`node frontend/tests/test_linka_reconnect.mjs`（8 项）。
+> - **历史债清理（D）**：Track Egress 停止自动发起（见"链路B 状态"）；门控注释与实现对齐（已启用、
+>   含"远端关转写则门控失效"的已知局限）；`/meetings` 增加 `participantCount`（口径=曾加入人数，含中途离开）、
+>   时长口径=EndedAt−StartedAt 前端计算；Title 为预留列（恒 NULL、前端回退房间名，Phase 4 AI 纪要填充）；
+>   Meeting 孤儿场次增加运行期对账（5min 一轮，跳过本进程活跃房间）。
+> - **Endpointing 攒段调优（B）**：`SV_SILENCE_DURATION`/`SV_MAX_BUFFER`/`AGG_SILENCE_TIMEOUT`/`AGG_MAX_UTTERANCE`
+>   改为环境变量可配。实测此前"段首→出字"p50 高达 14.57s，而"说完→出字"仅 0.65s —— 延迟几乎全在攒段而非模型。
+>   **默认已固化为 0.8/15**（真实会议 41 条 vs 旧参数 92 条，`measure_latency.mjs`）：说完→出字 p50 0.65→**0.47s**、
+>   p90 1.10→**0.66s**、max 1.85→**1.01s**；段首→出字 p50 14.4→6.9s。代价：短条(<8字) 3%→15%，
+>   逐条人工核查多为自然句尾断句，可接受。复测脚本：`python3 backend/asr-service/tests/measure_endpointing.py`。
+>   同场真实会议暴露并修复落库 bug：SvSession 段起始秒数 ×1000 出小数 → `sql.BigInt` 拒收、
+>   final 全部无法落库（识别与字幕正常，仅持久化静默失败）；`participantAsrSession.js` 已 `Math.round()` 修复。
+
 > **Phase 1-D 说明**：`DB_ENABLED=true` 时 final 转写落 SQL Server（Meeting/MeetingParticipant/TranscriptSegment），
 > 未配置回退内存实现；本地开发用 Azure SQL Edge（arm64 原生，compose 的 `mssql-dev`），生产改 `.env` 的 `DB_*` 即可切公司库。
 >
@@ -130,18 +156,19 @@ Phase 1-F：会议业务能力
 Phase 0 实验表明两条链路各有价值，最终架构按"用途"分工而非二选一：
 
 - **链路 A（客户端直推）→ 实时 ASR**：延迟最低、已含浏览器 AEC、不依赖 Egress 节点、可直接控制 mute/capture。
-- **链路 B（Track Egress）→ 录制 / 服务端媒体**：服务端集中获取、不依赖客户端 AudioWorklet 上行、适合后续录制与媒体处理。
+- **录制 → RoomComposite Egress（混音音频）**：Phase 1-E 实际采用 RoomComposite（audioOnly MP3 → MinIO），不走 Track Egress；由 egress-ctl 的录制状态机 + webhook/对账收尾。
+- **链路 B（Track Egress）→ 仅保留为 A/B 对照通道**：录制改道后已**默认停止自动发起**（`EGRESS_TRACK_AUTOSTART=true` 可重新打开，接收端 `/ws/egress` 保留）。
 
 ```
                     LiveKit
                        │
-          ┌────────────┴────────────┐
-          │                         │
-      链路 A                      链路 B
-   AEC后实时PCM                Track Egress
-          │                         │
-          ▼                         ▼
-      实时 ASR                  录制/服务端媒体
+          ┌────────────┼─────────────────┐
+          │            │                 │
+      链路 A       链路 B(默认关)     RoomComposite Egress
+   AEC后实时PCM    Track Egress         audioOnly MP3
+          │            │                 │
+          ▼            ▼                 ▼
+      实时 ASR     (A/B 对照)         录制 → MinIO
           │
           ▼
      Speaker Transcript
@@ -181,6 +208,7 @@ Phase 0 实验表明两条链路各有价值，最终架构按"用途"分工而�
 >   - 触发链：track_published(webhook) → StartTrackEgress → egress 节点入会 → WebSocket 推 PCM → gateway `/ws/egress`
 >   - 依据：gateway `/stats` 链路B active=2（Alice/Bob），bytes 持续增长（614KB→12.5MB），实时 PCM 到达
 >   - 关键修复（B2 前置）：livekit.yaml 必须配 `redis`（egress 调度依赖 psrpc/redis 节点注册）；track.type 是枚举数字(0=AUDIO/1=VIDEO)
+> - **当前状态：默认不再自动发起。** 录制改走 RoomComposite、实时字幕只吃链路A 后，Track Egress 的产物无人消费（Fake ASR 结果被丢弃），属每场每轨白起一个 egress 的历史遗留。`EGRESS_TRACK_AUTOSTART=true` 可重新打开做 A/B 对照；`/ws/egress` 接收端与发起逻辑保留。
 
 ---
 
