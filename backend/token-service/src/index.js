@@ -12,14 +12,19 @@ import { readFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 
-// 加载本服务目录下的 .env（LLM_API_KEY 等，密钥复用 jitsi/silan-asr-service）
+// 加载 .env（LLM_API_KEY 等，密钥复用 jitsi/silan-asr-service）
+// 先读本服务目录, 再读仓库根: 根 .env 放跨服务共享配置(INTERNAL_TOKEN), 避免三处重复。
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 (function loadDotenv() {
-  const f = path.join(__dirname, "..", ".env");
-  if (!existsSync(f)) return;
-  for (const line of readFileSync(f, "utf8").split("\n")) {
-    const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
-    if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2];
+  for (const f of [
+    path.join(__dirname, "..", ".env"),
+    path.join(__dirname, "..", "..", "..", ".env"),
+  ]) {
+    if (!existsSync(f)) continue;
+    for (const line of readFileSync(f, "utf8").split("\n")) {
+      const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
+      if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2];
+    }
   }
 })();
 
@@ -29,7 +34,8 @@ const LLM_BASE_URL = process.env.LLM_BASE_URL ?? "https://slapi.silan.com.cn/v1"
 const LLM_MODEL = process.env.LLM_MODEL ?? "deepseek-v4-flash";
 const LLM_TEMPERATURE = Number(process.env.LLM_TEMPERATURE ?? 0.3);
 const LLM_MAX_TOKENS = Number(process.env.LLM_MAX_TOKENS ?? 4096);
-const LLM_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT ?? 60) * 1000;
+// 单次请求超时(毫秒); 旧名 LLM_TIMEOUT(单位秒)不再支持, 误配会静默偏离三个数量级
+const LLM_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS ?? 60000);
 // 输入文本最大字符数（约 2 万汉字，留足输出空间）
 const LLM_MAX_INPUT_CHARS = Number(process.env.LLM_MAX_INPUT_CHARS ?? 60000);
 // 转写条数低于此值(个位数)时, 服务端直接返回"内容较少"兜底, 不调 LLM
@@ -46,6 +52,31 @@ const EGRESS_CTL_HTTP = (process.env.EGRESS_CTL_HTTP ?? "http://localhost:7889")
 const HISTORY_MAX = Number(process.env.HISTORY_MAX ?? 500);
 
 const PORT = Number(process.env.TOKEN_SERVICE_PORT ?? 7890); // 7881 留给 LiveKit RTC TCP
+
+// ---- Phase 5-A: 调用内部服务(:7882 / :7889)时附带的共享密钥 ----
+// 两端服务已改为"除 /health、/webhook 外必须带 x-internal-token"。
+// 本服务是它们的唯一合法调用方(代理 + 权限层), 故所有出站请求统一走 gwFetch。
+// 未配置时不带头, 由服务端(同样未配置)放行 => 本机开发零改动。
+const INTERNAL_TOKEN = (process.env.INTERNAL_TOKEN ?? "").trim();
+const AUTH_HEADER = "x-internal-token";
+function gwFetch(url, opts = {}) {
+  const headers = { ...(opts.headers || {}) };
+  if (INTERNAL_TOKEN) headers[AUTH_HEADER] = INTERNAL_TOKEN;
+  return fetch(url, { ...opts, headers });
+}
+
+// 允许的浏览器来源(收紧 CORS; 默认只允许本机开发源)。
+// 生产应通过 ALLOWED_ORIGINS 显式配置对外域名, 逗号分隔。
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS ?? "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+function allowOrigin(origin) {
+  if (!origin) return true; // 非浏览器调用(服务端/命令行)无 Origin 头
+  if (ALLOWED_ORIGINS.length === 0) return true; // 未配置 => 保持开发可用
+  return ALLOWED_ORIGINS.includes(origin);
+}
+
 const API_KEY = process.env.LIVEKIT_API_KEY ?? "devkey";
 const API_SECRET = process.env.LIVEKIT_API_SECRET ?? "devsecret_please_change_in_production";
 // 默认 serverUrl (HTTPS 客户端): 经 wss 代理终结 TLS
@@ -55,12 +86,17 @@ const LIVEKIT_INSECURE_URL =
   process.env.LIVEKIT_INSECURE_URL ?? "ws://192.0.36.195:7880";
 
 const server = createServer(async (req, res) => {
-  // CORS
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  // CORS: 原先固定 "*"。改为仅对白名单来源回显 Origin(同源部署下浏览器不发跨源请求,
+  // 白名单为空时保持开发可用)。注意本服务无凭据类 header, 故不需要 Allow-Credentials。
+  const origin = req.headers.origin;
+  if (origin && allowOrigin(origin)) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  }
   if (req.method === "OPTIONS") {
-    res.writeHead(204);
+    res.writeHead(origin && allowOrigin(origin) ? 204 : 403);
     res.end();
     return;
   }
@@ -347,7 +383,7 @@ const server = createServer(async (req, res) => {
 
     const target = EGRESS_CTL_HTTP + req.url;
     try {
-      const r = await fetch(target, {
+      const r = await gwFetch(target, {
         method: req.method,
         headers: req.method === "POST" ? { "Content-Type": "application/json" } : undefined,
         body: req.method === "POST" ? JSON.stringify(forwardBody) : undefined,
@@ -392,7 +428,7 @@ const server = createServer(async (req, res) => {
       }));
     try {
       if (meetingId) {
-        const r = await fetch(`${GATEWAY_HTTP}/transcript?meetingId=${encodeURIComponent(meetingId)}`, {
+        const r = await gwFetch(`${GATEWAY_HTTP}/transcript?meetingId=${encodeURIComponent(meetingId)}`, {
           signal: AbortSignal.timeout(8000),
         });
         const data = await r.json().catch(() => ({}));
@@ -400,7 +436,7 @@ const server = createServer(async (req, res) => {
         const segments = pick(data);
         return send(200, { room: data.room, meetingId: data.meetingId, meeting: data.meeting ?? null, count: segments.length, segments });
       }
-      const r = await fetch(`${GATEWAY_HTTP}/transcript?room=${encodeURIComponent(room)}`, {
+      const r = await gwFetch(`${GATEWAY_HTTP}/transcript?room=${encodeURIComponent(room)}`, {
         signal: AbortSignal.timeout(5000),
       });
       if (!r.ok) return send(502, { error: `gateway HTTP ${r.status}` });
@@ -419,7 +455,7 @@ const server = createServer(async (req, res) => {
   // resp: { meetings: [{ id, roomName, title, status, startedAt, endedAt, segmentCount }] }
   if (url.pathname === "/api/meetings" && req.method === "GET") {
     try {
-      const r = await fetch(`${GATEWAY_HTTP}/meetings`, { signal: AbortSignal.timeout(8000) });
+      const r = await gwFetch(`${GATEWAY_HTTP}/meetings`, { signal: AbortSignal.timeout(8000) });
       const data = await r.json().catch(() => ({}));
       res.writeHead(r.ok ? 200 : 502, { "Content-Type": "application/json" });
       res.end(JSON.stringify(r.ok ? data : { error: data?.error ?? `gateway HTTP ${r.status}` }));
@@ -428,6 +464,38 @@ const server = createServer(async (req, res) => {
       res.writeHead(502, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: `会议列表不可用: ${e.message}` }));
     }
+    return;
+  }
+
+  // ---- 采集能力/实际生效设置上报(排障用) ----
+  // body: { room, identity, browser, echoCancellation, noiseSuppression,
+  //         autoGainControl, channelCount, sampleRate, ctxFallback, ctxState,
+  //         deviceId, deviceLabel }
+  // 仅落服务端日志: getUserMedia 的约束只是请求, 各内核满足方式不同, 出问题时
+  // 需要知道"这台设备本次真正生效了什么"(例如外放假字幕到底是没做 AEC 还是网关门控在压)。
+  // deviceId/label 用来判定是不是换了输入设备 —— Safari 不回报 NS/AGC, 只能靠输入源比对。
+  if (url.pathname === "/api/capture-report" && req.method === "POST") {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    let p = {};
+    try {
+      p = JSON.parse(body || "{}");
+    } catch {
+      p = {};
+    }
+    const pick = (v) => (typeof v === "boolean" || typeof v === "number" ? v : null);
+    // 单行日志: 换行/制表会截断字段; deviceId 是长哈希, 只留前缀即可区分
+    const str = (v, max) =>
+      String(v ?? "?").replace(/[\r\n\t]+/g, " ").slice(0, max);
+    console.log(
+      `[capture-report] room=${str(p.room, 80)} participant=${str(p.identity, 60)} ` +
+        `AEC=${pick(p.echoCancellation)} NS=${pick(p.noiseSuppression)} AGC=${pick(p.autoGainControl)} ` +
+        `ch=${pick(p.channelCount)} ctx=${pick(p.sampleRate)}Hz fallback=${p.ctxFallback ? 1 : 0} ` +
+        `state=${str(p.ctxState, 12)} input=${str(p.deviceLabel, 60)}#${str(p.deviceId, 12)} ` +
+        `ua=${str(p.browser, 200)}`
+    );
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
     return;
   }
 
@@ -556,11 +624,14 @@ function buildUserPrompt(question, messages) {
   for (const msg of [...messages].reverse()) {
     const ts = Number(msg.ts) || Date.now();
     const line = `[${new Date(ts).toLocaleTimeString("zh-CN", { hour12: false })}] ${msg.sender || "unknown"}：${msg.text || ""}`;
-    total += line.length;
-    if (total > LLM_MAX_INPUT_CHARS) {
+    if (total + line.length > LLM_MAX_INPUT_CHARS) {
       truncated = true;
+      // 一条都塞不下时仍保留最近一条(截断它自身): 否则模型只看到问题、
+      // 看不到任何转写, 在"不要拒答"的系统提示下只能编造内容
+      if (!selected.length) selected.push(line.slice(0, LLM_MAX_INPUT_CHARS));
       break;
     }
+    total += line.length;
     selected.push(line);
   }
   selected.reverse();

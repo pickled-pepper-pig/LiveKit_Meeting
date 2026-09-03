@@ -1,6 +1,9 @@
 // P1-A 端到端验证: 合成中文语音 -> 链路A -> gateway -> funasr -> partial/final -> 订阅者
 // 用法: node test_p1a_asr.js <wav路径> <participant> [link]
-import { WebSocket } from "ws";
+// gateway(:7882) 已启用内部鉴权: WS 握手加 x-internal-token
+import { WebSocket as RawWebSocket } from "ws";
+import { patchWebSocket } from "../../tests/lib/internal-auth.mjs";
+const WebSocket = patchWebSocket(RawWebSocket);
 import { readFileSync } from "node:fs";
 
 const WAV = process.argv[2] || "/tmp/asr_test_16k.wav";

@@ -16,12 +16,43 @@
 // 超过宽限再进同名房间 = 开新的一场, 问答/总结上下文不再混入上次会议内容。
 const MEETING_IDLE_GRACE_MS = Number(process.env.MEETING_IDLE_GRACE_MS ?? 5 * 60 * 1000);
 
+// 决策/待办正文与负责人的入库长度上限(与 SQL Server 列宽一致; 超长截断而不是让整次
+// 写入失败 —— LLM 输出长度不可控, 单条超长不该连带丢掉本场其它纪要项)
+const AI_TEXT_MAX = 1024;
+const AI_OWNER_MAX = 128;
+
+/**
+ * 归一化纪要条目(内存/SQL Server 两个实现共用, 保证 DB_ENABLED 两侧行为一致):
+ * 正文必须是非空字符串否则丢弃; owner 空串归一为 null; sourceStartMs 非有限数归一为 null;
+ * todos 额外把 status 收敛为 open/done。
+ */
+export function normAiItems(items, { withStatus = false } = {}) {
+  const out = [];
+  for (const it of Array.isArray(items) ? items : []) {
+    const text = typeof it?.text === "string" ? it.text.trim() : "";
+    if (!text) continue;
+    const src = Number(it?.sourceStartMs);
+    const row = {
+      text: text.slice(0, AI_TEXT_MAX),
+      owner: typeof it?.owner === "string" && it.owner.trim()
+        ? it.owner.trim().slice(0, AI_OWNER_MAX)
+        : null,
+      sourceStartMs: Number.isFinite(src) ? Math.trunc(src) : null,
+    };
+    if (withStatus) row.status = it?.status === "done" ? "done" : "open";
+    out.push(row);
+  }
+  return out;
+}
+
 class MemoryTranscriptStore {
   constructor() {
     this.current = new Map();         // room -> 当前这一场 meeting row
     this.meetingLog = [];             // 所有会议(同名房间多场), 供 /meetings 列举
     this.participants = new Map();    // `${meetingId}:${participant}` -> participant row
     this.segments = new Map();        // room -> segment row[]
+    this.decisions = new Map();       // meetingId -> decision row[]  (Phase 4 AI 纪要)
+    this.todos = new Map();           // meetingId -> todo row[]      (Phase 4 AI 纪要)
     this._id = 0;                     // 模拟 BIGINT IDENTITY
   }
 
@@ -193,14 +224,78 @@ class MemoryTranscriptStore {
       .sort((a, b) => b.startedAt - a.startedAt);
   }
 
+  /**
+   * 写入某一场的 AI 纪要(决策/待办/标题) —— 与 SqlServerTranscriptStore.saveMeetingAi 同构。
+   * 覆盖式重写(整表替换该场), title 只在当前为 NULL 时写入。
+   */
+  async saveMeetingAi(meetingId, payload = {}) {
+    const mid = Number(meetingId);
+    const m = this.meetingLog.find((x) => x.id === mid);
+    const res = { ok: false, meetingId: mid, titleUpdated: false, decisions: 0, todos: 0 };
+    if (!m) return { ...res, error: `meeting ${mid} not found` };
+
+    let titleUpdated = false;
+    const title = typeof payload.title === "string" && payload.title.trim()
+      ? payload.title.trim().slice(0, 256)
+      : null;
+    if (title && m.title == null) {
+      m.title = title;
+      titleUpdated = true;
+    }
+
+    let decisionCount = 0;
+    if (payload.decisions != null) {
+      const rows = normAiItems(payload.decisions).map((d) => ({
+        id: this._nextId(),
+        meetingId: mid,
+        ...d,
+        createdAt: this._now(),
+      }));
+      this.decisions.set(mid, rows);
+      decisionCount = rows.length;
+    }
+    let todoCount = 0;
+    if (payload.todos != null) {
+      const rows = normAiItems(payload.todos, { withStatus: true }).map((t) => ({
+        id: this._nextId(),
+        meetingId: mid,
+        ...t,
+        createdAt: this._now(),
+      }));
+      this.todos.set(mid, rows);
+      todoCount = rows.length;
+    }
+    return { ok: true, meetingId: mid, titleUpdated, decisions: decisionCount, todos: todoCount };
+  }
+
+  /** 读取某一场的 AI 纪要; 场次不存在返回 null(与 getMeetingById 一致) */
+  async getMeetingAi(meetingId) {
+    const mid = Number(meetingId);
+    const m = this.meetingLog.find((x) => x.id === mid);
+    if (!m) return null;
+    return {
+      meetingId: mid,
+      roomName: m.roomName,
+      title: m.title ?? null,
+      decisions: (this.decisions.get(mid) ?? []).map((r) => ({ ...r })),
+      todos: (this.todos.get(mid) ?? []).map((r) => ({ ...r })),
+    };
+  }
+
   async stats() {
     let totalSegments = 0;
     for (const arr of this.segments.values()) totalSegments += arr.length;
+    let decisions = 0;
+    for (const arr of this.decisions.values()) decisions += arr.length;
+    let todos = 0;
+    for (const arr of this.todos.values()) todos += arr.length;
     return {
       store: "memory",
       meetings: this.meetingLog.length,
       participants: this.participants.size,
       segments: totalSegments,
+      decisions,
+      todos,
     };
   }
 }

@@ -3,7 +3,10 @@
 //   2) 断开连接 -> 触发参会者离开 + 会议结束
 //   3) 查询 /transcript?room= 与 /meetings 验证持久化结果
 // 用法: node test_t1_persist.js <wav> <participant> [room]
-import { WebSocket } from "ws";
+// gateway(:7882) 已启用内部鉴权: WS 握手加 header, 本脚本用 http.get 故手工带 token
+import { WebSocket as RawWebSocket } from "ws";
+import { patchWebSocket, authHeaders } from "../../tests/lib/internal-auth.mjs";
+const WebSocket = patchWebSocket(RawWebSocket);
 import { readFileSync } from "node:fs";
 import http from "node:http";
 
@@ -39,7 +42,7 @@ function padHeader(obj) {
 
 function httpGet(path) {
   return new Promise((resolve, reject) => {
-    http.get(HTTP + path, (res) => {
+    http.get(HTTP + path, { headers: authHeaders() }, (res) => {
       let d = "";
       res.on("data", (c) => (d += c));
       res.on("end", () => resolve(JSON.parse(d)));

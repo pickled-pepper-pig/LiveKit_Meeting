@@ -10,6 +10,8 @@
 //      保证实时字幕链路不受持久化故障影响(调用方 fire-and-forget 安全)。
 //   3) 与 sql/schema.sql / sql/init.sql 的 T-SQL 表结构一一对应。
 import sql from "mssql";
+// 决策/待办条目的入参归一化与 MemoryTranscriptStore 共用同一实现(见 transcriptStore.js)
+import { normAiItems } from "./transcriptStore.js";
 
 // 会议"空闲宽限": 同名房间在该时间内重新入会视为同一场会议的延续
 // (断开重连、刷新页面、关掉再开 AI 转写都会让链路A 连接短暂断开 -> 会议被标记 ended);
@@ -80,6 +82,33 @@ const DDL = [
      );
      CREATE INDEX IX_TS_Meeting_EndMs ON dbo.TranscriptSegment (MeetingId, EndMs);
      CREATE INDEX IX_TS_Speaker ON dbo.TranscriptSegment (Speaker, CreatedAt);
+   END`,
+  // MeetingDecision (Phase 4 AI 纪要)
+  `IF OBJECT_ID(N'dbo.MeetingDecision', N'U') IS NULL
+   BEGIN
+     CREATE TABLE dbo.MeetingDecision (
+       Id            BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_MeetingDecision PRIMARY KEY,
+       MeetingId     BIGINT                NOT NULL CONSTRAINT FK_MD_Meeting REFERENCES dbo.Meeting(Id),
+       Text          NVARCHAR(1024)        NOT NULL,
+       Owner         NVARCHAR(128)         NULL,
+       SourceStartMs BIGINT                NULL,
+       CreatedAt     DATETIME2(3)          NOT NULL CONSTRAINT DF_MD_CreatedAt DEFAULT SYSUTCDATETIME()
+     );
+     CREATE INDEX IX_MD_MeetingId ON dbo.MeetingDecision (MeetingId);
+   END`,
+  // MeetingTodo (Phase 4 AI 纪要)
+  `IF OBJECT_ID(N'dbo.MeetingTodo', N'U') IS NULL
+   BEGIN
+     CREATE TABLE dbo.MeetingTodo (
+       Id            BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_MeetingTodo PRIMARY KEY,
+       MeetingId     BIGINT                NOT NULL CONSTRAINT FK_MT_Meeting REFERENCES dbo.Meeting(Id),
+       Text          NVARCHAR(1024)        NOT NULL,
+       Owner         NVARCHAR(128)         NULL,
+       Status        NVARCHAR(16)          NOT NULL CONSTRAINT DF_MT_Status DEFAULT N'open',
+       SourceStartMs BIGINT                NULL,
+       CreatedAt     DATETIME2(3)          NOT NULL CONSTRAINT DF_MT_CreatedAt DEFAULT SYSUTCDATETIME()
+     );
+     CREATE INDEX IX_MT_MeetingId ON dbo.MeetingTodo (MeetingId);
    END`,
 ];
 
@@ -525,20 +554,161 @@ export class SqlServerTranscriptStore {
     }, []);
   }
 
+  /**
+   * 写入某一场的 AI 纪要(决策/待办/标题) —— Phase 4。
+   *
+   * 覆盖式重写: 先按 MeetingId 删旧再插新, 同一场重复生成不会产生重复行。
+   * 注意这会把 MeetingTodo.Status 一并重置为 open(表默认值), 人工维护过的流转状态
+   * 会被清掉 —— 调用方(前端"重新生成纪要")应提示确认。
+   *
+   * 语义: 传入对应字段才动该字段; decisions/todos 传空数组 = 明确清空, 不传 = 不动。
+   * title 只在当前为 NULL 时写入(人工改过的标题不被 AI 覆盖)。
+   *
+   * @param {number} meetingId
+   * @param {{ title?: string, decisions?: Array, todos?: Array }} payload
+   * @returns {Promise<{ok:boolean, meetingId:number, titleUpdated:boolean,
+   *                    decisions:number, todos:number}>}
+   */
+  async saveMeetingAi(meetingId, payload = {}) {
+    const mid = Number(meetingId);
+    const decisions = payload.decisions != null ? normAiItems(payload.decisions) : null;
+    const todos = payload.todos != null ? normAiItems(payload.todos, { withStatus: true }) : null;
+    const title = typeof payload.title === "string" && payload.title.trim()
+      ? payload.title.trim().slice(0, 256)
+      : null;
+    const empty = { ok: false, meetingId: mid, titleUpdated: false, decisions: 0, todos: 0 };
+
+    return this._run(async (pool) => {
+      // 场次必须存在: 两张子表都有 FK, 且不存在时写入只会留下孤儿错误日志
+      const exists = await pool
+        .request()
+        .input("id", sql.BigInt, mid)
+        .query(`SELECT 1 AS x FROM dbo.Meeting WHERE Id = @id;`);
+      if (!exists.recordset.length) return { ...empty, error: `meeting ${mid} not found` };
+
+      let titleUpdated = false;
+      if (title) {
+        const r = await pool
+          .request()
+          .input("id", sql.BigInt, mid)
+          .input("title", sql.NVarChar, title)
+          .query(`
+            UPDATE dbo.Meeting SET Title = @title WHERE Id = @id AND Title IS NULL;
+            SELECT @@ROWCOUNT AS Affected;`);
+        titleUpdated = Number(r.recordset[0]?.Affected ?? 0) > 0;
+      }
+
+      // 整场纪要在一个事务内替换: 中途失败(如某条文本超长被驱动拒绝)不能留下
+      // "旧的已删、新的只写了一半"的状态
+      const tx = new sql.Transaction(pool);
+      await tx.begin();
+      try {
+        let decisionCount = 0;
+        if (decisions) {
+          await new sql.Request(tx)
+            .input("id", sql.BigInt, mid)
+            .query(`DELETE FROM dbo.MeetingDecision WHERE MeetingId = @id;`);
+          for (const d of decisions) {
+            await new sql.Request(tx)
+              .input("id", sql.BigInt, mid)
+              .input("text", sql.NVarChar, d.text)
+              .input("owner", sql.NVarChar, d.owner)
+              .input("src", sql.BigInt, d.sourceStartMs)
+              .query(`
+                INSERT INTO dbo.MeetingDecision (MeetingId, Text, Owner, SourceStartMs)
+                VALUES (@id, @text, @owner, @src);`);
+            decisionCount++;
+          }
+        }
+        let todoCount = 0;
+        if (todos) {
+          await new sql.Request(tx)
+            .input("id", sql.BigInt, mid)
+            .query(`DELETE FROM dbo.MeetingTodo WHERE MeetingId = @id;`);
+          for (const t of todos) {
+            await new sql.Request(tx)
+              .input("id", sql.BigInt, mid)
+              .input("text", sql.NVarChar, t.text)
+              .input("owner", sql.NVarChar, t.owner)
+              .input("status", sql.NVarChar, t.status)
+              .input("src", sql.BigInt, t.sourceStartMs)
+              .query(`
+                INSERT INTO dbo.MeetingTodo (MeetingId, Text, Owner, Status, SourceStartMs)
+                VALUES (@id, @text, @owner, @status, @src);`);
+            todoCount++;
+          }
+        }
+        await tx.commit();
+        return { ok: true, meetingId: mid, titleUpdated, decisions: decisionCount, todos: todoCount };
+      } catch (e) {
+        await tx.rollback().catch(() => {});
+        throw e;
+      }
+    }, empty);
+  }
+
+  /**
+   * 读取某一场的 AI 纪要(决策/待办 + 标题)。
+   * @returns {Promise<{meetingId:number, title:string|null, decisions:Array, todos:Array}|null>}
+   *   场次不存在返回 null(与 getMeetingById 一致); DB 不可用返回 null。
+   */
+  async getMeetingAi(meetingId) {
+    const mid = Number(meetingId);
+    return this._run(async (pool) => {
+      const m = await pool
+        .request()
+        .input("id", sql.BigInt, mid)
+        .query(`SELECT Id, RoomName, Title FROM dbo.Meeting WHERE Id = @id;`);
+      if (!m.recordset.length) return null;
+      const [ds, ts] = await Promise.all([
+        pool.request().input("id", sql.BigInt, mid).query(`
+          SELECT Id, Text, Owner, SourceStartMs, CreatedAt
+          FROM dbo.MeetingDecision WHERE MeetingId = @id ORDER BY Id;`),
+        pool.request().input("id", sql.BigInt, mid).query(`
+          SELECT Id, Text, Owner, Status, SourceStartMs, CreatedAt
+          FROM dbo.MeetingTodo WHERE MeetingId = @id ORDER BY Id;`),
+      ]);
+      return {
+        meetingId: mid,
+        roomName: m.recordset[0].RoomName,
+        title: m.recordset[0].Title ?? null,
+        decisions: ds.recordset.map((r) => ({
+          id: Number(r.Id),
+          text: r.Text,
+          owner: r.Owner ?? null,
+          sourceStartMs: r.SourceStartMs != null ? Number(r.SourceStartMs) : null,
+          createdAt: r.CreatedAt,
+        })),
+        todos: ts.recordset.map((r) => ({
+          id: Number(r.Id),
+          text: r.Text,
+          owner: r.Owner ?? null,
+          status: r.Status,
+          sourceStartMs: r.SourceStartMs != null ? Number(r.SourceStartMs) : null,
+          createdAt: r.CreatedAt,
+        })),
+      };
+    }, null);
+  }
+
   async stats() {
     return this._run(async (pool) => {
       const r = await pool.request().query(`
         SELECT
           (SELECT COUNT(*) FROM dbo.Meeting) AS meetings,
           (SELECT COUNT(*) FROM dbo.MeetingParticipant) AS participants,
-          (SELECT COUNT(*) FROM dbo.TranscriptSegment) AS segments;`);
+          (SELECT COUNT(*) FROM dbo.TranscriptSegment) AS segments,
+          (SELECT COUNT(*) FROM dbo.MeetingDecision) AS decisions,
+          (SELECT COUNT(*) FROM dbo.MeetingTodo) AS todos;`);
       const row = r.recordset[0];
       return {
         store: "mssql",
         meetings: Number(row.meetings),
         participants: Number(row.participants),
         segments: Number(row.segments),
+        decisions: Number(row.decisions),
+        todos: Number(row.todos),
       };
-    }, { store: "mssql", meetings: -1, participants: -1, segments: -1, error: "db unavailable" });
+    }, { store: "mssql", meetings: -1, participants: -1, segments: -1, decisions: -1, todos: -1, error: "db unavailable" });
   }
 }

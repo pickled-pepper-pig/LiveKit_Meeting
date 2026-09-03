@@ -10,6 +10,8 @@
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+// egress-ctl(:7889)/gateway(:7882) 已启用内部鉴权: 导入即对内部端口自动带 token
+import "../../../tests/lib/internal-auth.mjs";
 
 const API = "http://localhost:7890";      // 前端同源入口
 const GATEWAY = "http://localhost:7882";  // 场次/转写

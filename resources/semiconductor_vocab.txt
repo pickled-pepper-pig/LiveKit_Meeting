@@ -96,3 +96,6 @@ co boss=CoWoS
 Co Boss=CoWoS
 co bos=CoWoS
 CoBos=CoWoS
+
+# 「工艺」常被听成同音「公艺」(真实会议转写实测)
+公艺=工艺

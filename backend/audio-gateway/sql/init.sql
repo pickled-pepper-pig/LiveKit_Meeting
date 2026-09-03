@@ -129,3 +129,41 @@ BEGIN
     CREATE INDEX IX_Recording_Egress ON dbo.Recording (EgressId);
 END
 GO
+
+-- ----------------------------------------------------------------------------
+-- 5. 会议决策 (MeetingDecision)  -- Phase 4 AI 纪要
+--    AI 从转写中提炼的"已达成的决定", 一条一行; 由 gateway 的 saveMeetingAi
+--    覆盖式重写(先删后插), 见 src/persistence/sqlServerStore.js。
+-- ----------------------------------------------------------------------------
+IF OBJECT_ID(N'dbo.MeetingDecision', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.MeetingDecision (
+        Id            BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_MeetingDecision PRIMARY KEY,
+        MeetingId     BIGINT                NOT NULL CONSTRAINT FK_MD_Meeting REFERENCES dbo.Meeting(Id),
+        Text          NVARCHAR(1024)        NOT NULL,
+        Owner         NVARCHAR(128)         NULL,                      -- 负责人(转写中未提及则 NULL)
+        SourceStartMs BIGINT                NULL,                      -- 依据的转写段 StartMs(墙上毫秒), 可空
+        CreatedAt     DATETIME2(3)          NOT NULL CONSTRAINT DF_MD_CreatedAt DEFAULT SYSUTCDATETIME()
+    );
+    CREATE INDEX IX_MD_MeetingId ON dbo.MeetingDecision (MeetingId);
+END
+GO
+
+-- ----------------------------------------------------------------------------
+-- 6. 会议待办 (MeetingTodo)  -- Phase 4 AI 纪要
+--    Status 供后续人工流转(open/done); 整场重新生成会覆盖并把它重置为 open。
+-- ----------------------------------------------------------------------------
+IF OBJECT_ID(N'dbo.MeetingTodo', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.MeetingTodo (
+        Id            BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_MeetingTodo PRIMARY KEY,
+        MeetingId     BIGINT                NOT NULL CONSTRAINT FK_MT_Meeting REFERENCES dbo.Meeting(Id),
+        Text          NVARCHAR(1024)        NOT NULL,
+        Owner         NVARCHAR(128)         NULL,
+        Status        NVARCHAR(16)          NOT NULL CONSTRAINT DF_MT_Status DEFAULT N'open', -- open/done
+        SourceStartMs BIGINT                NULL,
+        CreatedAt     DATETIME2(3)          NOT NULL CONSTRAINT DF_MT_CreatedAt DEFAULT SYSUTCDATETIME()
+    );
+    CREATE INDEX IX_MT_MeetingId ON dbo.MeetingTodo (MeetingId);
+END
+GO

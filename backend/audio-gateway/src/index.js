@@ -16,6 +16,7 @@
 
 import { WebSocketServer } from "ws";
 import { createServer } from "node:http";
+import { timingSafeEqual } from "node:crypto";
 import { readFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,18 +29,58 @@ import { GateObserver } from "./gateObserver.js";
 import { MemoryTranscriptStore } from "./persistence/transcriptStore.js";
 import { SqlServerTranscriptStore } from "./persistence/sqlServerStore.js";
 
-// 加载本服务目录下的 .env(DB_* 等配置; 与 token-service 一致)
+// 加载 .env(DB_* 等配置; 与 token-service 一致)
+// 先读本服务目录, 再读仓库根: 根 .env 放跨服务共享配置(INTERNAL_TOKEN)。
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 (function loadDotenv() {
-  const f = path.join(__dirname, "..", ".env");
-  if (!existsSync(f)) return;
-  for (const line of readFileSync(f, "utf8").split("\n")) {
-    const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
-    if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2];
+  for (const f of [
+    path.join(__dirname, "..", ".env"),
+    path.join(__dirname, "..", "..", "..", ".env"),
+  ]) {
+    if (!existsSync(f)) continue;
+    for (const line of readFileSync(f, "utf8").split("\n")) {
+      const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
+      if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2];
+    }
   }
 })();
 
 const PORT = Number(process.env.AUDIO_GATEWAY_PORT ?? 7882);
+
+// ---- Phase 5-A: 内部共享密钥鉴权 ----
+// 本服务(:7882)与 egress-ctl(:7889) 一样属于内部服务, 只应由 token-service(代理+权限层)、
+// plain-frontend / vite 反代与 egress-ctl 访问。历史上它零鉴权 + 全量开放,
+// 任何能摸到该端口的人都能拉走任意会议全文转写(/transcript)。
+// INTERNAL_TOKEN 未设置 => 退回全开放(仅本机开发可用), 启动时高亮告警。
+const INTERNAL_TOKEN = (process.env.INTERNAL_TOKEN ?? "").trim();
+const AUTH_ENABLED = INTERNAL_TOKEN.length > 0;
+const AUTH_HEADER = "x-internal-token";
+// WS 握手只能带 query(egress 容器直连时无法自定义 header), 故 WS 两个路径都收 query token
+const AUTH_QUERY = "internal_token";
+
+/** 常数时间比较, 避免通过响应时延侧信道猜 token */
+function safeEq(a, b) {
+  const ba = Buffer.from(String(a));
+  const bb = Buffer.from(String(b));
+  return ba.length === bb.length && timingSafeEqual(ba, bb);
+}
+
+/** 从请求头(优先)或 query 中取内部 token */
+function presentedToken(req, url) {
+  const h = req.headers[AUTH_HEADER];
+  if (typeof h === "string" && h) return h;
+  const arr = Array.isArray(h) ? h : null;
+  if (arr?.[0]) return arr[0];
+  return url.searchParams?.get(AUTH_QUERY) ?? "";
+}
+
+/** 内部鉴权: 通过返回 true; 未通过时返回 false 并由调用方回 401/403 */
+function internalOk(req, url) {
+  if (!AUTH_ENABLED) return true;
+  const got = presentedToken(req, url);
+  return !!got && safeEq(got, INTERNAL_TOKEN);
+}
+
 // ASR 目标采样率: 无论上游(链路A/Egress)是多少, 统一归一到此值 (文档 §7)
 const ASR_SAMPLE_RATE = Number(process.env.ASR_TARGET_SAMPLE_RATE ?? 16000);
 const normalizer = new AudioNormalizer({ targetSampleRate: ASR_SAMPLE_RATE, channels: 1 });
@@ -225,11 +266,48 @@ function emitSegment(p) {
 }
 
 // ---------- HTTP + WebSocket ----------
+
+/** 读取请求体(JSON); 超过上限直接拒绝, 避免被超大 body 打爆内存 */
+const MAX_BODY_BYTES = 256 * 1024;
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on("data", (c) => {
+      size += c.length;
+      if (size > MAX_BODY_BYTES) {
+        reject(Object.assign(new Error("body too large"), { statusCode: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      if (!raw.trim()) return resolve({});
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(Object.assign(new Error("invalid JSON body"), { statusCode: 400 }));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
 const httpServer = createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
+  const json = (code, obj) => {
+    res.writeHead(code, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(obj));
+  };
   if (url.pathname === "/health") {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ok: true, participants: participants.size }));
+    json(200, { ok: true, participants: participants.size, auth: AUTH_ENABLED });
+    return;
+  }
+  // 除 /health(存活探针, 不含业务数据)外, 全部接口需内部 token。
+  if (!internalOk(req, url)) {
+    json(401, { error: "internal token required" });
     return;
   }
   if (url.pathname === "/stats") {
@@ -277,12 +355,43 @@ const httpServer = createServer(async (req, res) => {
     return;
   }
   if (url.pathname === "/meetings") {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ meetings: await transcriptStore.listMeetings() }));
+    json(200, { meetings: await transcriptStore.listMeetings() });
     return;
   }
-  res.writeHead(404, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({ error: "not found" }));
+
+  // ---- Phase 4: AI 纪要(决策/待办/标题)读写 ----
+  // 前端只连同源 token-service(:7890), 这里由 token-service 服务端转调, 故无 CORS。
+  //   POST /meeting/:id/ai   body { title?, decisions?:[{text,owner?,sourceStartMs?}],
+  //                                todos?:[{text,owner?,status?,sourceStartMs?}] }
+  //   GET  /meeting/:id/ai   -> { meetingId, roomName, title, decisions:[], todos:[] }
+  // 覆盖式重写(同一场重复生成不产生重复行); title 仅在原为 NULL 时写入。
+  const aiMatch = url.pathname.match(/^\/meeting\/(\d+)\/ai$/);
+  if (aiMatch) {
+    const meetingId = Number(aiMatch[1]);
+    if (req.method === "GET") {
+      const ai = await transcriptStore.getMeetingAi(meetingId);
+      if (!ai) return json(404, { error: `meeting ${meetingId} not found` });
+      return json(200, ai);
+    }
+    if (req.method === "POST") {
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (e) {
+        return json(e.statusCode ?? 400, { error: e.message });
+      }
+      const hasPayload = body.title != null || body.decisions != null || body.todos != null;
+      if (!hasPayload) return json(400, { error: "empty payload: need title / decisions / todos" });
+      const result = await transcriptStore.saveMeetingAi(meetingId, body);
+      // store 永不 reject: 用 error/ok 字段映射状态码, 便于调用方区分"没这场次"和"库挂了"
+      if (result.error) return json(404, result);
+      if (!result.ok) return json(503, { ...result, error: "store unavailable" });
+      return json(200, result);
+    }
+    return json(405, { error: "method not allowed" });
+  }
+
+  json(404, { error: "not found" });
 });
 
 const wss = new WebSocketServer({ noServer: true });
@@ -439,7 +548,16 @@ function broadcastStatus(evt) {
 const egressWss = attachEgressSink(null, { feedParticipant, linkStats, activeLinks });
 // 用显式 upgrade 分发两个 WS 路径
 httpServer.on("upgrade", (req, socket, head) => {
-  const pathname = new URL(req.url, `http://${req.headers.host}`).pathname;
+  const url = new URL(req.url, `http://${req.headers.host}`);
+  const pathname = url.pathname;
+  // 内部鉴权: WS 无法自定义握手头(egress 容器直连), 故同时接受 query token。
+  // 未通过时回 401 而非静默销毁: 客户端据此区分"永久鉴权失败"与网络抖动, 不做无谓重连。
+  // 注意 upgrade 事件只有 (req, socket, head), 没有 res 对象, 需手写响应报文。
+  if (!internalOk(req, url)) {
+    console.warn(`[auth] 拒绝未授权 WS ${pathname} from ${req.socket.remoteAddress}`);
+    socket.end("HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nunauthorized");
+    return;
+  }
   if (pathname === "/ws/audio") {
     wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
   } else if (pathname === "/ws/egress") {
@@ -451,6 +569,11 @@ httpServer.on("upgrade", (req, socket, head) => {
 
 httpServer.listen(PORT, () => {
   console.log(`[audio-gateway] listening on http://localhost:${PORT} (ASR sampleRate=${ASR_SAMPLE_RATE})`);
+  console.log(
+    AUTH_ENABLED
+      ? "[auth] 内部鉴权: 开 (INTERNAL_TOKEN 已配置; /health 除外)"
+      : "[auth] ⚠ 内部鉴权: 关 (未设置 INTERNAL_TOKEN) — 本端口任何人可读全量转写, 生产必须配置"
+  );
   console.log(`[audio-gateway] transcript store: ${DB_ENABLED ? "mssql" : "memory"}`);
   console.log(`[audio-gateway] ASR(Phase 1-A): enabled=${ASR_ENABLED} url=${ASR_URL} chunkSamples=${ASR_CHUNK_SAMPLES} maxSessions=${ASR_MAX_SESSIONS}`);
   console.log(`  ws path : /ws/audio        (链路A/订阅)`);

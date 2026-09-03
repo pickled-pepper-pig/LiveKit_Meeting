@@ -2,7 +2,10 @@
 // 目的: 证明 audio-gateway 的 Audio Normalizer 能把 44.1kHz 输入
 //       正确归一到 16k(ASR 目标), 而不仅仅是 48k。
 // 用法: node tests/e2e_normalize_44k.mjs
-import WebSocket from "ws";
+// gateway(:7882) 已启用内部鉴权: WS 握手加 x-internal-token
+import RawWebSocket from "ws";
+import { patchWebSocket } from "../../../tests/lib/internal-auth.mjs";
+const WebSocket = patchWebSocket(RawWebSocket);
 
 const GATEWAY = "ws://localhost:7882/ws/audio";
 

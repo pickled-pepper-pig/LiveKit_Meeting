@@ -6,7 +6,10 @@
 // 判断 AEC 是否生效:
 //   外放场景下, 只有 Alice 说话时, Bob 的链路A 不应产生 transcript(或电平极低);
 //   若 Bob 的链路A 频繁出 transcript 且电平较高 -> 远端声音被误识别为本地语音(AEC 泄漏)。
-import WebSocket from "ws";
+// gateway(:7882) 已启用内部鉴权: WS 握手加 x-internal-token
+import RawWebSocket from "ws";
+import { patchWebSocket } from "../../../tests/lib/internal-auth.mjs";
+const WebSocket = patchWebSocket(RawWebSocket);
 
 const BASE = "http://localhost:7882";
 const WS = "ws://localhost:7882/ws/audio";

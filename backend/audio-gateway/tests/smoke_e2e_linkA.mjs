@@ -1,5 +1,8 @@
 // 端到端冒烟: 模拟链路A(注册帧带 asrModel + 256B header PCM) -> gateway -> asr-service -> transcript 广播
-import WebSocket from "ws";
+// gateway(:7882) 已启用内部鉴权: WS 握手加 x-internal-token
+import RawWebSocket from "ws";
+import { patchWebSocket } from "../../../tests/lib/internal-auth.mjs";
+const WebSocket = patchWebSocket(RawWebSocket);
 import fs from "node:fs";
 
 const pcm = fs.readFileSync("/tmp/sv_test.wav").subarray(44); // 16k s16le mono

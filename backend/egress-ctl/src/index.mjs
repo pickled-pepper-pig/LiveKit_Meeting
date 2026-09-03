@@ -20,20 +20,26 @@
 //   (可选) MIN_SEG_MS / EGRESS_GATEWAY_WS 见环境变量
 import { WebhookReceiver, LiveKitAPI } from "livekit-server-sdk";
 import { createServer } from "node:http";
+import { timingSafeEqual } from "node:crypto";
 import { readFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { RecordingStore } from "./recordingStore.js";
 import { RecordingService } from "./recordingService.js";
 
-// 加载本服务目录下的 .env(DB_* / S3_* 等; 与 audio-gateway 一致)
+// 加载 .env(DB_* / S3_* 等; 与 audio-gateway 一致)
+// 先读本服务目录, 再读仓库根: 根 .env 放跨服务共享配置(INTERNAL_TOKEN)。
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 (function loadDotenv() {
-  const f = path.join(__dirname, "..", ".env");
-  if (!existsSync(f)) return;
-  for (const line of readFileSync(f, "utf8").split("\n")) {
-    const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
-    if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2];
+  for (const f of [
+    path.join(__dirname, "..", ".env"),
+    path.join(__dirname, "..", "..", "..", ".env"),
+  ]) {
+    if (!existsSync(f)) continue;
+    for (const line of readFileSync(f, "utf8").split("\n")) {
+      const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
+      if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2];
+    }
   }
 })();
 
@@ -42,6 +48,34 @@ const API_KEY = process.env.LIVEKIT_API_KEY ?? "devkey";
 const API_SECRET = process.env.LIVEKIT_API_SECRET ?? "devsecret_please_change_in_production";
 const GATEWAY_WS = process.env.EGRESS_GATEWAY_WS ?? "ws://host.docker.internal:7882/ws/egress";
 const PORT = Number(process.env.EGRESS_CTL_PORT ?? 7889);
+
+// ---- Phase 5-A: 内部共享密钥鉴权 ----
+// 本服务的 /api/recording/* 是危险口子(强杀录制/删录音/触发对账), 历史上零鉴权,
+// 全靠"网络约定"认为 7889 不对客户端可达。现改为: 除 /webhook(由 LiveKit JWT 验签)
+// 与 /health(存活探针)外, 全部要求内部 token。未配置 INTERNAL_TOKEN => 全开放(仅开发)。
+const INTERNAL_TOKEN = (process.env.INTERNAL_TOKEN ?? "").trim();
+const AUTH_ENABLED = INTERNAL_TOKEN.length > 0;
+const AUTH_HEADER = "x-internal-token";
+
+/** 常数时间比较, 避免通过响应时延侧信道猜 token */
+function tokenOk(req) {
+  if (!AUTH_ENABLED) return true;
+  const h = req.headers[AUTH_HEADER];
+  const got = typeof h === "string" ? h : Array.isArray(h) ? h[0] : "";
+  if (!got) return false;
+  const a = Buffer.from(String(got));
+  const b = Buffer.from(INTERNAL_TOKEN);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+// 浏览器不应直连本服务: 只允许同源/白名单来源的跨域, 默认不发 CORS 头。
+const ALLOWED_ORIGINS = new Set(
+  (process.env.EGRESS_ALLOWED_ORIGINS ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+);
+
 // 链路B(Track Egress -> Fake ASR)是 Phase 0 的 AEC 对照遗留: 录制已整体切到
 // RoomComposite + 真实 ASR 后, 每场会议仍会为每条音轨白起一个 egress(产物直接丢弃)。
 // 默认关闭; 需要重做 A/B 对照时 EGRESS_TRACK_AUTOSTART=true 打开即可。
@@ -111,7 +145,9 @@ function isUserParticipantInfo(p) {
 }
 
 function egressUrl(room, participant, trackSid) {
-  return `${GATEWAY_WS}?room=${room}&participant=${encodeURIComponent(participant)}&track=${trackSid}`;
+  // gateway 开了内部鉴权时, WS 握手只能靠 query 带 token(egress 容器无法自定义握手头)
+  const auth = AUTH_ENABLED ? `&internal_token=${encodeURIComponent(INTERNAL_TOKEN)}` : "";
+  return `${GATEWAY_WS}?room=${room}&participant=${encodeURIComponent(participant)}&track=${trackSid}${auth}`;
 }
 
 async function startTrackEgress(room, participant, trackSid) {
@@ -222,12 +258,19 @@ function json(res, code, obj) {
 }
 
 const server = createServer(async (req, res) => {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  // CORS: 不再无脑 "*"。仅对白名单来源回显 Origin(本服务只应由 token-service 服务端转调,
+  // 白名单默认为空 => 不发任何 CORS 头 => 浏览器跨源直接失败)。
+  const origin = req.headers.origin;
+  if (origin && ALLOWED_ORIGINS.has(origin)) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, " + AUTH_HEADER);
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+  }
   const url = new URL(req.url, `http://${req.headers.host}`);
 
   if (req.method === "OPTIONS") {
-    res.writeHead(204);
+    res.writeHead(origin && ALLOWED_ORIGINS.has(origin) ? 204 : 403);
     res.end();
     return;
   }
@@ -250,6 +293,17 @@ const server = createServer(async (req, res) => {
       res.end("unauthorized");
     }
     return;
+  }
+
+  // ---- 内部鉴权闸口 ----
+  // 放在 /webhook(自带 LiveKit JWT 验签)之后、所有 /api/recording* 与运维口子之前。
+  // /health 保持开放(存活探针, 不含业务数据)。
+  if (url.pathname.startsWith("/api/")) {
+    if (!tokenOk(req)) {
+      console.warn(`[auth] 拒绝未授权 ${req.method} ${url.pathname} from ${req.socket.remoteAddress}`);
+      json(res, 401, { error: "internal token required" });
+      return;
+    }
   }
 
   // ---- Phase 1-E: 录制控制 API ----
@@ -344,6 +398,11 @@ const server = createServer(async (req, res) => {
 
 server.listen(PORT, async () => {
   console.log(`[egress-ctl] webhook receiver on :${PORT}/webhook`);
+  console.log(
+    AUTH_ENABLED
+      ? "[auth] 内部鉴权: 开 (INTERNAL_TOKEN 已配置; /webhook 走 LiveKit 验签, /health 开放)"
+      : "[auth] ⚠ 内部鉴权: 关 (未设置 INTERNAL_TOKEN) — 本端口可被任意强杀录制/删除录音, 生产必须配置"
+  );
   console.log(`  gateway(链路B) -> ${GATEWAY_WS} (track 自动发起: ${TRACK_AUTOSTART ? "开" : "关, EGRESS_TRACK_AUTOSTART=true 打开"})`);
   console.log(`  recording API  -> /api/recording/start|stop, /api/recordings (minio ${S3.endpoint} bucket=${S3.bucket})`);
   // 启动时确保 bucket 存在(失败不阻塞服务)

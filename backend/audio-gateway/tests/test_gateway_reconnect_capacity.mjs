@@ -16,10 +16,14 @@
 //
 // 用法: node tests/test_gateway_reconnect_capacity.mjs   (约 60s)
 import { spawn } from "node:child_process";
-import { WebSocket, WebSocketServer } from "ws";
+import { WebSocket as RawWebSocket, WebSocketServer } from "ws";
 import { AudioCaptureLinkA } from "../../../frontend/src/core/audio/audioCaptureLinkA.js";
+// gateway(:7882) 已启用内部鉴权: WS 握手加 header, fetch 自动带 token
+import { markInternalPort, patchWebSocket } from "../../../tests/lib/internal-auth.mjs";
+const WebSocket = patchWebSocket(RawWebSocket);
 
 // 前端生产类跑在 Node: 注入 WebSocket 与 location(?sr= 缺省=48000, 但我们手动发 16k 帧)
+// AudioCaptureLinkA 用全局 WebSocket, 注入打过鉴权补丁的同一份
 globalThis.WebSocket = WebSocket;
 if (!globalThis.location) globalThis.location = { protocol: "http:", host: "localhost", search: "" };
 
@@ -31,6 +35,7 @@ const ok = (name, cond, extra = "") => {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const GW_PORT = 17882;
+markInternalPort(GW_PORT);
 const GW_HTTP = `http://127.0.0.1:${GW_PORT}`;
 const GW_WS = `ws://127.0.0.1:${GW_PORT}/ws/audio`;
 const CHUNK_SAMPLES = 1600; // 100ms @16k: 门控放行后 final 更快, 缩短总时长

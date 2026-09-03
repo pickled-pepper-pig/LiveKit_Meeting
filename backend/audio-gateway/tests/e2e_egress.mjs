@@ -4,7 +4,10 @@
 //   2) 发送文本帧 {muted:true/false} 与 二进制 PCM 帧(pcm_s16le 48k mono)
 // 验证 gateway 能正确归属 participant 并产出 transcript。
 // 用法: node tests/e2e_egress.mjs
-import WebSocket from "ws";
+// gateway(:7882) 已启用内部鉴权: WS 握手加 x-internal-token, /stats 的 fetch 也自动带
+import RawWebSocket from "ws";
+import { patchWebSocket } from "../../../tests/lib/internal-auth.mjs";
+const WebSocket = patchWebSocket(RawWebSocket);
 import { createServer } from "node:http";
 
 const GATEWAY = "ws://localhost:7882";

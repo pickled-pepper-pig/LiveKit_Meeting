@@ -6,6 +6,8 @@
 //       真实人声验证请用浏览器入会后手动录制(tests 目录另有说明)。
 // 用法: node tests/test_t1e_recording.mjs
 import { RoomServiceClient } from "livekit-server-sdk";
+// egress-ctl(:7889) 已启用内部鉴权: 导入即对内部端口自动带 token
+import "../../../tests/lib/internal-auth.mjs";
 
 const CTL = "http://localhost:7889";
 const LK_URL = "http://localhost:7880";

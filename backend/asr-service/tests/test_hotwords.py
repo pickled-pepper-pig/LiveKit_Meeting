@@ -33,6 +33,7 @@ ok("Co Boss(大小写不敏感) -> CoWoS", h("Co Boss 产能") == "CoWoS 产能"
 ok("HBM 3E -> HBM3E", h("HBM 3E 明年量产") == "HBM3E 明年量产", h("HBM 3E 明年量产"))
 ok("HBM3 E -> HBM3E", h("HBM3 E 送样") == "HBM3E 送样", h("HBM3 E 送样"))
 ok("一句多处全部纠正", h("co boss 和 Co Bos 是一回事") == "CoWoS 和 CoWoS 是一回事", h("co boss 和 Co Bos 是一回事"))
+ok("公艺 -> 工艺(真实会议错词)", h("光刻公艺的良率") == "光刻工艺的良率", h("光刻公艺的良率"))
 
 print("\n== 防误伤 ==")
 ok("英文词条带边界: DDR 不切 DRAM", h("DRAM 产能") == "DRAM 产能", h("DRAM 产能"))

@@ -22,8 +22,22 @@ const { WebSocketServer, WebSocket } = require("ws");
 
 const PORT = Number(process.env.PLAIN_FRONTEND_PORT ?? 8080);
 const DIST = path.join(__dirname, "..", "..", "frontend", "dist");
+
+// 加载仓库根 .env(跨服务共享配置 INTERNAL_TOKEN)
+(function loadDotenv() {
+  const f = path.join(__dirname, "..", "..", ".env");
+  if (!fs.existsSync(f)) return;
+  for (const line of fs.readFileSync(f, "utf8").split("\n")) {
+    const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
+    if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2];
+  }
+})();
+
 const TOKEN_API = process.env.TOKEN_API ?? "http://localhost:7890";
 const GATEWAY_WS = process.env.GATEWAY_WS ?? "ws://localhost:7882";
+// gateway(:7882) 已启用内部共享密钥鉴权; WS 握手无法自定义 header, 只能以 query 透传。
+const INTERNAL_TOKEN = (process.env.INTERNAL_TOKEN ?? "").trim();
+
 const LIVEKIT_HTTP = process.env.LIVEKIT_HTTP ?? "http://127.0.0.1:7880";
 const LIVEKIT_PORT = Number(process.env.LIVEKIT_PORT ?? 7880);
 
@@ -169,7 +183,10 @@ server.on("upgrade", (req, socket, head) => {
 function handleAudioClient(client, req) {
   console.log(`[pf] /ws/audio connect: ${req.url}`);
   const q = req.url.includes("?") ? req.url.slice(req.url.indexOf("?")) : "";
-  const upstream = new WebSocket(GATEWAY_WS + "/ws/audio" + q);
+  // 内部 token 由本代理注入(浏览器不持有、也无法伪造出直连权限)
+  const authSep = q.includes("?") ? "&" : "?";
+  const auth = INTERNAL_TOKEN ? `${authSep}internal_token=${encodeURIComponent(INTERNAL_TOKEN)}` : "";
+  const upstream = new WebSocket(GATEWAY_WS + "/ws/audio" + q + auth);
   let closed = false;
   // 修复竞态: upstream 未就绪前客户端(链路A)可能已发送注册帧/PCM,
   // 若此时直接丢弃会导致 gateway 永远收不到 identity 注册。

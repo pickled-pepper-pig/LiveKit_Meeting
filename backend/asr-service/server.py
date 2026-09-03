@@ -150,15 +150,66 @@ SV_SILENCE_DURATION = float(os.getenv("SV_SILENCE_DURATION", "0.8"))
 SV_MAX_BUFFER = float(os.getenv("SV_MAX_BUFFER", "15.0"))
 SV_MIN_SEGMENT_DURATION = 0.5
 SV_MIN_TEXT_LENGTH = 4
-SV_MIN_SEGMENT_ENERGY = 0.020
 SV_SPEECH_THRESHOLD = 0.010
+# ---- 质量/幻觉过滤的"音量"两道门限: 可用环境变量调, 默认值即推荐值 ----
+#   SV_MIN_SEGMENT_ENERGY: 整段 RMS 低于此值直接丢弃(视为噪声/远场轻语);
+#   SV_MIN_SPEECH_RATIO:   帧能量 >= SV_SPEECH_THRESHOLD 的帧占比低于此值也丢弃。
+# 输入增益低的设备(部分 macOS 外置麦克风、耳机线控麦)实测段 RMS 只有 0.009~0.02,
+# 会被这里整段丢掉 -> 表现为"音频上行正常但字幕永远 0 条"(前端字幕面板会提示输入音量过小)。
+# 调低能救回轻语, 代价是噪声/回声片段更容易被识别成假字幕, 故按机器/房间单独调而非全局放宽。
+SV_MIN_SEGMENT_ENERGY = float(os.getenv("SV_MIN_SEGMENT_ENERGY", "0.020"))
+SV_MIN_SPEECH_RATIO = float(os.getenv("SV_MIN_SPEECH_RATIO", "0.3"))
 SV_HALLUCINATION_KEYWORDS = (
     "嗯对", "对不去", "就清楚", "就天", "知楚", "便宜",
     "屁弟", "出来", "嗯嗯", "在那个", "谢谢", "你好",
     "就是", "然后", "好的", "可以",
 )
 SV_EMOJI_RE = re.compile(r"[\U0001f600-\U0001f64f\U0001f300-\U0001f5ff\u2764\ufe0f\u2763\ufe0f❓]")
-SV_PUNCT_RE = re.compile(r"[，。？！、\s\u200b\U0001f000-\U0001ffff〈〉]")
+# ---- 标点剥离: 必须同时覆盖中英文 ----
+# 这里原本只有中文标点, 于是 "Yeah." 的字符数是 5 而不是 4 —— 英文句点白送一个字符,
+# 刚好越过 SV_MIN_TEXT_LENGTH=4, 导致 SenseVoice 在外放泄漏/噪声上吐出的英文应答词
+# (实测 Yeah./Yes./Right.)全部落库成字幕。中文碎片能被拦住恰恰是因为中文标点会被剥掉
+# ("嗯，好的。" -> "嗯好的" -> 3 字 -> 拦), 英文走的是另一条没设防的路。
+SV_PUNCT_RE = re.compile(
+    r"[，。？！、；：（）《》〈〉「」【】…．、．,\./!?;:'\"()\[\]{}<>~`@#$%^&*_+=|\\\-—–"
+    r"\s\u200b\u00a0\U0001f000-\U0001ffff]"
+)
+# 英文碎片判定专用: 与上面不同, 这里**保留**词间空格, 否则无法分词
+SV_WORD_STRIP_RE = re.compile(r"[.,!?;:'\"()\[\]{}<>~`@#$%^&*_+=|\\\-—–\u200b\U0001f000-\U0001ffff]")
+# ---- 英文应答碎片黑名单 ----
+# SenseVoiceSmall 是多语言模型(中英日韩粤), 收到非语音信号(外放泄漏、环境噪声)时倾向输出
+# 训练语料里最高频的短应答(本机实测: Yeah. / Yes. / Right.)。
+# 判据见 _is_en_filler_fragment: 整条 final 不含中文、且每个词都命中本表 -> 丢弃。
+# 不做子串匹配, 所以 right 不会误伤 "alright", 也不会因为某个词含 no 就删掉正常英文整句。
+# 可用 SV_EN_FILLERS(空格分隔)覆盖整表。
+SV_EN_FILLERS = frozenset(
+    filter(
+        None,
+        (
+            os.getenv("SV_EN_FILLERS")
+            # 应答词 / 语气词。刻意**不含**指示代词与助动词(this/is/have/was…):
+            # 否则 "this is good" 这类正常短句会整条被判成碎片删掉
+            or "yeah yeahs yeh ya ye yes yeses right ok okie okay okey roger "
+            "hmm hmmm hm mm mmm mmmh um umm uh uhh er ah oh o ooh whoa huh eh heh "
+            "well so hello hi hey goodbye bye thanks thank you ta cheers "
+            "no nah nope sure alright fine good great nice"
+        ).split(),
+    )
+)
+# 纯英文碎片最多几个词(再长就当正常句子放行, 避免误伤真实英文发言)
+SV_EN_FILLER_MAX_WORDS = int(os.getenv("SV_EN_FILLER_MAX_WORDS", "3"))
+_CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+
+
+def _is_en_filler_fragment(text: str) -> bool:
+    """整条 final 是纯英文应答/语气词碎片(如 'Yeah.' / 'yeah right') -> True"""
+    if _CJK_RE.search(text):  # 含中日韩字符: 交给中文黑名单, 不在这里判
+        return False
+    norm = SV_WORD_STRIP_RE.sub("", text).strip().lower()
+    words = norm.split()
+    if not words or len(words) > SV_EN_FILLER_MAX_WORDS:
+        return False
+    return all(w in SV_EN_FILLERS for w in words)
 
 
 def call_sensevoice_api(audio_np: np.ndarray):
@@ -430,8 +481,11 @@ def sv_recognize_filter(segment):
     else:
         speech_ratio = 0.0
     seg_rms = float(np.sqrt(np.mean(segment**2))) if segment.size else 0.0
-    if seg_rms < SV_MIN_SEGMENT_ENERGY or speech_ratio < 0.3:
-        log.info(f"[SenseVoice] 低语音占比片段跳过 rms={seg_rms:.4f} ratio={speech_ratio:.2f}")
+    if seg_rms < SV_MIN_SEGMENT_ENERGY or speech_ratio < SV_MIN_SPEECH_RATIO:
+        log.info(
+            f"[SenseVoice] 低语音占比片段跳过 rms={seg_rms:.4f} ratio={speech_ratio:.2f} "
+            f"(阈值 rms>={SV_MIN_SEGMENT_ENERGY} ratio>={SV_MIN_SPEECH_RATIO})"
+        )
         return None
     text = call_sensevoice_api(segment)
     if not text:
@@ -442,6 +496,9 @@ def sv_recognize_filter(segment):
         return None
     if len(clean) <= 5 and any(kw in clean for kw in SV_HALLUCINATION_KEYWORDS):
         log.info(f"[SenseVoice] 幻觉碎片过滤: '{clean}'")
+        return None
+    if _is_en_filler_fragment(text):
+        log.info(f"[SenseVoice] 英文应答碎片过滤: '{text}'")
         return None
     return apply_hotwords(text)
 

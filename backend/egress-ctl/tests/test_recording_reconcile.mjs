@@ -26,6 +26,8 @@ import { execSync } from "node:child_process";
 import sql from "mssql";
 import { LiveKitAPI } from "livekit-server-sdk";
 import { RecordingService } from "../src/recordingService.js";
+// egress-ctl 已启用内部鉴权(/health 除外): 导入即对内部端口自动带 token
+import "../../../tests/lib/internal-auth.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 function loadDotenv(dir) {

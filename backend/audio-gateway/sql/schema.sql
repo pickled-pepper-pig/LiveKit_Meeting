@@ -5,6 +5,8 @@
 --       后续把内存实现替换为 SQL Server 实现时无需改表结构/调用方。
 -- ============================================================================
 
+IF OBJECT_ID(N'dbo.MeetingTodo', N'U') IS NOT NULL DROP TABLE dbo.MeetingTodo;
+IF OBJECT_ID(N'dbo.MeetingDecision', N'U') IS NOT NULL DROP TABLE dbo.MeetingDecision;
 IF OBJECT_ID(N'dbo.TranscriptSegment', N'U') IS NOT NULL DROP TABLE dbo.TranscriptSegment;
 IF OBJECT_ID(N'dbo.MeetingParticipant', N'U') IS NOT NULL DROP TABLE dbo.MeetingParticipant;
 IF OBJECT_ID(N'dbo.Meeting', N'U') IS NOT NULL DROP TABLE dbo.Meeting;
@@ -84,4 +86,45 @@ GO
 CREATE INDEX IX_TS_Meeting_EndMs ON dbo.TranscriptSegment (MeetingId, EndMs);
 -- 按说话人查(统计发言)
 CREATE INDEX IX_TS_Speaker ON dbo.TranscriptSegment (Speaker, CreatedAt);
+GO
+
+-- ----------------------------------------------------------------------------
+-- 4. 会议决策 (MeetingDecision)  -- Phase 4 AI 纪要
+--    AI 从转写中提炼的"已达成的决定", 一条一行(结构化, 不再只存在于总结文本里)。
+--    SourceStartMs: 依据的转写段 StartMs(墙上毫秒), 用于点决策跳回录音/转写原文;
+--                   模型可能给多条依据, 这里只存最早的一条(可空)。
+--    写入口: 见 persistence/*.js 的 saveMeetingAi —— 覆盖式重写(先删后插),
+--            所以同一场重复生成纪要不会产生重复行。
+-- ----------------------------------------------------------------------------
+CREATE TABLE dbo.MeetingDecision (
+    Id            BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_MeetingDecision PRIMARY KEY,
+    MeetingId     BIGINT                NOT NULL CONSTRAINT FK_MD_Meeting REFERENCES dbo.Meeting(Id),
+    Text          NVARCHAR(1024)        NOT NULL,
+    Owner         NVARCHAR(128)         NULL,                      -- 负责人(转写中未提及则 NULL)
+    SourceStartMs BIGINT                NULL,
+    CreatedAt     DATETIME2(3)          NOT NULL CONSTRAINT DF_MD_CreatedAt DEFAULT SYSUTCDATETIME()
+);
+GO
+
+CREATE INDEX IX_MD_MeetingId ON dbo.MeetingDecision (MeetingId);
+GO
+
+-- ----------------------------------------------------------------------------
+-- 5. 会议待办 (MeetingTodo)  -- Phase 4 AI 纪要
+--    AI 从转写中提炼的"待跟进任务"。Status 供后续人工流转(默认 open);
+--    覆盖式重写只发生在 saveMeetingAi(整场重生成), 人工改过的状态会被重置 ——
+--    因此前端在已有人工维护状态时应提示确认再重新生成。
+-- ----------------------------------------------------------------------------
+CREATE TABLE dbo.MeetingTodo (
+    Id            BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_MeetingTodo PRIMARY KEY,
+    MeetingId     BIGINT                NOT NULL CONSTRAINT FK_MT_Meeting REFERENCES dbo.Meeting(Id),
+    Text          NVARCHAR(1024)        NOT NULL,
+    Owner         NVARCHAR(128)         NULL,
+    Status        NVARCHAR(16)          NOT NULL CONSTRAINT DF_MT_Status DEFAULT N'open', -- open/done
+    SourceStartMs BIGINT                NULL,
+    CreatedAt     DATETIME2(3)          NOT NULL CONSTRAINT DF_MT_CreatedAt DEFAULT SYSUTCDATETIME()
+);
+GO
+
+CREATE INDEX IX_MT_MeetingId ON dbo.MeetingTodo (MeetingId);
 GO
