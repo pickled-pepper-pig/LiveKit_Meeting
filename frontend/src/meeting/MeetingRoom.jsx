@@ -68,6 +68,9 @@ const clampSideW = (w) => {
   return Math.round(Math.min(Math.max(w, SIDE_W_MIN), max));
 };
 
+// 聊天弹幕(左下角浮层)停留时长; 需与 index.css 中 danmaku-life 动画时长一致
+const DANMAKU_MS = 6000;
+
 export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnInit = true, camOn: camOnInit = true }) {
   // webAudioMix=false(SDK 默认值): 远端音频走 <audio> 元素直出, 由 RemoteAudioSink 显式挂载。
   // (若开启 webAudioMix, 元素会被强制静音并依赖 AudioContext, 是"没声音"的常见根因)
@@ -296,6 +299,14 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   const [chat, setChat] = useState([]);             // {from, text, ts}
   const [chatInput, setChatInput] = useState("");
   const [unread, setUnread] = useState(0);
+  // 聊天弹幕(左下角浮层): 每条停留 DANMAKU_MS 后自动消失
+  const [danmaku, setDanmaku] = useState([]);       // {id, from, text}
+  const danmakuSeq = useRef(0);
+  const pushDanmaku = useCallback((from, text) => {
+    const id = ++danmakuSeq.current;
+    setDanmaku((prev) => [...prev.slice(-3), { id, from, text }]);
+    setTimeout(() => setDanmaku((prev) => prev.filter((d) => d.id !== id)), DANMAKU_MS);
+  }, []);
   const [handRaised, setHandRaised] = useState(false);
   const [panel, setPanel] = useState(null);         // null | caption | chat | people | qa
   // 面板停靠模式: true=视频区收窄与面板并排展示; false=面板悬浮覆盖在视频上
@@ -473,6 +484,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
           const text = String(msg.text ?? "").slice(0, 2000);
           setChat((prev) => [...prev.slice(-199), { from, text, ts: Date.now() }]);
           setUnread((u) => u + 1);
+          pushDanmaku(from, text);
         } else if (msg.type === "moderate" && !participant && Array.isArray(msg.cmds)) {
           // 主持人管控(服务端定向下发, participant 为空): 真正静音/恢复本地轨道并同步 UI
           for (const c of msg.cmds) {
@@ -912,6 +924,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       );
       setChat((prev) => [...prev.slice(-199), { from: identity, text, ts: Date.now() }]);
       setChatInput("");
+      pushDanmaku(identity, text);
     } catch (err) {
       console.warn("[chat] send failed", err);
     }
@@ -1291,6 +1304,18 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
           </div>
         )}
       </main>
+
+      {/* 聊天弹幕(左下角浮层): 淡入 -> 停留 -> 淡出, 最多同屏 4 条 */}
+      {danmaku.length > 0 && (
+        <div className="danmaku-box">
+          {danmaku.map((d) => (
+            <div className="danmaku" key={d.id} style={{ animationDuration: `${DANMAKU_MS}ms` }}>
+              <b>{d.from}</b>
+              <span>{d.text}</span>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* filmstrip(演讲者模式顶部横排缩略条, 点选=钉选) */}
       {layout === "speaker" && stripItems.length > 0 && (

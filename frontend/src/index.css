@@ -1201,6 +1201,35 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
   background: linear-gradient(90deg, rgba(242, 201, 76, .07), transparent 70%);
 }
 .seg.legacy-tail .txt { color: #efe4c4; }
+/* 聊天弹幕(左下角浮层): 淡入 -> 停留 -> 慢慢淡出(时长与 JS 的 DANMAKU_MS 一致) */
+.danmaku-box {
+  position: absolute; left: 16px; bottom: 64px; z-index: 7;
+  display: flex; flex-direction: column; gap: 6px;
+  max-width: min(420px, 55%);
+  pointer-events: none;
+}
+.danmaku {
+  display: flex; align-items: baseline; gap: 8px;
+  padding: 7px 12px;
+  border: 1px solid var(--border); border-radius: 10px;
+  background: rgba(16, 18, 24, .78); backdrop-filter: blur(6px);
+  font-size: 13px; color: #dfe3e8;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .35);
+  animation: danmaku-life linear forwards;
+}
+.danmaku b { color: var(--accent); font-size: 12.5px; flex: none; }
+.danmaku span {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+@keyframes danmaku-life {
+  0%   { opacity: 0; transform: translateY(10px); }
+  7%   { opacity: 1; transform: translateY(0); }
+  78%  { opacity: 1; transform: translateY(0); }
+  100% { opacity: 0; transform: translateY(-6px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .danmaku { animation: none; }
+}
 
 .badge-vp {
   color: var(--warn); font-size: 11px;
