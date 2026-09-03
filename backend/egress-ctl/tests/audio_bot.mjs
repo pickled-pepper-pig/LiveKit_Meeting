@@ -35,7 +35,21 @@ if (process.env.MODERATE_DETECT === "1") {
   });
 }
 
+// ENDED_DETECT=1: 监听房间元数据里的 ended 标记(主持人结束全员会议的广播终点,
+// 前端就是靠这个事件把全员退回创建页的)
+let seeEnded = () => {};
+if (process.env.ENDED_DETECT === "1") {
+  seeEnded = (metadata, who) => {
+    try {
+      const m = JSON.parse(metadata || "{}");
+      if (m.ended === true) console.log(`ENDED_SEEN by=${who} host=${m.host ?? "-"}`);
+    } catch {}
+  };
+  room.on(RoomEvent.RoomMetadataChanged, (metadata) => seeEnded(metadata, IDENTITY));
+}
+
 await room.connect(URL, await tok.toJwt());
+seeEnded(room.metadata, IDENTITY); // 入会时已存在的标记也算收到
 console.log(`[bot:${IDENTITY}] connected to ${ROOM}`);
 
 const source = new AudioSource(SAMPLE_RATE, 1);

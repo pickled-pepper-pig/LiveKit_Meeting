@@ -18,6 +18,7 @@ import { AudioCaptureLinkA } from "../core/audio/audioCaptureLinkA.js";
 import { TranscriptClient } from "../core/audio/transcriptClient.js";
 import DeviceSettings from "./DeviceSettings.jsx";
 import RecordingPanel from "./RecordingPanel.jsx";
+import ConfirmDialog from "./ConfirmDialog.jsx";
 import useRecording from "./useRecording.js";
 import { fmtClock } from "../core/api/recording.js";
 
@@ -111,6 +112,9 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   // 本端选择的扬声器(新挂载的远端 <audio> 也要设 sinkId, 故用 state 驱动)
   const [sinkId, setSinkId] = useState("");
 
+  // 结束会议并回创建页。主持人主动结束全员会议时也会走到这里 ——
+  // ended 标记写进房间元数据后, 服务端会把 RoomMetadataChanged 广播给**包括发起者本人**
+  // 在内的所有客户端, 故主持人无需特殊处理, 与全员同步退出(行为一致、无竞态)。
   const endMeeting = useCallback((reason) => {
     if (meetingEndedRef.current) return;
     meetingEndedRef.current = true;
@@ -155,6 +159,38 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     } catch (e) {
       setState(`管控请求失败: ${e.message}`);
       setTimeout(() => setState(""), 3000);
+    }
+  }, [roomName, identity]);
+
+  // 主持人主动结束全员会议: 走 /api/moderate {end:true} 把 ended 写进房间元数据,
+  // 服务端广播 RoomMetadataChanged -> 全员(含主持人自己)同步退出回创建页。
+  // 与「离开会议」的区别: 后者只是本端退出, 其余人还要等 15s 宽限才判定会议结束。
+  const [endAllOpen, setEndAllOpen] = useState(false);
+  const [endingAll, setEndingAll] = useState(false);
+  const confirmEndAll = useCallback(async () => {
+    setEndingAll(true);
+    try {
+      const r = await fetch("/api/moderate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ room: roomName, caller: identity, end: true }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        // 失败时不开遮罩, 主持人留在会议里可重试
+        setEndAllOpen(false);
+        setEndingAll(false);
+        setState(j.error || `结束会议失败(HTTP ${r.status})`);
+        setTimeout(() => setState(""), 4000);
+        return;
+      }
+      // 成功: 保持遮罩, 等 ended 元数据广播回来触发 endMeeting
+      setEndAllOpen(false);
+    } catch (e) {
+      setEndAllOpen(false);
+      setEndingAll(false);
+      setState(`结束会议请求失败: ${e.message}`);
+      setTimeout(() => setState(""), 4000);
     }
   }, [roomName, identity]);
 
@@ -1232,6 +1268,18 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
                 <LayoutIcon size={17} /> 切换为{layout === "speaker" ? "画廊" : "演讲者"}视图
               </button>
               <button className="menu-row" onClick={toggleFullscreen}><FullIcon size={17} /> {isFull ? "退出全屏" : "进入全屏"}</button>
+              {isHost && (
+                <>
+                  <div className="menu-sep" />
+                  <button
+                    className="menu-row danger-row"
+                    title="结束整场会议：所有人立即退回创建页"
+                    onClick={() => { setMoreOpen(false); setEndAllOpen(true); }}
+                  >
+                    <PowerIcon size={17} /> 结束全员会议
+                  </button>
+                </>
+              )}
               <div className="menu-sep" />
               <button className="menu-row" onClick={() => { setShowKbd(true); setMoreOpen(false); }}><KbdIcon size={17} /> 查看快捷键</button>
             </div>
@@ -1241,6 +1289,23 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
           <PhoneIcon />
         </Tb>
       </nav>
+
+      {/* 主持人结束全员会议: 二次确认 */}
+      {endAllOpen && (
+        <ConfirmDialog
+          title="结束全员会议"
+          confirmText="确认结束"
+          busy={endingAll}
+          danger
+          onConfirm={confirmEndAll}
+          onCancel={() => setEndAllOpen(false)}
+        >
+          <div>
+            会议将立即结束，<b>所有 {remotes.length + 1} 位</b>参会者都会退回会议创建页。
+            <div className="hint" style={{ marginTop: 8 }}>已生成的转写与录音仍可在「历史会议」中查看。</div>
+          </div>
+        </ConfirmDialog>
+      )}
 
       {/* 快捷键弹窗 */}
       {showKbd && (
@@ -1809,6 +1874,7 @@ const LayoutIcon = ({ size = 20 }) => svg(size, <><rect x="3" y="4" width="8" he
 const PinIcon = ({ size = 16 }) => svg(size, <><path d="M12 16v6" /><path d="M8 4h8l-1 6 3 2H6l3-2-1-6z" /></>);
 const FullIcon = ({ size = 17 }) => svg(size, <><path d="M4 9V4h5" /><path d="M20 9V4h-5" /><path d="M4 15v5h5" /><path d="M20 15v5h-5" /></>);
 const KbdIcon = ({ size = 17 }) => svg(size, <><rect x="2" y="6" width="20" height="12" rx="2" /><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8" /></>);
+const PowerIcon = ({ size = 17 }) => svg(size, <><path d="M12 3v9" /><path d="M18.4 6.6a9 9 0 1 1-12.8 0" /></>);
 const GearIcon = ({ size = 17 }) => svg(size, <><circle cx="12" cy="12" r="3.2" /><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.01a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.01a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.55 1z" /></>);
 const CaretUpIcon = ({ size = 14 }) => svg(size, <polyline points="5 14 12 8 19 14" />);
 const DockIcon = ({ size = 18 }) => svg(size, <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M14 4v16" /><rect x="14" y="4" width="7" height="16" rx="1" fill="currentColor" fillOpacity=".45" stroke="none" /></>);

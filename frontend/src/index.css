@@ -1242,6 +1242,10 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
 }
 .confirm-actions button { padding: 7px 16px; font-size: 13.5px; }
 
+/* 「更多」菜单里的危险操作(结束全员会议) */
+.menu-row.danger-row { color: #ff6b6f; }
+.menu-row.danger-row:hover { background: rgba(224, 52, 58, .14); color: #ff8589; }
+
 /* ============================================================
  * 历史会议页
  * ============================================================ */

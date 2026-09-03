@@ -98,6 +98,11 @@ Phase 1-F：会议业务能力
 > - `node backend/egress-ctl/tests/test_recording_api.mjs`（21 项：403/400/409、录制→stopping→completed、列表默认不签名/withUrl=1 才签/单条端点可下载、多场次转写不串场）
 > - `node backend/egress-ctl/tests/test_recording_meeting_link.mjs`（5 项：Recording.MeetingId 回填与按场次过滤）
 > - `node backend/egress-ctl/tests/test_recording_delete.mjs`（9 项：进行中 409、非主持人 403、历史页放行、MinIO+DB 双清、重复删除 404）
+> - `node backend/token-service/tests/test_end_meeting.mjs`（10 项：**主持人结束全员会议** —— 非主持人 403 且不写标记、主持人 200 且 ended=true、双 bot 各自收到 `RoomMetadataChanged(ended)` 广播、结束的同名房间重开时遗留标记被清除而不会误踢）
+>
+> **结束会议的两个入口**：工具栏「结束会议」= 本端离开（主持人离开时其余人等 15s 宽限期判定结束）；
+> 「更多 → 结束全员会议」（仅主持人可见，二次确认）= `POST /api/moderate {end:true}` 写房间元数据，
+> 全员（含主持人自己，实测确认）立即同步退回创建页。
 >
 > **转写导出验证**：
 > - `node frontend/tests/test_transcript_export.mjs`（42 项纯函数单测：时间原点归零、重叠收缩、脏数据过滤、SRT 逗号/VTT 点、转义、BOM/CRLF、文件名清洗）
