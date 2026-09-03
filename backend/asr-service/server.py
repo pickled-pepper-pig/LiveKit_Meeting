@@ -73,8 +73,16 @@ SR = 16000
 # ============================ SenseVoice API (SiLAN 网关) ============================
 
 SV_SILENCE_THRESHOLD = 0.025
-SV_SILENCE_DURATION = 1.5
-SV_MAX_BUFFER = 30.0
+# ---- 攒段(Endpointing)参数: 字幕延迟的主要决定因素, 均可用环境变量调 ----
+# 实测(2026-09-03, measure_latency.mjs): 外部 API "说完→出字" p50 仅 0.65s,
+# 而 "段首→出字" p50 高达 14.57s —— 延迟几乎全部来自攒段, 调这两个参数比换模型有效。
+#   SV_SILENCE_DURATION: 尾静音判句尾。调小出字更快, 但会把句子切碎(API 调用也更频繁);
+#   SV_MAX_BUFFER:       连续说不打断时的强制切段上限(只影响长发言)。
+# 默认 0.8/15 依据(真实会议 41 条 vs 旧参数 92 条, measure_latency.mjs):
+#   说完→出字 p50 0.65->0.47s, p90 1.10->0.66s, max 1.85->1.01s; 段首→出字 p50 14.4->6.9s
+#   代价: 短条(<8字) 3%->15%, 但逐条人工核查多为自然句尾断句, 可接受
+SV_SILENCE_DURATION = float(os.getenv("SV_SILENCE_DURATION", "0.8"))
+SV_MAX_BUFFER = float(os.getenv("SV_MAX_BUFFER", "15.0"))
 SV_MIN_SEGMENT_DURATION = 0.5
 SV_MIN_TEXT_LENGTH = 4
 SV_MIN_SEGMENT_ENERGY = 0.020
@@ -196,8 +204,8 @@ def add_punctuation(text: str) -> str:
 CHUNK_SIZE = [0, 10, 5]
 ENC_LOOK_BACK = 10
 DEC_LOOK_BACK = 4
-AGG_SILENCE_TIMEOUT = 3.0   # 静音 3s 判定句尾(会议场景留停顿余量)
-AGG_MAX_UTTERANCE = 60.0    # 单句最长 60s 强制切分
+AGG_SILENCE_TIMEOUT = float(os.getenv("AGG_SILENCE_TIMEOUT", "3.0"))  # 静音判句尾(会议场景留停顿余量)
+AGG_MAX_UTTERANCE = float(os.getenv("AGG_MAX_UTTERANCE", "60.0"))     # 单句最长强制切分
 
 
 def extract_delta(prev_emitted: str, new_window: str) -> str:
