@@ -86,6 +86,14 @@ Phase 1-F：会议业务能力
 > - 内网自建的真正动机是**私有化合规（语音不出内网）**，非性能；目标机需按并发/热词/声纹(Phase 3)预算，本机 M4 Air 仅开发验证。
 > - Benchmark 时**务必在外部 API 与候选内网模型间做同条件 A/B**，避免用外部 API 的性能代表内网实际表现。
 
+> **热词/术语纠错（2026-09-03，Phase 3 首批）**：两层方案，共享 `resources/semiconductor_vocab.txt`
+> （两节：裸词行=规范术语列表，`错误=正确`行=纠错映射）。
+> - **ASR 侧文本纠错**：`asr-service` 在 final 出字后按纠错映射做确定性替换（paraformer/SenseVoice 两路共用），
+>   不走模型级 hotword（本地 `paraformer-zh-streaming` 无该接口）、不用 LLM；`HOTWORD_ENABLED=false` 或词表缺失时恒等降级。
+>   已验证：单测 15/15 + TTS 音频实时推流实测（错词→final 字幕被纠正）。
+> - **问答/总结术语注入**：`token-service` 把规范术语+错词映射拼进 system prompt（仅问答时生效，不改写转写原文，
+>   拿不准保留原文）。已验证：/api/qa 端到端，错词转写→回答全部命中规范写法（CoWoS/HBM3E/光刻/DRAM）。
+
 
 > **Phase 1-F 录制闭环说明**：
 > - 录制权限：**列表/试听/下载全员可看，启停仅主持人**（token-service 校验 `caller === 房间 metadata.host` 后转发 egress-ctl）。

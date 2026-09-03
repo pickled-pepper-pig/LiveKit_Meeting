@@ -65,10 +65,75 @@ class Cfg:
     sv_model: str = os.getenv("SENSEVOICE_MODEL", "SenseVoiceSmall")
     sv_timeout: int = int(os.getenv("SENSEVOICE_TIMEOUT", "30"))
     punc_enabled: bool = os.getenv("PUNC_ENABLED", "true") != "false"
+    hotword_enabled: bool = os.getenv("HOTWORD_ENABLED", "true") != "false"
+    hotword_file: str = os.getenv(
+        "HOTWORD_FILE",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "resources", "semiconductor_vocab.txt"),
+    )
 
 
 CFG = Cfg()
 SR = 16000
+
+# ======================= 热词纠错(术语表, 两条识别路径共用) =======================
+# 为什么不是模型级热词: 本地 paraformer-zh-streaming(funasr 1.3.30)没有模型级 hotword
+# 接口(支持的是 seaco/contextual paraformer; jitsi 里 hasattr(model,'set_hotword')
+# 在流式模型上恒为 False, 静默跳过了)。因此这里做词表驱动的**文本级**纠错: final
+# 文本产生后把常见 ASR 错词确定性地替换为正确写法("co boss"->CoWoS)。
+# 无 LLM、无新依赖、不改协议; 失败绝不影响识别主链路。
+# 词表格式: 裸词行=规范术语(仅给 LLM 用词参考, 写法本就正确无词可纠, 此处跳过);
+# "错误写法=正确写法"行=纠错映射(本节使用); # 注释; X=X 自映射行同样跳过。
+_hotword_lock = threading.Lock()
+_hotword_rules = None  # None=未加载; 否则 [(compiled_re, 正确写法)] 长词优先
+
+
+def _load_hotword_rules():
+    path = CFG.hotword_file
+    if not path or not os.path.exists(path):
+        log.warning(f"[hotword] 词表不存在, 术语纠错关闭: {path}")
+        return []
+    rules, seen = [], set()
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            wrong, right = (s.strip() for s in line.split("=", 1))
+            if not wrong or not right or wrong == right or wrong in seen:
+                continue
+            seen.add(wrong)
+            # 纯英文/数字词条加非字母数字边界, 防止短词嵌在长词里误伤(DRAM 含 DDR 类);
+            # 含中文词条直接子串匹配(中文字符间无边界可言)
+            if re.fullmatch(r"[A-Za-z0-9 .\-]+", wrong):
+                pat = re.compile(
+                    rf"(?<![A-Za-z0-9]){re.escape(wrong)}(?![A-Za-z0-9])", re.IGNORECASE
+                )
+            else:
+                pat = re.compile(re.escape(wrong), re.IGNORECASE)
+            rules.append((pat, right))
+    # 长词优先: "HBM3 E" 要先于 "HBM 3E" 替换, 避免部分重叠时错切
+    rules.sort(key=lambda t: len(t[0].pattern), reverse=True)
+    log.info(f"[hotword] 已加载 {len(rules)} 条术语纠错规则 ({path})")
+    return rules
+
+
+def apply_hotwords(text: str) -> str:
+    """对 final 文本套用术语纠错; HOTWORD_ENABLED=false 或词表缺失时为恒等变换"""
+    if not CFG.hotword_enabled or not text:
+        return text
+    global _hotword_rules
+    with _hotword_lock:
+        if _hotword_rules is None:
+            try:
+                _hotword_rules = _load_hotword_rules()
+            except Exception as e:
+                log.warning(f"[hotword] 词表加载失败, 术语纠错关闭: {e}")
+                _hotword_rules = []
+        rules = _hotword_rules
+    for pat, rep in rules:
+        text = pat.sub(rep, text)
+    return text
+
 
 # ============================ SenseVoice API (SiLAN 网关) ============================
 
@@ -265,7 +330,7 @@ class ParaSession:
         return None
 
     def _pop_final(self, now: float):
-        text = add_punctuation(self.emitted)
+        text = apply_hotwords(add_punctuation(self.emitted))
         seg = {
             "text": text,
             "start": self.utter_start_sample / SR,
@@ -378,7 +443,7 @@ def sv_recognize_filter(segment):
     if len(clean) <= 5 and any(kw in clean for kw in SV_HALLUCINATION_KEYWORDS):
         log.info(f"[SenseVoice] 幻觉碎片过滤: '{clean}'")
         return None
-    return text
+    return apply_hotwords(text)
 
 
 # ============================ WebSocket 服务 ============================

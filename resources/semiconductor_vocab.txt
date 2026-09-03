@@ -1,0 +1,98 @@
+# 半导体行业术语词库
+# 供两处共用：
+#   1) ASR 文本纠错（asr-service/server.py apply_hotwords）——只用「纠错映射」节
+#   2) 问答/总结术语注入（token-service glossarySection）——两节都用
+#
+# 格式（两节）：
+#   [规范术语列表] 每行一个规范写法（裸词，不带 =）。给 LLM 做用词参考；
+#                  ASR 文本纠错不用它（写法本就正确，无词可纠）。
+#   [纠错映射]     每行 错误写法=正确写法。ASR final 文本确定性替换，
+#                  同时作为 LLM 的常见错词提示。
+
+# ===================== 规范术语列表 =====================
+
+# 公司名称
+英飞凌
+安森美
+意法半导体
+德州仪器
+三菱电机
+富士电机
+东芝
+罗姆半导体
+恩智浦
+Wolfspeed
+士兰微
+
+# 功率半导体器件
+MOSFET
+IGBT
+SiC MOSFET
+GaN HEMT
+功率模块
+电源管理IC
+PMIC
+
+# 材料
+SiC
+GaN
+碳化硅
+氮化镓
+宽禁带
+
+# 制造工艺
+光刻
+蚀刻
+沉积
+掺杂
+抛光
+晶圆
+封装
+测试
+
+# 技术术语
+Fab
+EDA
+IP核
+纳米
+制程
+良率
+晶圆厂
+
+# 设备
+光刻机
+刻蚀机
+CMP设备
+
+# 封装技术
+TSV
+SiP
+CoWoS
+
+# 测试技术
+ATE
+
+# 先进封装
+先进封装
+Chiplet
+EUV
+FinFET
+GAA
+RISC-V
+PCIe
+DDR
+SRAM
+DRAM
+
+# ===================== 纠错映射 =====================
+
+# HBM 系列
+HBM三E=HBM3E
+HBM 3E=HBM3E
+HBM3 E=HBM3E
+
+# CoWoS 常被听成英文短语
+co boss=CoWoS
+Co Boss=CoWoS
+co bos=CoWoS
+CoBos=CoWoS

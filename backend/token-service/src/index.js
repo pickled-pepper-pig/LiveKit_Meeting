@@ -157,7 +157,18 @@ const server = createServer(async (req, res) => {
         if (!meta.asrModel && typeof payload.seed.asrModel === "string" && payload.seed.asrModel) meta.asrModel = payload.seed.asrModel.slice(0, 64);
       }
       await rsc.updateRoomMetadata(room, JSON.stringify(meta));
-      return send(200, { ok: true, room, ...meta });
+      // roomCreatedAt: 房间创建时刻(ISO)。房间因 empty_timeout 销毁后重建即刷新,
+      // 与 meta.host/sessionStart 是否残留无关 —— 是"本轮会议"最权威、全员一致的分界,
+      // 前端据此把"本房间录音"限定到本轮(同名房间复用不再携带上一场录音)。
+      const createdAtMs = Number(rooms[0].creationTimeMs ?? 0);
+      return send(200, {
+        ok: true,
+        room,
+        roomCreatedAt: Number.isFinite(createdAtMs) && createdAtMs > 0
+          ? new Date(createdAtMs).toISOString()
+          : null,
+        ...meta,
+      });
     } catch (e) {
       console.error(`[room-state] 更新失败 room=${room}: ${e.message}`);
       return send(409, { error: `房间不可用(可能无人): ${e.message}` });
@@ -461,7 +472,7 @@ const server = createServer(async (req, res) => {
 });
 
 // ---- 会议总结系统提示词（复用 jitsi/silan-asr-service/app/llm_service） ----
-const SYSTEM_PROMPT = `你是一个专业的会议纪要助手。你可以：
+const SYSTEM_PROMPT_BASE = `你是一个专业的会议纪要助手。你可以：
 1. 根据会议的转写文本，回答关于会议内容的任何问题（谁说了什么、某个议题的结论、待办事项等）。
 2. 当用户请求总结时，生成结构清晰的会议总结。
 
@@ -487,6 +498,55 @@ const SYSTEM_PROMPT = `你是一个专业的会议纪要助手。你可以：
 2. 保持客观中立的语气
 3. 转写来自实时语音识别，断句破碎、口语化、个别识别错误（错字/谐音字）是完全可容忍的——请容忍这类噪声，尽最大可能从可辨认内容中提炼总结，不要因此拒答。仅当内容确实极少、或通篇破碎到完全无法归纳出任何话题与结论时，才回复"本次会议转写内容较少，无法生成有效总结。"
 4. 回答简洁，用 Markdown 格式`;
+
+// ---- 术语表(热词)注入: 仅问答/总结时生效, 不改写转写原文 ----
+// ASR 侧已做词表级确定性纠错(server.py apply_hotwords), 但同音错词千变万化
+// (如"光刻"听成"光克"), 词表覆盖不全。这里把正确术语交给 LLM 做语义层纠错:
+// 总结/回答时用规范写法, 而不是照抄转写里的错词。
+// 词表两节: 裸词行=规范术语列表; "错误=正确"行=纠错映射(ASR 侧只用后者)。
+const HOTWORD_FILE =
+  process.env.HOTWORD_FILE ??
+  path.join(__dirname, "..", "..", "..", "resources", "semiconductor_vocab.txt");
+
+let _glossary = null; // null=未加载; ""=不可用(不重复尝试读盘)
+function glossarySection() {
+  if (_glossary === null) {
+    try {
+      const lines = readFileSync(HOTWORD_FILE, "utf8").split("\n");
+      const terms = new Set();
+      const fixes = [];
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line || line.startsWith("#")) continue;
+        const i = line.indexOf("=");
+        if (i < 0) {
+          terms.add(line); // 规范术语列表(裸词行)
+          continue;
+        }
+        const wrong = line.slice(0, i).trim();
+        const right = line.slice(i + 1).trim();
+        if (!right) continue;
+        terms.add(right);
+        if (wrong && wrong !== right) fixes.push(`${wrong}→${right}`);
+      }
+      const parts = [];
+      if (terms.size) parts.push(`规范术语：${[...terms].join("、")}`);
+      if (fixes.length) parts.push(`常见识别错误纠正：${fixes.join("，")}`);
+      _glossary = parts.length
+        ? `\n\n## 行业术语参考（半导体）\n转写中的专业术语常被听成同音/近音错词（示例："光克"应为"光刻"、"co boss"应为"CoWoS"，实际映射以下方词表为准）。涉及下列术语时优先采用规范写法，但仅在你确信是同一术语的误写时才替换，拿不准就保留原文；不得借纠错改变语义或添加未提及的信息。\n${parts.join("\n")}`
+        : "";
+      console.log(`[qa] 术语表已加载: ${terms.size} 个术语, ${fixes.length} 条纠错映射`);
+    } catch (e) {
+      console.warn(`[qa] 术语表不可用(跳过注入): ${e.message}`);
+      _glossary = "";
+    }
+  }
+  return _glossary;
+}
+
+function systemPrompt() {
+  return SYSTEM_PROMPT_BASE + glossarySection();
+}
 
 // 将转写记录格式化为 LLM 输入；超长时从后往前保留最近的消息
 function buildUserPrompt(question, messages) {
@@ -526,7 +586,7 @@ async function callLlmOnce(question, messages) {
       body: JSON.stringify({
         model: LLM_MODEL,
         messages: [
-          { role: "system", content: SYSTEM_PROMPT },
+          { role: "system", content: systemPrompt() },
           { role: "user", content: buildUserPrompt(question, messages) },
         ],
         temperature: LLM_TEMPERATURE,
