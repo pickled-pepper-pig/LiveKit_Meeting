@@ -747,8 +747,12 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   const toggleAiTranscribe = useCallback(() => {
     const next = !aiOnRef.current;
     applyAiRef.current(next, true);
-    // 开启时自动弹出右侧字幕面板, 让用户立刻看到转写效果; 已弹出则不动
-    if (next) setPanel((p) => (p === "caption" ? p : "caption"));
+    // 开启时自动弹出右侧字幕面板(停靠模式, 视频与字幕并排), 让用户立刻看到转写效果;
+    // 面板已开(无论当前是哪个标签)只切到字幕页, 不关面板
+    if (next) {
+      setPanel("caption");
+      setDocked(true);
+    }
   }, []);
 
   const toggleCam = useCallback(async () => {
