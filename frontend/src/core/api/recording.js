@@ -62,7 +62,10 @@ export async function listRecordings(f = {}) {
   return d.recordings ?? [];
 }
 
-/** presigned URL 兜底(列表里的 downloadUrl 过期时用, TTL 3600s) */
+/**
+ * 单条 presigned 试听/下载 URL(TTL 3600s)。
+ * 列表接口不返回 downloadUrl —— 播放哪条就签哪条, 避免列表随条数线性做 S3 签名。
+ */
 export const getRecordingUrl = (id) => req(`/api/recordings/${id}/url`);
 
 /**

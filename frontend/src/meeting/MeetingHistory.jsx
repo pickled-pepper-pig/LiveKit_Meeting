@@ -10,6 +10,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import silanLogo from "../assets/silan.png";
 import { DeleteRecordingDialog } from "./RecordingPanel.jsx";
+import useSignedAudioUrl from "./useSignedAudioUrl.js";
 import {
   REC_STATUS,
   fmtClock,
@@ -18,7 +19,6 @@ import {
   fmtSize,
   fmtTime,
   getMeetingTranscript,
-  getRecordingUrl,
   groupRecordingsByMeeting,
   isRecordingLive,
   listMeetings,
@@ -64,22 +64,11 @@ function MeetingTranscript({ meetingId }) {
 
 function RecordingItem({ rec, onDelete }) {
   const conf = REC_STATUS[rec.status] ?? { label: rec.status, tone: "muted" };
-  const [url, setUrl] = useState(rec.downloadUrl ?? null);
-  const [err, setErr] = useState(null);
   const playable = rec.status === "completed" && !!rec.filePath;
-
-  const retry = useCallback(async () => {
-    try {
-      const d = await getRecordingUrl(rec.id);
-      setUrl(d.url);
-      setErr(null);
-    } catch (e) {
-      setErr(e.message);
-    }
-  }, [rec.id]);
+  const { ref, url, error: err, loading, reload, markFailed } = useSignedAudioUrl({ id: rec.id, playable });
 
   return (
-    <div className="hist-rec">
+    <div ref={ref} className="hist-rec">
       <div className="hist-rec-head">
         <span className="rec-dot" style={{ background: toneVar(conf.tone) }} />
         <b>{fmtShortTime(rec.startedAt)}</b>
@@ -101,15 +90,26 @@ function RecordingItem({ rec, onDelete }) {
       </div>
       {playable && (
         <div className="rec-player">
-          {url ? (
-            <audio controls preload="none" src={url} onError={() => setErr("音频加载失败（链接可能已过期）")} />
+          {url && !err ? (
+            <audio controls preload="none" src={url} onError={markFailed} />
           ) : (
-            <button className="rec-retry" onClick={retry}>获取试听链接</button>
+            <button className="rec-retry" disabled={loading} onClick={reload}>
+              {loading ? "获取中…" : "获取试听链接"}
+            </button>
           )}
-          {url && <a className="rec-dl" href={url} download target="_blank" rel="noreferrer" title="下载录音">⬇</a>}
+          {url && !err && <a className="rec-dl" href={url} download target="_blank" rel="noreferrer" title="下载录音">⬇</a>}
         </div>
       )}
-      {(rec.error || err) && <div className="rec-err"><span>{rec.error ? `失败原因：${rec.error}` : err}</span></div>}
+      {(rec.error || err) && (
+        <div className="rec-err">
+          <span>{rec.error ? `失败原因：${rec.error}` : err}</span>
+          {!rec.error && (
+            <button className="rec-retry" disabled={loading} onClick={reload}>
+              {loading ? "获取中…" : "重新获取"}
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

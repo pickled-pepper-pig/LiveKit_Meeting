@@ -226,13 +226,14 @@ const server = createServer(async (req, res) => {
     }
     return;
   }
-  // GET /api/recordings[?room=&meetingId=&noUrl=1]
+  // GET /api/recordings[?room=&meetingId=&withUrl=1]
+  //   默认不签 downloadUrl(轻量列表); 试听/下载走 GET /api/recordings/:id/url 按需签。
   if (req.method === "GET" && url.pathname === "/api/recordings") {
     try {
       const room = url.searchParams.get("room") ?? undefined;
       const mid = url.searchParams.get("meetingId");
       const meetingId = mid != null && mid !== "" ? Number(mid) : undefined;
-      const withUrl = url.searchParams.get("noUrl") !== "1";
+      const withUrl = url.searchParams.get("withUrl") === "1";
       json(res, 200, { recordings: await recording.list({ room, meetingId, withUrl }) });
     } catch (err) {
       json(res, err.httpStatus ?? 500, { error: err.message });

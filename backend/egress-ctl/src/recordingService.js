@@ -184,11 +184,14 @@ export class RecordingService {
   }
 
   /**
-   * 录制列表, completed 的带 presigned 试听 URL。
+   * 录制列表(轻量): 不签 presigned URL —— URL 只对"即将播放"的单条按需签
+   * (GET /api/recordings/:id/url)。列表逐条签会让每次轮询/每次打开历史页
+   * 都随 completed 条数线性做 S3 签名, 数据量一大就是明显的浪费。
    * @param {{ room?: string, meetingId?: number, withUrl?: boolean }} [opts]
    *   meetingId 透传给 store 做 SQL 层过滤(历史会议页按场次取录音)。
+   *   withUrl=true 仅留给测试/特殊场景验证 presign 链路, 默认 false。
    */
-  async list({ room, meetingId, withUrl = true } = {}) {
+  async list({ room, meetingId, withUrl = false } = {}) {
     const rows = await this.store.list({ room, meetingId });
     for (const r of rows) {
       if (withUrl && r.status === "completed" && r.filePath) {

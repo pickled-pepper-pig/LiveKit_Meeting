@@ -95,18 +95,21 @@ try {
   ok("webhook 收尾到 completed", done?.status === "completed", `status=${done?.status} error=${done?.error ?? ""}`);
   ok("落盘文件大小 > 0", (done?.fileSize ?? 0) > 1000, `size=${done?.fileSize}`);
   ok("时长 > 0", (done?.durationMs ?? 0) > 1000, `durationMs=${done?.durationMs}`);
-  ok("completed 自带 presigned downloadUrl", /^https?:\/\//.test(done?.downloadUrl ?? ""), done?.urlError ?? "");
 
-  // 9. presigned 可直接下载
-  if (done?.downloadUrl) {
-    const d = await fetch(done.downloadUrl);
+  // 9. 列表默认轻量(不签 URL); 显式 withUrl=1 时才带 presigned downloadUrl
+  ok("列表默认不含 downloadUrl(按需签名)", done?.downloadUrl === undefined, `downloadUrl=${done?.downloadUrl}`);
+  const withUrl = await call("GET", `/api/recordings?room=${ROOM}&withUrl=1`);
+  const doneW = (withUrl.json.recordings ?? []).find((x) => x.id === done?.id);
+  ok("withUrl=1 时 completed 带 presigned downloadUrl", /^https?:\/\//.test(doneW?.downloadUrl ?? ""), doneW?.urlError ?? "");
+
+  // 10. 单条取 URL 端点 -> presigned 可直接下载
+  r = await call("GET", `/api/recordings/${done?.id ?? 0}/url`);
+  ok("单条 presigned URL -> 200", r.status === 200 && /^https?:\/\//.test(r.json.url ?? ""), `ttl=${r.json.ttlSec}`);
+  if (/^https?:\/\//.test(r.json.url ?? "")) {
+    const d = await fetch(r.json.url);
     const buf = Buffer.from(await d.arrayBuffer());
     ok("presigned 可下载且非空", d.status === 200 && buf.length > 1000, `HTTP ${d.status} ${buf.length}B`);
   }
-
-  // 10. 单独取 URL 端点
-  r = await call("GET", `/api/recordings/${done?.id ?? 0}/url`);
-  ok("单条 presigned URL -> 200", r.status === 200 && /^https?:\/\//.test(r.json.url ?? ""), `ttl=${r.json.ttlSec}`);
 
   // 11. 场次关联
   //     Meeting 场次由 audio-gateway 在链路A(AI 转写)注册参会者时创建。

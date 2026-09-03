@@ -3,20 +3,20 @@
 // 上半区: 当前进行中的录制 + 启停按钮(仅主持人可操作, 全员可见)
 // 下半区: 本房间录制列表, completed 内嵌 <audio> 试听 + 下载
 //
-// presigned URL: 列表里 completed 行自带 downloadUrl(TTL 3600s);
-// 试听/下载失败多为链接过期, 点"重新获取"单独取一条新签名(列表里其它行不受影响)。
+// presigned URL: 列表接口不返回 downloadUrl; 每行进入可视区才按需签一条
+// (useSignedAudioUrl), 播放失败(链接过期)点"重新获取"重签。
 //
 // 删除: 二次确认后删除记录 + MinIO 文件; 进行中的录音不提供删除(后端也会拒),
 // 面板内的删除按钮仅主持人可见(token-service 会再校验一次)。
-import React, { useCallback, useState } from "react";
+import React from "react";
 import ConfirmDialog from "./ConfirmDialog.jsx";
+import useSignedAudioUrl from "./useSignedAudioUrl.js";
 import {
   REC_STATUS,
   fmtClock,
   fmtSize,
   fmtShortTime,
   fmtTime,
-  getRecordingUrl,
   isRecordingLive,
 } from "../core/api/recording.js";
 
@@ -42,29 +42,12 @@ export function RecordingBrief({ rec }) {
 }
 
 function RecordingRow({ rec, canDelete, onDelete, deleting }) {
-  // 手动"重新获取"得到的新签名链接(优先于列表里可能已过期的 downloadUrl)
-  const [freshUrl, setFreshUrl] = useState(null);
-  const [urlErr, setUrlErr] = useState(null);
-  const [retrying, setRetrying] = useState(false);
   const conf = REC_STATUS[rec.status] ?? { label: rec.status, tone: "muted" };
-  const url = freshUrl ?? rec.downloadUrl ?? null;
   const playable = rec.status === "completed" && !!rec.filePath;
-
-  const retry = useCallback(async () => {
-    setRetrying(true);
-    try {
-      const d = await getRecordingUrl(rec.id);
-      setFreshUrl(d.url);
-      setUrlErr(null);
-    } catch (e) {
-      setUrlErr(e.message);
-    } finally {
-      setRetrying(false);
-    }
-  }, [rec.id]);
+  const { ref, url, error: urlErr, loading: loadingUrl, reload, markFailed } = useSignedAudioUrl({ id: rec.id, playable });
 
   return (
-    <div className={`rec-row${isRecordingLive(rec.status) ? " live" : ""}`}>
+    <div ref={ref} className={`rec-row${isRecordingLive(rec.status) ? " live" : ""}`}>
       <div className="rec-row-head">
         <span className="rec-dot" style={{ background: toneVar(conf.tone) }} />
         <b>{fmtShortTime(rec.startedAt)}</b>
@@ -88,19 +71,19 @@ function RecordingRow({ rec, canDelete, onDelete, deleting }) {
 
       {playable && (
         <div className="rec-player">
-          {url ? (
+          {url && !urlErr ? (
             <audio
               controls
               preload="none"
               src={url}
-              onError={() => setUrlErr("音频加载失败（链接可能已过期）")}
+              onError={markFailed}
             />
           ) : (
-            <button className="rec-retry" disabled={retrying} onClick={retry}>
-              {retrying ? "获取中…" : "获取试听链接"}
+            <button className="rec-retry" disabled={loadingUrl} onClick={reload}>
+              {loadingUrl ? "获取中…" : "获取试听链接"}
             </button>
           )}
-          {url && (
+          {url && !urlErr && (
             <a className="rec-dl" href={url} download target="_blank" rel="noreferrer" title="下载录音">
               ⬇
             </a>
@@ -110,10 +93,10 @@ function RecordingRow({ rec, canDelete, onDelete, deleting }) {
 
       {(rec.error || urlErr) && (
         <div className="rec-err">
-          <span>{rec.error ? `失败原因：${rec.error}` : urlErr}</span>
+          <span>{rec.error ? `失败原因：${rec.error}` : `试听链接获取失败：${urlErr}`}</span>
           {!rec.error && (
-            <button className="rec-retry" disabled={retrying} onClick={retry}>
-              {retrying ? "获取中…" : "重新获取"}
+            <button className="rec-retry" disabled={loadingUrl} onClick={reload}>
+              {loadingUrl ? "获取中…" : "重新获取"}
             </button>
           )}
         </div>
