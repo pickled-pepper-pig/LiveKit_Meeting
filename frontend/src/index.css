@@ -1434,6 +1434,29 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
 .hist-rec-head { display: flex; align-items: center; gap: 7px; font-size: 12.5px; min-width: 0; }
 .hist-seg-list { max-height: 420px; overflow: auto; padding-right: 4px; }
 
+/* 转写↔录音回放联动 */
+.hist-rec.active { border-color: rgba(157, 180, 255, .5); background: rgba(157, 180, 255, .05); }
+.hist-hint { font-size: 12px; margin-bottom: 8px; }
+.hist-hint.warn { color: var(--warn); }
+.hist-seg.dim { opacity: .55; }
+.hist-seg.seekable { cursor: pointer; border-radius: 6px; transition: background .12s; }
+.hist-seg.seekable:hover { background: var(--hover); }
+.hist-seg.playing {
+  background: rgba(157, 180, 255, .1);
+  box-shadow: inset 2px 0 0 var(--accent);
+  padding-left: 8px;
+}
+.hist-seg-off {
+  font-variant-numeric: tabular-nums;
+  color: var(--accent); font-size: 11px;
+}
+.hist-seg-jump {
+  margin-top: 4px; padding: 2px 8px; font-size: 11px;
+  background: var(--panel-2); color: var(--accent);
+  border: 1px solid var(--border); border-radius: 6px;
+}
+.hist-seg-jump:hover { background: var(--hover); }
+
 /* 转写导出工具条 */
 .hist-export {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
