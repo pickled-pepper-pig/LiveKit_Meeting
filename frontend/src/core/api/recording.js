@@ -65,6 +65,19 @@ export async function listRecordings(f = {}) {
 /** presigned URL 兜底(列表里的 downloadUrl 过期时用, TTL 3600s) */
 export const getRecordingUrl = (id) => req(`/api/recordings/${id}/url`);
 
+/**
+ * 删除一条录音(连带删除 MinIO 文件, 不可恢复)。
+ * room/caller 供 token-service 判断主持人: 房间仍存在时严格校验,
+ * 会议已结束(历史页)时房间已消失 -> 后端无从校验只记审计日志。
+ */
+export const removeRecording = (id, { room, caller } = {}) => {
+  const q = new URLSearchParams();
+  if (room) q.set("room", room);
+  if (caller) q.set("caller", caller);
+  const qs = q.toString();
+  return req(`/api/recordings/${id}${qs ? `?${qs}` : ""}`, { method: "DELETE" });
+};
+
 // ---------------- 历史会议 ----------------
 
 /** 会议场次列表 @returns {Promise<Array>} */

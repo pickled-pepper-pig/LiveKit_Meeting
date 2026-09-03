@@ -1457,8 +1457,12 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
                 recordings={recording.recordings}
                 isHost={isHost}
                 busy={recording.busy}
+                pendingDelete={recording.pendingDelete}
                 onStart={recording.start}
                 onStop={recording.stop}
+                onDelete={recording.askDelete}
+                onCancelDelete={recording.cancelDelete}
+                onConfirmDelete={() => recording.remove(recording.pendingDelete)}
                 onRefresh={recording.refresh}
               />
             </div>

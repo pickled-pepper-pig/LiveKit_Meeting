@@ -5,12 +5,17 @@
 //
 // presigned URL: 列表里 completed 行自带 downloadUrl(TTL 3600s);
 // 试听/下载失败多为链接过期, 点"重新获取"单独取一条新签名(列表里其它行不受影响)。
+//
+// 删除: 二次确认后删除记录 + MinIO 文件; 进行中的录音不提供删除(后端也会拒),
+// 面板内的删除按钮仅主持人可见(token-service 会再校验一次)。
 import React, { useCallback, useState } from "react";
+import ConfirmDialog from "./ConfirmDialog.jsx";
 import {
   REC_STATUS,
   fmtClock,
   fmtSize,
   fmtShortTime,
+  fmtTime,
   getRecordingUrl,
   isRecordingLive,
 } from "../core/api/recording.js";
@@ -21,7 +26,22 @@ const toneVar = (tone) =>
       : tone === "ok" ? "#3ddc84"
         : "var(--muted)";
 
-function RecordingRow({ rec }) {
+/** 删除确认框里展示的关键信息, 让操作对象明确到"哪一段录音" */
+export function RecordingBrief({ rec }) {
+  return (
+    <div className="confirm-rec">
+      <div><b>{fmtTime(rec.startedAt)}</b></div>
+      <div className="hint">
+        房间 {rec.roomName}
+        {rec.title ? ` · ${rec.title}` : ""}
+        {rec.durationMs != null ? ` · 时长 ${fmtClock(rec.durationMs)}` : ""}
+        {rec.fileSize ? ` · ${fmtSize(rec.fileSize)}` : ""}
+      </div>
+    </div>
+  );
+}
+
+function RecordingRow({ rec, canDelete, onDelete, deleting }) {
   // 手动"重新获取"得到的新签名链接(优先于列表里可能已过期的 downloadUrl)
   const [freshUrl, setFreshUrl] = useState(null);
   const [urlErr, setUrlErr] = useState(null);
@@ -54,6 +74,16 @@ function RecordingRow({ rec }) {
           {rec.fileSize ? ` · ${fmtSize(rec.fileSize)}` : ""}
         </span>
         <span className="rec-status" style={{ color: toneVar(conf.tone) }}>{conf.label}</span>
+        {canDelete && !isRecordingLive(rec.status) && (
+          <button
+            className="rec-del"
+            title="删除这段录音（含录音文件，不可恢复）"
+            disabled={deleting}
+            onClick={() => onDelete(rec)}
+          >
+            删除
+          </button>
+        )}
       </div>
 
       {playable && (
@@ -92,14 +122,38 @@ function RecordingRow({ rec }) {
   );
 }
 
+/**
+ * 待删除确认状态: 由调用方持有(target + 处理函数), 面板与历史页共用同一交互。
+ */
+export function DeleteRecordingDialog({ target, busy, onConfirm, onCancel }) {
+  if (!target) return null;
+  return (
+    <ConfirmDialog
+      title="删除录音"
+      confirmText="确认删除"
+      danger
+      busy={busy}
+      onConfirm={onConfirm}
+      onCancel={onCancel}
+    >
+      <p>确定要删除这段录音吗？录音文件会一并删除，<b>不可恢复</b>。</p>
+      <RecordingBrief rec={target} />
+    </ConfirmDialog>
+  );
+}
+
 export default function RecordingPanel({
   active,
   elapsedMs,
   recordings,
   isHost,
   busy,
+  pendingDelete,
   onStart,
   onStop,
+  onDelete,
+  onCancelDelete,
+  onConfirmDelete,
   onRefresh,
 }) {
   return (
@@ -123,7 +177,7 @@ export default function RecordingPanel({
                 title={isHost ? "停止录制" : "仅主持人可停止录制"}
                 onClick={onStop}
               >
-                {busy ? "处理中…" : "⏹ 停止"}
+                {active.status === "stopping" ? "处理中…" : "⏹ 停止"}
               </button>
             </>
           ) : (
@@ -155,9 +209,24 @@ export default function RecordingPanel({
         <div className="hint">还没有录音。主持人点「开始录制」后，会议全部音频会混音存成 MP3。</div>
       ) : (
         <div className="rec-list">
-          {recordings.map((r) => <RecordingRow key={r.id} rec={r} />)}
+          {recordings.map((r) => (
+            <RecordingRow
+              key={r.id}
+              rec={r}
+              canDelete={isHost}
+              deleting={pendingDelete?.id === r.id}
+              onDelete={onDelete}
+            />
+          ))}
         </div>
       )}
+
+      <DeleteRecordingDialog
+        target={pendingDelete}
+        busy={busy}
+        onConfirm={onConfirmDelete}
+        onCancel={onCancelDelete}
+      />
     </div>
   );
 }

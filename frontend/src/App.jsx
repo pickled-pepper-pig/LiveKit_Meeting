@@ -68,7 +68,7 @@ export default function App() {
   }
 
   if (view === "history") {
-    return <MeetingHistory onBack={() => setView("join")} />;
+    return <MeetingHistory identity={identity} onBack={() => setView("join")} />;
   }
 
   return (

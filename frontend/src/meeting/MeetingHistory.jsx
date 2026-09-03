@@ -9,6 +9,7 @@
 // (见 recording.js 的 groupRecordingsByMeeting)。
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import silanLogo from "../assets/silan.png";
+import { DeleteRecordingDialog } from "./RecordingPanel.jsx";
 import {
   REC_STATUS,
   fmtClock,
@@ -19,8 +20,10 @@ import {
   getMeetingTranscript,
   getRecordingUrl,
   groupRecordingsByMeeting,
+  isRecordingLive,
   listMeetings,
   listRecordings,
+  removeRecording,
 } from "../core/api/recording.js";
 
 const toneVar = (tone) =>
@@ -59,7 +62,7 @@ function MeetingTranscript({ meetingId }) {
   );
 }
 
-function RecordingItem({ rec }) {
+function RecordingItem({ rec, onDelete }) {
   const conf = REC_STATUS[rec.status] ?? { label: rec.status, tone: "muted" };
   const [url, setUrl] = useState(rec.downloadUrl ?? null);
   const [err, setErr] = useState(null);
@@ -86,6 +89,15 @@ function RecordingItem({ rec }) {
           {rec.fileSize ? ` · ${fmtSize(rec.fileSize)}` : ""}
         </span>
         <span style={{ color: toneVar(conf.tone) }}>{conf.label}</span>
+        {onDelete && !isRecordingLive(rec.status) && (
+          <button
+            className="rec-del"
+            title="删除这段录音（含录音文件，不可恢复）"
+            onClick={() => onDelete(rec)}
+          >
+            删除
+          </button>
+        )}
       </div>
       {playable && (
         <div className="rec-player">
@@ -102,13 +114,16 @@ function RecordingItem({ rec }) {
   );
 }
 
-export default function MeetingHistory({ onBack }) {
+export default function MeetingHistory({ identity, onBack }) {
   const [meetings, setMeetings] = useState([]);
   const [recordings, setRecordings] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [expandedId, setExpandedId] = useState(null);
   const [filter, setFilter] = useState("");
+  const [pendingDelete, setPendingDelete] = useState(null);
+  const [removing, setRemoving] = useState(false);
+  const [deleteError, setDeleteError] = useState(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -125,6 +140,22 @@ export default function MeetingHistory({ onBack }) {
   }, []);
 
   useEffect(() => { load(); }, [load]);
+
+  const handleDelete = useCallback(async () => {
+    if (!pendingDelete || removing) return;
+    setRemoving(true);
+    setDeleteError(null);
+    try {
+      await removeRecording(pendingDelete.id, { room: pendingDelete.roomName, caller: identity });
+      setPendingDelete(null);
+      await load();
+    } catch (e) {
+      setDeleteError(e.message);
+      setPendingDelete(null);
+    } finally {
+      setRemoving(false);
+    }
+  }, [pendingDelete, removing, identity, load]);
 
   const grouping = useMemo(() => groupRecordingsByMeeting(meetings, recordings), [meetings, recordings]);
   const recByMeeting = grouping.byMeeting;
@@ -165,6 +196,7 @@ export default function MeetingHistory({ onBack }) {
 
         {loading && <div className="hint">加载中…</div>}
         {error && <div className="hint" style={{ color: "var(--warn)" }}>加载失败：{error}（audio-gateway / egress-ctl 是否已启动？）</div>}
+        {deleteError && <div className="hint" style={{ color: "var(--danger)" }}>删除失败：{deleteError}</div>}
         {!loading && !error && shown.length === 0 && orphanRooms.length === 0 && (
           <div className="hint">还没有会议记录。开一场会并开启 AI 转写后，这里就会出现会议场次、转写与录音。</div>
         )}
@@ -199,7 +231,7 @@ export default function MeetingHistory({ onBack }) {
                     {recs.length === 0 ? (
                       <div className="hint">本场会议没有录音。</div>
                     ) : (
-                      recs.map((r) => <RecordingItem key={r.id} rec={r} />)
+                      recs.map((r) => <RecordingItem key={r.id} rec={r} onDelete={setPendingDelete} />)
                     )}
                     <div className="hist-section-title">转写</div>
                     <MeetingTranscript meetingId={m.id} />
@@ -237,7 +269,7 @@ export default function MeetingHistory({ onBack }) {
                     </button>
                     {expanded && (
                       <div className="hist-item-body">
-                        {recs.map((r) => <RecordingItem key={r.id} rec={r} />)}
+                        {recs.map((r) => <RecordingItem key={r.id} rec={r} onDelete={setPendingDelete} />)}
                       </div>
                     )}
                   </div>
@@ -247,6 +279,13 @@ export default function MeetingHistory({ onBack }) {
           </div>
         )}
       </div>
+
+      <DeleteRecordingDialog
+        target={pendingDelete}
+        busy={removing}
+        onConfirm={handleDelete}
+        onCancel={() => setPendingDelete(null)}
+      />
     </div>
   );
 }

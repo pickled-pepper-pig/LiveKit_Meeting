@@ -3,13 +3,14 @@
 // 职责:
 //   1. 常驻轮询录制列表 —— 空闲 15s(发现他人已开启的录制, 刷新页面/晚入会也能看到),
 //      有进行中录制时 5s(等 egress_ended webhook 把 stopping 收敛成 completed);
-//   2. 录制计时本地每秒推进(不依赖轮询频率);
-//   3. 启停错误原文透出(403 非主持人 / 409 已有录制 / 房间无人等语义由后端给出)。
+//   2. 录制计时本地每秒推进(不依赖轮询频率); stopping 期间冻结(见下);
+//   3. 启停/删除错误原文透出(403 非主持人 / 409 已有录制 / 房间无人等语义由后端给出)。
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   activeRecording,
   elapsedFrom,
   listRecordings,
+  removeRecording as apiRemove,
   startRecording as apiStart,
   stopRecording as apiStop,
 } from "../core/api/recording.js";
@@ -20,12 +21,16 @@ const IDLE_POLL_MS = 15000; // 空闲: 用于发现他人(主持人)开启的录
 export default function useRecording({ roomName, identity, isHost, notify }) {
   const [recordings, setRecordings] = useState([]);
   const [active, setActive] = useState(null);   // 进行中的录制行(starting/recording/stopping)
-  const [busy, setBusy] = useState(false);      // 启停请求进行中
+  const [busy, setBusy] = useState(false);      // 启停/删除请求进行中
+  const [pendingDelete, setPendingDelete] = useState(null); // 待二次确认的录音行
   const [, setTick] = useState(0);              // 驱动录制计时每秒重绘
   const mountedRef = useRef(true);
   const notifyRef = useRef(notify);
   notifyRef.current = notify;
   const servedDownRef = useRef(false); // 录制服务不可用只提示一次, 避免轮询刷屏
+  // stopping 期间定格的时长(见下方 effect 注释)
+  const frozenForRef = useRef(null);
+  const frozenMsRef = useRef(null);
 
   useEffect(() => () => { mountedRef.current = false; }, []);
 
@@ -77,11 +82,26 @@ export default function useRecording({ roomName, identity, isHost, notify }) {
     };
   }, [refresh, active]);
 
-  // 录制计时(仅进行中才需要每秒重绘)
+  // 每秒重绘计时 —— 仅 recording 状态需要; stopping 已定格, 不必再重绘。
   useEffect(() => {
-    if (!active) return undefined;
+    if (active?.status !== "recording" && active?.status !== "starting") return undefined;
     const t = setInterval(() => setTick((n) => n + 1), 1000);
     return () => clearInterval(t);
+  }, [active]);
+
+  // stopping 期间冻结计时: 真实时长要等 egress_ended webhook 写入 durationMs,
+  // 这段时间若继续按墙上时间累加, 界面会显示"停止后时间还在涨", 误导成仍在录制。
+  // 进入 stopping 的那一刻定格, completed 后 active 转空、列表改用真实 durationMs。
+  useEffect(() => {
+    if (active?.status === "stopping") {
+      if (frozenForRef.current !== active.id) {
+        frozenForRef.current = active.id;
+        frozenMsRef.current = elapsedFrom(active.startedAt);
+      }
+    } else {
+      frozenForRef.current = null;
+      frozenMsRef.current = null;
+    }
   }, [active]);
 
   const start = useCallback(async () => {
@@ -124,13 +144,38 @@ export default function useRecording({ roomName, identity, isHost, notify }) {
     }
   }, [isHost, roomName, identity, refresh]);
 
+  /** 删除一条录音(含 MinIO 文件); 二次确认由调用方负责 */
+  const remove = useCallback(async (rec) => {
+    if (!rec) return false;
+    setBusy(true);
+    try {
+      await apiRemove(rec.id, { room: roomName, caller: identity });
+      notifyRef.current?.(`已删除录音(${rec.roomName ?? roomName})`);
+      setPendingDelete(null);
+      await refresh();
+      return true;
+    } catch (e) {
+      notifyRef.current?.(`删除录音失败: ${e.message}`);
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }, [roomName, identity, refresh]);
+
   return {
     recordings,
     active,
     busy,
-    elapsedMs: active ? elapsedFrom(active.startedAt) : 0,
+    pendingDelete,
+    // stopping 用定格值, 避免"停止后计时仍在上涨"
+    elapsedMs: active
+      ? (active.status === "stopping" ? (frozenMsRef.current ?? elapsedFrom(active.startedAt)) : elapsedFrom(active.startedAt))
+      : 0,
     start,
     stop,
+    remove,
+    askDelete: setPendingDelete,
+    cancelDelete: () => setPendingDelete(null),
     refresh,
   };
 }
