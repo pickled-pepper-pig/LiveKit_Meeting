@@ -344,10 +344,13 @@ const server = createServer(async (req, res) => {
   // ---- 会议转写历史(代理 audio-gateway 持久化查询) ----
   // 前端实时字幕只含"本页面打开后"收到的事件, 总结/问答需整场记录时向本接口取。
   // 支持两种定位: ?room=X(该房间最近一场) / ?meetingId=N(指定历史场次, 历史会议页)
+  // ?all=1 关掉 HISTORY_MAX 截断: 该上限是为 LLM 问答上下文设的,
+  //   转写导出需要整场完整数据, 否则长会议导出会被悄悄截掉开头。
   // resp: { room, count, segments: [{ participant, speaker, text, startMs, endMs }] }
   if (url.pathname === "/api/transcript-history" && req.method === "GET") {
     const room = String(url.searchParams.get("room") ?? "").trim();
     const meetingId = String(url.searchParams.get("meetingId") ?? "").trim();
+    const all = url.searchParams.get("all") === "1";
     const send = (code, obj) => {
       res.writeHead(code, { "Content-Type": "application/json" });
       res.end(JSON.stringify(obj));
@@ -356,7 +359,7 @@ const server = createServer(async (req, res) => {
     // 只取链路A(真实 ASR); 链路B 是 A/B 对照用的 Fake, 不应混进纪要上下文
     const pick = (data) => (Array.isArray(data?.segments) ? data.segments : [])
       .filter((s) => String(s.link ?? "A") === "A")
-      .slice(-HISTORY_MAX)
+      .slice(all ? 0 : -HISTORY_MAX)
       .map((s) => ({
         participant: s.participant ?? "",
         speaker: s.speaker ?? s.participant ?? "",

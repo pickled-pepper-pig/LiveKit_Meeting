@@ -89,9 +89,13 @@ export async function listMeetings() {
   return d.meetings ?? [];
 }
 
-/** 指定场次的转写 @returns {Promise<{room,meetingId,meeting,count,segments}>} */
-export const getMeetingTranscript = (meetingId) =>
-  req(`/api/transcript-history?meetingId=${encodeURIComponent(meetingId)}`);
+/**
+ * 指定场次的转写 @returns {Promise<{room,meetingId,meeting,count,segments}>}
+ * @param {boolean} [all] 取整场不截断(导出用)。默认后端按 HISTORY_MAX 只回最近 500 条,
+ *   那是给 LLM 问答上下文设的窗口, 导出长会议会被悄悄截掉开头。
+ */
+export const getMeetingTranscript = (meetingId, all = false) =>
+  req(`/api/transcript-history?meetingId=${encodeURIComponent(meetingId)}${all ? "&all=1" : ""}`);
 
 /**
  * 把录音归到对应会议场次。

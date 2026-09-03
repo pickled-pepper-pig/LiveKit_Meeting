@@ -57,8 +57,8 @@ Phase 1-F：会议业务能力
    ├── 聊天 / 举手 / 屏幕共享 / 主持人管控 / 会议结束       ✅
    ├── AI 转写开关 + 模型热切 + 字幕 + 问答总结             ✅
    ├── 录制前端 UI（顶栏胶囊 + 录制面板，仅主持人可启停）    ✅
-   ├── 历史会议页（各场次转写 + 录音试听/下载）              ✅
-   ├── 转写导出（txt/vtt/srt）                              ⬜
+   ├── 历史会议页（各场次转写 + 录音试听/下载/删除）         ✅
+   ├── 转写导出（txt/vtt/srt）                              ✅
    ├── 会议回放（转写↔音频时间轴联动）                      ⬜
    └── 认证 / SSO / RBAC（当前 identity 自由填，无鉴权）     ⬜
    ↓
@@ -72,20 +72,38 @@ Phase 1-F：会议业务能力
 > - 入会即拉一次录制列表，可恢复"他人已开启的录制"状态（刷新页面/晚入会同样可见）。
 > - 历史会议页：会议场次（`/api/meetings`）+ 该场转写（`/api/transcript-history?meetingId=`）
 >   + 该场录音（`Recording.MeetingId` 精确匹配，早期 NULL 行按房间+时间窗兜底）。
-> - **presigned URL 跨设备**：`downloadUrl` 的 host 由 egress-ctl `.env` 的 `S3_PUBLIC_ENDPOINT` 决定，
+> - **删除录音**：二次确认；先删 MinIO 对象再删库行（防孤儿文件），进行中录音 409 拒删。
+>   房间内严格校验主持人，房间已消失（历史页）则放行并记 `AUDIT DELETE` 审计日志。
+> - **presigned URL 按需签**：列表接口**不**返回 `downloadUrl`（`?withUrl=1` 才签，仅测试用）；
+>   播放哪条才 `GET /api/recordings/:id/url` 签哪条，前端在行进入可视区时自动取（TTL 3600s）。
+> - **presigned URL 跨设备**：签名 host 由 egress-ctl `.env` 的 `S3_PUBLIC_ENDPOINT` 决定，
 >   默认 `http://localhost:9000` 只有本机能试听；局域网其他设备需改成宿主机 IP。
+>
+> **转写导出说明**：历史页每场转写区可导出 txt / vtt / srt。
+> `TranscriptSegment.StartMs/EndMs` 存的是**墙上时间戳**（各参会者 ASR 会话起点 + 段内偏移），
+> 导出时以「本场最早一条」为时间零点归一，重叠话轮收缩（播放器会截断重叠 cue）。
+> txt/srt 带 BOM（记事本/VLC 中文不乱码）、VTT 转义 `<>` 与 `&`。
+> 导出走 `?all=1` 取整场：默认 `HISTORY_MAX=500` 是为 LLM 问答上下文设的窗口，长会议直接导会被悄悄截掉开头。
 
 > **Phase 1-D 说明**：`DB_ENABLED=true` 时 final 转写落 SQL Server（Meeting/MeetingParticipant/TranscriptSegment），
 > 未配置回退内存实现；本地开发用 Azure SQL Edge（arm64 原生，compose 的 `mssql-dev`），生产改 `.env` 的 `DB_*` 即可切公司库。
 >
 > **Phase 1-E 说明**：录制控制 API 在 egress-ctl(:7889)：
 > `POST /api/recording/start|stop`（手动触发，RoomCompositeEgress audioOnly→MP3 落 MinIO bucket=egress）、
-> `GET /api/recordings[?room]`（列表，completed 带 presigned 试听 URL）、`GET /api/recordings/:id/url`。
+> `GET /api/recordings[?room]`（轻量列表，不含签名 URL）、`GET /api/recordings/:id/url`（按需签）、
+> `DELETE /api/recordings/:id`（删除记录 + MinIO 对象）。
 > egress_ended webhook 自动收尾 Recording 表（路径/大小/时长/终态）。
 > 自动化验证：`node backend/egress-ctl/tests/test_t1e_realmedia.mjs`（双 bot 入会→录制→下载→频谱校验双路混音 9/9 通过）。
 > Phase 1-F 前端链路验证（走 token-service :7890 同源入口，覆盖权限/状态机/场次关联）：
-> - `node backend/egress-ctl/tests/test_recording_api.mjs`（20 项：403/400/409、录制→stopping→completed、presigned 下载、多场次转写不串场）
+> - `node backend/egress-ctl/tests/test_recording_api.mjs`（21 项：403/400/409、录制→stopping→completed、列表默认不签名/withUrl=1 才签/单条端点可下载、多场次转写不串场）
 > - `node backend/egress-ctl/tests/test_recording_meeting_link.mjs`（5 项：Recording.MeetingId 回填与按场次过滤）
+> - `node backend/egress-ctl/tests/test_recording_delete.mjs`（9 项：进行中 409、非主持人 403、历史页放行、MinIO+DB 双清、重复删除 404）
+>
+> **转写导出验证**：
+> - `node frontend/tests/test_transcript_export.mjs`（42 项纯函数单测：时间原点归零、重叠收缩、脏数据过滤、SRT 逗号/VTT 点、转义、BOM/CRLF、文件名清洗）
+> - `node frontend/tests/test_transcript_export_e2e.mjs [meetingId]`（真实库数据端到端：条数一致、时间轴单调、三种格式块数对齐；产物落 `/tmp/transcript-meeting<id>.{txt,vtt,srt}` 供人工核验）
+>   强制验证 `all=1` 绕开截断：`HISTORY_MAX=5 TOKEN_SERVICE_PORT=7895 node backend/token-service/src/index.js` 后
+>   `API_BASE=http://localhost:7895 EXPECT_TRUNCATED=1 node frontend/tests/test_transcript_export_e2e.mjs`
 
 **Phase 1-A 首要事项**：把 Fake ASR 替换为对 `funasr_meeting` 的 API/WebSocket 调用，继续遵守"**不修改 `funasr_meeting`，由 `livikit_meeting` 通过 API/WebSocket 调用**"的原则。
 
@@ -308,15 +326,20 @@ cd frontend && npm i && npm run dev        # http://localhost:5173
 | audio-gateway | `GET /meetings` | 会议列表(含 segmentCount) |
 | token-service | `POST /api/recording/start` | **开始录制**(需主持人) body `{room,caller,title?}` → 转发 egress-ctl |
 | token-service | `POST /api/recording/stop` | **停止录制**(需主持人) body `{room,caller}` |
-| token-service | `GET /api/recordings[?room=&meetingId=]` | 录制列表(全员可看, 转发 egress-ctl) |
-| token-service | `GET /api/recordings/:id/url` | presigned 试听 URL(全员可看) |
+| token-service | `GET /api/recordings[?room=&meetingId=]` | 录制列表(全员可看, 轻量: 不含签名 URL; `&withUrl=1` 才逐条签) |
+| token-service | `GET /api/recordings/:id/url` | **按需签**单条 presigned 试听/下载 URL(全员可看, TTL 3600s) |
+| token-service | `DELETE /api/recordings/:id?room=&caller=` | **删除录音**(房间内仅主持人; 房间已消失则放行+审计) |
 | token-service | `GET /api/meetings` | 历史会议场次列表(转发 gateway /meetings) |
-| token-service | `GET /api/transcript-history?room=｜?meetingId=` | 转写历史(房间最近一场 / 指定历史场次) |
+| token-service | `GET /api/transcript-history?room=｜?meetingId=[&all=1]` | 转写历史(默认截最近 `HISTORY_MAX=500` 条; `all=1` 取整场, 导出用) |
 | egress-ctl | `GET :7889/health` | 存活 |
 | egress-ctl | `POST :7889/api/recording/start` | 开始录制 body `{room,title?}` (Phase 1-E) |
 | egress-ctl | `POST :7889/api/recording/stop` | 停止录制 body `{room}` 或 `{egressId}` |
-| egress-ctl | `GET :7889/api/recordings[?room=&meetingId=]` | 录制列表(completed 带 presigned 试听 URL) |
+| egress-ctl | `GET :7889/api/recordings[?room=&meetingId=]` | 录制列表(默认不签 URL; `&withUrl=1` 才带 presigned) |
 | egress-ctl | `GET :7889/api/recordings/:id/url` | 单条录制 presigned URL |
+| egress-ctl | `DELETE :7889/api/recordings/:id` | 删除录制(MinIO 对象 + 库行); 权限由 token-service 校验 |
+
+> ⚠️ egress-ctl(:7889) 自身不做鉴权, "仅主持人"依赖 token-service 代理层校验;
+> 生产部署须确保 7889 不对客户端网络可达(仅本机/内网) —— 真权限(SSO+RBAC)属 Phase 5。
 
 > 前端录制统一走 token-service(:7890) 同源入口：启停由 token-service 校验
 > `caller === 房间 metadata.host` 后转发 egress-ctl(:7889)；列表/URL 全员可看。

@@ -11,6 +11,7 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import silanLogo from "../assets/silan.png";
 import { DeleteRecordingDialog } from "./RecordingPanel.jsx";
 import useSignedAudioUrl from "./useSignedAudioUrl.js";
+import { exportTranscript } from "../core/transcript/export.js";
 import {
   REC_STATUS,
   fmtClock,
@@ -32,8 +33,11 @@ const toneVar = (tone) =>
       : tone === "ok" ? "#3ddc84"
         : "var(--muted)";
 
-function MeetingTranscript({ meetingId }) {
+function MeetingTranscript({ meeting }) {
+  const meetingId = meeting.id;
   const [state, setState] = useState({ loading: true, error: null, segments: [] });
+  const [exporting, setExporting] = useState(null);
+  const [exportError, setExportError] = useState(null);
 
   useEffect(() => {
     let alive = true;
@@ -44,21 +48,64 @@ function MeetingTranscript({ meetingId }) {
     return () => { alive = false; };
   }, [meetingId]);
 
+  // 导出走 all=1 重取整场: 面板展示用的那份被 HISTORY_MAX 截过, 长会议会缺开头
+  const doExport = useCallback(
+    async (format) => {
+      if (exporting) return;
+      setExporting(format);
+      setExportError(null);
+      try {
+        const d = await getMeetingTranscript(meetingId, true);
+        exportTranscript(format, {
+          segments: d.segments ?? [],
+          room: d.room ?? meeting.roomName,
+          title: meeting.title ?? null,
+          meetingId,
+          startedAt: meeting.startedAt ?? null,
+        });
+      } catch (e) {
+        setExportError(e.message);
+      } finally {
+        setExporting(null);
+      }
+    },
+    [meetingId, meeting, exporting]
+  );
+
   if (state.loading) return <div className="hint">转写加载中…</div>;
   if (state.error) return <div className="hint" style={{ color: "var(--warn)" }}>转写加载失败：{state.error}</div>;
   if (state.segments.length === 0) return <div className="hint">本场会议没有转写记录（可能未开启 AI 转写）。</div>;
   return (
-    <div className="hist-seg-list">
-      {state.segments.map((s, i) => (
-        <div className="seg" key={i}>
-          <div className="head">
-            <b>{s.speaker || s.participant}</b>
-            <span>{s.createdAt ? fmtShortTime(s.createdAt) : ""}</span>
-          </div>
-          <div className="txt">{s.text}</div>
+    <>
+      <div className="hist-export">
+        <span className="hint">导出整场转写</span>
+        <div className="hist-export-btns">
+          {["txt", "vtt", "srt"].map((f) => (
+            <button
+              key={f}
+              className="hist-exp-btn"
+              disabled={exporting !== null}
+              title={f === "txt" ? "纯文本，含说话人与相对时间" : `${f.toUpperCase()} 字幕，可导入播放器/剪辑工具`}
+              onClick={() => doExport(f)}
+            >
+              {exporting === f ? "导出中…" : f}
+            </button>
+          ))}
         </div>
-      ))}
-    </div>
+      </div>
+      {exportError && <div className="hint" style={{ color: "var(--warn)" }}>导出失败：{exportError}</div>}
+      <div className="hist-seg-list">
+        {state.segments.map((s, i) => (
+          <div className="seg" key={i}>
+            <div className="head">
+              <b>{s.speaker || s.participant}</b>
+              <span>{s.createdAt ? fmtShortTime(s.createdAt) : ""}</span>
+            </div>
+            <div className="txt">{s.text}</div>
+          </div>
+        ))}
+      </div>
+    </>
   );
 }
 
@@ -234,7 +281,7 @@ export default function MeetingHistory({ identity, onBack }) {
                       recs.map((r) => <RecordingItem key={r.id} rec={r} onDelete={setPendingDelete} />)
                     )}
                     <div className="hist-section-title">转写</div>
-                    <MeetingTranscript meetingId={m.id} />
+                    <MeetingTranscript meeting={m} />
                   </div>
                 )}
               </div>
