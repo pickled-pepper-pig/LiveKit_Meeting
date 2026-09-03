@@ -65,6 +65,19 @@ Phase 1-F：会议业务能力
 生产化
 ```
 
+> **ASR 部署决策（2026-09-03）**：**Phase 2 前继续用外部 API（SenseVoice @ slapi），Benchmark 后再定自建**。
+> 实测结论（`backend/audio-gateway/tests/measure_latency.mjs` + `backend/asr-service/tests/bench_sensevoice_local.py`）：
+> - 外网 API RTT **~30ms**，推理「说完→出字」p50 **0.65s / p90 1.10s** —— 部署位置**不是延迟瓶颈**。
+> - 字幕真正痛点是**攒段策略**：段首→出字 p50 **14.57s**（`SvSession` 平均攒 16.5s 语音才切段）。
+>   → **换本地模型这一秒都省不下来**，须单独调 `SV_SILENCE_DURATION`/`SV_MAX_BUFFER` 优化（与部署无关，留作独立项）。
+> - 内网自建**代码零改动**（asr-service 走 OpenAI 兼容 `POST {base}/audio/transcriptions`，只换 `SENSEVOICE_BASE_URL`）。
+> - 本机 M4 裸 PyTorch CPU 实测 SenseVoiceSmall **RTF 0.024~0.09（11~41x 实时，越长越划算）**，
+>   模型已缓存（897MB）、常驻内存 ~2.8GB —— 按 RTF 估算，单核即足够跑当前 `ASR_MAX_SESSIONS=4` 的并发
+>   （4 路×RTF0.03≈0.12 核），但**并发下的真实 RTF 与内存尚未实测**，Benchmark 时补测。
+> - 内网自建的真正动机是**私有化合规（语音不出内网）**，非性能；目标机需按并发/热词/声纹(Phase 3)预算，本机 M4 Air 仅开发验证。
+> - Benchmark 时**务必在外部 API 与候选内网模型间做同条件 A/B**，避免用外部 API 的性能代表内网实际表现。
+
+
 > **Phase 1-F 录制闭环说明**：
 > - 录制权限：**列表/试听/下载全员可看，启停仅主持人**（token-service 校验 `caller === 房间 metadata.host` 后转发 egress-ctl）。
 > - 顶栏录制胶囊常驻：未录制时是入口按钮；录制中显示红点呼吸 + 计时；`stopping` 显示黄色"处理中"。
