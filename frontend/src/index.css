@@ -52,18 +52,75 @@ input, select {
 input:focus { border-color: var(--accent); }
 
 /* ---------- 进房页「会议纪要助手」(深色卡片, 精修版) ---------- */
+/* ---------- 极光动效背景(进房页 + 历史页共用) ----------
+   分层(自下而上): 深色底渐变 → 中心辉光 → 细网格 → 边缘晕影 → 噪点颗粒 → 漂移极光光斑 → 内容。
+   网格/晕影/噪点都是静态 background, 极光层只动画 transform(GPU 合成层, 不触发布局/重绘)。
+   fixed 定位: 不随页面滚动、无溢出滚动条问题; 内容卡片用 z-index 盖在其上。
+   降级: prefers-reduced-motion 时完全静止(仅剩一次静态合成, 接近原静态背景开销)。 */
+.pj-wrap,
+.hist-wrap {
+  background:
+    /* 颗粒噪点(SVG feTurbulence, 5% 强度): 消除大面积渐变的"塑料感" */
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.05'/%3E%3C/svg%3E"),
+    /* 晕影: 四周压暗, 视线聚焦中央 */
+    radial-gradient(120% 95% at 50% 42%, transparent 52%, rgba(2, 4, 8, .45)),
+    /* 细网格: 大厂官网常见的工程感底纹, 极低透明度(只做"隐约可感"的质感) */
+    linear-gradient(rgba(255, 255, 255, .018) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, .018) 1px, transparent 1px),
+    /* 中心辉光 */
+    radial-gradient(900px 560px at 50% 38%, rgba(120, 170, 255, .06), transparent 70%),
+    /* 深色底 */
+    linear-gradient(165deg, #1b2330 0%, #121821 45%, #07090d 100%);
+  background-size: 160px 160px, auto, 44px 44px, 44px 44px, auto, auto;
+}
+.pj-wrap::before,
+.hist-wrap::before,
+.pj-wrap::after,
+.hist-wrap::after {
+  content: "";
+  position: fixed;
+  inset: -20%;
+  z-index: 0;
+  pointer-events: none;
+  will-change: transform;
+}
+.pj-wrap::before,
+.hist-wrap::before {
+  background:
+    radial-gradient(680px 470px at 22% 18%, rgba(0, 164, 224, .22), transparent 62%),
+    radial-gradient(820px 560px at 80% 82%, rgba(124, 77, 255, .2), transparent 62%),
+    radial-gradient(520px 380px at 55% 55%, rgba(0, 200, 255, .08), transparent 65%);
+  animation: pj-aurora-a 18s ease-in-out infinite alternate;
+}
+.pj-wrap::after,
+.hist-wrap::after {
+  background:
+    radial-gradient(600px 430px at 78% 22%, rgba(0, 164, 224, .14), transparent 62%),
+    radial-gradient(640px 460px at 20% 80%, rgba(124, 77, 255, .13), transparent 62%);
+  animation: pj-aurora-b 26s ease-in-out infinite alternate;
+}
+@keyframes pj-aurora-a {
+  from { transform: translate3d(-5%, -4%, 0) rotate(-5deg) scale(1); }
+  to   { transform: translate3d(6%, 5%, 0) rotate(6deg) scale(1.12); }
+}
+@keyframes pj-aurora-b {
+  from { transform: translate3d(5%, 4%, 0) rotate(5deg) scale(1.1); }
+  to   { transform: translate3d(-6%, -5%, 0) rotate(-6deg) scale(1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pj-wrap::before, .hist-wrap::before,
+  .pj-wrap::after, .hist-wrap::after { animation: none; will-change: auto; }
+}
 .pj-wrap {
+  position: relative;
   min-height: 100vh;
   display: grid;
   place-items: center;
   padding: 24px;
-  background:
-    radial-gradient(1000px 560px at 20% -10%, rgba(0, 164, 224, .22), transparent 62%),
-    radial-gradient(1200px 700px at 85% 115%, rgba(124, 77, 255, .22), transparent 62%),
-    radial-gradient(800px 500px at 50% 45%, rgba(255, 255, 255, .035), transparent 70%),
-    linear-gradient(165deg, #1e2632 0%, #141a23 45%, #0a0d12 100%);
 }
 .pj-card {
+  position: relative;
+  z-index: 1;
   width: 420px;
   max-width: 100%;
   padding: 34px 32px 28px;
@@ -277,8 +334,9 @@ button.pj-join-btn.primary:active { transform: translateY(1px); box-shadow: 0 4p
 }
 /* 顶栏品牌标(与创建页一致的 SiLan logo, 透明底提亮) */
 .brand {
-  width: 28px; height: auto;
+  width: 56px; height: auto;
   object-fit: contain;
+  opacity: .85;
   filter: brightness(1.45) saturate(1.15) drop-shadow(0 2px 6px rgba(0, 0, 0, .35));
   flex: none;
 }
@@ -1253,14 +1311,13 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
 .pj-history-btn:hover { background: var(--hover); }
 
 .hist-wrap {
+  position: relative;
   min-height: 100vh;
   padding: 32px 20px;
-  background:
-    radial-gradient(1000px 560px at 20% -10%, rgba(0, 164, 224, .22), transparent 62%),
-    radial-gradient(1200px 700px at 85% 115%, rgba(124, 77, 255, .22), transparent 62%),
-    linear-gradient(165deg, #1e2632 0%, #141a23 45%, #0a0d12 100%);
 }
 .hist-card {
+  position: relative;
+  z-index: 1;
   max-width: 880px;
   margin: 0 auto;
   padding: 26px 26px 22px;
