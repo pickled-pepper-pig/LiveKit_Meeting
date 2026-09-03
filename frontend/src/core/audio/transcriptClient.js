@@ -1,12 +1,20 @@
 // livikit_meeting Phase 0 - Transcript 订阅
 // 订阅 audio-gateway 的 transcript 事件(链路A/B通用), 驱动前端字幕面板。
 export class TranscriptClient {
-  constructor(onEvent, onStatus) {
+  /**
+   * @param {(msg:object)=>void} onEvent transcript 事件
+   * @param {(state:string, received:number)=>void} onStatus 订阅通道状态
+   * @param {(msg:object)=>void} [onOther] 其他类型事件(如 asr_status: capacity_exceeded/session_failed)
+   */
+  constructor(onEvent, onStatus, onOther) {
     this.onEvent = onEvent;
     this.onStatus = onStatus;
+    this.onOther = onOther || null;
     this._ws = null;
     this._running = false;
     this.received = 0;
+    this._RECONNECT_DELAYS = [1000, 2000, 4000, 8000];
+    this._attempt = 0;
   }
 
   static wsUrlFromLocation() {
@@ -23,7 +31,10 @@ export class TranscriptClient {
   _connect(u) {
     const ws = new WebSocket(u);
     this._ws = ws;
-    ws.onopen = () => this.onStatus?.("connected", this.received);
+    ws.onopen = () => {
+      this._attempt = 0;
+      this.onStatus?.("connected", this.received);
+    };
     ws.onmessage = (evt) => {
       try {
         const msg = JSON.parse(evt.data);
@@ -31,17 +42,22 @@ export class TranscriptClient {
           this.received++;
           this.onEvent(msg);
           this.onStatus?.("connected", this.received);
+        } else if (this.onOther) {
+          this.onOther(msg);
         }
       } catch {}
     };
     // 订阅断开后自动重连(服务重启/网络抖动都可能掐断连接, 否则字幕面板永久停摆)
+    // 与链路A 上行同策略: 指数退避, 避免网关长时间不可达时每秒疯狂重连
     ws.onclose = () => {
       this._ws = null;
       this.onStatus?.("reconnecting", this.received);
       if (!this._running) return;
+      const delay = this._RECONNECT_DELAYS[Math.min(this._attempt, this._RECONNECT_DELAYS.length - 1)];
+      this._attempt++;
       setTimeout(() => {
         if (this._running) this._connect(u);
-      }, 2000);
+      }, delay);
     };
     ws.onerror = () => {
       try { ws.close(); } catch {}

@@ -75,7 +75,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   const linkARef = useRef(null);
   // publishTrack 返回的本地音轨 publication, 静音按钮直接用它 (不能用 getTrackPublication("mic"))
   const audioPubRef = useRef(null);
-  const camPubRef = useRef(null);        // 摄像头 publication(开关用 mute/unmute)
+  const camPubRef = useRef(null);        // 摄像头 publication(开=发布, 关=unpublish+stop 释放设备)
   const screenPubRef = useRef(null);     // 屏幕共享 publication
   const [localVideo, setLocalVideo] = useState(null);
   const [camOn, setCamOn] = useState(camOnInit); // 创建页可选择入会时不带摄像头
@@ -86,6 +86,10 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   const [transcripts, setTranscripts] = useState([]);
   const [muted, setMuted] = useState(!micOnInit); // 创建页可选择入会时闭麦
   const [subInfo, setSubInfo] = useState({ connected: false, received: 0 });
+  // 链路A 上行 WS 状态: connected | reconnecting | down (断线重连可见化)
+  const [linkAStatus, setLinkAStatus] = useState("connected");
+  // ASR 服务侧异常提示(容量满/会话中断), 恢复出字后自动清除
+  const [asrNotice, setAsrNotice] = useState("");
   // ---- 会议级共享状态(LiveKit 房间元数据为唯一事实源, 全员实时同步) ----
   //   aiTranscribe: AI 转写开关(只控链路A/ASR, 不影响麦克风发布)
   //   asrModel:     识别模型(会议内可切换, 切换后链路A 以新模型重连)
@@ -632,6 +636,8 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
           participant: identity,
           gatewayWsUrl: AudioCaptureLinkA.wsUrlFromLocation(),
           asrModel: asrModelRef.current,
+          // 上行 WS 断线时让字幕面板可见地提示(不重连成功前用户必须能感知字幕已中断)
+          onStatus: (s) => setLinkAStatus(s),
         });
         // AI 转写关闭时不启动链路A(轨道引用已记录, 打开时再启动); 闭麦入会同样不启动
         if (aiOnRef.current && micOnInit) await linkARef.current.start();
@@ -652,6 +658,8 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       clearTimeout(dominantTimer.current);
       clearTimeout(hostLeaveTimer.current);
       if (linkARef.current) { linkARef.current.stop(); linkARef.current = null; }
+      // disconnect 不会停止 MediaStreamTrack: 不显式 stop 则离会后摄像头灯仍亮着
+      if (camPubRef.current?.track) { try { camPubRef.current.track.stop(); } catch {} camPubRef.current = null; }
       room.disconnect().catch(() => {});
     };
   }, [roomName, identity, refreshRemotes]);
@@ -671,7 +679,14 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
         );
         return [...rest.slice(-299), evt];
       });
-    }, (connected, received) => setSubInfo({ connected, received }));
+      // 我自己的字幕恢复产出 -> 清掉 ASR 异常提示
+      if (evt.participantName === identity && evt.kind === "final") setAsrNotice("");
+    }, (connected, received) => setSubInfo({ connected, received }), (msg) => {
+      // ASR 服务侧异常(容量已满/会话重连耗尽)只发给当事人才提示, 免得全员误以为字幕坏了
+      if (msg?.type !== "asr_status" || msg.participant !== identity) return;
+      if (msg.status === "capacity_exceeded") setAsrNotice("AI 转写并发已满, 你的语音暂未接入识别");
+      else if (msg.status === "session_failed") setAsrNotice("识别会话中断, 正在自动恢复");
+    });
     tc.start();
     return () => tc.stop();
   }, []);
@@ -721,11 +736,20 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       return;
     }
     const pub = camPubRef.current;
-    if (pub.track.isMuted) await pub.track.unmute();
-    else await pub.track.mute();
-    setCamOn(!pub.track.isMuted);
-    // 记住入会习惯: 创建页摄像头开关按最近一次状态展示
-    localStorage.setItem("lm_join_cam", pub.track.isMuted ? "0" : "1");
+    if (pub.track.isMuted) {
+      await pub.track.unmute();
+      setCamOn(true);
+      localStorage.setItem("lm_join_cam", "1");
+    } else {
+      // 关闭 = 真正释放设备: mute 只是停发帧, 摄像头仍被页面占用(Mac 摄像头灯不灭)。
+      // unpublish + stop 后, 再开启走上方"无轨道则重新 getUserMedia 并发布"的路径。
+      try { await room.localParticipant.unpublishTrack(pub.track); } catch {}
+      try { pub.track.stop(); } catch {}
+      camPubRef.current = null;
+      setLocalVideo(null);
+      setCamOn(false);
+      localStorage.setItem("lm_join_cam", "0");
+    }
   }, []);
 
   // ---- 设备设置(麦克风/降噪/扬声器/摄像头) ----
@@ -1366,6 +1390,14 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
               <div className="hint" style={{ marginTop: 0, marginBottom: 12, color: subInfo.connected ? "#3ddc84" : "#e59" }}>
                 {subInfo.connected ? `字幕通道已连接 · 已确认 ${finalTranscripts.length} 条` : "字幕通道未连接/重连中"}
               </div>
+              {linkAStatus !== "connected" && (
+                <div className="hint" style={{ marginTop: 0, marginBottom: 12, color: linkAStatus === "down" ? "#ff5d5d" : "#e5b03d" }}>
+                  {linkAStatus === "reconnecting" ? "你的语音上行断开，正在重连…" : "你的语音上行多次重连失败，字幕暂停（其余人不受影响）"}
+                </div>
+              )}
+              {asrNotice && (
+                <div className="hint" style={{ marginTop: 0, marginBottom: 12, color: "#e5b03d" }}>{asrNotice}</div>
+              )}
               <TranscriptPanel items={transcripts} aiOn={aiTranscribe} />
             </div>
           )}

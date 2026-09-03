@@ -14,7 +14,8 @@
 export class AudioCaptureLinkA {
   /**
    * @param {MediaStreamTrack} localAudioTrack 已处理、将发布的音轨
-   * @param {object} opts { room, participant, gatewayWsUrl }
+   * @param {object} opts { room, participant, gatewayWsUrl, onStatus }
+   *   onStatus(state): "connected" | "reconnecting" | "down" —— 供 UI 提示字幕上行状态
    */
   constructor(localAudioTrack, opts) {
     this.track = localAudioTrack;
@@ -23,11 +24,18 @@ export class AudioCaptureLinkA {
     this.gatewayWsUrl = opts.gatewayWsUrl;
     // 首页选择的识别模型: SenseVoiceSmall | paraformer-zh-streaming (透传给 gateway)
     this.asrModel = opts.asrModel || "SenseVoiceSmall";
+    this.onStatus = opts.onStatus || (() => {});
     this._ws = null;
     this._ctx = null;
     this._node = null;
     this._running = false;
     this._seq = 0;
+    // WS 断线重连: 指数退避 1s/2s/4s/8s, 之后保持 8s 无限重试。
+    // 网关重启/网络抖动都会掐断 WS, 不重连则本端字幕从此静默死亡
+    // (音频仍在采集, 但没人接收, 用户完全无感知)。
+    this._RECONNECT_DELAYS = [1000, 2000, 4000, 8000];
+    this._reconnectAttempt = 0;
+    this._reconnectTimer = null;
     this._headers = {
       link: "A",
       room: this.room,
@@ -61,13 +69,17 @@ export class AudioCaptureLinkA {
 
   async start() {
     if (this._running) return;
-    await this._connect();
+    await this._connect(true);
     await this._startWorklet();
     this._running = true;
     console.log("[linkA] capture started");
   }
 
-  _connect() {
+  /**
+   * @param {boolean} first 首次连接(start 内): 失败走 reject;
+   *   重连路径: 失败等下次退避重试, 不抛出。
+   */
+  _connect(first = false) {
     return new Promise((resolve, reject) => {
       // 关闭可能残留的旧连接, 避免孤儿 WS 让 gateway active 计数虚高
       if (this._ws) {
@@ -78,9 +90,10 @@ export class AudioCaptureLinkA {
       }
       const ws = new WebSocket(this.gatewayWsUrl);
       this._ws = ws; // 立即持有, stop() 也能关闭 CONNECTING 中的连接
+      let settled = false;
       ws.binaryType = "arraybuffer";
       ws.onopen = () => {
-        // 首帧: JSON 注册
+        // 首帧: JSON 注册(重连后 gateway 侧会重建 ASR session)
         ws.send(JSON.stringify({
           link: this._headers.link,
           room: this._headers.room,
@@ -90,16 +103,36 @@ export class AudioCaptureLinkA {
           channels: 1,
           asrModel: this.asrModel,
         }));
+        settled = true;
+        this._reconnectAttempt = 0;
+        this.onStatus("connected");
         resolve();
       };
-      ws.onerror = (e) => reject(new Error("ws linkA error"));
+      ws.onerror = () => {
+        if (first && !settled) { settled = true; reject(new Error("ws linkA error")); }
+        // 重连路径: 紧随其后会触发 onclose, 统一在那里调度下次重试
+      };
       ws.onclose = () => {
-        if (this._ws === ws) {
-          this._ws = null;
-          this._running = false;
-        }
+        if (this._ws === ws) this._ws = null;
+        if (first && !settled) { settled = true; reject(new Error("ws linkA closed")); }
+        this._scheduleReconnect();
       };
     });
+  }
+
+  /** 采集运行中且连接意外断开 -> 退避重连; stop() 后不再重连 */
+  _scheduleReconnect() {
+    if (!this._running || this._reconnectTimer) return;
+    const delay = this._RECONNECT_DELAYS[Math.min(this._reconnectAttempt, this._RECONNECT_DELAYS.length - 1)];
+    this._reconnectAttempt++;
+    // 前几次重试只提示"重连中"; 连续多轮仍不回来升级成 down, 让用户明确知道字幕已中断
+    this.onStatus(this._reconnectAttempt > this._RECONNECT_DELAYS.length ? "down" : "reconnecting");
+    console.warn(`[linkA] WS closed, reconnect in ${delay}ms (attempt ${this._reconnectAttempt})`);
+    this._reconnectTimer = setTimeout(() => {
+      this._reconnectTimer = null;
+      if (!this._running) return;
+      this._connect(false).catch(() => {}); // 失败会在 onclose 里再次调度
+    }, delay);
   }
 
   async _startWorklet() {
@@ -169,6 +202,11 @@ export class AudioCaptureLinkA {
 
   stop() {
     this._running = false;
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
+    this._reconnectAttempt = 0;
     if (this._node) {
       try {
         this._node.port.postMessage("flush");
@@ -176,9 +214,14 @@ export class AudioCaptureLinkA {
       } catch {}
     }
     if (this._ctx) this._ctx.close().catch(() => {});
-    if (this._ws) this._ws.close();
+    if (this._ws) {
+      // 主动关闭: 摘掉 onclose, 否则会把 stop 当成意外断线去重连
+      this._ws.onclose = null;
+      this._ws.close();
+    }
     this._node = null;
     this._ctx = null;
     this._ws = null;
+    this.onStatus("connected"); // 非采集态: 不再提示断线
   }
 }
