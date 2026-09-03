@@ -58,12 +58,21 @@ Phase 1-F：会议业务能力
    ├── AI 转写开关 + 模型热切 + 字幕 + 问答总结             ✅
    ├── 录制前端 UI（顶栏胶囊 + 录制面板，仅主持人可启停）    ✅
    ├── 历史会议页（各场次转写 + 录音试听/下载/删除）         ✅
-   ├── 转写导出（txt/vtt/srt）                              ✅
+   ├── 转写导出（txt）                                      ✅
    ├── 会议回放（转写↔音频时间轴联动）                      ⬜
    └── 认证 / SSO / RBAC（当前 identity 自由填，无鉴权）     ⬜
    ↓
 生产化
 ```
+
+> **挂起项（2026-09-03）：真实规模化验证暂无条件**
+> - **≥10 人真实会议压测**：这是唯一能覆盖「20 人以上稳定」「N 路并发下外部 API 延迟/限流」
+>   「大规模字幕归属不串扰」「长时间稳定性」的手段；当前实测上限 = 真实 2 人 + stub 4 人（E2E）。
+>   **前置条件**：`backend/audio-gateway/.env` 的 `ASR_MAX_SESSIONS=4` 须按参会人数调高
+>   （每人一个 ASR session，未调高则超出者只收到「并发已满」、字幕不出）。
+>   会后跑 `measure_latency.mjs` 出并发下的延迟分位数，对比单场基线（说完→出字 p50 0.47s / p90 0.66s）。
+> - **外放 70% + NS + AGC 效果定案**：只需 2 台设备，不必等大会；可与上述会议合并成同一次实机会话
+>   （`monitor_aec.mjs` 抓电平 + 对比耳机基线识别质量）。
 
 > **ASR 部署决策（2026-09-03）**：**Phase 2 前继续用外部 API（SenseVoice @ slapi），Benchmark 后再定自建**。
 > 实测结论（`backend/audio-gateway/tests/measure_latency.mjs` + `backend/asr-service/tests/bench_sensevoice_local.py`）：
@@ -92,10 +101,11 @@ Phase 1-F：会议业务能力
 > - **presigned URL 跨设备**：签名 host 由 egress-ctl `.env` 的 `S3_PUBLIC_ENDPOINT` 决定，
 >   默认 `http://localhost:9000` 只有本机能试听；局域网其他设备需改成宿主机 IP。
 >
-> **转写导出说明**：历史页每场转写区可导出 txt / vtt / srt。
+> **转写导出说明**：历史页每场转写区可导出 **txt**（纯文本，含说话人与相对时间；本项目只用于会后看文字记录，
+> 不做播放器/剪辑工具的字幕格式，故不提供 vtt/srt）。
 > `TranscriptSegment.StartMs/EndMs` 存的是**墙上时间戳**（各参会者 ASR 会话起点 + 段内偏移），
-> 导出时以「本场最早一条」为时间零点归一，重叠话轮收缩（播放器会截断重叠 cue）。
-> txt/srt 带 BOM（记事本/VLC 中文不乱码）、VTT 转义 `<>` 与 `&`。
+> 导出时以「本场最早一条」为时间零点归一，重叠话轮收缩（前一条终点不越过后一条起点）。
+> txt 带 BOM + CRLF（Windows 记事本中文不乱码）。
 > 导出走 `?all=1` 取整场：默认 `HISTORY_MAX=500` 是为 LLM 问答上下文设的窗口，长会议直接导会被悄悄截掉开头。
 
 > **Phase 1 收尾：稳定性与自愈（2026-09-03）**：
@@ -123,6 +133,22 @@ Phase 1-F：会议业务能力
 >   逐条人工核查多为自然句尾断句，可接受。复测脚本：`python3 backend/asr-service/tests/measure_endpointing.py`。
 >   同场真实会议暴露并修复落库 bug：SvSession 段起始秒数 ×1000 出小数 → `sql.BigInt` 拒收、
 >   final 全部无法落库（识别与字幕正常，仅持久化静默失败）；`participantAsrSession.js` 已 `Math.round()` 修复。
+> - **Checklist 补齐 E2E（重启自愈/并发容量/门控降级）**：`node backend/audio-gateway/tests/test_gateway_reconnect_capacity.mjs`
+>   （13 项，约 1.5min；真实 AudioCaptureLinkA + 独立 gateway 子进程 + echo 型 ASR stub，不碰生产库与外部 API）——
+>   ① gateway SIGKILL 崩溃重启：前端自动重连注册 → gateway 重建 session → 转写恢复且归属不串扰；
+>   ② 4 人并发 active=4、各自出字零串扰，第 5 人 capacity_exceeded 广播且不误伤存量；
+>   ③ AEC 收敛窗口(15s)+远端说话 → 喂静音无假字幕，窗口结束自动放行，远端不被误伤。
+
+> **识别模型热切换（会议内不中断）**：主持人切换 ASR 模型时，网关先把旧模型已积累的语音
+> **冲刷成 final**（不足一个 chunk 的残余音频先送完，话尾不丢），等旧 session 销毁、其冲刷 final
+> 全部广播完（SenseVoice 尾段 API 识别可能耗时数秒）之后，才发出 `model_switching` 分割线事件
+> → 字幕流严格呈现「旧模型文本 / 分割线 / 新模型文本」，不出现分割线插在旧文本前面。
+> 紧挨分割线上方的那几条旧模型话尾会加琥珀色标记 +「切换前话尾」，与常规旧句子区分。
+> 分割线为纯前端展示条目，**不落库**（转写记录只存文本内容）。
+> 同时修正容量判定：同 key 的旧 session 即将被替换时不占新增名额，否则全员热切会误报
+> `capacity_exceeded` 导致切换失败。
+> 验证：`node backend/audio-gateway/tests/test_model_switch_divider.mjs`（13 项：复用不发事件、
+> 冲刷 final 早于分割线、事件字段完整、残余音频已送出、max=1 下切换不被容量挡住）。
 
 > **Phase 1-D 说明**：`DB_ENABLED=true` 时 final 转写落 SQL Server（Meeting/MeetingParticipant/TranscriptSegment），
 > 未配置回退内存实现；本地开发用 Azure SQL Edge（arm64 原生，compose 的 `mssql-dev`），生产改 `.env` 的 `DB_*` 即可切公司库。
@@ -144,8 +170,8 @@ Phase 1-F：会议业务能力
 > 全员（含主持人自己，实测确认）立即同步退回创建页。
 >
 > **转写导出验证**：
-> - `node frontend/tests/test_transcript_export.mjs`（42 项纯函数单测：时间原点归零、重叠收缩、脏数据过滤、SRT 逗号/VTT 点、转义、BOM/CRLF、文件名清洗）
-> - `node frontend/tests/test_transcript_export_e2e.mjs [meetingId]`（真实库数据端到端：条数一致、时间轴单调、三种格式块数对齐；产物落 `/tmp/transcript-meeting<id>.{txt,vtt,srt}` 供人工核验）
+> - `node frontend/tests/test_transcript_export.mjs`（26 项纯函数单测：时间原点归零、重叠收缩、脏数据过滤、时刻格式、BOM/CRLF、文件名清洗）
+> - `node frontend/tests/test_transcript_export_e2e.mjs [meetingId]`（真实库数据端到端：条数一致、时间轴单调、txt 行数对齐；产物落 `/tmp/transcript-meeting<id>.txt` 供人工核验）
 >   强制验证 `all=1` 绕开截断：`HISTORY_MAX=5 TOKEN_SERVICE_PORT=7895 node backend/token-service/src/index.js` 后
 >   `API_BASE=http://localhost:7895 EXPECT_TRUNCATED=1 node frontend/tests/test_transcript_export_e2e.mjs`
 
@@ -277,6 +303,15 @@ Phase 0 实验表明两条链路各有价值，最终架构按"用途"分工而�
 3. **共性短板**：无论音量，远端先开口的**头几秒必漏**，右侧会冒假字幕。
 4. **对 A/B 决策**：链路A 与链路B 承载同一路 AEC 后音轨（A=浏览器直推，B=LiveKit egress 取发布音频），此收敛延迟**两路同样继承**，选 B 不能规避；需在链路A/服务端加 **VAD 双讲检测 / 门控**（远端活跃时压低本地触发）弥补。
 
+**已落地的降级方案（Phase 1-B 门控，非观察模式）**：`gateObserver.js` 在链路A 连接后 **15s 收敛窗口内**，若"本房间其他成员最近 5s 说过话"（holdover 覆盖实测外放滞后 4~7s），则本帧**以静音喂 ASR**（不丢帧，保持 session 连续）→ 头几秒不再冒假字幕。窗口结束自动放行（`test_gateway_reconnect_capacity.mjs` S3 已验证：窗口内 0 条 final、15.4s 放行、远端不被误伤）。
+
+**70% 外放：待实机定案（唯一未闭环的 P0 项）**
+- 已知：30% → 说话级泄漏 / 50% → 削波级；**门控与音量无关**（只看"收敛窗口 + 远端说过话"），故 70% 的头几秒已被门控兜住，与 50% 无本质差异。
+- 但**不能仅凭推断判定 70% 通过**：50% 已实测到 `int16` 削波（峰值 32765），70% 削波更深可能污染**本端真实语音**（人声削波失真 → ASR 识别率下降），该风险门控解决不了。
+- 定案步骤（需一台实机，约 10min）：Alice 外放 70% + Far 放人声 → 跑 `node backend/audio-gateway/tests/monitor_aec.mjs` 抓电平，
+  同时确认①门控期内本端无假字幕 ②门控结束后**本端真实发言识别正常**（对比耳机基线峰值>10000）。
+  若本端识别劣化 → 记入 Phase 6（Native AEC / 限定外放上限）；否则关闭该 P0 项。
+
 ---
 
 ## 目录
@@ -348,7 +383,9 @@ cd frontend && npm i && npm run dev        # http://localhost:5173
 | Track 持续 PCM 输出 | gateway `/stats` 中 A/B 链路 bytes 持续增长 |
 | mute/unmute | ✅ 已验证：前端点静音 → 链路A 停推不再出 transcript、链路B 收到 `{muted:true}`；取消静音恢复 |
 | 耳机采集 | ✅ 已验证：耳机基线电平正常（说话 峰值>10000/-16~-26dB；停顿 <3500/-30~-35dB），无回声（P0-1） |
-| 外放 50/70% | ✅ 已验证（30%/50%）：远端人声外放时本地**头几秒误触发**（30% 说话级、50% 削波级），收敛后压回底噪（P0-1） |
+| 外放 50/70% | 30%/50% ✅ 已验证（头几秒误触发，收敛后压回底噪，P0-1）；头几秒已由 Phase 1-B 门控消除（E2E S3 验证）。**70% 待实机定案**，步骤见 P0-1 报告末（削波可能劣化本端识别，门控解决不了） |
+| reconnect 后 Track 映射 | ✅ 已验证：gateway SIGKILL 崩溃重启 → 前端退避重连自动重发注册帧 → gateway 重建 ASR session → 转写恢复且 participant 归属正确（`test_gateway_reconnect_capacity.mjs` S1） |
+| 小并发字幕互不串扰 | ✅ 已验证：4 人并发 active=4、各自出字零串扰（文本标记与 participant 一致）；第 5 人 capacity_exceeded 广播且不误伤已有四人（同上 S2） |
 | AEC 对照 | ✅ 已验证：A/B 两路电平一致（同一路 AEC 后音轨）；AEC 存在收敛延迟短板（P0-1） |
 | 采样率解耦 | ✅ 已验证：链路A 48k(Alice48) 与 44.1k(Alice44) 真机均产出 transcript（gateway 归一化到 16k） |
 
