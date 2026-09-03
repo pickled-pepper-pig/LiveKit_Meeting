@@ -18,7 +18,7 @@ const RECONNECT_DELAYS = [1000, 2000, 4000, 8000];
 export const END_FLUSH_MS = 15000;  // end_session 后等待 finalize 结果的时间(SenseVoice 尾段 API 识别可能耗时 10s+)
 
 export class ParticipantAsrSession {
-  constructor({ room, participant, url, chunkSamples, asrModel, onEvent, onClosed, log }) {
+  constructor({ room, participant, url, chunkSamples, asrModel, onEvent, onClosed, onFlushed, log }) {
     this.room = room;
     this.participant = participant;
     this.url = url;
@@ -27,6 +27,8 @@ export class ParticipantAsrSession {
     this.onEvent = onEvent; // (evt) => void, evt 直接可广播给订阅者
     // 进入 closed 时回调(含重连耗尽的 give_up): manager 借它从 map 摘除、释放容量名额
     this.onClosed = onClosed || (() => {});
+    // 收尾(final 冲刷)完成后回调: 模型热切时借它在"旧模型文本全部推完"后发分割线事件
+    this.onFlushed = onFlushed || (() => {});
     this.log = log || (() => {});
 
     this.state = "idle";
@@ -229,6 +231,20 @@ export class ParticipantAsrSession {
     this.timer = setTimeout(() => this._connect(), delay);
   }
 
+  /**
+   * 模型热切时把不足一个 chunk 的残余音频(含断线缓冲)立即送达 asr-service,
+   * 随后 end_session 的 flush/tail 会连同这段一起识别 -> 旧模型的话尾不丢。
+   */
+  flushResidual() {
+    if (!this.connected || !this.adapter) return;
+    if (this.chunkBuf.length > 0) {
+      this.adapter.sendAudio(this.chunkBuf.toString("base64"));
+      this.chunkBuf = Buffer.alloc(0);
+      this.lastPcmMs = Date.now();
+    }
+    this._flushPending();
+  }
+
   end() {
     if (this.state === "closing" || this.state === "closed") return;
     this.state = "closing";
@@ -259,6 +275,8 @@ export class ParticipantAsrSession {
     // 必须回调: 否则重连耗尽的 session 会永远留在 manager 的 map 里占着
     // ASR_MAX_SESSIONS 名额, 后续参与者全部 capacity_exceeded
     this.onClosed(this);
+    // 冲刷收尾完成(模型热切场景: manager 借此在旧模型 final 全部广播后发分割线事件)
+    this.onFlushed(this);
   }
 
   stats() {

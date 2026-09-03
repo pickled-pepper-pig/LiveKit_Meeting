@@ -682,8 +682,43 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       // 我自己的字幕恢复产出 -> 清掉 ASR 异常提示
       if (evt.participantName === identity && evt.kind === "final") setAsrNotice("");
     }, (connected, received) => setSubInfo({ connected, received }), (msg) => {
+      if (msg?.type !== "asr_status") return;
+      // 识别模型热切换: 网关已把旧模型积压的音频冲刷成 final(先于本事件到达),
+      // 此处插入分割线条目 -> 字幕流呈现「旧模型文本 / 分割线 / 新模型文本」
+      if (msg.status === "model_switching") {
+        setTranscripts((prev) => {
+          // 切换后旧 session 的 partial 提示不会再有 final 来清掉, 顺手移除防幽灵条目
+          const next = prev.filter((t) => !(t.kind === "partial" && t.participantName === msg.participant));
+          // 高亮旧模型的"话尾": 从尾部回溯, 同一发言人、仍是旧模型、且刚产出不久
+          // (冲刷发生在切换瞬间, 距分割线到达不会超过 END_FLUSH_MS=15s) 的连续 final,
+          // 标记 legacyTail 供渲染层加高亮样式; 更早的普通旧句子不标, 免得满屏高亮
+          const now = Date.now();
+          for (let i = next.length - 1, n = 0; i >= 0 && n < 5; i--, n++) {
+            const t = next[i];
+            if (
+              t.kind === "final" && !t.legacyTail &&
+              t.participantName === msg.participant && t.asrModel === msg.fromModel &&
+              (!t.endMs || now - t.endMs <= 20000)
+            ) {
+              next[i] = { ...t, legacyTail: true };
+            } else break;
+          }
+          return [
+            ...next.slice(-299),
+            {
+              kind: "divider",
+              room: msg.room,
+              participantName: msg.participant || "",
+              fromModel: msg.fromModel,
+              toModel: msg.toModel,
+              endMs: Date.now(),
+            },
+          ];
+        });
+        return;
+      }
       // ASR 服务侧异常(容量已满/会话重连耗尽)只发给当事人才提示, 免得全员误以为字幕坏了
-      if (msg?.type !== "asr_status" || msg.participant !== identity) return;
+      if (msg.participant !== identity) return;
       if (msg.status === "capacity_exceeded") setAsrNotice("AI 转写并发已满, 你的语音暂未接入识别");
       else if (msg.status === "session_failed") setAsrNotice("识别会话中断, 正在自动恢复");
     });
@@ -710,7 +745,10 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
 
   // AI 转写开关(顶栏按钮): 本地启停链路A + 写入房间元数据广播全员
   const toggleAiTranscribe = useCallback(() => {
-    applyAiRef.current(!aiOnRef.current, true);
+    const next = !aiOnRef.current;
+    applyAiRef.current(next, true);
+    // 开启时自动弹出右侧字幕面板, 让用户立刻看到转写效果; 已弹出则不动
+    if (next) setPanel((p) => (p === "caption" ? p : "caption"));
   }, []);
 
   const toggleCam = useCallback(async () => {
@@ -1779,6 +1817,14 @@ function VideoView({ track, muted }) {
   return <video ref={ref} autoPlay playsInline muted={!!muted} />;
 }
 
+// 模型短名(与顶栏切换按钮口径一致)
+function shortModel(m) {
+  if (!m) return "?";
+  if (m === "SenseVoiceSmall") return "SenseVoice";
+  if (m === "paraformer-zh-streaming") return "Paraformer";
+  return m;
+}
+
 function TranscriptPanel({ items, aiOn }) {
   if (items.length === 0) {
     return (
@@ -1803,19 +1849,31 @@ function TranscriptPanel({ items, aiOn }) {
   const live = [...liveMap.values()];
   return (
     <div>
-      {finals.map((it, idx) => (
-        <div className="seg" key={idx}>
-          <div className="head">
-            <b>{it.participantName}</b>
-            <span>
-              {new Date(it.endMs).toLocaleTimeString()}
-              {latBadge(it)}
-              {it.asrModel ? ` · ${it.asrModel}` : ""}
+      {finals.map((it, idx) =>
+        it.kind === "divider" ? (
+          <div className="seg-divider" key={`div-${idx}`}>
+            <span className="line" />
+            <span className="tag">
+              🎙 识别模型已切换：{shortModel(it.fromModel)} → {shortModel(it.toModel)}
+              {it.participantName ? `（${it.participantName}）` : ""}
             </span>
+            <span className="line" />
           </div>
-          <div className="txt">{it.text}</div>
-        </div>
-      ))}
+        ) : (
+          <div className={`seg${it.legacyTail ? " legacy-tail" : ""}`} key={idx}>
+            <div className="head">
+              <b>{it.participantName}</b>
+              <span>
+                {new Date(it.endMs).toLocaleTimeString()}
+                {latBadge(it)}
+                {it.asrModel ? ` · ${it.asrModel}` : ""}
+                {it.legacyTail ? " · 切换前话尾" : ""}
+              </span>
+            </div>
+            <div className="txt">{it.text}</div>
+          </div>
+        )
+      )}
       {live.map((it, idx) => (
         <div className="seg live" key={`live-${idx}`}>
           <div className="head">

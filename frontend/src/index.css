@@ -1181,6 +1181,26 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
 .seg .txt { color: #d7dade; font-size: 13.5px; margin-top: 3px; }
 .seg.live { border-bottom-style: dashed; opacity: .9; }
 .seg.live .txt { color: var(--muted); font-style: italic; }
+/* 识别模型热切换分割线: 左右细线 + 居中标签 */
+.seg-divider {
+  display: flex; align-items: center; gap: 8px;
+  margin: 12px 0;
+}
+.seg-divider .line { flex: 1; height: 1px; background: linear-gradient(90deg, transparent, var(--border) 30%, var(--border) 70%, transparent); }
+.seg-divider .tag {
+  flex: none;
+  font-size: 11px; color: #9db4ff;
+  border: 1px solid rgba(157, 180, 255, .35);
+  border-radius: 999px; padding: 2px 10px;
+  background: rgba(157, 180, 255, .08);
+}
+/* 切换前旧模型冲刷出的话尾: 左侧琥珀色标记 + 淡底色, 与分割线标签呼应 */
+.seg.legacy-tail {
+  padding-left: 8px;
+  border-left: 2px solid rgba(242, 201, 76, .6);
+  background: linear-gradient(90deg, rgba(242, 201, 76, .07), transparent 70%);
+}
+.seg.legacy-tail .txt { color: #efe4c4; }
 .badge-vp {
   color: var(--warn); font-size: 11px;
   border: 1px solid var(--warn);

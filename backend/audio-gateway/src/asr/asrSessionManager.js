@@ -39,17 +39,36 @@ export class AsrSessionManager {
     if (existing && existing.state !== "closed" && existing.state !== "closing") {
       // 模型未变 -> 复用现有 session
       if (existing.asrModel === model) return existing;
-      // 会议内切换了识别模型 -> 结束旧 session, 用新模型重建
+      // 会议内切换了识别模型:
+      //   1) 送完不足一个 chunk 的残余音频 -> end_session 冲刷时一并识别, 旧模型文本不丢
+      //   2) end() 触发 asr-service end_session: 旧模型已积累话段立即出 final(带旧 asrModel)
+      //   3) 分割线事件(model_switching)必须等旧 session 销毁(其冲刷 final 全部广播完,
+      //      SenseVoice 尾段 API 识别可能耗时数秒)后再发 -> 前端先见旧文本、再见分割线
       this.log(`[asr] model changed ${existing.asrModel} -> ${model} for ${key}, restarting session`);
+      existing.flushResidual();
+      existing.onFlushed = (s) => {
+        this.onStatus?.({
+          type: "asr_status",
+          status: "model_switching",
+          room,
+          participant,
+          fromModel: s.asrModel,
+          toModel: model,
+        });
+      };
       existing.end();
     }
 
-    if (this.sessions.size >= this.maxSessions) {
+    // 同 key 的旧 session(closing/closed)即将被新 session 替换: 不占新增名额。
+    // (模型热切全员重建时, 若按 map.size 判定会误报 capacity_exceeded 导致切换失败)
+    const sizeIfReplaced = this.sessions.size - (this.sessions.has(key) ? 1 : 0);
+    if (sizeIfReplaced >= this.maxSessions) {
       // 满员时先回收已死的占位行(重连耗尽/收尾完成但清理定时器未到), 避免死占用
       for (const [k, s] of this.sessions) {
         if (s.state === "closed") this.sessions.delete(k);
       }
-      if (this.sessions.size < this.maxSessions) {
+      const nowSize = this.sessions.size - (this.sessions.has(key) ? 1 : 0);
+      if (nowSize < this.maxSessions) {
         this.log(`[asr] ${key} 满员回收后获得名额 (now=${this.sessions.size}/${this.maxSessions})`);
       } else {
         const evt = { type: "asr_status", status: "capacity_exceeded", room, participant, capacity: this.maxSessions };
