@@ -19,6 +19,8 @@ export class AsrSessionManager {
     this.onStatus = onStatus;         // (statusEvt) => void
     this.log = log || (() => {});
     this.sessions = new Map(); // `${room}:${participant}` -> ParticipantAsrSession
+    this._rebuildAt = new Map(); // key -> 上次由音频帧触发重建的时刻(5s 冷却)
+    this._lastModel = new Map(); // key -> 最近一次请求的模型(自动重建时沿用)
   }
 
   key(room, participant) {
@@ -28,9 +30,12 @@ export class AsrSessionManager {
   getOrCreate({ room, participant, asrModel }) {
     const key = this.key(room, participant);
     const model = asrModel || "SenseVoiceSmall";
+    this._lastModel.set(key, model);
     const existing = this.sessions.get(key);
-    // closing(收尾中)的 session 不可复用: 客户端断开后 15s 内重连(如刷新页面)
-    // 必须新建 session, 否则音频会被永久丢弃
+    // closed/closing 的 session 不可复用:
+    //   - closing: 客户端断开后 15s 内重连(如刷新页面)必须新建, 否则音频被永久丢弃
+    //   - closed:  重连耗尽 give_up 后 WS 已死; 若仍"复用"它, feed 静默丢弃、
+    //              字幕永久死亡且不再重连 —— 必须重建
     if (existing && existing.state !== "closed" && existing.state !== "closing") {
       // 模型未变 -> 复用现有 session
       if (existing.asrModel === model) return existing;
@@ -40,10 +45,18 @@ export class AsrSessionManager {
     }
 
     if (this.sessions.size >= this.maxSessions) {
-      const evt = { type: "asr_status", status: "capacity_exceeded", room, participant, capacity: this.maxSessions };
-      this.log(`[asr] capacity_exceeded (max=${this.maxSessions}) for ${key}`);
-      this.onStatus?.(evt);
-      return null;
+      // 满员时先回收已死的占位行(重连耗尽/收尾完成但清理定时器未到), 避免死占用
+      for (const [k, s] of this.sessions) {
+        if (s.state === "closed") this.sessions.delete(k);
+      }
+      if (this.sessions.size < this.maxSessions) {
+        this.log(`[asr] ${key} 满员回收后获得名额 (now=${this.sessions.size}/${this.maxSessions})`);
+      } else {
+        const evt = { type: "asr_status", status: "capacity_exceeded", room, participant, capacity: this.maxSessions };
+        this.log(`[asr] capacity_exceeded (max=${this.maxSessions}) for ${key}`);
+        this.onStatus?.(evt);
+        return null;
+      }
     }
 
     const session = new ParticipantAsrSession({
@@ -56,6 +69,13 @@ export class AsrSessionManager {
         if (evt.type === "transcript") this.onTranscript?.(evt);
         else this.onStatus?.(evt);
       },
+      onClosed: (s) => {
+        // 从 map 摘除释放容量名额(仅限 map 里仍是这个 session 时, 防误删重建后的新 session)
+        if (this.sessions.get(key) === s) {
+          this.sessions.delete(key);
+          this.log(`[asr] session removed from manager ${key} (capacity released)`);
+        }
+      },
       log: this.log,
     });
     this.sessions.set(key, session);
@@ -64,8 +84,19 @@ export class AsrSessionManager {
   }
 
   feed(room, participant, pcm16kS16le) {
-    const s = this.sessions.get(this.key(room, participant));
-    if (!s || s.state === "closed") return;
+    const key = this.key(room, participant);
+    let s = this.sessions.get(key);
+    if (!s || s.state === "closed") {
+      // session 没了(启动时 asr-service 不可达 / 重连耗尽 give_up 被摘除):
+      // 旧行为是静默丢音频, 字幕永久死亡。这里由后续音频帧自动重建,
+      // 5s 冷却防 asr-service 长时间宕机时逐帧打日志/刷 capacity 事件。
+      const last = this._rebuildAt.get(key) ?? 0;
+      if (Date.now() - last < 5000) return;
+      this._rebuildAt.set(key, Date.now());
+      this.log(`[asr] ${key} session 缺失(state=${s?.state ?? "none"}), 由音频帧触发重建`);
+      s = this.getOrCreate({ room, participant, asrModel: this._lastModel.get(key) });
+      if (!s) return;
+    }
     s.feedPcm(pcm16kS16le);
   }
 
@@ -94,5 +125,7 @@ export class AsrSessionManager {
   closeAll() {
     for (const s of this.sessions.values()) s.end();
     this.sessions.clear();
+    this._rebuildAt.clear();
+    this._lastModel.clear();
   }
 }

@@ -18,13 +18,15 @@ const RECONNECT_DELAYS = [1000, 2000, 4000, 8000];
 export const END_FLUSH_MS = 15000;  // end_session 后等待 finalize 结果的时间(SenseVoice 尾段 API 识别可能耗时 10s+)
 
 export class ParticipantAsrSession {
-  constructor({ room, participant, url, chunkSamples, asrModel, onEvent, log }) {
+  constructor({ room, participant, url, chunkSamples, asrModel, onEvent, onClosed, log }) {
     this.room = room;
     this.participant = participant;
     this.url = url;
     this.chunkSamples = chunkSamples || CHUNK_SAMPLES_DEFAULT;
     this.asrModel = asrModel || "SenseVoiceSmall";
     this.onEvent = onEvent; // (evt) => void, evt 直接可广播给订阅者
+    // 进入 closed 时回调(含重连耗尽的 give_up): manager 借它从 map 摘除、释放容量名额
+    this.onClosed = onClosed || (() => {});
     this.log = log || (() => {});
 
     this.state = "idle";
@@ -252,6 +254,9 @@ export class ParticipantAsrSession {
       this.adapter = null;
     }
     this.log(`[asr:${this.room}:${this.participant}] session closed`);
+    // 必须回调: 否则重连耗尽的 session 会永远留在 manager 的 map 里占着
+    // ASR_MAX_SESSIONS 名额, 后续参与者全部 capacity_exceeded
+    this.onClosed(this);
   }
 
   stats() {
