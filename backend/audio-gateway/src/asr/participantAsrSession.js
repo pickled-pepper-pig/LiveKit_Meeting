@@ -132,8 +132,10 @@ export class ParticipantAsrSession {
         if (!seg || !seg.text) continue;
         this.onEvent(this._evt("final", {
           text: seg.text,
-          startMs: this.sessionStartWallMs + (seg.start || 0) * 1000,
-          endMs: this.sessionStartWallMs + (seg.end || 0) * 1000,
+          // 必须取整: seg.start 是 samples/16000 的浮点秒, *1000 可能出现小数
+          // (实测 1788401310132.25) -> sql.BigInt 拒收导致整条转写落库失败(2026-09-03)
+          startMs: Math.round(this.sessionStartWallMs + (seg.start || 0) * 1000),
+          endMs: Math.round(this.sessionStartWallMs + (seg.end || 0) * 1000),
           isFinal: true,
           asrModel: this.asrModel,
           latencyMs: this._latencyMs(),
