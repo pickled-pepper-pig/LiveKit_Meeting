@@ -1201,6 +1201,7 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
   background: linear-gradient(90deg, rgba(242, 201, 76, .07), transparent 70%);
 }
 .seg.legacy-tail .txt { color: #efe4c4; }
+
 .badge-vp {
   color: var(--warn); font-size: 11px;
   border: 1px solid var(--warn);
@@ -1263,8 +1264,18 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
   font-size: 12px; color: var(--muted);
   padding-top: 2px; border-top: 1px solid var(--border);
 }
-.rec-refresh { padding: 3px 10px; font-size: 12px; background: transparent; color: var(--accent); }
+.rec-refresh {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 10px; font-size: 12px; background: transparent; color: var(--accent);
+}
 .rec-refresh:hover { background: var(--panel-2); }
+.rec-refresh:disabled { opacity: .7; }
+.rec-refresh-ic { flex: none; transition: transform .2s; }
+.rec-refresh.spinning .rec-refresh-ic { animation: rec-refresh-spin .8s linear infinite; }
+@keyframes rec-refresh-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .rec-refresh.spinning .rec-refresh-ic { animation-duration: 2.4s; }
+}
 
 .rec-list { display: flex; flex-direction: column; gap: 10px; }
 .rec-row {

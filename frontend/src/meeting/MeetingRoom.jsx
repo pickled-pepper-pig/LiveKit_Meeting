@@ -201,6 +201,8 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   // 房间元数据 -> 本地应用(两个 apply 的 ref 在下方定义后赋值, 避免声明顺序问题)
   const applyAiTranscribeRef = useRef(null);
   const applyAsrModelRef = useRef(null);
+  // 本轮会话起点(ms, 来自房间元数据 sessionStart): 录制列表按它过滤同名房间上一场的录音
+  const [sessionStartMs, setSessionStartMs] = useState(null);
 
   // 应用房间元数据(入会读取 + roomMetadataChanged 事件共用)
   // ignoreEnded: 入会初始读取时为 true —— 上一场会议遗留的 ended 标记由服务端
@@ -213,6 +215,12 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       }
       if (typeof meta?.aiTranscribe === "boolean") applyAiTranscribeRef.current?.(meta.aiTranscribe, false);
       if (typeof meta?.asrModel === "string" && meta.asrModel) applyAsrModelRef.current?.(meta.asrModel, false);
+      // 本轮会话起点(服务端在首位入会者 claimHost 时写入, 全员一致):
+      // 录制面板用它过滤掉同名房间上一场的录音
+      if (typeof meta?.sessionStart === "string" && meta.sessionStart) {
+        const t = new Date(meta.sessionStart).getTime();
+        if (Number.isFinite(t)) setSessionStartMs(t);
+      }
       setHostIdentity(typeof meta?.host === "string" && meta.host ? meta.host : self);
     } catch {}
   }, []);
@@ -327,12 +335,18 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
+  // 当前会议场次({id, startedAt}): 房间名会被复用, 录制面板靠它只显示本场录音。
+  // 由 loadHistory(拉转写历史)顺带填充 —— gateway 响应里带 meeting 字段。
+  const [currentMeeting, setCurrentMeeting] = useState(null);
   // ---- 会议录制(状态/启停/轮询见 useRecording) ----
   const notifyToast = useCallback((msg) => {
     setState(msg);
     setTimeout(() => setState(""), 3500);
   }, []);
-  const recording = useRecording({ roomName, identity, isHost, notify: notifyToast });
+  const recording = useRecording({
+    roomName, identity, isHost, notify: notifyToast,
+    meeting: currentMeeting, sessionStartMs,
+  });
 
   // ---- 会议纪要问答(经 token-service /api/qa 调 LLM, 复用 jitsi 总结接口逻辑) ----
   const [qaList, setQaList] = useState([]);         // {q, a, ts, pending}
@@ -455,7 +469,9 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       try {
         const msg = JSON.parse(new TextDecoder().decode(payload));
         if (msg.type === "chat") {
-          setChat((prev) => [...prev.slice(-199), { from: participant?.identity ?? "?", text: String(msg.text ?? "").slice(0, 2000), ts: Date.now() }]);
+          const from = participant?.identity ?? "?";
+          const text = String(msg.text ?? "").slice(0, 2000);
+          setChat((prev) => [...prev.slice(-199), { from, text, ts: Date.now() }]);
           setUnread((u) => u + 1);
         } else if (msg.type === "moderate" && !participant && Array.isArray(msg.cmds)) {
           // 主持人管控(服务端定向下发, participant 为空): 真正静音/恢复本地轨道并同步 UI
@@ -918,6 +934,13 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       const data = await res.json();
       const segs = Array.isArray(data?.segments) ? data.segments : [];
       setHistory(segs);
+      if (data?.meeting?.startedAt) {
+        setCurrentMeeting((prev) =>
+          prev?.id === data.meeting.id && prev?.startedAt === data.meeting.startedAt
+            ? prev
+            : { id: data.meeting.id ?? null, status: data.meeting.status ?? null, startedAt: data.meeting.startedAt }
+        );
+      }
       return segs;
     } catch {
       return null;
@@ -927,9 +950,10 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     loadHistory();
   }, [loadHistory]);
 
-  // 打开问答面板时刷新一次(把期间产生的转写补进上下文)
+  // 打开问答/录制面板时刷新一次: 问答补转写上下文; 录制面板补当前场次信息
+  // (场次要等链路A注册后才存在, 入会晚于转写开启时 mount 那次拿到的是 null)
   useEffect(() => {
-    if (panel === "qa") loadHistory();
+    if (panel === "qa" || panel === "recording") loadHistory();
   }, [panel, loadHistory]);
 
   // 问答上下文: 历史 + 实时 去重合并, 按时间升序(纯函数, 便于提问时用最新历史)

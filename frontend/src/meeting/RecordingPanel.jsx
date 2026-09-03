@@ -8,7 +8,7 @@
 //
 // 删除: 二次确认后删除记录 + MinIO 文件; 进行中的录音不提供删除(后端也会拒),
 // 面板内的删除按钮仅主持人可见(token-service 会再校验一次)。
-import React from "react";
+import React, { useState } from "react";
 import ConfirmDialog from "./ConfirmDialog.jsx";
 import useSignedAudioUrl from "./useSignedAudioUrl.js";
 import {
@@ -139,6 +139,17 @@ export default function RecordingPanel({
   onConfirmDelete,
   onRefresh,
 }) {
+  // 手动刷新: 按钮转圈作为反馈(refresh 是 async, 期间禁止重复点)
+  const [refreshing, setRefreshing] = useState(false);
+  const doRefresh = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await onRefresh?.();
+    } finally {
+      setRefreshing(false);
+    }
+  };
   return (
     <div className="rec-panel">
       {/* 当前录制 + 启停 */}
@@ -186,7 +197,18 @@ export default function RecordingPanel({
       {/* 本房间录制列表 */}
       <div className="rec-list-head">
         <span>本房间录音</span>
-        <button className="rec-refresh" onClick={onRefresh}>刷新</button>
+        <button
+          className={`rec-refresh${refreshing ? " spinning" : ""}`}
+          onClick={doRefresh}
+          disabled={refreshing}
+          title="立即重新拉取本房间录音列表"
+        >
+          <svg className="rec-refresh-ic" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden="true">
+            <path d="M20 11a8 8 0 1 0-2.3 6" />
+            <path d="M20 4v7h-7" />
+          </svg>
+          刷新
+        </button>
       </div>
       {recordings.length === 0 ? (
         <div className="hint">还没有录音。主持人点「开始录制」后，会议全部音频会混音存成 MP3。</div>

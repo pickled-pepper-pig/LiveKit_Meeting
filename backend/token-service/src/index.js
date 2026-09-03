@@ -138,10 +138,19 @@ const server = createServer(async (req, res) => {
       if (meta.ended && (payload.seed || payload.claimHost)) {
         delete meta.ended;
         delete meta.host;
+        delete meta.sessionStart; // 会话起点随新一轮重置(随后 claimHost 分支重新写入)
       }
       if (typeof payload.aiTranscribe === "boolean") meta.aiTranscribe = payload.aiTranscribe;
       if (typeof payload.asrModel === "string" && payload.asrModel) meta.asrModel = payload.asrModel.slice(0, 64);
-      if (payload.claimHost && !meta.host) meta.host = String(payload.claimHost).slice(0, 128);
+      const isNewRound = Boolean(meta.ended && (payload.seed || payload.claimHost)) || !meta.host;
+      if (payload.claimHost && !meta.host) {
+        meta.host = String(payload.claimHost).slice(0, 128);
+      }
+      // 本轮会话起点: 仅在"新一轮会议"开始时写(房间新建 / 上一场已结束后重开)。
+      // 注意不能每次入会都刷新 —— 中途入会者会把分界推到当前时间, 反而把本场
+      // 更早的录音过滤掉。房间在 empty_timeout(300s)内不销毁, 所以还需要
+      // 响应里的 roomCreatedAt(房间重建即刷新)一起作为前端分界依据。
+      if (payload.claimHost && isNewRound) meta.sessionStart = new Date().toISOString();
       // seed: 新入会者的本地默认值, 仅在房间尚未设置时生效(不覆盖已有会议状态)
       if (payload.seed && typeof payload.seed === "object") {
         if (typeof meta.aiTranscribe !== "boolean" && typeof payload.seed.aiTranscribe === "boolean") meta.aiTranscribe = payload.seed.aiTranscribe;
@@ -384,8 +393,11 @@ const server = createServer(async (req, res) => {
         signal: AbortSignal.timeout(5000),
       });
       if (!r.ok) return send(502, { error: `gateway HTTP ${r.status}` });
-      const segments = pick(await r.json());
-      return send(200, { room, count: segments.length, segments });
+      const data = await r.json().catch(() => ({}));
+      const segments = pick(data);
+      // meeting(当前场次 id/startedAt)一并透传: 前端录制面板用它把"本房间录音"
+      // 限定到本场会议, 复用房间名的新场次不再携带上一场的录音
+      return send(200, { room, meeting: data.meeting ?? null, count: segments.length, segments });
     } catch (e) {
       console.error(`[transcript-history] 拉取失败 room=${room} meeting=${meetingId}: ${e.message}`);
       return send(502, { error: `转写历史不可用: ${e.message}` });

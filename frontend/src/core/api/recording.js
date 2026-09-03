@@ -27,6 +27,35 @@ export const isRecordingLive = (s) => !!REC_STATUS[s]?.live;
 export const activeRecording = (list) =>
   (list ?? []).find((r) => isRecordingLive(r.status)) ?? null;
 
+/**
+ * 把"本房间录音"限定到当前会议(房间名会被复用, 只按 room 查会带出历次录音)。
+ *
+ * 分界时间取以下两者中较新者:
+ *   - sessionStartMs —— 本轮会话起点(房间元数据, 首位入会者 claimHost 时写入, 全员共享;
+ *     上一场点了"结束会议"后重开会重新计; 全员直接关页面则房间未清, 沿用旧值)
+ *   - meeting.startedAt —— 当前场次开始时间(仅 status!=='ended'; idle 宽限期外重开会新建场次)
+ * 都拿不到 -> 不过滤, 退回全量(该房间无任何本轮依据)。
+ * 保留规则: 进行中的录制始终保留(别人先开的必须可见);
+ *   meetingId 精确命中当前场次, 或开始时间不早于分界(容差 1 分钟)即保留
+ *   —— 后者覆盖"发起录制时场次尚未注册、meetingId 被归到上一场"的错归场景。
+ */
+export function filterCurrentMeet(recordings, { meeting, sessionStartMs } = {}) {
+  const list = recordings ?? [];
+  const activeStart =
+    meeting && meeting.status !== "ended" && meeting.startedAt
+      ? new Date(meeting.startedAt).getTime()
+      : NaN;
+  const cands = [sessionStartMs, activeStart].filter((v) => Number.isFinite(v));
+  if (!cands.length) return list;
+  const win = Math.max(...cands) - 60_000;
+  return list.filter((r) => {
+    if (isRecordingLive(r.status)) return true;
+    if (meeting?.id != null && r.meetingId === meeting.id) return true;
+    const t = r.startedAt ? new Date(r.startedAt).getTime() : NaN;
+    return Number.isFinite(t) && t >= win;
+  });
+}
+
 async function req(path, { method = "GET", body, timeout = 20000 } = {}) {
   const r = await fetch(path, {
     method,
