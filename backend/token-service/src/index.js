@@ -32,6 +32,8 @@ const LLM_MAX_TOKENS = Number(process.env.LLM_MAX_TOKENS ?? 4096);
 const LLM_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT ?? 60) * 1000;
 // 输入文本最大字符数（约 2 万汉字，留足输出空间）
 const LLM_MAX_INPUT_CHARS = Number(process.env.LLM_MAX_INPUT_CHARS ?? 60000);
+// 转写条数低于此值(个位数)时, 服务端直接返回"内容较少"兜底, 不调 LLM
+const QA_MIN_SEGMENTS = Number(process.env.QA_MIN_SEGMENTS ?? 10);
 // LLM 网关偶发 5xx/网络抖动, 失败后重试次数(含首次)与退避
 const LLM_RETRIES = Number(process.env.LLM_RETRIES ?? 2);
 const LLM_RETRY_DELAY_MS = Number(process.env.LLM_RETRY_DELAY_MS ?? 800);
@@ -426,6 +428,11 @@ const server = createServer(async (req, res) => {
       res.end(JSON.stringify(obj));
     };
     if (!messages.length) return send(200, { answer: "本次会议暂无转写内容，无法回答。" });
+    // 转写条数为个位数(<QA_MIN_SEGMENTS): 信息量不足以支撑有效总结, 服务端直接兜底
+    // (确定性判断, 不依赖模型自觉; 阈值可经 QA_MIN_SEGMENTS 调整)
+    if (messages.length < QA_MIN_SEGMENTS) {
+      return send(200, { answer: "本次会议转写内容较少，无法生成有效总结。" });
+    }
     if (!LLM_API_KEY) return send(500, { error: "LLM_API_KEY 未配置（backend/token-service/.env）" });
 
     try {
@@ -466,7 +473,7 @@ const SYSTEM_PROMPT = `你是一个专业的会议纪要助手。你可以：
 ## 注意事项
 1. 只基于转写内容回答，不要编造未提及的信息；转写中没有的内容请明确说明"会议记录中未提及"
 2. 保持客观中立的语气
-3. 如果转写内容太少或无实质内容，直接回复"本次会议转写内容较少，无法生成有效总结。"
+3. 转写来自实时语音识别，断句破碎、口语化、个别识别错误（错字/谐音字）是完全可容忍的——请容忍这类噪声，尽最大可能从可辨认内容中提炼总结，不要因此拒答。仅当内容确实极少、或通篇破碎到完全无法归纳出任何话题与结论时，才回复"本次会议转写内容较少，无法生成有效总结。"
 4. 回答简洁，用 Markdown 格式`;
 
 // 将转写记录格式化为 LLM 输入；超长时从后往前保留最近的消息
