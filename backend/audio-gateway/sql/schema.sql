@@ -67,8 +67,8 @@ CREATE TABLE dbo.TranscriptSegment (
     EngineSessionId   NVARCHAR(64)          NULL,                                                  -- funasr session_id
     -- 内容与时间
     Text              NVARCHAR(MAX)         NOT NULL,               -- 转写文本(UTF-16, 中文无损)
-    StartMs           BIGINT                NOT NULL,               -- 相对会话开始(毫秒)
-    EndMs             BIGINT                NOT NULL,
+    StartMs           BIGINT                NOT NULL,               -- 墙上绝对时间戳(毫秒); = 该人 ASR 会话起点 + 段内偏移
+    EndMs             BIGINT                NOT NULL,               -- 同上; 跨人可比但无共同零点(换算见 frontend playback.js/export.js)
     AsrModel          NVARCHAR(64)          NULL,                   -- 如 funasr-paraformer-zh-streaming+offline
     LatencyMs         INT                   NULL,                   -- 送达 ASR 到出结果的延迟
     -- P1-C 声纹匹配信息(可空, 诊断用)
