@@ -249,6 +249,16 @@ const server = createServer(async (req, res) => {
     }
     return;
   }
+  // DELETE /api/recordings/:id -> 删除录制(含 MinIO 对象); 权限由 token-service 校验
+  const mDel = url.pathname.match(/^\/api\/recordings\/(\d+)$/);
+  if (req.method === "DELETE" && mDel) {
+    try {
+      json(res, 200, await recording.remove(mDel[1]));
+    } catch (err) {
+      json(res, err.httpStatus ?? 500, { error: err.message });
+    }
+    return;
+  }
 
   if (url.pathname === "/health") {
     res.writeHead(200, { "Content-Type": "application/json" });

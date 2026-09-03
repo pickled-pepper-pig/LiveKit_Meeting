@@ -263,6 +263,16 @@ const server = createServer(async (req, res) => {
     let payload = {};
     try { payload = JSON.parse(body || "{}"); } catch { payload = {}; }
 
+    /** 取房间 metadata.host 做主持人校验; 房间不存在时返回 null 表示"无法校验" */
+    const resolveHost = async (room) => {
+      const rsc = new RoomServiceClient(LIVEKIT_URL, API_KEY, API_SECRET);
+      const rooms = await rsc.listRooms([room]);
+      if (!rooms.length) return null;
+      let meta = {};
+      try { meta = JSON.parse(rooms[0].metadata || "{}"); } catch { meta = {}; }
+      return meta;
+    };
+
     // 启停: 仅主持人(与 /api/moderate 同一套 host 校验)
     const isControl =
       req.method === "POST" &&
@@ -273,11 +283,8 @@ const server = createServer(async (req, res) => {
       const caller = String(payload.caller ?? "").trim();
       if (!room || !caller) return send(400, { error: "room and caller are required" });
       try {
-        const rsc = new RoomServiceClient(LIVEKIT_URL, API_KEY, API_SECRET);
-        const rooms = await rsc.listRooms([room]);
-        if (!rooms.length) return send(409, { error: "房间不存在(可能已无人)" });
-        let meta = {};
-        try { meta = JSON.parse(rooms[0].metadata || "{}"); } catch { meta = {}; }
+        const meta = await resolveHost(room);
+        if (meta === null) return send(409, { error: "房间不存在(可能已无人)" });
         if (!meta.host) return send(403, { error: "本场会议尚未指定主持人，暂时无法操作录制" });
         if (meta.host !== caller) return send(403, { error: "仅主持人可开始或停止录制" });
       } catch (e) {
@@ -287,6 +294,33 @@ const server = createServer(async (req, res) => {
       // caller 只用于本服务校验, 不传给 egress-ctl(其接口无此字段)
       const { caller: _drop, ...rest } = payload;
       forwardBody = rest;
+    }
+
+    // 删除: DELETE /api/recordings/:id?room=&caller=
+    //   房间仍在(会议进行中) => 必须主持人, 校验失败即拒;
+    //   房间已消失(会议结束, 历史会议页的情形) => host 只存在于 LiveKit 房间 metadata,
+    //   无从校验, 放行但记审计日志。这是当前无认证体系下的既有约束,
+    //   真权限(按场次持久化主持人 / SSO+RBAC)属 Phase 5。
+    const mDel = url.pathname.match(/^\/api\/recordings\/(\d+)$/);
+    if (req.method === "DELETE" && mDel) {
+      const room = String(url.searchParams.get("room") ?? "").trim();
+      const caller = String(url.searchParams.get("caller") ?? "").trim();
+      let note = "缺 room/caller, 未校验";
+      if (room && caller) {
+        try {
+          const meta = await resolveHost(room);
+          if (meta === null) {
+            note = "房间已消失(历史录音), 无法校验主持人";
+          } else {
+            if (!meta.host) return send(403, { error: "本场会议尚未指定主持人，暂时无法删除录音" });
+            if (meta.host !== caller) return send(403, { error: "仅主持人可删除录音" });
+            note = "主持人校验通过";
+          }
+        } catch (e) {
+          return send(409, { error: `校验失败: ${e.message}` });
+        }
+      }
+      console.log(`[recording] AUDIT DELETE id=${mDel[1]} room=${room || "-"} caller=${caller || "-"} (${note})`);
     }
 
     const target = EGRESS_CTL_HTTP + req.url;

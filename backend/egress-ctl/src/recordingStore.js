@@ -171,6 +171,16 @@ export class RecordingStore {
     return r.recordset.length ? this._map(r.recordset[0]) : null;
   }
 
+  /** 返回是否真的删掉了一行(用 OUTPUT 取受影响行, 避免依赖 @@ROWCOUNT 的结果集行为) */
+  async deleteById(id) {
+    const pool = await this._getPool();
+    const r = await pool
+      .request()
+      .input("id", sql.BigInt, Number(id))
+      .query(`DELETE FROM dbo.Recording OUTPUT deleted.Id WHERE Id = @id;`);
+    return r.recordset.length > 0;
+  }
+
   /**
    * @param {{ room?: string, meetingId?: number, limit?: number }} [opts]
    *   meetingId: 只看某一场会议的录音(历史会议页精确关联用)。

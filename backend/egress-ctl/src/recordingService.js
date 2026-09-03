@@ -9,7 +9,9 @@
 //
 // 存储: egress 落盘走 egress.yaml 里的默认 storage(MinIO), 本服务只负责发起与记账;
 //       presigned URL 用本服务可达的 endpoint(默认 http://localhost:9000)签发。
-import { S3Client, HeadBucketCommand, CreateBucketCommand, GetObjectCommand } from "@aws-sdk/client-s3";
+import {
+  S3Client, HeadBucketCommand, CreateBucketCommand, GetObjectCommand, DeleteObjectCommand,
+} from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import sql from "mssql";
 
@@ -19,6 +21,10 @@ const EGRESS_STATUS = {
   5: "aborted",
   6: "failed", // LIMIT_REACHED 按失败处理(可带部分文件)
 };
+
+// 未进入终态的录制(与 store.findActiveByRoom 的判定保持一致)
+const LIVE_STATUSES = new Set(["starting", "recording", "stopping"]);
+const isRecordingLive = (status) => LIVE_STATUSES.has(status);
 
 function safeRoomName(room) {
   return String(room).replace(/[^\w\-.]/g, "_");
@@ -206,6 +212,40 @@ export class RecordingService {
     if (!rec.filePath) throw Object.assign(new Error("该录制没有产出文件"), { httpStatus: 409 });
     const url = await this.presign(rec.filePath);
     return { id: rec.id, status: rec.status, filePath: rec.filePath, url, ttlSec: this.s3cfg.urlTtlSec };
+  }
+
+  /**
+   * 删除一条录制: 先删 MinIO 对象再删库行。
+   *
+   * 顺序有意为之: MinIO 删除失败时保留库行(仍可直接重试), 避免出现"库里没了、
+   * 对象还在 MinIO 白占空间且没人知道"的孤儿文件。对象已不存在视为成功(幂等)。
+   * 进行中的录制不允许删(egress 还在跑, 删了 webhook 收尾会找不到行), 必须先停止。
+   */
+  async remove(id) {
+    const rec = await this.store.getById(Number(id));
+    if (!rec) throw Object.assign(new Error("recording not found"), { httpStatus: 404 });
+    if (isRecordingLive(rec.status)) {
+      throw Object.assign(
+        new Error(`录制处于 ${rec.status}，请先停止录制再删除`),
+        { httpStatus: 409 }
+      );
+    }
+    if (rec.filePath) {
+      try {
+        await this.s3.send(new DeleteObjectCommand({ Bucket: this.s3cfg.bucket, Key: rec.filePath }));
+      } catch (err) {
+        if (err?.name === "NoSuchKey" || err?.$metadata?.httpStatusCode === 404) {
+          // 对象本就不在, 继续删库行即可
+        } else {
+          this.log(`[recording] DELETE #${rec.id} MinIO 删除失败(保留库行可重试): ${err.message}`);
+          throw Object.assign(new Error(`录音文件删除失败，已保留记录可重试: ${err.message}`), { httpStatus: 502 });
+        }
+      }
+    }
+    const deleted = await this.store.deleteById(rec.id);
+    if (rec.egressId) this._expectedKey.delete(rec.egressId);
+    this.log(`[recording] DELETE #${rec.id} room=${rec.roomName} key=${rec.filePath ?? "-"} deleted=${deleted}`);
+    return { id: rec.id, deleted };
   }
 
   /** webhook egress_started / egress_ended 处理 */
