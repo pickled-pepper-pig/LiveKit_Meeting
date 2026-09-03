@@ -36,7 +36,7 @@ const toneVar = (tone) =>
 function MeetingTranscript({ meeting }) {
   const meetingId = meeting.id;
   const [state, setState] = useState({ loading: true, error: null, segments: [] });
-  const [exporting, setExporting] = useState(null);
+  const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState(null);
 
   useEffect(() => {
@@ -49,28 +49,25 @@ function MeetingTranscript({ meeting }) {
   }, [meetingId]);
 
   // 导出走 all=1 重取整场: 面板展示用的那份被 HISTORY_MAX 截过, 长会议会缺开头
-  const doExport = useCallback(
-    async (format) => {
-      if (exporting) return;
-      setExporting(format);
-      setExportError(null);
-      try {
-        const d = await getMeetingTranscript(meetingId, true);
-        exportTranscript(format, {
-          segments: d.segments ?? [],
-          room: d.room ?? meeting.roomName,
-          title: meeting.title ?? null,
-          meetingId,
-          startedAt: meeting.startedAt ?? null,
-        });
-      } catch (e) {
-        setExportError(e.message);
-      } finally {
-        setExporting(null);
-      }
-    },
-    [meetingId, meeting, exporting]
-  );
+  const doExport = useCallback(async () => {
+    if (exporting) return;
+    setExporting(true);
+    setExportError(null);
+    try {
+      const d = await getMeetingTranscript(meetingId, true);
+      exportTranscript({
+        segments: d.segments ?? [],
+        room: d.room ?? meeting.roomName,
+        title: meeting.title ?? null,
+        meetingId,
+        startedAt: meeting.startedAt ?? null,
+      });
+    } catch (e) {
+      setExportError(e.message);
+    } finally {
+      setExporting(false);
+    }
+  }, [meetingId, meeting, exporting]);
 
   if (state.loading) return <div className="hint">转写加载中…</div>;
   if (state.error) return <div className="hint" style={{ color: "var(--warn)" }}>转写加载失败：{state.error}</div>;
@@ -80,17 +77,14 @@ function MeetingTranscript({ meeting }) {
       <div className="hist-export">
         <span className="hint">导出整场转写</span>
         <div className="hist-export-btns">
-          {["txt", "vtt", "srt"].map((f) => (
-            <button
-              key={f}
-              className="hist-exp-btn"
-              disabled={exporting !== null}
-              title={f === "txt" ? "纯文本，含说话人与相对时间" : `${f.toUpperCase()} 字幕，可导入播放器/剪辑工具`}
-              onClick={() => doExport(f)}
-            >
-              {exporting === f ? "导出中…" : f}
-            </button>
-          ))}
+          <button
+            className="hist-exp-btn"
+            disabled={exporting}
+            title="纯文本，含说话人与相对时间"
+            onClick={doExport}
+          >
+            {exporting ? "导出中…" : "txt"}
+          </button>
         </div>
       </div>
       {exportError && <div className="hint" style={{ color: "var(--warn)" }}>导出失败：{exportError}</div>}

@@ -1,4 +1,4 @@
-// 转写导出: txt / vtt / srt
+// 转写导出: 纯文本 txt
 //
 // 时间轴: TranscriptSegment.StartMs/EndMs 存的是**墙上时间戳**
 // (participantAsrSession: sessionStartWallMs + ASR 段内秒偏移), 因此跨参会者可直接比较,
@@ -8,8 +8,8 @@
 // 除 downloadText 外本模块不依赖 React/DOM, 可被 node 测试脚本直接 import 断言
 // (frontend/tests/test_transcript_export.mjs)。
 
-/** 一条话轮至少占用的时长: ASR 未给出有效 endMs 时用它兜底, 避免 0 长度 cue 被播放器忽略 */
-const MIN_CUE_MS = 600;
+/** 一条话轮至少占用的时长: ASR 未给出有效 endMs 时用它兜底, 避免正文缺时间信息 */
+const MIN_TURN_MS = 600;
 
 const pad = (n, w = 2) => String(n).padStart(w, "0");
 
@@ -35,7 +35,7 @@ export function normalizeSegments(segments = []) {
     if (!Number.isFinite(start)) continue;
 
     let end = Number(s.endMs);
-    if (!Number.isFinite(end) || end <= start) end = start + MIN_CUE_MS;
+    if (!Number.isFinite(end) || end <= start) end = start + MIN_TURN_MS;
     items.push({ speaker, text, startMs: start, endMs: end });
   }
 
@@ -45,9 +45,9 @@ export function normalizeSegments(segments = []) {
   const originMs = items[0].startMs;
   for (const it of items) {
     it.t0 = it.startMs - originMs;
-    it.t1 = Math.max(it.endMs, it.startMs + MIN_CUE_MS) - originMs;
+    it.t1 = Math.max(it.endMs, it.startMs + MIN_TURN_MS) - originMs;
   }
-  // 首尾相接: 播放器遇到重叠 cue 会截断/覆盖前一条, 这里把前一条收进后一条的起点
+  // 话轮首尾相接: 前一条的终点不超过后一条的起点(重叠插话时收缩), 便于核算会议时间跨度
   for (let i = 0; i + 1 < items.length; i++) {
     if (items[i].t1 > items[i + 1].t0) items[i].t1 = Math.max(items[i].t0, items[i + 1].t0);
   }
@@ -58,22 +58,13 @@ export function normalizeSegments(segments = []) {
   };
 }
 
-/**
- * 相对毫秒 -> 字幕时间戳。
- * SRT 用逗号分隔毫秒(`00:00:01,234`), VTT 用点(`00:00:01.234`)。
- */
-export function formatTimestamp(ms, { comma = false } = {}) {
+/** 相对毫秒 -> 时刻 hh:mm:ss (txt 正文用) */
+export function formatClock(ms) {
   const v = Math.max(0, Math.round(Number.isFinite(ms) ? ms : 0));
   const h = Math.floor(v / 3_600_000);
   const m = Math.floor((v % 3_600_000) / 60_000);
   const s = Math.floor((v % 60_000) / 1000);
-  const milli = v % 1000;
-  return `${pad(h)}:${pad(m)}:${pad(s)}${comma ? "," : "."}${pad(milli, 3)}`;
-}
-
-/** 相对毫秒 -> 纯时刻 hh:mm:ss (txt 用) */
-export function formatClock(ms) {
-  return formatTimestamp(ms).slice(0, 8);
+  return `${pad(h)}:${pad(m)}:${pad(s)}`;
 }
 
 /** 墙上时间戳 -> 本地可读时刻 */
@@ -86,18 +77,13 @@ export function formatWallClock(ms) {
   );
 }
 
-/** VTT 文本里的尖括号与 & 会被当标签解析, 必须转义 */
-function escapeVtt(text) {
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
 /**
  * @param {object} doc
  * @param {Array} doc.segments 原始转写段
  * @param {string} [doc.room] 房间名
  * @param {string|null} [doc.title] 会议标题
  * @param {number|string|null} [doc.meetingId]
- * @param {string|number|null} [doc.startedAt] 会议开始时间(仅 txt 头部展示)
+ * @param {string|number|null} [doc.startedAt] 会议开始时间(写入 txt 头部)
  */
 export function buildTxt(doc) {
   const { items, originMs } = normalizeSegments(doc.segments);
@@ -122,36 +108,6 @@ export function buildTxt(doc) {
   // Windows 记事本按 GBK 猜编码, 无 BOM 的中文 UTF-8 会乱码
   return { text: "\ufeff" + lines.join("\r\n") + "\r\n", mime: "text/plain;charset=utf-8", ext: "txt" };
 }
-
-export function buildVtt(doc) {
-  const { items } = normalizeSegments(doc.segments);
-  const cues = items.map((it) =>
-    `${formatTimestamp(it.t0)} --> ${formatTimestamp(it.t1)}\n<b>${escapeVtt(it.speaker)}:</b> ${escapeVtt(it.text)}`
-  );
-  // W3C 规范: WEBVTT 头之后紧跟一个空行; cue 之间空行分隔(空场次不留多余空行)
-  return {
-    text: "WEBVTT\n\n" + cues.join("\n\n") + (cues.length ? "\n" : ""),
-    mime: "text/vtt;charset=utf-8",
-    ext: "vtt",
-  };
-}
-
-export function buildSrt(doc) {
-  const { items } = normalizeSegments(doc.segments);
-  const cues = items.map(
-    (it, i) =>
-      `${i + 1}\n${formatTimestamp(it.t0, { comma: true })} --> ${formatTimestamp(it.t1, { comma: true })}\n` +
-      `${it.speaker}: ${it.text}`
-  );
-  // SRT 块之间空一行, 文件以空行收尾(空场次只留 BOM)
-  return {
-    text: "\ufeff" + cues.join("\n\n") + (cues.length ? "\n\n" : ""),
-    mime: "application/x-subrip;charset=utf-8",
-    ext: "srt",
-  };
-}
-
-export const EXPORTERS = { txt: buildTxt, vtt: buildVtt, srt: buildSrt };
 
 /** ISO 字符串 / 毫秒 / Date -> 毫秒(无效则 NaN) */
 function toMs(v) {
@@ -192,14 +148,11 @@ export function downloadText(filename, text, mime) {
 }
 
 /**
- * 一步生成并下载。
- * @param {"txt"|"vtt"|"srt"} format
+ * 生成 txt 并触发浏览器下载。
  * @param {object} doc 见 buildTxt
  */
-export function exportTranscript(format, doc) {
-  const build = EXPORTERS[format];
-  if (!build) throw new Error(`不支持的导出格式: ${format}`);
-  const out = build(doc);
+export function exportTranscript(doc) {
+  const out = buildTxt(doc);
   downloadText(buildFilename(doc, out.ext), out.text, out.mime);
   return out;
 }
