@@ -5,6 +5,8 @@
 //     同时在 SQL Server Recording 表登记(recording)
 //   - POST /api/recording/stop   -> stopEgress; 真正的收尾等 egress_ended webhook
 //   - egress_ended webhook       -> 写终态(completed/failed/aborted) + 文件路径/大小/时长
+//   - reconcile()                -> 状态机对账: webhook 丢了也能自愈(见方法注释)
+//   - POST /api/recording/force-fail -> 人工终止一条卡住的录制
 //   - GET  /api/recordings[?room] -> 列表; GET /api/recordings/:id/url -> presigned 下载/试听
 //
 // 存储: egress 落盘走 egress.yaml 里的默认 storage(MinIO), 本服务只负责发起与记账;
@@ -38,10 +40,12 @@ export class RecordingService {
    * @param {object} deps.s3 - {endpoint, accessKey, secretKey, bucket, region, forcePathStyle, signEndpoint}
    * @param {(msg:string)=>void} deps.log
    */
-  constructor({ egress, store, s3, log = console.log }) {
+  constructor({ egress, store, s3, log = console.log, reconcileGraceMs = 5 * 60_000 }) {
     this.egress = egress;
     this.store = store;
     this.log = log;
+    // 卡死判定阈值: 非终态记录持续超过该时长仍未收尾, 对账时自动判定失败(解开死锁)
+    this.reconcileGraceMs = Number(reconcileGraceMs) || 5 * 60_000;
     this.s3cfg = {
       endpoint: s3.endpoint ?? "http://localhost:9000",
       signEndpoint: s3.signEndpoint ?? s3.endpoint ?? "http://localhost:9000",
@@ -251,6 +255,31 @@ export class RecordingService {
     return { id: rec.id, deleted };
   }
 
+  /**
+   * 从 EgressInfo 推导终态并写库(webhook 与对账共用同一条收尾路径)。
+   * @returns {Promise<string|null>} 写入的终态; 未变更(已被别处收尾)时 null
+   */
+  async _finalizeFromInfo(rec, info) {
+    const file = (info.fileResults && info.fileResults[0]) || null;
+    // 有文件且未报错 => completed; 否则按 egress 终态映射(无文件却"完成"视为失败)
+    let status;
+    if (file && !info.error) status = "completed";
+    else status = EGRESS_STATUS[info.status] && info.status !== 3 ? EGRESS_STATUS[info.status] : "failed";
+    const key = this._keyFromLocation(file?.location) || this._expectedKey.get(info.egressId) || rec.filePath;
+    const durationMs = file?.duration != null ? Number(file.duration) / 1_000_000 : null; // ns -> ms
+    const fileSize = file?.size != null ? Number(file.size) : null;
+    await this.store.finalize(info.egressId, {
+      status,
+      filePath: key,
+      fileSize: Number.isFinite(fileSize) ? fileSize : null,
+      durationMs: Number.isFinite(durationMs) ? Math.round(durationMs) : null,
+      error: info.error || null,
+    });
+    this._expectedKey.delete(info.egressId);
+    this.log(`[recording] ENDED #${rec.id} room=${rec.roomName} status=${status} key=${key} size=${fileSize} dur=${durationMs ? Math.round(durationMs / 1000) + "s" : "?"}`);
+    return status;
+  }
+
   /** webhook egress_started / egress_ended 处理 */
   async handleEgressEvent(event, info) {
     if (!info?.egressId) return false;
@@ -258,25 +287,104 @@ export class RecordingService {
     if (!rec) return false; // 非本服务发起的 egress(如链路B Track Egress)
 
     if (event === "egress_ended") {
-      const file = (info.fileResults && info.fileResults[0]) || null;
-      // 有文件且未报错 => completed; 否则按 egress 终态映射(无文件却"完成"视为失败)
-      let status;
-      if (file && !info.error) status = "completed";
-      else status = EGRESS_STATUS[info.status] && info.status !== 3 ? EGRESS_STATUS[info.status] : "failed";
-      const key = this._keyFromLocation(file?.location) || this._expectedKey.get(info.egressId) || rec.filePath;
-      const durationMs = file?.duration != null ? Number(file.duration) / 1_000_000 : null; // ns -> ms
-      const fileSize = file?.size != null ? Number(file.size) : null;
-      await this.store.finalize(info.egressId, {
-        status,
-        filePath: key,
-        fileSize: Number.isFinite(fileSize) ? fileSize : null,
-        durationMs: Number.isFinite(durationMs) ? Math.round(durationMs) : null,
-        error: info.error || null,
-      });
-      this._expectedKey.delete(info.egressId);
-      this.log(`[recording] ENDED #${rec.id} room=${rec.roomName} status=${status} key=${key} size=${fileSize} dur=${durationMs ? Math.round(durationMs / 1000) + "s" : "?"}`);
+      await this._finalizeFromInfo(rec, info);
       return true;
     }
     return false;
+  }
+
+  /**
+   * 状态机对账: 把库里所有非终态记录与 LiveKit 的真实状态核对一遍。
+   *
+   * 为什么必须有: 终态此前**只**由 egress_ended webhook 写入。webhook 是 fire-and-forget,
+   * 丢一次(egress-ctl 重启/livekit 重启/网络抖动/验签失败)记录就永久停在 recording|stopping;
+   * 而 start() 见非终态行抛 409、remove() 见非终态行也抛 409 —— 该房间从此既开不了新录
+   * 也删不掉记录, 且没有任何自愈路径。重启后 _expectedKey 丢失更是只能靠对账补回。
+   *
+   * 三种情形:
+   *   1) LiveKit 已终态   -> 直接用其 fileResults 收尾(等价于补上丢失的 webhook)
+   *   2) LiveKit 仍在跑   -> 不动(哪怕本地状态是 stopping: stopEgress 失败时保留 stopping
+   *                          比误标 failed 更接近事实, 终态仍由 webhook/下一次对账写)
+   *   3) LiveKit 查不到   -> 超过 reconcileGraceMs 判 failed; 未超则等下轮
+   */
+  async reconcile() {
+    const rows = await this.store.listLive();
+    if (!rows.length) return { checked: 0, finalized: 0, failed: 0 };
+    let finalized = 0;
+    let failed = 0;
+    for (const rec of rows) {
+      if (!rec.egressId) {
+        // 发起后没写完库就崩了: 无 egressId 无从查证, 超时即判失败
+        if (this._staleMs(rec) > this.reconcileGraceMs) {
+          if (await this.store.forceTerminate(rec.id, { status: "failed", error: "对账判定失败: 记录无 egressId" })) failed++;
+        }
+        continue;
+      }
+      let info = null;
+      try {
+        const infos = await this.egress.listEgress({ egressId: rec.egressId });
+        info = (infos || []).find((i) => i.egressId === rec.egressId) || null;
+      } catch (err) {
+        // egress 服务对"查无此 egress"抛 twirp unknown(实测), 与网络/服务异常区分开:
+        // 前者是情形 3(已消失, 超时判失败), 后者只跳过本轮(不能因服务抖动误杀)
+        if (/does not exist/i.test(err?.message || "")) info = null;
+        else {
+          this.log(`[reconcile] #${rec.id} listEgress 失败(跳过本轮): ${err.message}`);
+          continue;
+        }
+      }
+      const liveStatus = info ? EGRESS_STATUS[info.status] : undefined;
+      if (info && liveStatus) {
+        await this._finalizeFromInfo(rec, info);
+        finalized++;
+        this.log(`[reconcile] #${rec.id} 补收尾(webhook 丢失) egress=${rec.egressId} -> ${liveStatus}`);
+        continue;
+      }
+      if (info) continue; // 情形 2: LiveKit 侧仍在跑, 保持现状
+      // 情形 3
+      const stale = this._staleMs(rec);
+      if (stale > this.reconcileGraceMs) {
+        if (await this.store.forceTerminate(rec.id, { status: "failed", error: `对账判定失败: egress ${rec.egressId} 在 LiveKit 侧已不存在(卡滞 ${Math.round(stale / 1000)}s)` })) {
+          failed++;
+          this.log(`[reconcile] #${rec.id} egress=${rec.egressId} 已消失且超时(${Math.round(stale / 1000)}s) => failed`);
+        }
+        this._expectedKey.delete(rec.egressId);
+      }
+    }
+    return { checked: rows.length, finalized, failed };
+  }
+
+  /**
+   * 距最后一次状态变更的毫秒数。
+   * 优先用 store 在 SQL 端算好的 ageMs(UTC 对 UTC, 无时区歧义);
+   * 回退路径仅在调用方未带该字段时兜底。
+   */
+  _staleMs(rec) {
+    if (Number.isFinite(rec.ageMs)) return Math.max(0, rec.ageMs);
+    const t = new Date(rec.updatedAt ?? rec.startedAt).getTime();
+    if (!Number.isFinite(t)) return 0;
+    return Math.max(0, Date.now() - t);
+  }
+
+  /**
+   * 人工逃生口: 强制把一条非终态记录置为 aborted。
+   * 对账只处理"LiveKit 侧确实结束/消失"的情形; 若 LiveKit 仍在跑但业务上要放弃这条录制
+   * (如录错房间), 需要这条显式出口。会顺带尝试停掉 egress 释放资源。
+   */
+  async forceFail(id, { reason = "人工终止" } = {}) {
+    const rec = await this.store.getById(Number(id));
+    if (!rec) throw Object.assign(new Error("recording not found"), { httpStatus: 404 });
+    if (!isRecordingLive(rec.status)) return { id: rec.id, status: rec.status, note: "已是终态, 无需处理" };
+    if (rec.egressId) {
+      try {
+        await this.egress.stopEgress(rec.egressId);
+      } catch (err) {
+        this.log(`[recording] force-fail stopEgress ${rec.egressId} 警告(忽略): ${err.message}`);
+      }
+    }
+    const changed = await this.store.forceTerminate(rec.id, { status: "aborted", error: `人工终止: ${reason}` });
+    if (rec.egressId) this._expectedKey.delete(rec.egressId);
+    this.log(`[recording] FORCE-FAIL #${rec.id} room=${rec.roomName} egress=${rec.egressId ?? "-"} changed=${changed}`);
+    return { id: rec.id, status: "aborted", changed };
   }
 }

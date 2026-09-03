@@ -33,6 +33,13 @@ const DDL = [
      ALTER TABLE dbo.Recording ADD MeetingId BIGINT NULL;`,
   `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Recording_Meeting' AND object_id = OBJECT_ID(N'dbo.Recording'))
      CREATE INDEX IX_Recording_Meeting ON dbo.Recording (MeetingId, StartedAt);`,
+  // 幂等迁移: 状态机对账需要"最后一次状态变更时间"。
+  //   只用 StartedAt 判超时, 会把录制 1 小时后的正常 stopping 误判成卡死。
+  // 注意 ALTER 与回填必须分两个 batch: 同一 batch 内引用新列会因编译期列不存在而报错。
+  `IF COL_LENGTH(N'dbo.Recording', N'UpdatedAt') IS NULL
+     ALTER TABLE dbo.Recording ADD UpdatedAt DATETIME2(3) NULL;`,
+  `IF COL_LENGTH(N'dbo.Recording', N'UpdatedAt') IS NOT NULL
+     UPDATE dbo.Recording SET UpdatedAt = StartedAt WHERE UpdatedAt IS NULL;`,
 ];
 
 
@@ -98,6 +105,7 @@ export class RecordingStore {
       error: row.Error,
       startedAt: row.StartedAt,
       endedAt: row.EndedAt,
+      updatedAt: row.UpdatedAt ?? null,
     };
   }
 
@@ -111,8 +119,8 @@ export class RecordingStore {
       .input("egressId", sql.NVarChar, egressId)
       .input("filePath", sql.NVarChar, filePath)
       .input("title", sql.NVarChar, title ?? null)
-      .query(`INSERT INTO dbo.Recording (RoomName, MeetingId, EgressId, FilePath, Title, Status)
-              OUTPUT inserted.Id VALUES (@room, @meetingId, @egressId, @filePath, @title, N'recording');`);
+      .query(`INSERT INTO dbo.Recording (RoomName, MeetingId, EgressId, FilePath, Title, Status, UpdatedAt)
+              OUTPUT inserted.Id VALUES (@room, @meetingId, @egressId, @filePath, @title, N'recording', SYSUTCDATETIME());`);
     return Number(r.recordset[0].Id);
   }
 
@@ -122,7 +130,7 @@ export class RecordingStore {
     await pool
       .request()
       .input("egressId", sql.NVarChar, egressId)
-      .query(`UPDATE dbo.Recording SET Status = N'stopping' WHERE EgressId = @egressId AND Status = N'recording';`);
+      .query(`UPDATE dbo.Recording SET Status = N'stopping', UpdatedAt = SYSUTCDATETIME() WHERE EgressId = @egressId AND Status = N'recording';`);
   }
 
   /** egress_ended 收尾: 写文件路径/大小/时长/终态 */
@@ -143,8 +151,28 @@ export class RecordingStore {
             FileSize = @fileSize,
             DurationMs = @durationMs,
             Error = @error,
-            EndedAt = SYSUTCDATETIME()
+            EndedAt = SYSUTCDATETIME(),
+            UpdatedAt = SYSUTCDATETIME()
         WHERE EgressId = @egressId AND Status NOT IN (N'completed', N'failed', N'aborted');`);
+  }
+
+  /**
+   * 按主键强制置终态(对账兜底用): 不依赖 EgressId 是否已知。
+   * 与 finalize 一样带终态幂等保护, 不会覆盖已完成的记录。
+   */
+  async forceTerminate(id, { status, error }) {
+    const pool = await this._getPool();
+    const r = await pool
+      .request()
+      .input("id", sql.BigInt, Number(id))
+      .input("status", sql.NVarChar, status)
+      .input("error", sql.NVarChar, error ? String(error).slice(0, 1000) : null)
+      .query(`
+        UPDATE dbo.Recording
+        SET Status = @status, Error = @error, EndedAt = SYSUTCDATETIME(), UpdatedAt = SYSUTCDATETIME()
+        OUTPUT deleted.Id
+        WHERE Id = @id AND Status NOT IN (N'completed', N'failed', N'aborted');`);
+    return r.recordset.length > 0;
   }
 
   async findActiveByRoom(room) {
@@ -154,6 +182,17 @@ export class RecordingStore {
       .input("room", sql.NVarChar, room)
       .query(`SELECT TOP 1 * FROM dbo.Recording WHERE RoomName = @room AND Status IN (N'recording', N'stopping') ORDER BY Id DESC;`);
     return r.recordset.length ? this._map(r.recordset[0]) : null;
+  }
+
+  /** 所有未进终态的录制(状态机对账用; 状态集与 recordingService.LIVE_STATUSES 一致)
+   *  AgeMs 在 SQL 端算: UpdatedAt 是 UTC, 驱动把 datetime2 按本地时区解析会偏差整个时区差 */
+  async listLive() {
+    const pool = await this._getPool();
+    const r = await pool
+      .request()
+      .query(`SELECT *, DATEDIFF_BIG(ms, ISNULL(UpdatedAt, StartedAt), SYSUTCDATETIME()) AS AgeMs
+              FROM dbo.Recording WHERE Status IN (N'starting', N'recording', N'stopping') ORDER BY Id;`);
+    return r.recordset.map((row) => ({ ...this._map(row), ageMs: Number(row.AgeMs) }));
   }
 
   async findByEgressId(egressId) {
