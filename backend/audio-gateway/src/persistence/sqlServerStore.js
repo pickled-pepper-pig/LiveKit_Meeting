@@ -423,6 +423,45 @@ export class SqlServerTranscriptStore {
     }, 0);
   }
 
+  /**
+   * 运行期对账候选: active 且"最后活动"(最后一条转写落库时间, 无转写则 StartedAt)
+   * 空闲超过 idleSec 的场次 Id/RoomName。
+   * 调用方(index.js)必须再排除本进程仍在服务的房间后逐条结束 —— 纯录音不开转写的
+   * 长会议没有转写落库, 只看空闲会误杀, 活跃判定只能由持有 WS 的网关进程提供。
+   */
+  async findStaleActiveMeetings(idleSec) {
+    return this._run(async (pool) => {
+      const r = await pool
+        .request()
+        .input("idle", sql.Int, Math.max(60, Math.floor(idleSec)))
+        .query(`
+          SELECT m.Id, m.RoomName FROM dbo.Meeting m
+          WHERE m.Status = N'active'
+            AND DATEADD(second, @idle, COALESCE(
+                  (SELECT MAX(s.CreatedAt) FROM dbo.TranscriptSegment s WHERE s.MeetingId = m.Id),
+                  m.StartedAt)) < SYSUTCDATETIME();`);
+      return r.recordset.map((row) => ({ id: Number(row.Id), roomName: row.RoomName }));
+    }, []);
+  }
+
+  /** 结束指定场次(运行期对账用; EndedAt 取最后活动时间, 与启动对账同口径) */
+  async endMeetingById(id) {
+    return this._run(async (pool) => {
+      const r = await pool
+        .request()
+        .input("id", sql.BigInt, Number(id))
+        .query(`
+          UPDATE m SET m.Status = N'ended',
+                       m.EndedAt = COALESCE(
+                         (SELECT MAX(s.CreatedAt) FROM dbo.TranscriptSegment s WHERE s.MeetingId = m.Id),
+                         m.StartedAt)
+          FROM dbo.Meeting m
+          WHERE m.Id = @id AND m.Status = N'active';
+          SELECT @@ROWCOUNT AS Affected;`);
+      return Number(r.recordset[0]?.Affected ?? 0) > 0;
+    }, false);
+  }
+
   /** 当前会议(该房间最近一场); 同名房间历史多场时只取最新的一场 */
   async getMeeting(room) {
     return this._run(async (pool) => {
@@ -467,6 +506,9 @@ export class SqlServerTranscriptStore {
   /**
    * 会议场次列表(倒序)。
    * @param {{ limit?: number }} [opts] 上限保护: 历史页首屏用, 场次随时间无限增长。
+   * 口径说明: Title 为预留列(Phase 4 AI 纪要前无人工填题入口, 恒 NULL, 前端回退房间名);
+   * 时长 = EndedAt - StartedAt(前端计算, 不落 DurationMs 列);
+   * ParticipantCount 统计曾加入过的人数(含中途离开, 来自 MeetingParticipant)。
    */
   async listMeetings({ limit = 200 } = {}) {
     return this._run(async (pool) => {
@@ -475,7 +517,8 @@ export class SqlServerTranscriptStore {
         .input("limit", sql.Int, Math.max(1, Math.floor(limit)))
         .query(`
         SELECT TOP (@limit) m.Id, m.RoomName, m.Title, m.Status, m.StartedAt, m.EndedAt, m.CreatedAt,
-               (SELECT COUNT(*) FROM dbo.TranscriptSegment s WHERE s.MeetingId = m.Id) AS SegmentCount
+               (SELECT COUNT(*) FROM dbo.TranscriptSegment s WHERE s.MeetingId = m.Id) AS SegmentCount,
+               (SELECT COUNT(*) FROM dbo.MeetingParticipant mp WHERE mp.MeetingId = m.Id) AS ParticipantCount
         FROM dbo.Meeting m
         ORDER BY m.StartedAt DESC;`);
       return r.recordset.map((row) => ({ ...this._mapMeeting(row), segmentCount: Number(row.SegmentCount) }));

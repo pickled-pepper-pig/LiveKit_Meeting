@@ -63,7 +63,10 @@ const roomALinks = new Map();
 const fakeASR = createFakeASR(ASR_SAMPLE_RATE);
 const vad = new EnergyVAD({ sampleRate: ASR_SAMPLE_RATE });
 
-// ---- Phase 1-B(观察模式): 房间级说话人活跃观测, 只 log 不 gate ----
+// ---- Phase 1-B: AEC 收敛窗口 + 远端回声风险门控(已启用, 非观察模式) ----
+// 收敛窗口内且"远端最近说过话"时, 本帧以静音喂给 ASR(见 feedParticipant),
+// 防止外放回声被识别成本端发言。已知局限: 远端信号来自其链路A 上行,
+// 若远端关闭 AI 转写(无链路A), 其说话对本端不可见, 门控在该场景不生效。
 const gateObserver = new GateObserver({ log: console.log });
 
 // ---- Track 1: 转写持久化 ----
@@ -457,4 +460,22 @@ httpServer.listen(PORT, () => {
   transcriptStore.reconcileOrphanMeetings?.().then((n) => {
     if (n) console.log(`[persist] reconciled ${n} orphan active meeting(s) on boot`);
   });
+
+  // 运行期对账(5min): 兜底"没走 close 钩子的孤儿场次"—— 例如客户端网络直接消失时
+  // TCP 半开、close 事件迟迟不来。候选 = active 且最后活动空闲超 10min;
+  // 但 roomALinks 里有活跃链路A 的房间是本进程正在服务的会议, 必须跳过
+  // (纯录音不开转写的长会议没有转写落库, 只看空闲会误杀)。
+  setInterval(async () => {
+    try {
+      const stale = await transcriptStore.findStaleActiveMeetings?.(600);
+      for (const m of stale ?? []) {
+        if (roomALinks.get(m.roomName)) continue;
+        if (await transcriptStore.endMeetingById?.(m.id)) {
+          console.log(`[persist] 运行期对账: 结束孤儿场次 #${m.id} room=${m.roomName}`);
+        }
+      }
+    } catch (e) {
+      console.error(`[persist] 运行期对账失败: ${e.message}`);
+    }
+  }, 5 * 60_000).unref();
 });

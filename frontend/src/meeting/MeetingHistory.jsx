@@ -266,6 +266,8 @@ export default function MeetingHistory({ identity, onBack }) {
                   <div className="hist-item-meta">
                     <span>{fmtTime(m.startedAt)}</span>
                     {dur && <span>· {dur}</span>}
+                    {/* 人数 = 曾加入过本场的人数(含中途离开; 数据源 MeetingParticipant, 与转写无关) */}
+                    {m.participantCount != null && <span>· {m.participantCount} 人</span>}
                     <span>· {m.segmentCount} 条转写</span>
                     <span>· {recs.length} 段录音</span>
                     <span className="hist-caret">{expanded ? "▲" : "▼"}</span>
