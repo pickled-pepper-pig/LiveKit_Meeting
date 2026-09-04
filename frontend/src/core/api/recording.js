@@ -10,6 +10,8 @@
 // 注意 stop 只把状态推进到 stopping, 终态由 LiveKit egress_ended webhook 异步写入,
 // 因此调用 stop 后必须继续轮询列表, 不能据响应判定"录制已完成"。
 
+import { authedFetch } from "./joinToken.js";
+
 /** 录制状态展示配置: label 文案 / tone 语义色 / live 是否属于"进行中" */
 export const REC_STATUS = {
   starting: { label: "启动中", tone: "warn", live: true },
@@ -58,8 +60,10 @@ export function filterCurrentMeet(recordings, { meeting, sessionStartMs, roomCre
   });
 }
 
+// 特权接口(录制启停/删除)由 token-service 验签 join token 取操作者身份,
+// 因此必须经 authedFetch 附 Authorization —— 请求体里的 caller 已不参与鉴权。
 async function req(path, { method = "GET", body, timeout = 20000 } = {}) {
-  const r = await fetch(path, {
+  const r = await authedFetch(path, {
     method,
     headers: body ? { "Content-Type": "application/json" } : undefined,
     body: body ? JSON.stringify(body) : undefined,
@@ -76,11 +80,11 @@ async function req(path, { method = "GET", body, timeout = 20000 } = {}) {
 
 // ---------------- 录制控制(需主持人) ----------------
 
-export const startRecording = ({ room, caller, title }) =>
-  req("/api/recording/start", { method: "POST", body: { room, caller, title } });
+export const startRecording = ({ room, title }) =>
+  req("/api/recording/start", { method: "POST", body: { room, title } });
 
-export const stopRecording = ({ room, caller }) =>
-  req("/api/recording/stop", { method: "POST", body: { room, caller } });
+export const stopRecording = ({ room }) =>
+  req("/api/recording/stop", { method: "POST", body: { room } });
 
 // ---------------- 录制查询(全员) ----------------
 
@@ -101,13 +105,12 @@ export const getRecordingUrl = (id) => req(`/api/recordings/${id}/url`);
 
 /**
  * 删除一条录音(连带删除 MinIO 文件, 不可恢复)。
- * room/caller 供 token-service 判断主持人: 房间仍存在时严格校验,
+ * room 供 token-service 定位房间做主持人校验; 身份取自入会 token, 不再自报。
  * 会议已结束(历史页)时房间已消失 -> 后端无从校验只记审计日志。
  */
-export const removeRecording = (id, { room, caller } = {}) => {
+export const removeRecording = (id, { room } = {}) => {
   const q = new URLSearchParams();
   if (room) q.set("room", room);
-  if (caller) q.set("caller", caller);
   const qs = q.toString();
   return req(`/api/recordings/${id}${qs ? `?${qs}` : ""}`, { method: "DELETE" });
 };
@@ -206,6 +209,15 @@ export const fmtTime = (iso) => {
   const t = iso ? new Date(iso) : null;
   return t && !Number.isNaN(t.getTime()) ? t.toLocaleString() : "—";
 };
+
+/** 列表「时间」列用: 固定 YYYY-MM-DD HH:mm:ss, 不用 toLocaleString
+ *  (它的输出随系统区域设置变化, 中文环境是 2026/9/3 16:20:01, 列宽会跟着抖) */
+export function fmtDateTime(iso) {
+  const t = iso ? new Date(iso) : null;
+  if (!t || Number.isNaN(t.getTime())) return "—";
+  const p = (n) => String(n).padStart(2, "0");
+  return `${t.getFullYear()}-${p(t.getMonth() + 1)}-${p(t.getDate())} ${p(t.getHours())}:${p(t.getMinutes())}:${p(t.getSeconds())}`;
+}
 
 export const fmtShortTime = (iso) => {
   const t = iso ? new Date(iso) : null;

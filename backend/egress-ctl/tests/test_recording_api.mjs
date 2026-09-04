@@ -25,10 +25,13 @@ const ok = (name, cond, extra = "") => {
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function call(method, p, body) {
+async function call(method, p, body, token) {
+  const headers = {};
+  if (body) headers["Content-Type"] = "application/json";
+  if (token) headers.Authorization = `Bearer ${token}`;
   const r = await fetch(API + p, {
     method,
-    headers: body ? { "Content-Type": "application/json" } : undefined,
+    headers: Object.keys(headers).length ? headers : undefined,
     body: body ? JSON.stringify(body) : undefined,
   });
   return { status: r.status, json: await r.json().catch(() => ({})) };
@@ -37,53 +40,60 @@ async function call(method, p, body) {
 setTimeout(() => { console.log("WATCHDOG timeout"); process.exit(2); }, 180000);
 
 const botPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "audio_bot.mjs");
-function startBot(identity, secs, freq) {
+function startBot(identity, secs, freq, token) {
   const p = spawn("node", [botPath, ROOM, identity, String(secs), String(freq)], {
     stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, LK_TOKEN: token },
   });
   p.stderr.on("data", (d) => process.stdout.write(`    [${identity}!] ${d}`));
   return p;
 }
 
 console.log(`\n== 录制闭环 ${ROOM} ==`);
-// bot 时长需覆盖"入会 -> 录制 -> 停止 -> 落盘"整个窗口
-startBot("Host", 70, 440);
-startBot("Guest", 70, 700);
+// 录制启停现在要验签 join token(identity 取 JWT sub)。令牌在房间创建前签发,
+// 故两人都拿到乐观授予的 roomAdmin —— 真正的主持人判定还要 meta.host === identity。
+const hostToken = (await call("POST", "/api/token", { room: ROOM, identity: "Host" })).json.token ?? "";
+const guestToken = (await call("POST", "/api/token", { room: ROOM, identity: "Guest" })).json.token ?? "";
+// bot 用同一枚令牌入会, 保证参会身份与令牌身份一致
+startBot("Host", 70, 440, hostToken);
+startBot("Guest", 70, 700, guestToken);
 await sleep(5000);
 
 try {
   // 1. 主持人声明
-  let r = await call("POST", "/api/room-state", { room: ROOM, claimHost: "Host" });
+  let r = await call("POST", "/api/room-state", { room: ROOM, claimHost: "Host" }, hostToken);
   ok("claimHost -> host=Host", r.status === 200 && r.json.host === "Host", `host=${r.json.host}`);
 
-  // 2. 非主持人启停 -> 403
-  r = await call("POST", "/api/recording/start", { room: ROOM, caller: "Guest" });
+  // 2. 非主持人启停 -> 403(令牌有效但不是 host)
+  r = await call("POST", "/api/recording/start", { room: ROOM }, guestToken);
   ok("非主持人开始录制 -> 403", r.status === 403, `status=${r.status} ${r.json.error || ""}`);
 
-  // 3. 缺 caller -> 400
-  r = await call("POST", "/api/recording/start", { room: ROOM });
-  ok("缺 caller -> 400", r.status === 400, `status=${r.status}`);
+  // 3. 缺 room -> 400; 无令牌 -> 401(自报 caller 已不参与鉴权)
+  r = await call("POST", "/api/recording/start", {}, hostToken);
+  ok("缺 room -> 400", r.status === 400, `status=${r.status}`);
+  r = await call("POST", "/api/recording/start", { room: ROOM, caller: "Host" });
+  ok("无令牌 + 伪造 caller -> 401", r.status === 401, `status=${r.status} ${r.json.error || ""}`);
 
   // 4. 主持人开始录制
-  r = await call("POST", "/api/recording/start", { room: ROOM, caller: "Host", title: "UI闭环验证" });
+  r = await call("POST", "/api/recording/start", { room: ROOM, title: "UI闭环验证" }, hostToken);
   const egressId = r.json.egressId;
   ok("主持人开始录制 -> 200 recording", r.status === 200 && r.json.status === "recording", `status=${r.json.status} ${r.json.error || ""}`);
   ok("start 返回 meetingId 字段(可为 null)", "meetingId" in r.json, `meetingId=${r.json.meetingId}`);
 
   // 5. 重复开始 -> 409
-  r = await call("POST", "/api/recording/start", { room: ROOM, caller: "Host" });
+  r = await call("POST", "/api/recording/start", { room: ROOM }, hostToken);
   ok("重复开始 -> 409", r.status === 409, `status=${r.status} ${r.json.error || ""}`);
 
   await sleep(RECORD_SEC * 1000);
 
-  // 6. 录制中列表(全员可看, 无需 caller)
+  // 6. 录制中列表(全员可看, 无需令牌)
   r = await call("GET", `/api/recordings?room=${ROOM}`);
   const row = (r.json.recordings ?? [])[0];
   ok("列表可见录制中记录", r.status === 200 && row?.status === "recording" && row?.egressId === egressId,
     `status=${row?.status}`);
 
   // 7. 主持人停止
-  r = await call("POST", "/api/recording/stop", { room: ROOM, caller: "Host" });
+  r = await call("POST", "/api/recording/stop", { room: ROOM }, hostToken);
   ok("主持人停止 -> 200 stopping", r.status === 200 && r.json.status === "stopping", `status=${r.json.status}`);
 
   // 8. 轮询到终态(webhook 异步写入)

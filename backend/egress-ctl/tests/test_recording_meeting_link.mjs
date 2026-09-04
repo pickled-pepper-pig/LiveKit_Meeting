@@ -32,10 +32,13 @@ const ok = (name, cond, extra = "") => {
   else { fail++; console.log(`  FAIL  ${name}${extra ? " — " + extra : ""}`); }
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const call = async (method, p, body) => {
+const call = async (method, p, body, token) => {
+  const headers = {};
+  if (body) headers["Content-Type"] = "application/json";
+  if (token) headers.Authorization = `Bearer ${token}`;
   const r = await fetch(API + p, {
     method,
-    headers: body ? { "Content-Type": "application/json" } : undefined,
+    headers: Object.keys(headers).length ? headers : undefined,
     body: body ? JSON.stringify(body) : undefined,
   });
   return { status: r.status, json: await r.json().catch(() => ({})) };
@@ -44,13 +47,18 @@ const call = async (method, p, body) => {
 setTimeout(() => { console.log("WATCHDOG timeout"); process.exit(2); }, 120000);
 
 const botPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "audio_bot.mjs");
-const bot = spawn("node", [botPath, ROOM, "Host", "60", "440"], { stdio: ["ignore", "pipe", "pipe"] });
+// 录制启停需验签 join token; bot 用同一枚令牌入会保持身份一致
+const hostToken = (await call("POST", "/api/token", { room: ROOM, identity: "Host" })).json.token ?? "";
+const bot = spawn("node", [botPath, ROOM, "Host", "60", "440"], {
+  stdio: ["ignore", "pipe", "pipe"],
+  env: { ...process.env, LK_TOKEN: hostToken },
+});
 bot.stderr.on("data", (d) => process.stdout.write(`    [bot!] ${d}`));
 await sleep(4000);
 
 let pool, meetingId;
 try {
-  await call("POST", "/api/room-state", { room: ROOM, claimHost: "Host" });
+  await call("POST", "/api/room-state", { room: ROOM, claimHost: "Host" }, hostToken);
 
   // 模拟"该房间已有一场 AI 转写会议": 插入 Meeting 行(与 audio-gateway 同表同结构)
   pool = await new sql.ConnectionPool({
@@ -68,7 +76,7 @@ try {
   ok("准备 Meeting 场次", Number.isFinite(meetingId), `meetingId=${meetingId}`);
 
   // 开始录制 -> egress-ctl 应查到并回填该场次
-  const r = await call("POST", "/api/recording/start", { room: ROOM, caller: "Host", title: "场次关联" });
+  const r = await call("POST", "/api/recording/start", { room: ROOM, title: "场次关联" }, hostToken);
   ok("开始录制 -> 200", r.status === 200, `status=${r.json.status} ${r.json.error ?? ""}`);
   ok("start 响应回填 meetingId", r.json.meetingId === meetingId, `响应=${r.json.meetingId} 期望=${meetingId}`);
 
@@ -83,7 +91,7 @@ try {
   ok("按 meetingId 过滤录音命中", (list.json.recordings ?? []).length === 1,
     `命中=${(list.json.recordings ?? []).length}`);
 
-  await call("POST", "/api/recording/stop", { room: ROOM, caller: "Host" });
+  await call("POST", "/api/recording/stop", { room: ROOM }, hostToken);
 
   // ---- 回归: 上一场已 ended 时不得把新录制错归到它 ----
   // 真实成因: 录制早于 AI 转写开启时, 本场还没有 active 场次, 若只按 StartedAt 取
@@ -99,11 +107,11 @@ try {
     await sleep(1000);
   }
 
-  const r2 = await call("POST", "/api/recording/start", { room: ROOM, caller: "Host", title: "无进行中场次" });
+  const r2 = await call("POST", "/api/recording/start", { room: ROOM, title: "无进行中场次" }, hostToken);
   ok("上一场 ended 后仍可开始录制", r2.status === 200, `status=${r2.status} ${r2.json.error ?? ""}`);
   ok("错归防护: ended 场次不得被回填, meetingId 留 NULL",
     r2.json.meetingId == null, `meetingId=${r2.json.meetingId}`);
-  await call("POST", "/api/recording/stop", { room: ROOM, caller: "Host" });
+  await call("POST", "/api/recording/stop", { room: ROOM }, hostToken);
 
   // 清理本脚本造出的场次(Meeting 表无外键引用它; Recording 行保留作为演示数据)
   await pool.request()

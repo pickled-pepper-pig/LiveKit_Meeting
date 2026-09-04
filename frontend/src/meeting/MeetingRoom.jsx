@@ -11,6 +11,7 @@ import silanLogo from "../assets/silan.png";
 import {
   Room,
   RoomEvent,
+  DisconnectReason,
   LocalAudioTrack,
   createLocalScreenTracks,
 } from "livekit-client";
@@ -22,6 +23,7 @@ import TourModal from "./TourModal.jsx";
 import ConfirmDialog from "./ConfirmDialog.jsx";
 import useRecording from "./useRecording.js";
 import { fmtClock } from "../core/api/recording.js";
+import { setJoinToken, clearJoinToken, configureTokenRefresh, authedFetch } from "../core/api/joinToken.js";
 
 async function fetchToken(room, identity) {
   const res = await fetch("/api/token", {
@@ -95,43 +97,14 @@ const CAP_LEVEL_SILENT = 0.0035;
 const CAP_LEVEL_QUIET = 0.020;
 const CAP_PCT = (v) => `${Math.round(v * 1000) / 10}%`;
 
-// 本端"正在说话"的判定(驱动头像呼吸动画)。
-// 不能用 LiveKit 的 ActiveSpeakersChanged: 那是服务端按音量算的, 本机输入电平实测只有
-// 正常值的十分之一(rms 0.003~0.006), 服务端根本不认为我们在说话 -> 动画永远不亮。
+// 本端"正在说话"的判定(驱动瓦片的说话描边)。
+// 不能用 LiveKit 的 ActiveSpeakersChanged: 那是服务端按上行音量算的, 本机输入电平实测只有
+// 正常值的十分之一(rms 0.003~0.006), 服务端根本不认为我们在说话 -> 描边永远不亮。
 // 这里直接用 AudioWorklet 每 ~100ms 上报的窗口 RMS: 静音时实测 ~0.0009, 说话时 0.01~0.03,
-// 门限 0.006 落在两者之间留足余量; 停说后再维持 900ms, 避免句间停顿导致动画一闪一闪。
-const SPEAK_LEVEL_ON = 0.006;
+// 门限取 0.008 —— 离静音有约 9 倍余量不误亮, 又低于说话电平的下沿不漏亮;
+// 停说后再维持 900ms, 避免句间停顿导致描边一闪一闪。
+const SPEAK_LEVEL_ON = 0.008;
 const SPEAK_HOLD_MS = 900;
-
-// 头像液态团(blob)的电平归一化参数。
-// 本端 worklet 报的是窗口 RMS: 静音实测 ~0.0009, 说话 0.01~0.03, 故按 [0.006, 0.035] 拉成 0..1。
-// 远端 LiveKit 的 audioLevel 已经归一化到 0..1, 但人声常落在 0.05~0.6, 直接映射会显得"没在动"。
-// 两者都再开一次方: 人耳/人眼对响度的感知近似对数, 线性映射下小声音几乎看不出起伏。
-const SELF_LEVEL_FULL = 0.035;
-const REMOTE_LEVEL_GAIN = 1.6;
-const SELF_STALE_MS = 400;    // worklet 每 100ms 报一次, 400ms 没新值=链路停了的
-const REMOTE_STALE_MS = 1500; // LiveKit 的电平随 ActiveSpeakers 下发, 比 worklet 稀疏得多
-const LEVEL_SMOOTH = 0.35;    // 每 100ms 向目标值靠拢的比例(消除跳变)
-
-function selfLevelFromRms(rms) {
-  const x = (rms - SPEAK_LEVEL_ON) / (SELF_LEVEL_FULL - SPEAK_LEVEL_ON);
-  return x <= 0 ? 0 : x >= 1 ? 1 : Math.sqrt(x);
-}
-function remoteLevel(v) {
-  const x = Math.min(1, (v || 0) * REMOTE_LEVEL_GAIN);
-  return Math.sqrt(x);
-}
-
-// 液态团的 6 颗水滴: a=初始角度, k=该颗的距离系数。
-// 角度均分但距离系数刻意不均分, 否则同一音量下六颗会围成一个规整圆环(失去熔接感)。
-const BLOB_SATELLITES = [
-  { a: 0, k: 1 },
-  { a: 55, k: 0.78 },
-  { a: 112, k: 0.93 },
-  { a: 178, k: 0.7 },
-  { a: 236, k: 1 },
-  { a: 300, k: 0.82 },
-];
 
 export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnInit = true, camOn: camOnInit = true }) {
   // webAudioMix=false(SDK 默认值): 远端音频走 <audio> 元素直出, 由 RemoteAudioSink 显式挂载。
@@ -142,13 +115,24 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   const audioPubRef = useRef(null);
   const camPubRef = useRef(null);        // 摄像头 publication(开=发布, 关=unpublish+stop 释放设备)
   const screenPubRef = useRef(null);     // 屏幕共享 publication
-  const rootRef = useRef(null);          // 根节点: 供电平 rAF 循环查找 .av-orb
   const [localVideo, setLocalVideo] = useState(null);
   const [camOn, setCamOn] = useState(camOnInit); // 创建页可选择入会时不带摄像头
   const [sharing, setSharing] = useState(false);
   // 本地共享开始时间(通过 attributes 广播, 全员按同一规则选出同一个焦点)
   const sharingAtRef = useRef(0);
   const [state, setState] = useState("");
+  // 顶栏黄条的唯一写入口。
+  // 必须集中在这里: 原先十几处调用各自 setTimeout(...,2500~5000) 排队清除,
+  // 后一次提示不会取消前一次的定时器 —— 连点两次「邀请」时, 第一次的定时器会提前
+  // 抹掉第二次的提示, 单独点时它又活满 2.5s, 于是停留时长看起来忽长忽短。
+  // 传 0 表示常驻(入会流程分步进度、主持人离开倒计时等由调用方自己决定何时清除)。
+  const stateTimer = useRef(null);
+  const showState = useCallback((msg, ms = 3500) => {
+    clearTimeout(stateTimer.current);
+    setState(msg);
+    if (msg && ms > 0) stateTimer.current = setTimeout(() => setState(""), ms);
+  }, []);
+  useEffect(() => () => clearTimeout(stateTimer.current), []);
   const [transcripts, setTranscripts] = useState([]);
   const [muted, setMuted] = useState(!micOnInit); // 创建页可选择入会时闭麦
   const [subInfo, setSubInfo] = useState({ connected: false, received: 0 });
@@ -162,10 +146,6 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   const [capNotice, setCapNotice] = useState(null);
   // 输入电平峰值(由 AudioWorklet 每 ~100ms 上报, 按评估窗口清零)
   const inputLevelRef = useRef({ peak: 0, lastAt: 0 });
-  // 每个参与者的头像液态团电平: identity -> { v: 归一化 0..1, at: 采样时刻 }
-  // 刻意不用 state: 本端每 100ms 更新一次, 放进 React state 会重渲染整个舞台。
-  // 由下方 rAF 循环读取后直接写成 .av-orb 的 CSS 变量 --lv。
-  const levelsRef = useRef(new Map());
   // 本端说话状态的电平驱动源(见 SPEAK_LEVEL_ON 注释): 最近一次"够响"的时刻 + 映射出的布尔
   const lastLoudAtRef = useRef(0);
   const [selfSpeakingByLevel, setSelfSpeakingByLevel] = useState(false);
@@ -214,60 +194,57 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   endMeetingRef.current = endMeeting;
 
   // 主持人管控参会人(闭麦/开麦、关/开视频) —— 经 token-service /api/moderate
-  // (服务端校验 caller 必须是房间 host; 被控端 livekit-client 收到远程 mute 后
+  // (服务端验签 join token + 双条件判定主持人; 被控端 livekit-client 收到远程 mute 后
   //  自动静音本地轨道并经 TrackMuted/Unmuted 全员同步 UI)
   const moderateFailedRef = useRef(false);
   const hostModerate = useCallback(async (target, patch) => {
     if (moderateFailedRef.current) {
-      setState("管控服务未就绪(请重新构建/重启 token-service)");
-      setTimeout(() => setState(""), 3000);
+      showState("管控服务未就绪(请重新构建/重启 token-service)");
       return;
     }
     try {
-      const r = await fetch("/api/moderate", {
+      const r = await authedFetch("/api/moderate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ room: roomName, caller: identity, target, ...patch }),
+        // caller 已废弃: 操作者身份由服务端验签 Authorization 里的 join token 得出
+        body: JSON.stringify({ room: roomName, target, ...patch }),
       });
       const j = await r.json().catch(() => ({}));
       // 仅"接口不存在"(旧版 token-service 无此端点)才标记服务未就绪;
       // 业务性 404(目标不在会/无对应轨道)只提示本次失败, 不影响后续点击
       if (r.status === 404 && (j.error === "not found" || !j.error)) {
         moderateFailedRef.current = true;
-        setState("管控服务未就绪(请重新构建/重启 token-service)");
-        setTimeout(() => setState(""), 3000);
+        showState("管控服务未就绪(请重新构建/重启 token-service)");
         return;
       }
       if (!r.ok) {
-        setState(j.error || `管控失败(HTTP ${r.status})`);
-        setTimeout(() => setState(""), 3000);
+        showState(j.error || `管控失败(HTTP ${r.status})`);
       }
     } catch (e) {
-      setState(`管控请求失败: ${e.message}`);
-      setTimeout(() => setState(""), 3000);
+      showState(`管控请求失败: ${e.message}`);
     }
-  }, [roomName, identity]);
+  }, [roomName, identity, showState]);
 
   // 主持人主动结束全员会议: 走 /api/moderate {end:true} 把 ended 写进房间元数据,
-  // 服务端广播 RoomMetadataChanged -> 全员(含主持人自己)同步退出回创建页。
+  // 服务端广播 RoomMetadataChanged -> 全员(含主持人自己)同步退出回创建页;
+  // 服务端随后(延迟 5s)真正销毁房间。
   // 与「离开会议」的区别: 后者只是本端退出, 其余人还要等 15s 宽限才判定会议结束。
   const [endAllOpen, setEndAllOpen] = useState(false);
   const [endingAll, setEndingAll] = useState(false);
   const confirmEndAll = useCallback(async () => {
     setEndingAll(true);
     try {
-      const r = await fetch("/api/moderate", {
+      const r = await authedFetch("/api/moderate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ room: roomName, caller: identity, end: true }),
+        body: JSON.stringify({ room: roomName, end: true }),
       });
       const j = await r.json().catch(() => ({}));
       if (!r.ok) {
         // 失败时不开遮罩, 主持人留在会议里可重试
         setEndAllOpen(false);
         setEndingAll(false);
-        setState(j.error || `结束会议失败(HTTP ${r.status})`);
-        setTimeout(() => setState(""), 4000);
+        showState(j.error || `结束会议失败(HTTP ${r.status})`, 4000);
         return;
       }
       // 成功: 保持遮罩, 等 ended 元数据广播回来触发 endMeeting
@@ -275,8 +252,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     } catch (e) {
       setEndAllOpen(false);
       setEndingAll(false);
-      setState(`结束会议请求失败: ${e.message}`);
-      setTimeout(() => setState(""), 4000);
+      showState(`结束会议请求失败: ${e.message}`, 4000);
     }
   }, [roomName, identity]);
 
@@ -325,13 +301,14 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
         if (next) {
           if (!pub?.track?.isMuted) await linkA.start().catch((e) => console.error("[linkA] start failed", e));
         } else {
-          linkA.stop(); // 关闭转写只停链路A(ASR), 麦克风发布不受影响
+          // 关闭转写只停 WS 推流, 采集图保留 —— 本端"正在说话"的描边还要靠它取电平
+          linkA.stopTranscribe();
         }
       }
     }
     if (broadcast) {
       try {
-        await fetch("/api/room-state", {
+        await authedFetch("/api/room-state", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ room: roomName, aiTranscribe: next }),
@@ -360,7 +337,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     }
     if (broadcast) {
       try {
-        await fetch("/api/room-state", {
+        await authedFetch("/api/room-state", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ room: roomName, asrModel: next }),
@@ -430,12 +407,9 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   // 由 loadHistory(拉转写历史)顺带填充 —— gateway 响应里带 meeting 字段。
   const [currentMeeting, setCurrentMeeting] = useState(null);
   // ---- 会议录制(状态/启停/轮询见 useRecording) ----
-  const notifyToast = useCallback((msg) => {
-    setState(msg);
-    setTimeout(() => setState(""), 3500);
-  }, []);
+  const notifyToast = useCallback((msg) => showState(msg, 3500), [showState]);
   const recording = useRecording({
-    roomName, identity, isHost, notify: notifyToast,
+    roomName, isHost, notify: notifyToast,
     meeting: currentMeeting, sessionStartMs, roomCreatedAtMs,
   });
 
@@ -453,8 +427,9 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   // 步骤进度由 TourModal 内部维护(每次打开都是全新挂载, 自然回到第一步)
   const [tourOpen, setTourOpen] = useState(false);
   const [isFull, setIsFull] = useState(false);
-  const [chromeShown, setChromeShown] = useState(true);
-  const chromeTimer = useRef(null);
+  // 底部工具栏自动隐藏: 鼠标移动显示, 空闲 3.5s 隐藏(顶栏不受影响, 始终常驻)
+  const [toolbarShown, setToolbarShown] = useState(true);
+  const toolbarTimer = useRef(null);
   // 设备设置弹层 + 当前麦克风设置(设备/降噪开关, 设备切换后同步链路A)
   const [devSettingsOpen, setDevSettingsOpen] = useState(false);
   const [micSettings, setMicSettings] = useState({ ...AUDIO_CONSTRAINTS });
@@ -525,11 +500,13 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
   }, [now, joinedAt]);
 
-  // chrome 自动隐藏: 鼠标移动显示, 空闲 3.5s 隐藏(打开面板/菜单/弹窗时常驻)
+  // 底部工具栏自动隐藏: 鼠标移动/按键唤醒, 空闲 3.5s 收起(Jitsi 行为)。
+  // 打开面板/菜单/弹窗/有状态提示时常驻, 不收 —— 那些情况下用户需要立刻能点到按钮。
+  // 注意只作用于 .toolbar 与底部渐变, 顶栏(会议信息/AI转写/录制/邀请)始终常驻。
   const wake = useCallback(() => {
-    setChromeShown(true);
-    clearTimeout(chromeTimer.current);
-    chromeTimer.current = setTimeout(() => setChromeShown(false), 3500);
+    setToolbarShown(true);
+    clearTimeout(toolbarTimer.current);
+    toolbarTimer.current = setTimeout(() => setToolbarShown(false), 3500);
   }, []);
   useEffect(() => {
     wake();
@@ -538,10 +515,11 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     return () => {
       window.removeEventListener("mousemove", wake);
       window.removeEventListener("keydown", wake);
-      clearTimeout(chromeTimer.current);
+      clearTimeout(toolbarTimer.current);
     };
   }, [wake]);
-  const chromeHidden = !chromeShown && !panel && !moreOpen && !showKbd && !devSettingsOpen && !state && !tourOpen;
+  const toolbarHidden =
+    !toolbarShown && !panel && !moreOpen && !showKbd && !devSettingsOpen && !state && !tourOpen;
 
   const refreshRemotes = useCallback((r) => {
     const list = [];
@@ -562,16 +540,19 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     let cancelled = false;
 
     const onChange = () => refreshRemotes(room);
-    const onData = (payload, participant) => {
+    const onData = (payload, participant, _kind, topic) => {
       try {
         const msg = JSON.parse(new TextDecoder().decode(payload));
+        // 主持人控制帧带独立 topic(lk.moderate), 优先按 topic 分流;
+        // 聊天帧无 topic, 仍按 msg.type 判定。
+        const isModerate = topic === "lk.moderate" || (!topic && msg.type === "moderate");
         if (msg.type === "chat") {
           const from = participant?.identity ?? "?";
           const text = String(msg.text ?? "").slice(0, 2000);
           setChat((prev) => [...prev.slice(-199), { from, text, ts: Date.now() }]);
           setUnread((u) => u + 1);
           pushDanmaku(from, text);
-        } else if (msg.type === "moderate" && !participant && Array.isArray(msg.cmds)) {
+        } else if (isModerate && !participant && Array.isArray(msg.cmds)) {
           // 主持人管控(服务端定向下发, participant 为空): 真正静音/恢复本地轨道并同步 UI
           for (const c of msg.cmds) {
             if (c.kind === "audio") {
@@ -579,7 +560,8 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
               if (pub?.track) {
                 (c.muted ? pub.track.mute() : pub.track.unmute()).catch(() => {});
                 setMuted(!!c.muted);
-                if (c.muted) linkARef.current?.stop(); // 静音期间不再产出转写
+                // 静音期间不再产出转写, 但采集图保留(轨道 enabled=false 自然输出静音)
+                if (c.muted) linkARef.current?.stopTranscribe();
                 else if (aiOnRef.current) linkARef.current?.start().catch(() => {});
               }
             } else if (c.kind === "video") {
@@ -621,9 +603,11 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       refreshRemotes(room);
       if (p?.identity && hostRef.current && p.identity === hostRef.current && !meetingEndedRef.current) {
         clearTimeout(hostLeaveTimer.current);
-        setState(`主持人已离开，等待重新连接…`);
+        // 常驻(ms=0): 这条要一直显示到主持人回来或倒计时结束, 不能自动消失。
+        // 走 showState 而不是裸 setState —— 否则上一条提示残留的定时器会把它提前抹掉。
+        showState(`主持人已离开，等待重新连接…`, 0);
         hostLeaveTimer.current = setTimeout(() => {
-          setState("");
+          showState("", 0);
           endMeetingRef.current?.("主持人已离开，会议结束");
         }, 15000);
       }
@@ -632,7 +616,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       onChange();
       if (p?.identity && hostRef.current && p.identity === hostRef.current) {
         clearTimeout(hostLeaveTimer.current); // 主持人重连回来了 -> 会议继续
-        setState("");
+        showState("", 0);
       }
     };
 
@@ -640,15 +624,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     const dominantRef = { current: null };
     const dominantTimer = { current: null };
     const onActiveSpeakers = (speakers) => {
-      const arr = speakers || [];
-      // 头像液态团: LiveKit 随本事件下发每个参与者的归一化音量(0..1),
-      // 用它驱动远端水滴 —— 远端没有我们的采集数据, 这是唯一的电平来源。
-      const now = Date.now();
-      for (const p of arr) {
-        if (!p?.identity) continue;
-        levelsRef.current.set(p.identity, { v: remoteLevel(p.audioLevel), at: now });
-      }
-      const list = arr.filter((p) => p.isSpeaking !== false);
+      const list = (speakers || []).filter((p) => p.isSpeaking !== false);
       const ids = list.map((p) => p.identity);
       // 高亮用即时集合(不防抖), 停 speak 立刻灭。
       // 内容相同必须返回原引用: 本事件约每 300ms 触发一次, 每次给新 Set 会持续重渲染整个舞台。
@@ -685,15 +661,30 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       .on(RoomEvent.RoomMetadataChanged, onRoomMeta)
       .on(RoomEvent.ActiveSpeakersChanged, onActiveSpeakers)
       .on(RoomEvent.TrackMuted, onLocalTrackMute)
-      .on(RoomEvent.TrackUnmuted, onLocalTrackMute);
+      .on(RoomEvent.TrackUnmuted, onLocalTrackMute)
+      // 兜底: 主持人结束会议后服务端会 deleteRoom(见 token-service), 房间销毁会以
+      // ROOM_DELETED 掐断所有人的连接。正常路径下大家已先收到 ended 元数据广播走了
+      // endMeeting, 这里只兜住"错过广播"的端(迟到入会/正在重连), 避免它们停在
+      // "自动重连"却永远连不上。本端主动离会是 CLIENT_INITIATED, 不会命中这里。
+      .on(RoomEvent.Disconnected, (reason) => {
+        if (reason === DisconnectReason.ROOM_DELETED) {
+          endMeetingRef.current?.("会议已结束");
+        }
+      });
 
     (async () => {
       try {
-        setState("正在申请 token…");
+        showState("正在申请 token…", 0);
         const { token, serverUrl } = await fetchToken(roomName, identity);
         if (cancelled) return;
+        // 令牌持有: 后续特权接口(room-state / moderate / 录制)都要带上它,
+        // 服务端据此验签取操作者身份(见 core/api/joinToken.js)。
+        // 同时注册续期回调: 长会跨过 6h TTL 时自动重新签发, 只换本地副本、
+        // 不动 LiveKit 连接, 用户无感(媒体连接本身由 LiveKit 原生 RefreshToken 续期)。
+        setJoinToken(token);
+        configureTokenRefresh(() => fetchToken(roomName, identity).then((r) => r.token));
 
-        setState("正在获取麦克风/摄像头…");
+        showState("正在获取麦克风/摄像头…", 0);
         // 关键: 先拿到 浏览器 AEC/NS/AGC 处理后的音频轨道, 发布 + 采集用同一条
         // getUserMedia 仅在安全上下文(HTTPS 或 localhost)可用; http://IP 访问时 mediaDevices 为 undefined
         if (!navigator.mediaDevices?.getUserMedia) {
@@ -717,7 +708,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
           ? new LocalAudioTrack(nativeAudioTrack, nativeAudioTrack.getConstraints(), true)
           : null;
 
-        setState("连接 LiveKit…");
+        showState("连接 LiveKit…", 0);
         await room.connect(serverUrl, token);
 
         // 会议级共享状态同步: 房间元数据存在则以其为准(全员一致);
@@ -728,7 +719,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
         // ignoreEnded=true: 上一场遗留的 ended 标记不作数(本次入会请求会清除它)
         applyRoomMetaRef.current?.(meta, identity, true);
         try {
-          const r = await fetch("/api/room-state", {
+          const r = await authedFetch("/api/room-state", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -748,7 +739,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
           }
         } catch {}
 
-        setState("发布音视频…");
+        showState("发布音视频…", 0);
         if (localAudioTrack) {
           audioPubRef.current = await room.localParticipant.publishTrack(localAudioTrack);
           // 创建页选择「不开麦」入会: 轨道照常发布但置静音(会中可随时打开)
@@ -762,7 +753,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
         }
 
         // ---- 链路A: 对同一路 AEC 处理音轨做 PCM 采集直推 gateway ----
-        setState("启动链路A…");
+        showState("启动链路A…", 0);
         linkARef.current = new AudioCaptureLinkA(nativeAudioTrack, {
           room: roomName,
           participant: identity,
@@ -773,28 +764,32 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
           // 采集实际生效设置: 控制台日志 + 上报服务端, 排障时能直接看出这台设备的 AEC 状态
           onTrackSettings: (info) => reportCaptureSettings(roomName, identity, info),
           // 输入电平: 1) 供字幕面板判断"麦克风没信号 / 输入音过小"
-          //           2) 记录"够响"时刻 -> 驱动本端"正在说话"动画(见下方 effect)
-          //           3) 换算成 0..1 写入 levelsRef -> 驱动本端头像液态团
+          //           2) 记录"够响"时刻 -> 驱动本端"正在说话"描边(见下方 effect)
           onInputLevel: (rms) => {
             const now = Date.now();
             const w = inputLevelRef.current;
             if (rms > w.peak) w.peak = rms;
             w.lastAt = now;
             if (rms >= SPEAK_LEVEL_ON) lastLoudAtRef.current = now;
-            levelsRef.current.set(identity, { v: selfLevelFromRms(rms), at: now });
           },
         });
-        // AI 转写关闭时不启动链路A(轨道引用已记录, 打开时再启动); 闭麦入会同样不启动
-        if (aiOnRef.current && micOnInit) await linkARef.current.start();
-        // 房间内还没人设置过开关 -> 把本端默认值写入房间元数据, 供之后入会者同步
+        // 采集图常驻: 只要拿到了麦克风就建 AudioContext + worklet(先以 level-only 跑)。
+        // 转写默认关闭, 若只在推流时才采集, 本端"正在说话"的描边在默认状态下根本不会亮。
+        // 采集失败不该阻断入会: 语音通话本身不依赖链路A, 只是没了字幕与本端描边。
+        await linkARef.current.startCapture().catch((e) => {
+          console.warn("[linkA] 采集图启动失败(不影响通话):", e?.message ?? e);
+        });
+        if (cancelled) return;
+        // 转写开启(入会即为开)才真正推流; 房间内还没人设置过开关则把本端默认值广播出去
+        if (aiOnRef.current && micOnInit) await linkARef.current.start().catch(() => {});
         else if (!room.metadata) applyAiRef.current(aiOnRef.current, true);
         if (cancelled) return;
 
-        setState("");
+        showState("", 0);
         refreshRemotes(room);
       } catch (err) {
         console.error(err);
-        setState(`错误: ${err.message}`);
+        showState(`错误: ${err.message}`);
       }
     })();
 
@@ -806,6 +801,9 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       // disconnect 不会停止 MediaStreamTrack: 不显式 stop 则离会后摄像头灯仍亮着
       if (camPubRef.current?.track) { try { camPubRef.current.track.stop(); } catch {} camPubRef.current = null; }
       room.disconnect().catch(() => {});
+      // 令牌只在会中有意义: 离会后清掉, 历史会议页的删除请求因此不带 Authorization,
+      // 走服务端"房间已消失则放行+审计"分支(见 token-service DELETE 处理)。
+      clearJoinToken();
     };
   }, [roomName, identity, refreshRemotes]);
 
@@ -884,40 +882,6 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     return () => clearInterval(timer);
   }, []);
 
-  // 头像液态团: 把 levelsRef 里的目标电平平滑后写进 DOM(CSS 变量 --lv)。
-  // 用 rAF 而不是 state: 水滴要跟得上嘴, 但每 16ms 一次 setState 会重渲染整个舞台。
-  // 这里只改一个自定义属性, 重排/重绘都限制在那一个合成层内。
-  // 过期值必须归零: 本端停止上报(关转写/闭麦)或远端不再出现在 ActiveSpeakers 里时,
-  // 若不判过期, 水滴会永远停在最后一次的形状上。
-  useEffect(() => {
-    let raf = 0;
-    let last = performance.now();
-    const shown = new Map(); // identity -> 当前显示值(平滑中间态)
-    const tick = (now) => {
-      raf = requestAnimationFrame(tick);
-      const dt = Math.min(200, now - last);
-      last = now;
-      const t = Date.now();
-      const host = rootRef.current;
-      if (!host) return;
-      const orbs = host.querySelectorAll(".av-orb[data-identity]");
-      for (const el of orbs) {
-        const id = el.dataset.identity;
-        const rec = levelsRef.current.get(id);
-        const staleMs = id === identity ? SELF_STALE_MS : REMOTE_STALE_MS;
-        const target = rec && t - rec.at <= staleMs ? rec.v : 0;
-        const prev = shown.get(id) ?? 0;
-        // 指数平滑: 统一折算到 100ms 基准, 帧率变化时手感一致
-        const k = 1 - Math.pow(1 - LEVEL_SMOOTH, dt / 100);
-        const v = prev + (target - prev) * k;
-        shown.set(id, v);
-        el.style.setProperty("--lv", v.toFixed(3));
-      }
-    };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [identity]);
-
   // 采集正常但迟迟不出字幕 -> 用实测输入电平给出可读的原因。
   // 判据是「音频上行链路一切正常」: 转写开着 + 没闭麦 + WS 已连 + 采集在跑。
   // 这种状态下服务端仍不出字, 绝大多数是被识别侧的质量过滤丢弃(片段过短/过轻),
@@ -926,9 +890,11 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     const timer = setInterval(() => {
       const linkA = linkARef.current;
       const now = Date.now();
+      // 判据必须是「正在向网关推 PCM」而非「采集图在跑」:
+      // 转写关闭时采集图也常驻(供本端说话描边取电平), 那时没字幕是正常的, 不该提示。
       if (
         !aiOnRef.current || muted || linkAStatus !== "connected" ||
-        !linkA?.isRunning || !subInfo.connected
+        !linkA?.isTranscribing || !subInfo.connected
       ) {
         inputLevelRef.current = { peak: 0, lastAt: 0 };
         lastSelfFinalRef.current = now; // 恢复采集后重新计时, 不拿旧时刻立刻报错
@@ -973,11 +939,11 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     if (!pub?.track) return;
     // livekit-client v2.x 本地轨道用 mute()/unmute()(异步)
     if (pub.track.isMuted) {
+      await pub.track.mute();
+      linkA?.stopTranscribe(); // 静音者不应再产出 transcript(采集图保留, 本端描边仍需电平)
+    } else {
       await pub.track.unmute();
       if (aiOnRef.current) linkA?.start().catch((e) => console.error("[linkA] restart failed", e));
-    } else {
-      await pub.track.mute();
-      linkA?.stop(); // 静音者不应再产出 transcript
     }
     setMuted(pub.track.isMuted);
     // 记住入会习惯: 创建页麦克风开关按最近一次状态展示
@@ -1013,8 +979,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
         localStorage.setItem("lm_join_cam", "1");
       } catch (e) {
         console.error("[cam] acquire failed", e);
-        setState(`摄像头开启失败: ${e.message}`);
-        setTimeout(() => setState(""), 4000);
+        showState(`摄像头开启失败: ${e.message}`, 4000);
       }
       return;
     }
@@ -1046,7 +1011,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     const constraints = { ...AUDIO_CONSTRAINTS, ...settings };
     await pub.track.restartTrack(constraints); // 失败会抛错, 由弹层回退选择
     const newTrack = pub.track.mediaStreamTrack;
-    // 未在采集(静音)时 replaceTrack 只更新轨道引用, 取消静音时以新轨道启动
+    // replaceTrack 会按原模式重建采集图: 转写关着时只恢复 level-only, 不会误开推流
     await linkA?.replaceTrack(newTrack);
     if (wasMuted) await pub.track.mute();
     setMicSettings(constraints);
@@ -1095,8 +1060,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     const vt = tracks.find((t) => t.kind === "video") ?? tracks[0];
     if (!vt) {
       console.error("[share] no video track", res);
-      setState("共享屏幕失败：未获取到视频轨道");
-      setTimeout(() => setState(""), 4000);
+      showState("共享屏幕失败：未获取到视频轨道", 4000);
       tracks.forEach((t) => t.stop?.());
       return;
     }
@@ -1116,8 +1080,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       vt.mediaStreamTrack?.addEventListener("ended", () => stopShare());
     } catch (err) {
       console.error("[share] publish failed", err);
-      setState(`共享屏幕失败: ${err.message}`);
-      setTimeout(() => setState(""), 5000);
+      showState(`共享屏幕失败: ${err.message}`, 5000);
       vt.stop?.();
     }
   }, [stopShare]);
@@ -1269,12 +1232,12 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     const url = `${location.origin}${location.pathname}?room=${encodeURIComponent(roomName)}`;
     try {
       await navigator.clipboard.writeText(url);
-      setState("邀请链接已复制到剪贴板");
+      showState("邀请链接已复制到剪贴板", 2500);
     } catch {
-      setState(`邀请链接: ${url}`);
+      // 兜底展示完整链接, 比短提示需要更长的阅读/选中时间
+      showState(`邀请链接: ${url}`, 8000);
     }
-    setTimeout(() => setState(""), 2500);
-  }, [roomName]);
+  }, [roomName, showState]);
 
   // ---- 功能分步引导 ----
   // 首次进入会议室自动弹一次; 引导期间切到该步对应的面板, 让用户边看边试。
@@ -1428,24 +1391,9 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
 
   return (
     <div
-      className={`meet${chromeHidden ? " chrome-hide" : ""}${panel && docked ? " docked" : ""}${sideResizing ? " side-resizing" : ""}`}
-      ref={rootRef}
+      className={`meet${toolbarHidden ? " toolbar-hide" : ""}${panel && docked ? " docked" : ""}${sideResizing ? " side-resizing" : ""}`}
       style={{ "--side-w": `${sideWidth}px` }}
     >
-      {/* gooey 滤镜宿主: 整个应用只挂一份, 供所有 .av-goo 的 filter: url(#goo) 引用 */}
-      <svg className="goo-defs" aria-hidden="true" focusable="false">
-        <defs>
-          <filter id="goo">
-            <feGaussianBlur in="SourceGraphic" stdDeviation="10" result="blur" />
-            <feColorMatrix
-              in="blur"
-              mode="matrix"
-              values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 22 -11"
-              result="goo"
-            />
-          </filter>
-        </defs>
-      </svg>
       {meetingEnded && (
         <div className="ended-mask">
           <div className="ended-card">
@@ -1536,7 +1484,13 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
                 ? "会议录制中，点击查看录音列表"
                 : isHost ? "开始录制本次会议音频" : "录制（仅主持人可开始，点击查看录音）"
             }
-            onClick={() => togglePanel("recording")}
+            onClick={() => {
+              // 打开时默认停靠(视频与面板并排), 与"AI转写"开启时弹字幕面板的行为一致;
+              // 再次点击是收起, 此时不动停靠偏好(收起时 docked 无视觉效果, 留着会改变下次打开形态)
+              const opening = panel !== "recording";
+              togglePanel("recording");
+              if (opening) setDocked(true);
+            }}
           >
             <span className="rec-pill-dot" />
             {recording.active ? fmtClock(recording.elapsedMs) : "录制"}
@@ -1967,17 +1921,7 @@ function Spotlight({ entry, hasStrip, pinned, onUnpin }) {
       )}
       {isOff && (
         <div className="spot-avatar">
-          <div className="av-orb" data-identity={entry.identity} style={{ "--av-c": avColor(entry.identity) }}>
-            {/* 液态团: 中心一团 + 6 颗水滴。--a 决定初始角度, --k 决定各自游出的远近,
-                两者错开才能让团在音量起伏时熔接、撕裂成不同形状, 而不是一个规整的环。 */}
-            <div className="av-goo" aria-hidden="true">
-              <i className="core" />
-              {BLOB_SATELLITES.map((s, i) => (
-                <i key={i} className="s" style={{ "--a": `${s.a}deg`, "--k": s.k }} />
-              ))}
-            </div>
-            <div className="avatar xl" style={{ background: avColor(entry.identity) }}>{avInitial(entry.identity)}</div>
-          </div>
+          <div className="avatar xl" style={{ background: avColor(entry.identity) }}>{avInitial(entry.identity)}</div>
         </div>
       )}
       <VideoTwin track={!isOff ? entry.track : null} muted={!!entry.self} sel=".spot-bg" sel2=".spot-fg" />

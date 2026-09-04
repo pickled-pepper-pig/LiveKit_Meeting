@@ -3,10 +3,16 @@
 //   1) 为前端签发 LiveKit Access Token（用户名 + room）。
 //   2) /api/qa —— 会议纪要问答/总结：把前端传来的转写记录 + 问题发给 LLM
 //      （复用 jitsi/silan-asr-service 的 SiLAN 网关 OpenAI 兼容 chat/completions 与提示词）。
-// SSO/OIDC 后置到 Phase 5，本服务仅做最小签发。
+// SSO/OIDC 后置到 Phase 5-B，本服务做最小签发 + join token 验签鉴权。
 //
-// 启动: npm start  (依赖 .env 中 LIVEKIT_API_KEY / LIVEKIT_API_SECRET / LIVEKIT_URL)
-import { AccessToken, RoomServiceClient, DataPacket_Kind } from "livekit-server-sdk";
+// 鉴权模型（LiveKit 权限化第一步）:
+//   - /api/token 签发时决定 roomAdmin(乐观授予, 见 issueTokenFor 注释);
+//   - 特权接口(moderate / recording 启停 / room-state 的 claimHost)一律验签
+//     Authorization: Bearer <join token> 取 identity —— 请求体里的 caller 不再可信;
+//   - 主持人操作需双条件: token 带 roomAdmin(签发时授予) 且 identity === meta.host
+//     (第一轮 claimHost 成功者)。签发竞态下即便多人拿到 admin, 能实际操作的仍只有
+//     一人, 无需 LiveKit 不支持的 metadata CAS。
+import { AccessToken, RoomServiceClient, DataPacket_Kind, TokenVerifier } from "livekit-server-sdk";
 import { createServer } from "node:http";
 import { readFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -85,6 +91,56 @@ const LIVEKIT_URL = process.env.LIVEKIT_URL ?? "ws://localhost:7880";
 const LIVEKIT_INSECURE_URL =
   process.env.LIVEKIT_INSECURE_URL ?? "ws://192.0.36.195:7880";
 
+// ---- 特权接口鉴权: 验签 join token(LiveKit AccessToken) 取代 body 自报 caller ----
+// join token 的 payload 本来就带着 identity 与 video grant, 用本服务自持的
+// API_SECRET 即可验签 —— LiveKit 服务端也是这么验的, 不引入额外信任锚。
+// 返回 { identity, room, admin }; 验签失败/过期返回 null。
+const tokenVerifier = new TokenVerifier(API_KEY, API_SECRET);
+async function verifyJoinToken(req, room) {
+  const h = String(req.headers.authorization ?? "");
+  if (!h.startsWith("Bearer ")) return null;
+  try {
+    const grants = await tokenVerifier.verify(h.slice(7).trim());
+    const v = grants.video ?? {};
+    // 实测 livekit-server-sdk 2.18: verify() 返回体里 identity 在 JWT 的 sub 字段,
+    // 没有 grants.identity —— 写错这里会让全部特权接口静默 401。
+    const identity = grants.sub ?? grants.identity ?? "";
+    if (!identity || v.room !== room) return null; // 跨房 token 不通用
+    return { identity, room: v.room, admin: v.roomAdmin === true };
+  } catch {
+    return null;
+  }
+}
+
+/** 取 LiveKit 房间 metadata(解析失败按空对象); 房间不存在返回 null */
+async function readRoomMeta(rsc, room) {
+  const rooms = await rsc.listRooms([room]);
+  if (!rooms.length) return null;
+  try { return JSON.parse(rooms[0].metadata || "{}"); } catch { return {}; }
+}
+
+// 签发时决定 roomAdmin: 房间无 host(本次签发者可能是主持人) 或 host 就是本人(主持人重连)
+//   => 授予; host 是别人 => 不授予。
+// 为何不校验"本人第一个连上 LiveKit": claimHost 发生在 connect 之后, 若以
+// listParticipants 为准, 第一个入会者(自己即主持人)也会被判为普通成员, 反而破坏
+// 现有流程。真正的仲裁发生在主持人判定(admin ∧ identity === meta.host):
+// claimHost 先到先得只认一个, 签发竞态不影响实际权限归属。
+//
+// 必须带上 "host === identity" 这一支: 主持人刷新页面/断线重连时房间已有 host(=本人),
+// 只看"房间有没有 host"会让重连的主持人拿不到 admin, 而 claimHost 又不会覆盖自己
+// —— 结果主持人永久失去闭麦/录制/结束会议的能力(实测: 重连后一律 403)。
+// 这不会放大权限面: 握着 admin 令牌但 identity !== meta.host 的人, 双条件第二步照样 403。
+async function shouldGrantAdmin(rsc, room, identity) {
+  const meta = await readRoomMeta(rsc, room);
+  return !meta?.host || meta.host === identity;
+}
+
+// 结束会议后销毁房间的延迟: 必须 > 前端"会议已结束"提示的展示时长(1.8s),
+// 否则 deleteRoom 掐断连接会让全员错过退出提示(房间一销毁, metadata 无法再送达)。
+const ROOM_DELETE_DELAY_MS = 5000;
+// 主持人控制帧的 data channel topic(前端按 topic 分流, 与聊天帧隔离)
+const MODERATE_TOPIC = "lk.moderate";
+
 const server = createServer(async (req, res) => {
   // CORS: 原先固定 "*"。改为仅对白名单来源回显 Origin(同源部署下浏览器不发跨源请求,
   // 白名单为空时保持开发可用)。注意本服务无凭据类 header, 故不需要 Allow-Credentials。
@@ -92,8 +148,10 @@ const server = createServer(async (req, res) => {
   if (origin && allowOrigin(origin)) {
     res.setHeader("Access-Control-Allow-Origin", origin);
     res.setHeader("Vary", "Origin");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+    // Authorization: 特权接口经 Bearer <join token> 验签(见 verifyJoinToken),
+    // 浏览器跨源携带该头需要在此显式放行, 否则预检直接失败
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
   }
   if (req.method === "OPTIONS") {
     res.writeHead(origin && allowOrigin(origin) ? 204 : 403);
@@ -122,6 +180,20 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    // 主持人授予(乐观): 房间无 host => 本次签发即主持人 token(见 shouldGrantAdmin)
+    let admin = false;
+    try {
+      admin = await shouldGrantAdmin(
+        new RoomServiceClient(LIVEKIT_URL, API_KEY, API_SECRET),
+        room,
+        identity
+      );
+    } catch (e) {
+      // 房间状态读不到(服务重启窗口等)时退回"普通成员"; 主持人操作有
+      // admin ∧ meta.host 双条件, 少授予只会暂时无法管控, 不会放大权限。
+      console.warn(`[token] 读取房间状态失败(退回普通成员签发) room=${room}: ${e.message}`);
+    }
+
     const at = new AccessToken(API_KEY, API_SECRET, {
       identity,
       // Phase 0: 允许订阅/发布音视频与数据
@@ -133,6 +205,10 @@ const server = createServer(async (req, res) => {
       canPublish: true,
       canPublishData: true,
       canSubscribe: true,
+      // canUpdateOwnMetadata: 前端 setAttributes({handRaised/sharingAt}) 依赖,
+      // 此前靠 SDK/服务端默认放行, 显式声明避免行为随版本漂移
+      canUpdateOwnMetadata: true,
+      ...(admin ? { roomAdmin: true } : {}),
     });
 
     const token = await at.toJwt();
@@ -143,13 +219,18 @@ const server = createServer(async (req, res) => {
         ? LIVEKIT_INSECURE_URL
         : LIVEKIT_URL;
     res.writeHead(200, { "Content-Type": "application/json" });
+    // 不回传 isHost: UI 上的主持人身份以 /api/room-state 的 claimHost 结果(meta.host)
+    // 为准 —— 那才是本轮会议的最终仲裁。签发时的 admin 授予存在并发窗口, 若直接据此
+    // 渲染 UI, 会出现"两个客户端都显示自己是主持人、但其中一个操作全被 403"的错觉。
     res.end(JSON.stringify({ token, serverUrl, identity, room }));
     return;
   }
 
   // ---- 会议共享状态(房间级, 经 LiveKit 房间元数据广播全员) ----
   // body 支持部分更新: { room, aiTranscribe?: bool, asrModel?: string, claimHost?: identity }
-  //   claimHost: 主持人声明, 先到先得(房间已有 host 则不覆盖)
+  //   claimHost: 主持人声明, 先到先得(房间已有 host 则不覆盖)。
+  //   必须验签 join token 且 token identity === claimHost: 此前任何人都能把 host 声明成
+  //   任意名字(冒名顶替主持人只需先抢注), 现在只能代表自己声明。
   // 房间内所有客户端通过 RoomEvent.RoomMetadataChanged 实时同步(含之后入会者)。
   if (url.pathname === "/api/room-state" && req.method === "POST") {
     let body = "";
@@ -162,6 +243,12 @@ const server = createServer(async (req, res) => {
       res.end(JSON.stringify(obj));
     };
     if (!room) return send(400, { error: "room is required" });
+    // 写会议共享状态需要有效的本房 join token(状态广播影响全员)
+    const auth = await verifyJoinToken(req, room);
+    if (!auth) return send(401, { error: "需要有效的会议令牌" });
+    if (payload.claimHost !== undefined && String(payload.claimHost).trim() !== auth.identity) {
+      return send(403, { error: "只能以本人身份声明主持人" });
+    }
     try {
       const rsc = new RoomServiceClient(LIVEKIT_URL, API_KEY, API_SECRET);
       // 读取现有元数据并合并(避免各字段互相覆盖)
@@ -211,37 +298,56 @@ const server = createServer(async (req, res) => {
     }
   }
 
-  // ---- 主持人管控(校验 caller === 房间元数据 host) ----
-  // body: { room, caller, target, muteAudio?: bool, muteVideo?: bool, end?: bool }
+  // ---- 主持人管控(验签 join token; 主持人 = grant 带 roomAdmin ∧ identity === meta.host) ----
+  // body: { room, target, muteAudio?: bool, muteVideo?: bool, end?: bool }
+  //   (旧字段 caller 已废弃: 操作者身份一律取自 Authorization 里 join token 的 identity,
+  //    客户端自报字符串不再参与鉴权判定)
   //   muteAudio/muteVideo: true=强制关闭目标麦/摄像头, false=允许目标自行开启
   //     (经 RoomServiceClient.mutePublishedTrack; livekit-client 收到后静默关轨并
   //      触发 TrackMuted/TrackUnmuted, 被控端与其余人 UI 自动同步)
-  //   end: 主持人结束会议 -> 房间元数据标记 ended=true(全员检测后退出回创建页)
+  //   end: 主持人结束会议 -> 元数据 ended=true 广播全员退出, 随后真正销毁房间
   if (url.pathname === "/api/moderate" && req.method === "POST") {
     let body = "";
     for await (const chunk of req) body += chunk;
     let payload = {};
     try { payload = JSON.parse(body || "{}"); } catch { payload = {}; }
     const room = String(payload.room ?? "").trim();
-    const caller = String(payload.caller ?? "").trim();
     const target = String(payload.target ?? "").trim();
     const send = (code, obj) => {
       res.writeHead(code, { "Content-Type": "application/json" });
       res.end(JSON.stringify(obj));
     };
-    if (!room || !caller) return send(400, { error: "room and caller are required" });
+    if (!room) return send(400, { error: "room is required" });
+    const auth = await verifyJoinToken(req, room);
+    if (!auth) return send(401, { error: "需要有效的会议令牌" });
+    const caller = auth.identity;
     try {
       const rsc = new RoomServiceClient(LIVEKIT_URL, API_KEY, API_SECRET);
-      const rooms = await rsc.listRooms([room]);
-      if (!rooms.length) return send(409, { error: "房间不存在(可能已无人)" });
-      let meta = {};
-      try { meta = JSON.parse(rooms[0].metadata || "{}"); } catch { meta = {}; }
-      if (meta.host !== caller) return send(403, { error: "仅主持人可执行此操作" });
+      const meta = await readRoomMeta(rsc, room);
+      if (meta === null) return send(409, { error: "房间不存在(可能已无人)" });
+      // 双条件缺一不可: admin grant 只是签发时的乐观授予(存在并发窗口),
+      // meta.host 才是本轮会议先到先得的最终仲裁 —— 伪造 caller 无法顶替主持人,
+      // 拿 admin token 不改 host 也无法操作(host 不匹配仍 403)。
+      if (!auth.admin || meta.host !== caller) return send(403, { error: "仅主持人可执行此操作" });
 
-      // 结束会议: 标记元数据(全员经 RoomMetadataChanged 感知后退出)
+      // 结束会议: 先标记元数据广播(全员经 RoomMetadataChanged 感知后退出),
+      // 再延迟销毁房间。LiveKit 权限化第一步: 房间销毁后 empty_timeout 的 5 分钟
+      // 残留窗口消失, 主持人/ended/sessionStart 等状态天然归零,
+      // "重开同名会议需手动清遗留标记"那类补丁不再依赖时序兜底。
+      // 延迟必须 > 前端退出提示展示时长(见 ROOM_DELETE_DELAY_MS), 且不能 await:
+      // 房间销毁会掐断所有人的连接, 早于广播送达就会有人错过提示直接被踢。
       if (payload.end === true) {
         meta.ended = true;
         await rsc.updateRoomMetadata(room, JSON.stringify(meta));
+        setTimeout(async () => {
+          try {
+            await rsc.deleteRoom(room);
+            console.log(`[moderate] ${caller} 结束会议, 已销毁房间 ${room}`);
+          } catch (e) {
+            // 房间已被 empty_timeout 回收等场景, 无正确性影响
+            console.warn(`[moderate] 销毁房间失败(将由 empty_timeout 回收): ${e.message}`);
+          }
+        }, ROOM_DELETE_DELAY_MS);
         return send(200, { ok: true, ended: true });
       }
 
@@ -284,13 +390,14 @@ const server = createServer(async (req, res) => {
 
       // mutePublishedTrack 只让服务端停止转发, 被控端本地轨道状态/UI 不会变化,
       // 因此再定向下发一条控制帧, 由被控端真正执行 track.mute()/unmute() 并同步 UI。
+      // (LiveKit 不会替客户端静音本地轨, 这条帧不是重复劳动; 加 topic 便于前端分流)
       if (cmds.length) {
         try {
           await rsc.sendData(
             room,
             new TextEncoder().encode(JSON.stringify({ type: "moderate", cmds })),
             DataPacket_Kind.RELIABLE,
-            { destinationSids: [tp.sid] }
+            { destinationSids: [tp.sid], topic: MODERATE_TOPIC }
           );
         } catch (e) {
           console.warn(`[moderate] 下发控制帧失败(已由服务端静音轨道): ${e.message}`);
@@ -306,7 +413,7 @@ const server = createServer(async (req, res) => {
 
   // ---- 会议录制(代理 egress-ctl, 启停需主持人权限) ----
   // 浏览器只与 token-service 同源通信, 由本服务转发到 egress-ctl(:7889):
-  //   POST /api/recording/start|stop  -> 校验 caller === 房间 host 后转发(主持人专用)
+  //   POST /api/recording/start|stop  -> 验签 join token + 主持人双条件后转发(主持人专用)
   //   GET  /api/recordings[?room]     -> 全员可看(录制列表)
   //   GET  /api/recordings/:id/url    -> 全员可看(presigned 试听/下载)
   // 转发时透传 egress-ctl 的原始状态码与 JSON(409 已有录制 / 404 无进行中等语义由前端处理)。
@@ -321,64 +428,60 @@ const server = createServer(async (req, res) => {
     let payload = {};
     try { payload = JSON.parse(body || "{}"); } catch { payload = {}; }
 
-    /** 取房间 metadata.host 做主持人校验; 房间不存在时返回 null 表示"无法校验" */
-    const resolveHost = async (room) => {
-      const rsc = new RoomServiceClient(LIVEKIT_URL, API_KEY, API_SECRET);
-      const rooms = await rsc.listRooms([room]);
-      if (!rooms.length) return null;
-      let meta = {};
-      try { meta = JSON.parse(rooms[0].metadata || "{}"); } catch { meta = {}; }
-      return meta;
-    };
-
-    // 启停: 仅主持人(与 /api/moderate 同一套 host 校验)
+    // 启停: 仅主持人 —— 验签 join token 取操作者身份(自报 caller 已废弃),
+    // 双条件判定与 /api/moderate 完全一致
     const isControl =
       req.method === "POST" &&
       (url.pathname === "/api/recording/start" || url.pathname === "/api/recording/stop");
     let forwardBody = payload;
     if (isControl) {
       const room = String(payload.room ?? "").trim();
-      const caller = String(payload.caller ?? "").trim();
-      if (!room || !caller) return send(400, { error: "room and caller are required" });
+      if (!room) return send(400, { error: "room is required" });
+      const auth = await verifyJoinToken(req, room);
+      if (!auth) return send(401, { error: "需要有效的会议令牌" });
       try {
-        const meta = await resolveHost(room);
+        const meta = await readRoomMeta(new RoomServiceClient(LIVEKIT_URL, API_KEY, API_SECRET), room);
         if (meta === null) return send(409, { error: "房间不存在(可能已无人)" });
         if (!meta.host) return send(403, { error: "本场会议尚未指定主持人，暂时无法操作录制" });
-        if (meta.host !== caller) return send(403, { error: "仅主持人可开始或停止录制" });
+        if (!auth.admin || meta.host !== auth.identity) return send(403, { error: "仅主持人可开始或停止录制" });
       } catch (e) {
-        console.error(`[recording] host 校验失败 room=${room}: ${e.message}`);
+        console.error(`[recording] 主持人校验失败 room=${room}: ${e.message}`);
         return send(409, { error: `校验失败: ${e.message}` });
       }
-      // caller 只用于本服务校验, 不传给 egress-ctl(其接口无此字段)
+      // room 之外的控制字段透传; 旧客户端可能仍带 caller, 一并丢弃(不参与鉴权)
       const { caller: _drop, ...rest } = payload;
       forwardBody = rest;
     }
 
-    // 删除: DELETE /api/recordings/:id?room=&caller=
-    //   房间仍在(会议进行中) => 必须主持人, 校验失败即拒;
-    //   房间已消失(会议结束, 历史会议页的情形) => host 只存在于 LiveKit 房间 metadata,
-    //   无从校验, 放行但记审计日志。这是当前无认证体系下的既有约束,
-    //   真权限(按场次持久化主持人 / SSO+RBAC)属 Phase 5。
+    // 删除: DELETE /api/recordings/:id?room=
+    //   带 join token(会议室内的删除): 双条件主持人校验, 校验失败即拒;
+    //   不带 token 但房间仍在(历史页删进行中会议的录音): 403 —— 原先靠自报 caller
+    //   校验(虽可伪造但会拦截绝大多数误操作), 不能因"没有可信身份"反而直接放行;
+    //   不带 token 且房间已消失(历史页删已结束会议的录音): host 只存在于 LiveKit
+    //   房间 metadata, 无从校验, 放行但记审计日志 —— 由 Phase 5-B(session)关闭,
+    //   本步(LiveKit 权限化)只覆盖"会中"场景。
     const mDel = url.pathname.match(/^\/api\/recordings\/(\d+)$/);
     if (req.method === "DELETE" && mDel) {
       const room = String(url.searchParams.get("room") ?? "").trim();
-      const caller = String(url.searchParams.get("caller") ?? "").trim();
-      let note = "缺 room/caller, 未校验";
-      if (room && caller) {
+      let note = "无 join token 且房间已消失(历史录音), 未校验";
+      const auth = room ? await verifyJoinToken(req, room) : null;
+      let meta = null;
+      if (room) {
         try {
-          const meta = await resolveHost(room);
-          if (meta === null) {
-            note = "房间已消失(历史录音), 无法校验主持人";
-          } else {
-            if (!meta.host) return send(403, { error: "本场会议尚未指定主持人，暂时无法删除录音" });
-            if (meta.host !== caller) return send(403, { error: "仅主持人可删除录音" });
-            note = "主持人校验通过";
-          }
+          meta = await readRoomMeta(new RoomServiceClient(LIVEKIT_URL, API_KEY, API_SECRET), room);
         } catch (e) {
+          // LiveKit 不可达不能当"房间已消失"放行(与旧版一致回 409)
           return send(409, { error: `校验失败: ${e.message}` });
         }
       }
-      console.log(`[recording] AUDIT DELETE id=${mDel[1]} room=${room || "-"} caller=${caller || "-"} (${note})`);
+      if (auth && meta) {
+        if (!meta.host) return send(403, { error: "本场会议尚未指定主持人，暂时无法删除录音" });
+        if (!auth.admin || meta.host !== auth.identity) return send(403, { error: "仅主持人可删除录音" });
+        note = `主持人校验通过(${auth.identity})`;
+      } else if (!auth && meta) {
+        return send(403, { error: "会议进行中，请在会议室内由主持人删除本场录音" });
+      }
+      console.log(`[recording] AUDIT DELETE id=${mDel[1]} room=${room || "-"} (${note})`);
     }
 
     const target = EGRESS_CTL_HTTP + req.url;

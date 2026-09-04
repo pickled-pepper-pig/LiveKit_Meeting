@@ -74,12 +74,11 @@ function RecordingRow({ rec, canDelete, onDelete, deleting }) {
       {playable && (
         <div className="rec-player">
           {url && !urlErr ? (
-            <audio
-              controls
-              preload="none"
-              src={url}
-              onError={markFailed}
-            />
+            // preload=metadata: 浏览器预读一次文件头(MinIO 支持 Range, 只拉头部那一小段),
+            // 点播放前就能显示总时长。代价是原生控件会把预读到的字节画成一截"已缓冲"的
+            // 浅色块 —— 改成 preload="none" 可以消掉它, 但时长会退回 0:00 / 0:00,
+            // 二者在原生控件上互斥。
+            <audio controls preload="metadata" src={url} onError={markFailed} />
           ) : (
             <button className="rec-retry" disabled={loadingUrl} onClick={reload}>
               {loadingUrl ? "获取中…" : "获取试听链接"}

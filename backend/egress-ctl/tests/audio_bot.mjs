@@ -14,13 +14,34 @@ const [ROOM, IDENTITY, DUR_SEC, FREQ] = [
   Number(process.argv[4] ?? 30),
   Number(process.argv[5] ?? 440),
 ];
+// 令牌来源(优先级从高到低):
+//   LK_TOKEN=...           外部签好的 join token(回归用: 由被测服务 /api/token 签发,
+//                          这样 token 里的 identity/roomAdmin 与产品链路完全一致)
+//   LK_ADMIN=1             自行签发并带上 roomAdmin(仅需服务端管控权限的场景)
+//   默认                    自行签发普通成员令牌
+// 注: 特权接口(/api/moderate 等)现在只认 join token, bot 若走默认分支将无法测试主持人路径。
 const URL = process.env.LIVEKIT_WS ?? "ws://localhost:7880";
 const KEY = "devkey";
 const SECRET = "devsecret_please_change_in_production";
 const SAMPLE_RATE = 48000;
 
-const tok = new AccessToken(KEY, SECRET, { identity: IDENTITY, ttl: 60 * 60 });
-tok.addGrant({ roomJoin: true, room: ROOM, canPublish: true, canSubscribe: true });
+const externalToken = String(process.env.LK_TOKEN ?? "").trim();
+let token;
+if (externalToken) {
+  token = externalToken;
+} else {
+  const tok = new AccessToken(KEY, SECRET, { identity: IDENTITY, ttl: 60 * 60 });
+  tok.addGrant({
+    roomJoin: true,
+    room: ROOM,
+    canPublish: true,
+    canSubscribe: true,
+    canPublishData: true,
+    canUpdateOwnMetadata: true,
+    ...(process.env.LK_ADMIN === "1" ? { roomAdmin: true } : {}),
+  });
+  token = await tok.toJwt();
+}
 
 const room = new Room({ autoDispose: false });
 room.on(RoomEvent.Disconnected, () => console.log(`[bot:${IDENTITY}] disconnected`));
@@ -48,7 +69,7 @@ if (process.env.ENDED_DETECT === "1") {
   room.on(RoomEvent.RoomMetadataChanged, (metadata) => seeEnded(metadata, IDENTITY));
 }
 
-await room.connect(URL, await tok.toJwt());
+await room.connect(URL, token);
 seeEnded(room.metadata, IDENTITY); // 入会时已存在的标记也算收到
 console.log(`[bot:${IDENTITY}] connected to ${ROOM}`);
 

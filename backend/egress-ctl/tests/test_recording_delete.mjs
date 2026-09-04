@@ -37,42 +37,56 @@ const ok = (name, cond, extra = "") => {
   else { fail++; console.log(`  FAIL  ${name}${extra ? " — " + extra : ""}`); }
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const call = async (method, p, body) => {
+const call = async (method, p, body, token) => {
   const isPost = method === "POST";
+  const headers = {};
+  if (isPost) headers["Content-Type"] = "application/json";
+  if (token) headers.Authorization = `Bearer ${token}`;
   const r = await fetch(API + p, {
     method,
-    headers: isPost ? { "Content-Type": "application/json" } : undefined,
+    headers: Object.keys(headers).length ? headers : undefined,
     body: isPost ? JSON.stringify(body ?? {}) : undefined,
   });
   return { status: r.status, json: await r.json().catch(() => ({})) };
 };
-const post = (p, body) => call("POST", p, body);
+const post = (p, body, token) => call("POST", p, body, token);
 
 setTimeout(() => { console.log("WATCHDOG timeout"); process.exit(2); }, 180000);
 
 const botPath = path.join(here, "audio_bot.mjs");
-const bot = spawn("node", [botPath, ROOM, "Host", "120", "440"], { stdio: ["ignore", "pipe", "pipe"] });
+// 主持人权限现在取自 join token(验签 + identity 取 JWT sub), 令牌在房间创建前签发
+// -> 两人都拿到乐观授予的 roomAdmin, 最终仲裁仍是 meta.host === identity。
+const hostToken = (await post("/api/token", { room: ROOM, identity: "Host" })).json.token ?? "";
+const guestToken = (await post("/api/token", { room: ROOM, identity: "Guest" })).json.token ?? "";
+const bot = spawn("node", [botPath, ROOM, "Host", "120", "440"], {
+  stdio: ["ignore", "pipe", "pipe"],
+  env: { ...process.env, LK_TOKEN: hostToken },
+});
 bot.stderr.on("data", (d) => process.stdout.write(`    [bot!] ${d}`));
 await sleep(4000);
 
 let pool, s3;
 try {
-  await post("/api/room-state", { room: ROOM, claimHost: "Host" });
-  const started = await post("/api/recording/start", { room: ROOM, caller: "Host", title: "删除测试" });
+  await post("/api/room-state", { room: ROOM, claimHost: "Host" }, hostToken);
+  const started = await post("/api/recording/start", { room: ROOM, title: "删除测试" }, hostToken);
   ok("开始录制 -> 200", started.status === 200, `status=${started.status} ${started.json.error ?? ""}`);
   const recId = started.json.id;
 
   await sleep(8000);
 
   // 1. 录制中直接删 -> 409(egress-ctl 拒绝)
-  const delLive = await call("DELETE", `/api/recordings/${recId}?room=${ROOM}&caller=Host`);
+  const delLive = await call("DELETE", `/api/recordings/${recId}?room=${ROOM}`, null, hostToken);
   ok("录制中删除 -> 409", delLive.status === 409, `status=${delLive.status} ${delLive.json.error ?? ""}`);
 
   // 2. 房间内非主持人删除 -> 403(token-service 拦截)
-  const delGuest = await call("DELETE", `/api/recordings/${recId}?room=${ROOM}&caller=Guest9`);
+  const delGuest = await call("DELETE", `/api/recordings/${recId}?room=${ROOM}`, null, guestToken);
   ok("非主持人删除 -> 403", delGuest.status === 403, `status=${delGuest.status} ${delGuest.json.error ?? ""}`);
 
-  await post("/api/recording/stop", { room: ROOM, caller: "Host" });
+  // 2b. 房间内无令牌删除 -> 403(会议进行中不接受无凭据请求)
+  const delNoAuth = await call("DELETE", `/api/recordings/${recId}?room=${ROOM}`);
+  ok("会中无令牌删除 -> 403", delNoAuth.status === 403, `status=${delNoAuth.status} ${delNoAuth.json.error ?? ""}`);
+
+  await post("/api/recording/stop", { room: ROOM }, hostToken);
 
   // 等 webhook 收尾到 completed
   pool = await new sql.ConnectionPool({
@@ -96,10 +110,11 @@ try {
   ok("录音收尾到 completed", status === "completed", `status=${status}`);
 
   // 4. 历史页场景: 房间早已消失 -> token-service 无从校验主持人 => 放行(记审计日志)。
-  //    (房间内非主持人 403 已由用例 2 覆盖; 真实空房间 GC 需数分钟, 这里用不存在的房间名等价模拟)
+  //    (房间内非主持人 403 已由用例 2 覆盖; 真实空房间 GC 需数分钟, 这里用不存在的房间名等价模拟。
+  //     这条口子由 Phase 5-B(session)关闭, 本轮 LiveKit 权限化只覆盖"会中"场景)
   bot.kill();
   await sleep(1000);
-  const delDone = await call("DELETE", `/api/recordings/${recId}?room=room-gone-${Date.now()}&caller=Anyone`);
+  const delDone = await call("DELETE", `/api/recordings/${recId}?room=room-gone-${Date.now()}`);
   ok("历史录音删除 -> 200", delDone.status === 200, `status=${delDone.status} ${delDone.json.error ?? ""}`);
   ok("delete 响应回显 id", Number(delDone.json.id) === Number(recId), `id=${delDone.json.id}`);
 
@@ -127,7 +142,7 @@ try {
   ok("MinIO 对象已删除", !!filePath && gone, `key=${filePath}`);
 
   // 5. 重复删除(记录已不存在) -> 404; 用不存在的房间名走历史页放行路径直达 egress-ctl
-  const delAgain = await call("DELETE", `/api/recordings/${recId}?room=room-gone-${Date.now()}&caller=Anyone`);
+  const delAgain = await call("DELETE", `/api/recordings/${recId}?room=room-gone-${Date.now()}`);
   ok("重复删除 -> 404", delAgain.status === 404, `status=${delAgain.status}`);
 } finally {
   try { await pool?.close(); } catch {}

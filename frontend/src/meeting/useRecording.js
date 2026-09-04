@@ -5,6 +5,9 @@
 //      有进行中录制时 5s(等 egress_ended webhook 把 stopping 收敛成 completed);
 //   2. 录制计时本地每秒推进(不依赖轮询频率); stopping 期间冻结(见下);
 //   3. 启停/删除错误原文透出(403 非主持人 / 409 已有录制 / 房间无人等语义由后端给出)。
+//
+// 操作者身份: 启停/删除由 core/api/recording.js 统一附 join token, 服务端验签判定,
+// 本 Hook 不再往请求体里塞 caller(自报身份已不参与鉴权)。
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   activeRecording,
@@ -20,7 +23,7 @@ const POLL_MS = 5000;       // 有进行中录制: 等 egress_ended webhook 写�
 const IDLE_POLL_MS = 15000; // 空闲: 用于发现他人(主持人)开启的录制
 
 export default function useRecording({
-  roomName, identity, isHost, notify,
+  roomName, isHost, notify,
   meeting = null, sessionStartMs = null, roomCreatedAtMs = null,
 }) {
   const [recordings, setRecordings] = useState([]);
@@ -131,7 +134,7 @@ export default function useRecording({
     }
     setBusy(true);
     try {
-      await apiStart({ room: roomName, caller: identity });
+      await apiStart({ room: roomName });
       notifyRef.current?.("开始录制本次会议");
       await refresh();
       return true;
@@ -141,7 +144,7 @@ export default function useRecording({
     } finally {
       setBusy(false);
     }
-  }, [isHost, roomName, identity, refresh]);
+  }, [isHost, roomName, refresh]);
 
   const stop = useCallback(async () => {
     if (!isHost) {
@@ -150,7 +153,7 @@ export default function useRecording({
     }
     setBusy(true);
     try {
-      await apiStop({ room: roomName, caller: identity });
+      await apiStop({ room: roomName });
       // stop 只推进到 stopping; 终态由 webhook 异步写入, 靠轮询收敛
       notifyRef.current?.("已停止录制，正在等待文件落盘…");
       await refresh();
@@ -162,14 +165,16 @@ export default function useRecording({
     } finally {
       setBusy(false);
     }
-  }, [isHost, roomName, identity, refresh]);
+  }, [isHost, roomName, refresh]);
 
   /** 删除一条录音(含 MinIO 文件); 二次确认由调用方负责 */
   const remove = useCallback(async (rec) => {
     if (!rec) return false;
     setBusy(true);
     try {
-      await apiRemove(rec.id, { room: roomName, caller: identity });
+      // room 供服务端判断"会议是否仍在进行"(据此决定强校验还是审计放行);
+      // 主持人身份由 join token 验签得出, 不再传 caller
+      await apiRemove(rec.id, { room: roomName });
       notifyRef.current?.(`已删除录音(${rec.roomName ?? roomName})`);
       setPendingDelete(null);
       await refresh();
@@ -180,7 +185,7 @@ export default function useRecording({
     } finally {
       setBusy(false);
     }
-  }, [roomName, identity, refresh]);
+  }, [roomName, refresh]);
 
   return {
     recordings,
