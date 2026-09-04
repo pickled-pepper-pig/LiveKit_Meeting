@@ -191,6 +191,13 @@ export class SqlServerTranscriptStore {
     console.log(`[db] ready mssql://${this.cfg.host}:${this.cfg.port}/${this.cfg.database}`);
   }
 
+  /** 优雅关闭时释放连接池; 未连过则为空操作 */
+  async close() {
+    const p = this.pool;
+    this.pool = null;
+    if (p) await p.close().catch(() => {});
+  }
+
   /** 统一错误兜底: 永不 reject */
   async _run(fn, fallback) {
     try {

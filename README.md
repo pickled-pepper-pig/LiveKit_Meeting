@@ -358,11 +358,14 @@ livikit_meeting/
 
 ```bash
 cd infra/livekit
+cp .env.example .env             # 必须先建：密钥与 node_ip 只从这里注入，缺必填项 compose 会直接报错
 docker compose up -d livekit livekit-redis minio postgres
 docker compose up -d egress        # 链路B需要; egress 通过 redis 发现 livekit
 ```
 
 > 首次启动会拉镜像。egress 需 minio 就绪。
+> 仓库内的 `livekit.yaml` 与 `docker-compose.yml` 不含任何真实密钥；egress 的配置由 compose 的
+> `configs.content` 现场渲染（它没有字段级 env 覆盖），因此不再有 `egress.yaml` 需要维护。
 
 ### 2) 后端（daemon 化，后台常驻，不占用终端）
 
@@ -375,12 +378,13 @@ cd backend/egress-ctl && npm i
 # 以后：一键启动/停止/查看（后台 nohup + PID + logs/）
 ./scripts/start-all.sh          # 启动 token/gateway/egress-ctl/plain-frontend/wss-proxy
 ./scripts/status.sh             # 查看运行状态与端口
-./scripts/stop-all.sh           # 停止全部
+./scripts/stop-all.sh           # 停止全部（发 SIGTERM，各服务优雅退出）
 ./scripts/start-all.sh gateway  # 也可只启单个
 ```
 
 > 链路B 需在 livekit.yaml 的 `webhook.urls` 配置 `http://host.docker.internal:7889/webhook`。
-> 日志在 `logs/<name>.log`。
+> 日志在 `logs/<name>.log`；启动前超过 `LOG_MAX_BYTES`（默认 10MB）会轮转为 `.1`…（留 5 份），
+> 常驻不重启的部署改用 `scripts/logrotate.livikit.conf`。
 
 ### 3) 前端
 

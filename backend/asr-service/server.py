@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+import signal
 import threading
 import time
 import urllib.error
@@ -628,20 +629,89 @@ async def handle_conn(ws):
         log.info(f"session {sid} 已断开")
 
 
+async def _shutdown(server, timer_task):
+    """优雅关闭: 停监听 -> 给在途会话发 1001 关闭帧 -> 取消后台循环 -> 收线程池。
+
+    为什么要显式做: 服务被 kill(docker stop / stop-all.sh / logrotate 后重启)时,
+    若不关 ws, audio-gateway 侧只能等到自己那条 WS 超时才感知, 期间该参会者的
+    新会话全部堆积; 线程池不 shutdown 则推理线程会悬挂拖慢退出。
+    """
+    log.info("收到退出信号, 开始优雅关闭…")
+    server.close()
+    try:
+        await server.wait_closed()
+    except Exception as e:  # noqa: BLE001 - 收尾失败不该阻止退出
+        log.warning(f"server.wait_closed 异常(忽略): {e}")
+
+    with sessions_lock:
+        pending = list(sessions.items())
+    for sid, sess in pending:
+        ws = sess.get("ws")
+        if ws is None:
+            continue
+        try:
+            await ws.close(code=1001, reason="server shutting down")
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"session {sid} 关闭异常(忽略): {e}")
+    if pending:
+        log.info(f"已关闭 {len(pending)} 个在途 ASR 会话")
+
+    timer_task.cancel()
+    # cancel_futures 只能丢弃**尚未开始**的排队任务。已经在线程里跑起来的推理/模型加载
+    # 取消不掉, 且 ThreadPoolExecutor 的 worker 是非守护线程 —— 解释器退出前(atexit)
+    # 仍会 join 它。所以最坏退出时间 = 一次推理/一次模型加载的耗时(实测预热期被 kill 约 10s),
+    # 这是可接受的下界: 硬杀会连累 audio-gateway 那侧的会话无法正常收尾。
+    for ex in (_infer_ex, _sv_ex):
+        try:
+            ex.shutdown(wait=False, cancel_futures=True)
+        except TypeError:  # Python < 3.9 无 cancel_futures
+            ex.shutdown(wait=False)
+
+    log.info("已优雅退出")
+
+
 async def main():
-    async with serve(handle_conn, CFG.host, CFG.port, max_size=16 * 1024 * 1024):
+    async with serve(handle_conn, CFG.host, CFG.port, max_size=16 * 1024 * 1024) as server:
         log.info(
             f"ASR 服务监听 ws://{CFG.host}:{CFG.port} "
             f"(SenseVoice API={CFG.sv_base_url} model={CFG.sv_model} key={'ok' if CFG.sv_api_key else 'MISSING!'})"
         )
+
+        # 信号处理必须在**预热之前**装好: 模型加载要几十秒, 这段窗口里收到 SIGTERM
+        # 若没人接, 解释器会按默认行为当场终止 —— 预热中的进程等于被硬杀。
+        # add_signal_handler 只在 Unix 事件循环上可用; 不支持时(如 Windows)保持原行为。
+        loop = asyncio.get_running_loop()
+        stopping = asyncio.Event()
+
+        def _on_signal(sig_name):
+            log.info(f"收到信号 {sig_name}")
+            stopping.set()
+
+        installed = []
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, _on_signal, sig.name)
+                installed.append(sig)
+            except (NotImplementedError, RuntimeError, ValueError):
+                pass
+
+        timer_task = asyncio.ensure_future(_timer_loop())
         try:
-            # 预热 paraformer + ct-punc, 避免首个 final 被模型加载卡住(曾致 end_session 超时)
-            await run_infer(_infer_ex, get_streaming_model)
-            await run_infer(_infer_ex, get_punc_model)
-        except Exception as e:
-            log.error(f"模型预热失败(首 session 会重试): {e}")
-        asyncio.ensure_future(_timer_loop())
-        await asyncio.Future()
+            # 预热 paraformer + ct-punc, 避免首个 final 被模型加载卡住(曾致 end_session 超时)。
+            # 已收到退出信号就不再继续预热 —— 但已提交给线程池的那次加载无法取消,
+            # 解释器退出时仍会等它收尾, 所以最坏只多等一个模型的加载时间。
+            for get_model in (get_streaming_model, get_punc_model):
+                if stopping.is_set():
+                    break
+                try:
+                    await run_infer(_infer_ex, get_model)
+                except Exception as e:
+                    log.error(f"模型预热失败(首 session 会重试): {e}")
+            await stopping.wait()
+        finally:
+            for sig in installed:
+                loop.remove_signal_handler(sig)
+            await _shutdown(server, timer_task)
 
 
 if __name__ == "__main__":

@@ -28,6 +28,7 @@ import { AsrSessionManager } from "./asr/asrSessionManager.js";
 import { GateObserver } from "./gateObserver.js";
 import { MemoryTranscriptStore } from "./persistence/transcriptStore.js";
 import { SqlServerTranscriptStore } from "./persistence/sqlServerStore.js";
+import { installShutdown, runSteps } from "../../../shared/shutdown.mjs";
 
 // 加载 .env(DB_* 等配置; 与 token-service 一致)
 // 先读本服务目录, 再读仓库根: 根 .env 放跨服务共享配置(INTERNAL_TOKEN)。
@@ -602,3 +603,34 @@ httpServer.listen(PORT, () => {
     }
   }, 5 * 60_000).unref();
 });
+
+// ---- 优雅关闭 ----
+// 顺序有讲究, 且**不能**直接 await httpServer.close():
+// 升级成 WebSocket 的 socket 不算在途请求, 只要还有一个客户端连着, close() 的回调
+// 就永远不触发 —— 卡在这一步会让后面所有收尾(关 WS / 关 ASR / 落库)全被跳过。
+// 所以: 先只「停止监听」(close() 本身立即返回), 再逐个断开, 最后才等它真正关掉。
+//   1) 停监听 + 断开空闲 HTTP 长连接(keep-alive), 不再放新请求进来;
+//   2) 给两个 WS 服务的所有对端发 1001, 让它们立刻重连到别处而不是等心跳超时;
+//   3) 关 ASR 会话: 每个 session 背后是一条到 asr-service 的 WS, 显式 end() 让
+//      对端立刻收到 end_session 并释放它的并发名额(否则要等它自己的超时);
+//   4) 最后关 DB 连接池 —— 必须放最后: 转写落库是 appendSegment().then() 的 fire-and-forget,
+//      池子提前关会把在途的 final 截断丢字。
+installShutdown("audio-gateway", async () => {
+  let listening;
+  await runSteps([
+    [
+      "http listen",
+      () => {
+        httpServer.closeIdleConnections?.();
+        listening = new Promise((r) => httpServer.close(r));
+      },
+    ],
+    ["ws clients", () => { for (const c of wss.clients) c.close(1001, "server shutting down"); }],
+    ["egress ws clients", () => { for (const c of egressWss.clients) c.close(1001, "server shutting down"); }],
+    ["ws servers", () => Promise.all([new Promise((r) => wss.close(r)), new Promise((r) => egressWss.close(r))])],
+    ["asr sessions", () => asrManager?.closeAll?.()],
+    ["transcript store", () => transcriptStore.close?.()],
+    // 此时 upgrade socket 已全部断开, 这一步才会真的 resolve
+    ["http server", () => listening],
+  ]);
+}, 10_000);

@@ -17,6 +17,7 @@ import { createServer } from "node:http";
 import { readFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
+import { installShutdown, runSteps } from "../../../shared/shutdown.mjs";
 
 // 加载 .env（LLM_API_KEY 等，密钥复用 jitsi/silan-asr-service）
 // 先读本服务目录, 再读仓库根: 根 .env 放跨服务共享配置(INTERNAL_TOKEN), 避免三处重复。
@@ -797,4 +798,20 @@ async function callLlm(question, messages) {
 
 server.listen(PORT, () => {
   console.log(`[token-service] listening on http://localhost:${PORT} (livekit: ${LIVEKIT_URL})`);
+});
+
+// 优雅关闭: 停止接收新连接, 并断开空闲的 keep-alive 长连接。
+// 必须显式 closeIdleConnections(): 浏览器/上游的 fetch 都复用长连接, 只 close()
+// 的话回调要等这些空闲连接自己超时才触发, 会白等 5s 才被总超时兜底强杀。
+// 本服务无长连接、无连接池, 请求都是短平快的转发, 在途请求会自然跑完。
+installShutdown("token-service", async () => {
+  await runSteps([
+    [
+      "http server",
+      () => {
+        server.closeIdleConnections?.();
+        return new Promise((r) => server.close(r));
+      },
+    ],
+  ]);
 });

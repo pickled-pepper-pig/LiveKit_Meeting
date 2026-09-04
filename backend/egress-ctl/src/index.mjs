@@ -26,6 +26,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { RecordingStore } from "./recordingStore.js";
 import { RecordingService } from "./recordingService.js";
+import { installShutdown, runSteps } from "../../../shared/shutdown.mjs";
 
 // 加载 .env(DB_* / S3_* 等; 与 audio-gateway 一致)
 // 先读本服务目录, 再读仓库根: 根 .env 放跨服务共享配置(INTERNAL_TOKEN)。
@@ -429,3 +430,24 @@ server.listen(PORT, async () => {
   // 周期对账(兜底运行期丢 webhook)
   setInterval(() => runReconcile("interval"), RECONCILE_INTERVAL_MS).unref();
 });
+
+// ---- 优雅关闭 ----
+// 顺序: 停 HTTP 监听 -> 关 DB 连接池 -> 等 HTTP 真正关掉。
+// 连接池必须在不收新请求之后再关: 录制收尾(finalize)会写库, 提前关池会让在途的
+// 收尾写失败, 记录卡在非终态 —— 该房间后续既开不了新录也删不掉, 只能等周期对账兜底。
+// close() 的回调要等在途请求全部结束, 故放到最后一步等; 空闲 keep-alive 先断开。
+// 对账定时器已 unref, 不阻止进程退出, 无需显式 clear。
+installShutdown("egress-ctl", async () => {
+  let listening;
+  await runSteps([
+    [
+      "http listen",
+      () => {
+        server.closeIdleConnections?.();
+        listening = new Promise((r) => server.close(r));
+      },
+    ],
+    ["recording store", () => recording.store.close?.()],
+    ["http server", () => listening],
+  ]);
+}, 10_000);

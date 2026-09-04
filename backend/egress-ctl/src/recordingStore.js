@@ -91,6 +91,14 @@ export class RecordingStore {
     return this._ready;
   }
 
+  /** 优雅关闭时释放连接池; 未连过则为空操作 */
+  async close() {
+    const p = this.pool;
+    this.pool = null;
+    this._ready = null;
+    if (p) await p.close().catch(() => {});
+  }
+
   _map(row) {
     return {
       id: Number(row.Id),

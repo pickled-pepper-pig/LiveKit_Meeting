@@ -1,6 +1,11 @@
 # LiveKit Server 配置 (自托管)
 # 对应 PHASE0 链路A/B 的 SFU 基础。
 # 参考: https://docs.livekit.io/home/self-hosting/deployment/
+#
+# ⚠ 本文件不含任何机密。密钥与 node_ip 由 docker-compose.yml 从环境变量注入
+#   (见同目录 .env.example)。原因: 本文件入库, 明文密钥与内网 IP 一旦提交就留在
+#   git 历史里, 换密钥也洗不掉。
+#   注意 LiveKit 的 YAML **不会**展开 ${VAR}, 所以只能走环境变量, 不能在本文件里插值。
 
 port: 7880
 bind_addresses:
@@ -10,19 +15,20 @@ rtc:
   port_range_start: 50000
   port_range_end: 50100
   use_external_ip: false
-  # Docker bridge 下默认上报容器内网 IP, 跨设备不可达; 显式指定宿主机 IP
-  node_ip: 192.0.36.195
+  # node_ip 不写死: 由 compose 的 NODE_IP 注入。留空 => LiveKit 自行探测,
+  # 单机自测没问题; 但跨设备验证必须填宿主机局域网 IP, 否则它上报的是容器内网地址
+  # (如 172.17.x.x), 其它设备拿到后连不上。
 room:
   # 每个房间最大参会者（POC）
   max_participants: 20
   empty_timeout: 300
   # 允许服务端(主持人经 /api/moderate)远程解除静音 -> "允许开麦/开视频"
   enable_remote_unmute: true
-keys:
-  # 与 .env 的 LIVEKIT_API_KEY / LIVEKIT_API_SECRET 对应
-  devkey: devsecret_please_change_in_production
+# keys 由 compose 的 LIVEKIT_KEYS 注入(格式 "key: secret")。
 webhook:
-  api_key: devkey
+  # api_key 同样由 compose 的 LIVEKIT_WEBHOOK_API_KEY 注入。
+  # 这里必须显式给: 只要配了 webhook.urls, LiveKit 就强制要求 api_key,
+  # 且**不会**自动复用 keys 里的第一项 —— 少了它服务直接启动失败。
   urls:
     # 链路B事件驱动: LiveKit -> egress-ctl (webhook receiver)
     # egress-ctl 跑在宿主机时用 host.docker.internal; 若也容器化则用服务名

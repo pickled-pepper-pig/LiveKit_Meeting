@@ -9,7 +9,8 @@
 //   - POST /api/recording/force-fail -> 人工终止一条卡住的录制
 //   - GET  /api/recordings[?room] -> 列表; GET /api/recordings/:id/url -> presigned 下载/试听
 //
-// 存储: egress 落盘走 egress.yaml 里的默认 storage(MinIO), 本服务只负责发起与记账;
+// 存储: egress 落盘走 egress 配置里的默认 storage(MinIO, 见 docker-compose.yml 的
+//       configs.egress-config), 本服务只负责发起与记账;
 //       presigned URL 用本服务可达的 endpoint(默认 http://localhost:9000)签发。
 import {
   S3Client, HeadBucketCommand, CreateBucketCommand, GetObjectCommand, DeleteObjectCommand,
@@ -153,7 +154,7 @@ export class RecordingService {
       throw Object.assign(new Error(`room ${room} 已有进行中录制 #${active.id} (${active.status})`), { httpStatus: 409 });
     }
     const key = `recordings/${safeRoomName(room)}/${new Date().toISOString().slice(0, 10)}-${Date.now()}.mp3`;
-    // RoomCompositeEgress: audioOnly + MP3 文件输出, 落盘走 egress.yaml 默认 storage(MinIO)
+    // RoomCompositeEgress: audioOnly + MP3 文件输出, 落盘走 egress 配置的默认 storage(MinIO)
     const info = await this.egress.startRoomCompositeEgress(
       room,
       { fileType: 3 /* MP3 */, filepath: key },

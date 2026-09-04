@@ -2,11 +2,41 @@
 # 启动: docker compose -f infra/livekit/docker-compose.yml up -d
 # Phase 0 组件: LiveKit Server (SFU) + Redis + MinIO (Egress 落盘) + PostgreSQL
 # Egress 另行启停 (见下)，用于链路B的验证。
+#
+# ── 机密从哪来 ────────────────────────────────────────────────────────────
+# 本文件入库, 因此**不含任何真实密钥**: 所有机密都是 ${VAR} 占位, 由同目录的
+# .env 提供(已 gitignore)。首次拉起前先:
+#   cp infra/livekit/.env.example infra/livekit/.env   然后按需改值
+# 少了必填项时 compose 会直接报错退出(fail fast), 不会带着默认弱密钥起来。
+#
+# .env 的位置: compose 以「第一个 compose 文件所在目录」为 project directory,
+# 自动加载该目录下的 .env。所以下面两种等价写法都能读到 infra/livekit/.env:
+#   docker compose -f infra/livekit/docker-compose.yml up -d
+#   cd infra/livekit && docker compose up -d
+# 若用 --project-directory 指向别处, 需自行保证那里有 .env。
+#
+# ⚠ 换密钥要同步的全部位置(不一致的症状是「服务都健康但 401 / 签名校验失败」):
+#   infra/livekit/.env            -> LiveKit 服务端 + egress 节点 + minio 账号
+#   backend/token-service/.env    -> LIVEKIT_API_KEY / LIVEKIT_API_SECRET (签发 join token)
+#   backend/audio-gateway/.env    -> (若该服务自行调 LiveKit API)
+#   仓库根 .env 的 INTERNAL_TOKEN 与此无关, 是内部服务间的共享密钥。
+# ──────────────────────────────────────────────────────────────────────────
 
 services:
   livekit:
     image: livekit/livekit-server:v1.9
     command: --config /etc/livekit.yaml
+    environment:
+      # 密钥与 node_ip 走 LiveKit 官方环境变量, 而不是写进 livekit.yaml
+      # —— LiveKit 的 YAML 不展开 ${VAR}, 插值路线走不通(实测会把 "${X}" 原样当值)。
+      # 格式: "key: secret"(冒号两侧空格可有可无), 多组用逗号分隔。
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY:?请先配置 infra/livekit/.env}: ${LIVEKIT_API_SECRET:?}"
+      # webhook 的签发密钥。LiveKit 只要配了 webhook.urls 就强制要求 api_key,
+      # 且不会自动复用 LIVEKIT_KEYS 里的第一项, 所以必须显式给同一个 key。
+      LIVEKIT_WEBHOOK_API_KEY: "${LIVEKIT_API_KEY:?}"
+      # 空 => LiveKit 自行探测(会探到容器内网 IP)。
+      # 跨设备/公网访问必须填宿主机可达 IP, 否则客户端拿到 ICE 地址也连不通。
+      NODE_IP: "${NODE_IP:-}"
     ports:
       - "7880:7880"          # WebSocket (信令)
       - "7881:7881"          # RTC TCP
@@ -27,17 +57,24 @@ services:
 
   # ---- 链路B依赖：Egress 把音轨落盘/转发 ----
   # 按需启动: docker compose -f infra/livekit/docker-compose.yml up -d egress
+  #
+  # 配置写成 configs.content 而不是同目录的 egress.yaml, 原因是 egress 侧没有任何
+  # 字段级环境变量覆盖(只有 EGRESS_CONFIG_FILE / EGRESS_CONFIG_BODY 两种「整体换配置」
+  # 的入口), 而它的配置里必须带 api_key/api_secret 与对象存储口令。
+  # compose 的 configs.content 支持 ${VAR} 插值(已实测), 于是机密只存在于 .env,
+  # 渲染后的配置由 docker 内部下发、不落宿主机文件 —— 也就不存在误提交的风险。
   egress:
     image: livekit/egress:latest
     depends_on:
       - livekit
       - livekit-redis
       - minio
-    volumes:
-      - ./egress.yaml:/etc/egress.yaml:ro
     environment:
       # 新版 egress entrypoint 不转发 --config 参数, 用环境变量指定配置
       EGRESS_CONFIG_FILE: /etc/egress.yaml
+    configs:
+      - target: /etc/egress.yaml
+        source: egress-config
     ports:
       - "7888:7888"          # health
     restart: unless-stopped
@@ -47,8 +84,8 @@ services:
     image: minio/minio:latest
     command: server /data --console-address ":9001"
     environment:
-      MINIO_ROOT_USER: livikitmgmt
-      MINIO_ROOT_PASSWORD: livikitmgmt_secret
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?请先配置 infra/livekit/.env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?请先配置 infra/livekit/.env}
     ports:
       - "9000:9000"
       - "9001:9001"
@@ -59,9 +96,9 @@ services:
   postgres:
     image: postgres:16-alpine
     environment:
-      POSTGRES_USER: livikit
-      POSTGRES_PASSWORD: livikit_secret
-      POSTGRES_DB: livikit
+      POSTGRES_USER: ${POSTGRES_USER:-livikit}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请先配置 infra/livekit/.env}
+      POSTGRES_DB: ${POSTGRES_DB:-livikit}
     ports:
       - "5432:5432"
     volumes:
@@ -71,16 +108,52 @@ services:
   # 生产/公司库: 不启动本服务, 在 backend/audio-gateway/.env 填真实 DB_HOST/DB_PORT/DB_USER/DB_PASSWORD
   # 即可(表结构由 gateway 首次连接自动幂等创建, 或用 sql/init.sql 手动初始化)。
   # 启动: docker compose -f infra/livekit/docker-compose.yml up -d mssql-dev
+  # 口令默认值仅属于这个一次性开发容器(明文入库是有意的: 换成随机值只会让已存在的
+  # mssql-data 卷连不上, 换不来任何真实收益)。公司库请在 audio-gateway/.env 配真实凭据。
   mssql-dev:
     image: mcr.microsoft.com/azure-sql-edge:latest
     environment:
       ACCEPT_EULA: "1"
-      MSSQL_SA_PASSWORD: "YourStrong@Passw0rd"
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:-YourStrong@Passw0rd}
       MSSQL_PID: Developer
     ports:
       - "1433:1433"
     volumes:
       - mssql-data:/var/opt/mssql
+
+configs:
+  egress-config:
+    # 键名/结构与 livekit egress 的 YAML 完全一致(参考 https://github.com/livekit/egress)
+    content: |
+      # 由 docker compose 渲染(源见本文件 configs.egress-config), 宿主机上无需维护此文件。
+      # 机密来自 infra/livekit/.env。
+
+      # Redis 由 docker-compose 中 livekit-redis 提供
+      redis:
+        address: livekit-redis:6379
+
+      log_level: info
+
+      api_key: ${LIVEKIT_API_KEY:?}
+      api_secret: ${LIVEKIT_API_SECRET:?}
+
+      # LiveKit 内部保持明文 ws; 对外 wss 由 Caddy 反代终结 TLS
+      ws_url: ws://livekit:7880
+
+      # 本地/内网用明文 ws 时必须设为 true, 否则 egress 拒绝连接
+      insecure: true
+
+      health_port: 7888
+
+      # Track/Participant Egress 所需（最终落盘由 storage 完成）
+      storage:
+        s3:
+          access_key: ${MINIO_ROOT_USER:?}
+          secret: ${MINIO_ROOT_PASSWORD:?}
+          endpoint: http://minio:9000
+          bucket: ${EGRESS_S3_BUCKET:-egress}
+          force_path_style: true
+          region: us-east-1
 
 volumes:
   minio-data:

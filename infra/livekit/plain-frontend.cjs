@@ -19,6 +19,9 @@ const net = require("node:net");
 const fs = require("node:fs");
 const path = require("node:path");
 const { WebSocketServer, WebSocket } = require("ws");
+// 共享优雅关闭工具是 ESM; 本文件是 CJS。shutdown.mjs 无依赖、无顶层 await,
+// 可被 require(esm) 同步加载(Node >= 20.19 / 22.12 默认支持)。
+const { installShutdown, runSteps } = require("../../shared/shutdown.mjs");
 
 const PORT = Number(process.env.PLAIN_FRONTEND_PORT ?? 8080);
 const DIST = path.join(__dirname, "..", "..", "frontend", "dist");
@@ -148,6 +151,10 @@ const server = http.createServer((req, res) => {
 // 4) WebSocket 升级分发: /ws/audio -> gateway; /rtc* -> LiveKit(原始 TCP 管道, 保留握手)
 const wss = new WebSocketServer({ noServer: true });
 
+// /rtc 走的是裸 TCP 双向管道, 不经 ws 库 => 无法从 wss.clients 拿到, 只能自行记账
+// 以便优雅关闭时统一销毁(否则 server.close() 后进程仍被这条连接挂住)。
+const rawPipes = new Set();
+
 server.on("upgrade", (req, socket, head) => {
   const urlPath = req.url.split("?")[0];
 
@@ -158,6 +165,7 @@ server.on("upgrade", (req, socket, head) => {
 
   if (urlPath.startsWith("/rtc")) {
     // 信令 WS(客户端回退路径/RTC over TCP 场景): 重建升级请求原样透传到 LiveKit
+    rawPipes.add(socket);
     const upstream = net.connect(LIVEKIT_PORT, "127.0.0.1", () => {
       const headerLines = Object.entries(req.headers)
         .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(", ") : v}`)
@@ -167,13 +175,17 @@ server.on("upgrade", (req, socket, head) => {
       socket.pipe(upstream);
       upstream.pipe(socket);
     });
+    rawPipes.add(upstream);
     const die = () => {
+      rawPipes.delete(socket);
+      rawPipes.delete(upstream);
       socket.destroy();
       upstream.destroy();
     };
     upstream.on("error", die);
     socket.on("error", die);
-    socket.on("close", () => upstream.destroy());
+    socket.on("close", () => { rawPipes.delete(upstream); upstream.destroy(); });
+    upstream.on("close", () => { rawPipes.delete(socket); socket.destroy(); });
     return;
   }
 
@@ -225,3 +237,26 @@ server.listen(PORT, "0.0.0.0", () => {
   console.log(`  /rtc*     -> ${LIVEKIT_HTTP} (LiveKit 信令: PSRPC fetch + WS 升级)`);
   console.log(`  /ws/audio -> ${GATEWAY_WS}/ws/audio`);
 });
+
+// 优雅关闭。server.close() 只「停止监听」并立即返回, 它的回调要等最后一个连接结束
+// 才触发 —— 已建立的 WS / 裸 TCP 管道不算在途请求, 只要还连着就永远不回调。
+// 因此顺序是: 停监听 -> 断开所有存量连接 -> 最后再等 close() 的 Promise。
+//   - keep-alive 的空闲 HTTP 长连接由 closeIdleConnections() 断开;
+//   - /ws/audio 的客户端在 wss.clients 里, 显式发 1001(closeBoth 会连带关掉上游);
+//   - /rtc 的 WS 是裸 TCP 管道, 不经过 wss, 只能靠 rawPipes 记账后销毁。
+installShutdown("plain-frontend", async () => {
+  let listening;
+  await runSteps([
+    [
+      "http listen",
+      () => {
+        server.closeIdleConnections?.();
+        listening = new Promise((r) => server.close(r));
+      },
+    ],
+    ["audio ws clients", () => { for (const c of wss.clients) c.close(1001, "server shutting down"); }],
+    ["audio ws server", () => new Promise((r) => wss.close(r))],
+    ["rtc raw sockets", () => { for (const s of rawPipes) s.destroy(); rawPipes.clear(); }],
+    ["http server", () => listening],
+  ]);
+}, 10_000);
