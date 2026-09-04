@@ -1,9 +1,10 @@
 // livikit_meeting - App 根
 // 三态视图(不引入路由库): join(创建/入会页) | meeting(会议室) | history(历史会议)
 //   识别模型/AI转写 在会议室内控制(会议级同步); 历史会议列出各场次转写与录音
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import MeetingRoom from "./meeting/MeetingRoom.jsx";
 import MeetingHistory from "./meeting/MeetingHistory.jsx";
+import { startUpdateCheck } from "./core/updateCheck.js";
 import silanLogo from "./assets/silan.png";
 
 // 随机生成 10 位小写字母+数字组合的房间名
@@ -43,6 +44,20 @@ export default function App() {
   const [micOn, setMicOn] = useState(() => localStorage.getItem("lm_join_mic") !== "0");
   const [camOn, setCamOn] = useState(() => localStorage.getItem("lm_join_cam") !== "0");
 
+  // ---- 发版后自动换新代码 ----
+  // 会议进行中绝不自动刷新(会打断发言、丢未保存状态), 只挂一条提示;
+  // 回到创建页/历史页(空闲)才真正刷新 —— 用户感知为"下次进去就是新版"。
+  const [updateReady, setUpdateReady] = useState(false);
+  useEffect(() => {
+    const stop = startUpdateCheck(() => setUpdateReady(true));
+    return stop;
+  }, []);
+  useEffect(() => {
+    // 只在创建页(没有任何进行中的事)自动刷新; 会议室正在开会, 只挂提示条(见下),
+    // 历史页正在看内容, 不刷新也不打扰 —— 用户点"返回"回到创建页时自然换新代码
+    if (updateReady && view === "join") location.reload();
+  }, [updateReady, view]);
+
   const toggleMic = () => setMicOn((v) => { localStorage.setItem("lm_join_mic", v ? "0" : "1"); return !v; });
   const toggleCam = () => setCamOn((v) => { localStorage.setItem("lm_join_cam", v ? "0" : "1"); return !v; });
 
@@ -57,13 +72,22 @@ export default function App() {
 
   if (view === "meeting") {
     return (
-      <MeetingRoom
-        roomName={roomName}
-        identity={identity}
-        micOn={micOn}
-        camOn={camOn}
-        onLeave={() => setView("join")}
-      />
+      <>
+        <MeetingRoom
+          roomName={roomName}
+          identity={identity}
+          micOn={micOn}
+          camOn={camOn}
+          onLeave={() => setView("join")}
+        />
+        {/* 会中发现新版本: 只提示不打断会议, 离开会议后自动换新代码(见上面 effect) */}
+        {updateReady && (
+          <div className="update-banner">
+            新版本已就绪，离开本次会议后会自动生效
+            <button type="button" onClick={() => location.reload()}>立即更新</button>
+          </div>
+        )}
+      </>
     );
   }
 
