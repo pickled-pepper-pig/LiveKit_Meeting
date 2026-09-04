@@ -60,7 +60,8 @@ Phase 1-F：会议业务能力
    ├── 历史会议页（各场次转写 + 录音试听/下载/删除）         ✅
    ├── 转写导出（txt）                                      ✅
    ├── 会议回放（转写↔音频时间轴联动）                      ✅
-   └── 认证 / SSO / RBAC（当前 identity 自由填，无鉴权）     ⬜
+   ├── 特权接口验签 LiveKit join token（不再信自报 caller）      ✅
+   └── 认证 / SSO / RBAC（当前 identity 自由填）               ⬜
    ↓
 生产化
 ```
@@ -101,14 +102,19 @@ Phase 1-F：会议业务能力
 
 
 > **Phase 1-F 录制闭环说明**：
-> - 录制权限：**列表/试听/下载全员可看，启停仅主持人**（token-service 校验 `caller === 房间 metadata.host` 后转发 egress-ctl）。
+> - 录制权限：**列表/试听/下载全员可看，启停仅主持人**（token-service 验签入会 join token，
+>   主持人 = token 带 `roomAdmin` ∧ token identity === 房间 metadata.host，再转发 egress-ctl）。
+>   主持人**刷新页面/断线重连后仍保持主持人**（重签时 `meta.host === 本人` 照样授予 admin）。
+>   长会跨过 6h TTL 不掉线：媒体连接由 LiveKit 原生 `RefreshToken` 续期，特权 API 用的令牌副本
+>   由前端按 `exp` 预续 + 401 自动重放（`core/api/joinToken.js`）。
 > - 顶栏录制胶囊常驻：未录制时是入口按钮；录制中显示红点呼吸 + 计时；`stopping` 显示黄色"处理中"。
 >   `stop` 只推进到 `stopping`，终态由 `egress_ended` webhook 异步写入 → 前端每 5s 轮询到终态。
 > - 入会即拉一次录制列表，可恢复"他人已开启的录制"状态（刷新页面/晚入会同样可见）。
 > - 历史会议页：会议场次（`/api/meetings`）+ 该场转写（`/api/transcript-history?meetingId=`）
 >   + 该场录音（`Recording.MeetingId` 精确匹配，早期 NULL 行按房间+时间窗兜底）。
 > - **删除录音**：二次确认；先删 MinIO 对象再删库行（防孤儿文件），进行中录音 409 拒删。
->   房间内严格校验主持人，房间已消失（历史页）则放行并记 `AUDIT DELETE` 审计日志。
+>   房间内严格校验主持人（取自 join token）；会议进行中但请求无 token → 403；
+>   房间已消失（历史页）则放行并记 `AUDIT DELETE` 审计日志。
 > - **presigned URL 按需签**：列表接口**不**返回 `downloadUrl`（`?withUrl=1` 才签，仅测试用）；
 >   播放哪条才 `GET /api/recordings/:id/url` 签哪条，前端在行进入可视区时自动取（TTL 3600s）。
 > - **presigned URL 跨设备**：签名 host 由 egress-ctl `.env` 的 `S3_PUBLIC_ENDPOINT` 决定，
@@ -173,14 +179,17 @@ Phase 1-F：会议业务能力
 > egress_ended webhook 自动收尾 Recording 表（路径/大小/时长/终态）。
 > 自动化验证：`node backend/egress-ctl/tests/test_t1e_realmedia.mjs`（双 bot 入会→录制→下载→频谱校验双路混音 9/9 通过）。
 > Phase 1-F 前端链路验证（走 token-service :7890 同源入口，覆盖权限/状态机/场次关联）：
-> - `node backend/egress-ctl/tests/test_recording_api.mjs`（21 项：403/400/409、录制→stopping→completed、列表默认不签名/withUrl=1 才签/单条端点可下载、多场次转写不串场）
-> - `node backend/egress-ctl/tests/test_recording_meeting_link.mjs`（5 项：Recording.MeetingId 回填与按场次过滤）
-> - `node backend/egress-ctl/tests/test_recording_delete.mjs`（9 项：进行中 409、非主持人 403、历史页放行、MinIO+DB 双清、重复删除 404）
-> - `node backend/token-service/tests/test_end_meeting.mjs`（10 项：**主持人结束全员会议** —— 非主持人 403 且不写标记、主持人 200 且 ended=true、双 bot 各自收到 `RoomMetadataChanged(ended)` 广播、结束的同名房间重开时遗留标记被清除而不会误踢）
+> - `node backend/egress-ctl/tests/test_recording_api.mjs`（23 项：403/401/400/409、录制→stopping→completed、列表默认不签名/withUrl=1 才签/单条端点可下载、多场次转写不串场）
+> - `node backend/egress-ctl/tests/test_recording_meeting_link.mjs`（7 项：Recording.MeetingId 回填与按场次过滤）
+> - `node backend/egress-ctl/tests/test_recording_delete.mjs`（10 项：进行中 409、非主持人 403、会中无令牌 403、历史页放行、MinIO+DB 双清、重复删除 404）
+> - `node backend/token-service/tests/test_end_meeting.mjs`（12 项：**主持人结束全员会议** —— 无令牌 401、冒名声明他人为主持人 403、非主持人 403 且不写标记、主持人 200 且 ended=true、双 bot 各自收到 `RoomMetadataChanged(ended)` 广播、结束后 `listRooms` 断言房间被 `deleteRoom` 真正销毁）
+> - `node backend/token-service/tests/test_host_permission.mjs`（20 项：**join token 验签权限化** —— 无凭据/错误密钥自签/跨房令牌一律 401，非主持人带 admin 令牌伪造 `caller` 仍 403 且不改动房间状态，主持人**刷新重连后仍是主持人**（普通成员重连仍 403），结束后房间真消失）
+> - `node backend/egress-ctl/tests/test_host_control.mjs`（19 项：闭麦/开麦双向、定向控制帧、404/400 边界、403/401 权限）
 >
 > **结束会议的两个入口**：工具栏「结束会议」= 本端离开（主持人离开时其余人等 15s 宽限期判定结束）；
 > 「更多 → 结束全员会议」（仅主持人可见，二次确认）= `POST /api/moderate {end:true}` 写房间元数据，
-> 全员（含主持人自己，实测确认）立即同步退回创建页。
+> 全员（含主持人自己，实测确认）立即同步退回创建页；服务端随后延迟 5s `deleteRoom` 销毁房间
+> （前端另有 `DisconnectReason.ROOM_DELETED` 兜底，避免有人错过退出提示）。
 >
 > **转写导出验证**：
 > - `node frontend/tests/test_transcript_export.mjs`（26 项纯函数单测：时间原点归零、重叠收缩、脏数据过滤、时刻格式、BOM/CRLF、文件名清洗）
@@ -383,6 +392,10 @@ cd frontend && npm i && npm run dev        # http://localhost:5173
 ./scripts/build-frontend.sh                # 改完前端代码后执行即可，无需重启服务
 ```
 
+发版后**已在会中的页面也会自己换新代码**：前端轮询 `index.html` 比对入口产物 hash
+（`core/updateCheck.js`，服务端缓存策略已是 `index.html: no-cache` + `assets: immutable`）。
+创建页等空闲状态直接自动刷新；会议中只显示一条提示 + 「立即更新」，绝不打断正在进行的会议。
+
 打开多个浏览器窗口（或隐身窗口），用不同姓名（Alice/Bob）加入同一会议室。
 
 ---
@@ -420,11 +433,11 @@ cd frontend && npm i && npm run dev        # http://localhost:5173
 | audio-gateway | `GET /transcript?room=` | 该房间"最近一场" final 转写(Phase 1-D 落库) |
 | audio-gateway | `GET /transcript?meetingId=` | **指定历史场次**的 final 转写(历史会议页) |
 | audio-gateway | `GET /meetings` | 会议列表(含 segmentCount) |
-| token-service | `POST /api/recording/start` | **开始录制**(需主持人) body `{room,caller,title?}` → 转发 egress-ctl |
-| token-service | `POST /api/recording/stop` | **停止录制**(需主持人) body `{room,caller}` |
+| token-service | `POST /api/recording/start` | **开始录制**(需主持人) body `{room,title?}` + `Authorization: Bearer <join token>` → 转发 egress-ctl |
+| token-service | `POST /api/recording/stop` | **停止录制**(需主持人) body `{room}` + Bearer |
 | token-service | `GET /api/recordings[?room=&meetingId=]` | 录制列表(全员可看, 轻量: 不含签名 URL; `&withUrl=1` 才逐条签) |
 | token-service | `GET /api/recordings/:id/url` | **按需签**单条 presigned 试听/下载 URL(全员可看, TTL 3600s) |
-| token-service | `DELETE /api/recordings/:id?room=&caller=` | **删除录音**(房间内仅主持人; 房间已消失则放行+审计) |
+| token-service | `DELETE /api/recordings/:id?room=` | **删除录音**(房间内仅主持人; 房间已消失则放行+审计) |
 | token-service | `GET /api/meetings` | 历史会议场次列表(转发 gateway /meetings) |
 | token-service | `GET /api/transcript-history?room=｜?meetingId=[&all=1]` | 转写历史(默认截最近 `HISTORY_MAX=500` 条; `all=1` 取整场, 导出用) |
 | egress-ctl | `GET :7889/health` | 存活 |
@@ -442,8 +455,8 @@ cd frontend && npm i && npm run dev        # http://localhost:5173
 > 密钥不替代网络隔离：生产仍须确保 7882/7889 不对客户端可达。真权限(SSO+RBAC)属 Phase 5 后续。
 > "仅主持人"这类业务权限仍由 token-service 代理层校验。
 
-> 前端录制统一走 token-service(:7890) 同源入口：启停由 token-service 校验
-> `caller === 房间 metadata.host` 后转发 egress-ctl(:7889)；列表/URL 全员可看。
+> 前端录制统一走 token-service(:7890) 同源入口：启停由 token-service **验签入会 join token**
+> （`roomAdmin` grant ∧ `metadata.host` 双条件）后转发 egress-ctl(:7889)；列表/URL 全员可看。
 > `Recording.MeetingId` 记录录制所属场次(audio-gateway 的 Meeting.Id)；早期行为 NULL，
 > 历史页按 `room + 时间窗` 兜底匹配。
 > presigned URL 的 host 由 egress-ctl `.env` 的 `S3_PUBLIC_ENDPOINT` 决定，

@@ -304,11 +304,11 @@ button.pj-join-btn.primary:active { transform: translateY(1px); box-shadow: 0 4p
   box-shadow: 0 6px 20px rgba(0, 0, 0, .45);
 }
 
-/* 悬停/操作时显示, 空闲 3.5s 自动隐藏(Jitsi 行为); 顶部缩略条与工具栏同进同出 */
-.chrome-hide .topbar, .chrome-hide .toolbar,
-.chrome-hide .filmstrip,
-.chrome-hide .grad-top, .chrome-hide .grad-bottom { opacity: 0; pointer-events: none; }
-.chrome-hide { cursor: none; }
+/* 底部工具栏: 鼠标移动/按键唤醒显示, 空闲 3.5s 自动收起(Jitsi 行为)。
+   顶栏与顶部缩略条不受影响 —— 它们始终常驻, 故这里只压 .toolbar 与底部渐变。 */
+.toolbar-hide .toolbar,
+.toolbar-hide .grad-bottom { opacity: 0; pointer-events: none; }
+
 /* 悬停渐显 + 停靠切换动画(right/left 在 0 <-> var(--side-w) 间平滑过渡, 避免生硬跳变)
    拖拽调整面板宽度时由 .side-resizing 临时关掉过渡, 保证宽度跟手 */
 .topbar, .toolbar, .filmstrip, .stage, .grad-top, .grad-bottom {
@@ -559,26 +559,49 @@ button.pj-join-btn.primary:active { transform: translateY(1px); box-shadow: 0 4p
 }
 .tile video { width: 100%; height: 100%; object-fit: contain; display: block; }
 .tile.pinned { box-shadow: 0 0 0 2px var(--accent); }
-/* 说话者高亮(仿钉钉): 品牌蓝呼吸光边。
-   动画只作用于 ::after 的 opacity(可交给合成层), 不逐帧重绘 box-shadow;
-   光边画在瓦片内侧边缘, 与 .pinned 的外圈描边(box-shadow)互不遮挡。 */
+/* 说话者高亮 = 一圈稳定的亮青描边 + 一层随呼吸扩散/收敛的双色边缘辉光。
+   刻意不让描边自己忽明忽暗或变粗变细: 瓦片只有 168x94, 动描边只会被看成渲染抖动;
+   呼吸感全部交给辉光, 描边负责"这个人正在说话"的稳定标识。
+   两层分工:
+   - ::before = 描边环。用 border 而不是 background + mask 挖孔(mask 的 content-box 内孔是
+     直角矩形, 圆角处会多出一块楔形, 小瓦片上拐角发肿), 也不用 outline(圆角跟随要 Safari 16.4+)。
+     全局 border-box 下 inset:0 + 2px border 正好贴在瓦片内侧, 不撑大盒子也不被裁。
+   - ::after  = 边缘辉光。用 inset 阴影(外扩的 box-shadow 会被 .tile 的 overflow:hidden 裁掉)。
+     叠两层不同色: 靠内一圈青、再往里补一圈蓝紫, 于是边缘是青→紫的柔光过渡, 比单色有质感。
+   两层的 z-index 都必须是正值: .tile 只有 position:relative 而没有 z-index, 不构成层叠上下文,
+   负值会跑到 .tile 自己的背景之后彻底看不见; 正值则浮在视频与 .avatar-box(不透明背景)之上,
+   否则辉光会被画面盖住。取 1/2 而非同值, 是让辉光压在描边之下, 边缘那一圈保持干净。
+   .tag/.hand-badge/.pin-btn 相应抬到 3, 不能被这两层盖住或吃掉点击。
+   与 .pinned 的外圈 box-shadow 互不遮挡。 */
+.tile.speaking::before {
+  content: "";
+  position: absolute; inset: 0;
+  z-index: 2;
+  border: 2px solid #58d6ff;
+  border-radius: inherit;
+  pointer-events: none;
+}
 .tile.speaking::after {
   content: "";
   position: absolute; inset: 0;
+  z-index: 1;
   border-radius: inherit;
-  border: 2px solid var(--accent);
-  box-shadow:
-    0 0 12px rgba(0, 164, 224, .55),
-    inset 0 0 10px rgba(0, 164, 224, .28);
-  animation: tile-breath 1.6s ease-in-out infinite;
+  animation: tile-glow 1.8s ease-in-out infinite;
   pointer-events: none;
 }
-@keyframes tile-breath {
-  0%, 100% { opacity: .35; }
-  50%      { opacity: 1; }
+/* 不写 transform: overflow:hidden 会把它外扩的部分裁掉, scale 涨 1% 在 168px 上正好 1px,
+   等于白做, 静帧下反而像描边变细。
+   辉光要贴着边缘, 不能铺满画面: filmstrip 只有 168x94, 扩散量(spread + blur/2)超过约 35
+   就会让上下两团光在中间糊成一整片蓝。实测内层 spread 9 + 外层 spread 5 时, 光晕会一路吃到
+   头像附近, 整块瓦片发蓝、盖住画面, 因此内层压到 3、外层压到 2, 只留边缘一圈柔光。
+   画廊瓦片大得多, 同一组数值偏小但仍是清楚的边缘光, 不值得为两种尺寸分叉出一套数值。 */
+@keyframes tile-glow {
+  0%, 100% { box-shadow: inset 0 0 5px 1px rgba(0, 170, 235, .26), inset 0 0 10px 2px rgba(108, 123, 255, .10); }
+  50%      { box-shadow: inset 0 0 9px 3px rgba(0, 195, 255, .50), inset 0 0 16px 5px rgba(120, 130, 255, .18); }
 }
 .tile .tag {
   position: absolute; left: 8px; bottom: 8px;
+  z-index: 3;  /* 高于 .speaking 的两个伪元素层(它们要盖在视频/头像之上) */
   display: flex; align-items: center; gap: 5px;
   background: rgba(0, 0, 0, .62);
   padding: 3px 8px;
@@ -591,6 +614,7 @@ button.pj-join-btn.primary:active { transform: translateY(1px); box-shadow: 0 4p
 .tile .tag.warn { color: var(--warn); left: auto; right: 8px; }
 .tile .hand-badge {
   position: absolute; top: 8px; left: 8px;
+  z-index: 3;  /* 同 .tag: 不能被 .speaking 的伪元素层盖住 */
   width: 26px; height: 26px;
   border-radius: 50%;
   background: var(--warn);
@@ -601,6 +625,7 @@ button.pj-join-btn.primary:active { transform: translateY(1px); box-shadow: 0 4p
 /* 悬停浮现 pin(Jitsi: hover 显示钉选) */
 .pin-btn {
   position: absolute; top: 6px; right: 6px;
+  z-index: 3;  /* 同 .tag: 否则说话时伪元素层会吃掉这里的点击 */
   width: 30px; height: 30px;
   border-radius: 8px;
   background: rgba(0, 0, 0, .55);
@@ -629,58 +654,14 @@ button.pj-join-btn.primary:active { transform: translateY(1px); box-shadow: 0 4p
 .avatar.md { width: 40px; height: 40px; font-size: 16px; }
 .avatar.sm { width: 20px; height: 20px; font-size: 11px; }
 
-/* 正在说话: 大画面头像背后一圈"液态团"(gooey blob)。
-   原理: 一层圆点容器套 SVG 高斯模糊 + alpha 对比滤镜(#goo), 相邻圆点会像水银一样熔成
-   一片、拉开时又断成水滴 —— 业界语音 Agent(OpenAI Realtime 那类)的常见做法。
-   关键:
-   - 水滴半径/大小全由 --lv(0..1 真实音量, JS 每 100ms 写入)用 calc 驱动, 不是固定节奏的假动画;
-   - 只有 transform/opacity 参与动画, 整组缓慢自转让水滴绕头像游动;
-   - 只在大画面用: SVG filter 开销不小, 画廊里几十个小头像各挂一个不划算,
-     小头像继续用 .tile.speaking 的描边。
-   数值按 .avatar.xl(168px) 定: 圆盘半径 84, 静止时水滴藏在盘内(看不见), 随音量游出盘外。 */
-.av-orb { position: relative; }
-.av-orb > .avatar { position: relative; z-index: 1; }  /* 团在字母背后 */
-.av-goo {
-  /* 几何以 .av-orb(=168px 圆盘) 为基准: inset -34% 后盒子边长 282px, 半宽 141。
-     水滴 lv=1 时: 距离 109 + 半径 31 = 外沿 140 < 141, 刚好不被滤镜区裁掉;
-     lv=0 时:      距离 62 + 半径 14 = 外沿 76 < 圆盘半径 84, 完全藏进盘内(看不见)。 */
-  --r0: 62px;   /* lv=0 时水滴离圆心的距离 */
-  --dr: 47px;   /* lv=1 时额外游出的距离 */
-  position: absolute;
-  inset: -34%;                  /* 给滤镜留出边缘余量, 否则团会被裁掉 */
-  filter: url(#goo);
-  opacity: calc(.06 + var(--lv, 0) * .9);
-  animation: orb-spin 9s linear infinite;
-  pointer-events: none;
-  will-change: opacity;
-}
-.av-goo i {
-  position: absolute; left: 50%; top: 50%;
-  border-radius: 50%;
-  display: block;
-}
-.av-goo .core {
-  /* lv=0 时收到 144px(< 圆盘 168)完全藏进盘内, lv=1 时涨到 198 形成一圈熔接光环 */
-  width: 64%; height: 64%;
-  margin: -32% 0 0 -32%;
-  background: var(--av-c, var(--accent));
-  transform: scale(calc(.8 + var(--lv, 0) * .3));
-}
-.av-goo .s {
-  /* 半径 31px: 最大游出距离 109 + 31 = 140, 不越过滤镜盒半宽 141 */
-  width: 22%; height: 22%;
-  margin: -11% 0 0 -11%;
-  background: var(--av-s, #35c8ff);
-  transform: rotate(var(--a)) translate(calc((var(--r0) + var(--lv, 0) * var(--dr)) * var(--k)))
-             scale(calc(.45 + var(--lv, 0) * .55));
-}
-@keyframes orb-spin { to { transform: rotate(360deg); } }
-/* SVG 滤镜定义宿主: 只为承载 <defs>, 不占位 */
-.goo-defs { position: absolute; width: 0; height: 0; overflow: hidden; }
-/* 无障碍: 关动画时水滴不自转, 但仍随音量涨缩(由 JS 驱动, 不属于 CSS 动画) */
+/* 无障碍: 关闭动效时说话高亮保留(它承载信息), 只停掉呼吸节奏。
+   ::before 描边本来就没有动画, 无需处理; ::after 辉光必须给一个固定的静态阴影值,
+   否则 animation: none 会停在无阴影的初始态, 只剩描边。 */
 @media (prefers-reduced-motion: reduce) {
-  .av-goo { animation: none; }
-  .tile.speaking::after { animation: none; opacity: 1; }
+  .tile.speaking::after {
+    animation: none;
+    box-shadow: inset 0 0 6px 2px rgba(0, 175, 240, .36), inset 0 0 12px 3px rgba(110, 126, 255, .14);
+  }
 }
 
 /* 演讲者模式: 主画面铺满(模糊背景铺底 + 清晰前景, 消除黑边空感) */
@@ -1577,54 +1558,124 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
   display: grid;
   gap: 16px;
 }
+/* 历史页改成表格布局后需要更宽的画布(9 列), 但抽屉展开时不该更宽 —— 抽屉是 fixed
+   覆盖在右侧, 与卡片宽度无关, 所以这里可以放心放宽。 */
+.hist-card.wide { max-width: 1240px; }
 .hist-card h1 { margin: 0; font-size: 20px; font-weight: 700; color: var(--fg); }
 .hist-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
 .hist-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .hist-filter { width: 190px; padding: 7px 10px; font-size: 13px; }
 
-.hist-list { display: grid; gap: 10px; }
-.hist-item {
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  background: rgba(255, 255, 255, .02);
-  overflow: hidden;
-}
-.hist-item.expanded { border-color: rgba(0, 164, 224, .35); }
-.hist-item-head {
-  width: 100%;
-  display: grid;
-  gap: 5px;
-  padding: 13px 15px;
-  background: transparent;
-  text-align: left;
-  border-radius: 0;
-}
-.hist-item-head:hover { background: rgba(255, 255, 255, .04); }
-.hist-item-title { display: flex; align-items: center; gap: 9px; min-width: 0; }
-.hist-item-title b { font-size: 14.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.hist-room { color: var(--muted); font-size: 12px; font-family: ui-monospace, monospace; }
-.hist-status {
-  font-size: 11px; padding: 1px 7px; border-radius: 20px;
-  border: 1px solid var(--border); color: var(--muted); flex: none;
-}
-.hist-status.active { color: var(--danger); border-color: rgba(203, 39, 45, .5); }
-.hist-item-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
-.hist-item-meta .hist-caret { margin-left: auto; font-size: 10px; }
-.hist-item-body { padding: 4px 15px 15px; border-top: 1px solid var(--border); }
+/* ---------- 历史会议: 时间范围筛选 / 表格 / 分页 / 详情抽屉 ---------- */
+.hist-toolbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.hist-ranges { display: flex; gap: 4px; padding: 3px; background: rgba(0, 0, 0, .25); border: 1px solid var(--border); border-radius: 8px; }
+.hist-range { padding: 4px 12px; font-size: 12.5px; background: transparent; border-radius: 6px; color: var(--muted); }
+.hist-range:hover { background: var(--hover); color: var(--fg); }
+.hist-range.on { background: var(--accent); color: #fff; font-weight: 600; }
+/* 原生 date 控件的日历图标在深色输入框里默认是深灰(几乎看不见), 靠 color-scheme 翻亮 */
+.hist-dates { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); }
+.hist-dates input { color-scheme: dark; padding: 5px 8px; font-size: 12.5px; }
+
 .hist-section-title {
   font-size: 11.5px; font-weight: 700; letter-spacing: .5px;
   color: var(--muted); text-transform: uppercase;
   margin: 14px 0 8px;
 }
+
+/* 必须自己是滚动容器(两个方向), 表头的 position: sticky 才有参照 —— 只写 overflow-x
+   时高度自适应、纵向根本不滚, 表头不会吸顶。限高后"50 条/页"也不会把分页器顶出屏幕。 */
+.hist-table-wrap { max-height: 68vh; overflow: auto; border: 1px solid var(--border); border-radius: 10px; }
+/* table-layout: fixed + colgroup: 默认 auto 布局按内容算列宽, 长会议名会把「时间」列挤到换行 */
+.hist-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 12.5px; }
+.hist-table .w-time { width: 156px; }
+.hist-table .w-title { width: auto; }
+.hist-table .w-room { width: 150px; }
+.hist-table .w-num { width: 62px; }
+.hist-table .w-status { width: 76px; }
+.hist-table .w-act { width: 64px; }
+.hist-table th,
+.hist-table td { padding: 9px 12px; text-align: left; border-bottom: 1px solid var(--border); }
+.hist-table th {
+  position: sticky; top: 0; z-index: 1;
+  background: #23282d; color: var(--muted);
+  font-size: 11.5px; font-weight: 600; letter-spacing: .3px; white-space: nowrap;
+  /* 吸顶表头的分隔线用 inset 阴影画: border-collapse 会合并单元格边框并脱离
+     sticky 元素一起定位, 用 border 时这条线在部分浏览器里不跟着表头吸顶。 */
+  border-bottom: none;
+  box-shadow: inset 0 -1px 0 var(--border);
+}
+.hist-table tbody tr { cursor: pointer; }
+.hist-table tbody tr:hover { background: rgba(255, 255, 255, .04); }
+.hist-table tbody tr:last-child td { border-bottom: none; }
+.hist-table td { color: var(--fg); }
+/* 数字列右对齐 + 等宽数字: 否则 3 位数与 4 位数错着排, 扫一眼对不上 */
+.hist-table .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.hist-table td.num { color: var(--muted); }
+.hist-table .cell-ell { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.hist-pager { display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; font-size: 12.5px; color: var(--muted); }
+.hist-pager > span { margin-right: auto; }
+.hist-pager button { padding: 4px 10px; font-size: 12.5px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; }
+.hist-pager button:hover:not(:disabled) { background: var(--hover); }
+.hist-pager button:disabled { opacity: .4; cursor: default; }
+.hist-pager button.on { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.hist-pager .dots { padding: 0 2px; }
+.hist-pager select { padding: 4px 8px; font-size: 12.5px; }
+
+.hist-detail-btn { padding: 3px 11px; font-size: 12px; background: transparent; border: 1px solid var(--border); border-radius: 6px; color: var(--accent); }
+.hist-detail-btn:hover { background: var(--hover); }
+
+.hist-status {
+  font-size: 11px; padding: 1px 7px; border-radius: 20px;
+  border: 1px solid var(--border); color: var(--muted); flex: none; white-space: nowrap;
+}
+.hist-status.active { color: var(--danger); border-color: rgba(203, 39, 45, .5); }
+.hist-status.orphan { color: var(--warn); border-color: rgba(242, 201, 76, .45); }
+.hist-room { color: var(--muted); font-size: 12px; font-family: ui-monospace, monospace; }
+
+/* 详情抽屉: 右侧滑出, 独占一列。遮罩必须比抽屉低, 又必须高于页面内容 */
+.hist-mask { position: fixed; inset: 0; z-index: 99; background: rgba(0, 0, 0, .55); }
+.hist-drawer {
+  position: fixed; top: 0; right: 0; bottom: 0; z-index: 100;
+  width: min(560px, 92vw);
+  display: flex; flex-direction: column;
+  background: linear-gradient(180deg, #22272c 0%, var(--panel) 40%);
+  border-left: 1px solid rgba(255, 255, 255, .08);
+  box-shadow: -24px 0 64px rgba(0, 0, 0, .6);
+  animation: hist-drawer-in .18s ease-out;
+}
+@keyframes hist-drawer-in {
+  from { transform: translateX(24px); opacity: 0; }
+  to   { transform: none; opacity: 1; }
+}
+.hist-drawer-head {
+  position: relative; flex: none;
+  padding: 18px 46px 14px 20px; border-bottom: 1px solid var(--border);
+}
+.hist-drawer-title { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.hist-drawer-title b { font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hist-drawer-meta { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-top: 6px; font-size: 12px; color: var(--muted); }
+.hist-drawer-close {
+  position: absolute; top: 14px; right: 14px;
+  width: 28px; height: 28px; padding: 0; display: grid; place-items: center;
+  background: transparent; color: var(--muted); border-radius: 6px; font-size: 13px;
+}
+.hist-drawer-close:hover { background: var(--hover); color: var(--fg); }
+/* 抽屉自己滚动: 转写列表不再有 max-height, "当前句滚进可视区"由 TranscriptList
+   向上查找滚动容器实现。 */
+.hist-drawer-body { flex: 1; overflow: auto; padding: 4px 20px 24px; }
+
 .hist-rec {
   border: 1px solid var(--border); border-radius: 10px;
   padding: 9px 11px; margin-bottom: 8px; background: rgba(255, 255, 255, .02);
 }
 .hist-rec-head { display: flex; align-items: center; gap: 7px; font-size: 12.5px; min-width: 0; }
-.hist-seg-list { max-height: 420px; overflow: auto; padding-right: 4px; }
 
 /* 转写↔录音回放联动 */
 .hist-rec.active { border-color: rgba(157, 180, 255, .5); background: rgba(157, 180, 255, .05); }
+/* 转写列表不自带滚动区: 在详情抽屉里由抽屉主体统一滚动(盒中盒会让"当前句自动
+   滚进可视区"滚错容器)。滚动容器由 TranscriptList 向上查找。 */
+.hist-seg-list { padding-right: 4px; }
 .hist-hint { font-size: 12px; margin-bottom: 8px; }
 .hist-hint.warn { color: var(--warn); }
 .hist-seg.dim { opacity: .55; }
@@ -1659,5 +1710,28 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
 }
 .hist-exp-btn:hover:not(:disabled) { background: var(--hover); }
 .hist-exp-btn:disabled { opacity: .6; }
-.hist-orphan { margin-top: 18px; padding-top: 4px; border-top: 1px solid var(--border); }
-.hist-orphan-tip { font-size: 12px; margin-bottom: 10px; }
+
+/* 发版提示条: 会中发现新版本时只提示, 不打断会议(见 App.jsx / core/updateCheck.js)
+   z-index 低于 .modal-mask(110): 确认弹窗等仍应盖在它上面 */
+.update-banner {
+  position: fixed; left: 50%; bottom: 96px; transform: translateX(-50%);
+  z-index: 100;
+  display: flex; align-items: center; gap: 12px;
+  max-width: calc(100vw - 32px);
+  padding: 9px 14px;
+  font-size: 13px;
+  color: var(--fg);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, .55);
+}
+.update-banner button {
+  flex: none;
+  padding: 4px 12px;
+  font-size: 12px;
+  color: var(--bg);
+  background: var(--accent);
+  border: none; border-radius: 6px;
+}
+.update-banner button:hover { filter: brightness(1.1); }

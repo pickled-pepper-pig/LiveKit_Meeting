@@ -59,11 +59,21 @@ export class AudioCaptureLinkA {
     this._ws = null;
     this._ctx = null;
     this._node = null;
+    // 两级生命周期(务必区分):
+    //   _running      = 采集图(AudioContext + worklet)在跑, 会持续回调 onInputLevel
+    //   _transcribing = 在推 PCM 给网关, 即 AI 转写真正生效
+    // 入会即建采集图(转写关着也要有电平判定本端是否说话), 只有转写开启才建 WS 推流。
     this._running = false;
+    this._transcribing = false;
     // 代际号: stop() 递增, 使启动进行中的 start() 在 await 回来后能察觉"已被停止", 不再复活链路
     this._gen = 0;
-    // 进行中的 start() promise: 并发重入时复用, 防止双 context/双 worklet 同时向同一条 WS 发帧
+    // 推流会话代际: stopTranscribe() 递增。
+    // 只作废进行中的 WS 连接, 不影响采集图 —— 用 _gen 会把常驻的采集图一起判死。
+    this._wsGen = 0;
+    // 进行中的采集图构建 promise: 并发重入时复用, 防止双 context/双 worklet 同时向同一条 WS 发帧
     this._starting = null;
+    // 进行中的 WS 推流建立 promise: 并发重入时复用(见 start())
+    this._startingWs = null;
     // 上一次采集设置快照: 内容未变则不重复日志/上报(频繁静音切换会刷屏)
     this._lastSettingsSig = null;
     this._seq = 0;
@@ -88,9 +98,102 @@ export class AudioCaptureLinkA {
     return `${proto}//${location.host}/ws/audio`;
   }
 
-  /** 是否正在采集(start 后 / stop 前) */
+  /** 采集图(AudioContext+worklet)是否在跑 —— 电平回调是否可用 */
   get isRunning() {
     return this._running;
+  }
+
+  /** 是否在向网关推 PCM —— AI 转写是否真正生效 */
+  get isTranscribing() {
+    return this._transcribing;
+  }
+
+  /**
+   * 只启动采集图(不建 WS、不推 PCM): 入会即调用。
+   * 转写关闭时采集图也必须常驻, 否则 UI 拿不到输入电平,
+   * 本端"正在说话"的描边就只能在转写开启时才可能亮。
+   * 并发保护同 start(): _starting 复用, 防双 context/双 worklet。
+   */
+  async startCapture() {
+    if (this._running) return;
+    if (this._starting) return this._starting;
+    const gen = this._gen;
+    const starting = (async () => {
+      try {
+        await this._startWorklet(); // 建图即 level-only 模式
+      } catch (e) {
+        // 采集图构建失败(如 worklet 脚本 404 / CSP 拦截)时必须整套回收:
+        // 半死的 context 既不产电平也关不掉
+        this.stop();
+        throw e;
+      }
+      if (gen !== this._gen) return;
+      this._running = true;
+      console.log("[linkA] capture started (level-only)");
+    })();
+    this._starting = starting;
+    try {
+      await starting;
+    } finally {
+      // 只清自己: 期间可能发生 stop()+start(), 不能把新一轮的 _starting 抹掉
+      if (this._starting === starting) this._starting = null;
+    }
+    if (gen !== this._gen) throw new Error("capture stopped during start");
+  }
+
+  /**
+   * 启动推流(AI 转写生效): 确保采集图在跑 + 建 WS + worklet 切到推流模式。
+   * 采集图部分复用 startCapture 的并发保护; WS 部分由 _startingWs 去重 ——
+   * 调用点有 4 处(入会、转写开关、静音切换、远程解除静音), 两次 start() 之间隔着 await,
+   * 不去重会建出两条 WS, 第二条还会把第一条 close 掉(_connect 的清理逻辑),
+   * 结果第一条的 Promise 永久挂起、_transcribing 却已被置位。
+   */
+  async start() {
+    await this.startCapture();
+    if (this._transcribing) return;
+    if (this._startingWs) return this._startingWs;
+    const wsGen = this._wsGen;
+    const starting = (async () => {
+      await this._connect(true);
+      if (wsGen !== this._wsGen) return; // 连接期间被 stopTranscribe(): _connect 已 reject, 此路防御
+      this._transcribing = true;
+      // 先连上 WS 再放行 PCM: 反过来会让前几帧在有连接前被 _sendFrame 丢弃
+      this._node?.port.postMessage({ type: "mode", levelOnly: false });
+      console.log("[linkA] transcribe streaming started");
+    })();
+    this._startingWs = starting;
+    try {
+      await starting;
+    } finally {
+      // 只清自己: 期间可能发生 stopTranscribe()+start(), 不能抹掉新一轮的 Promise
+      if (this._startingWs === starting) this._startingWs = null;
+    }
+  }
+
+  /**
+   * 关闭转写: 只停 WS 推流, **保留采集图**(本端说话描边仍需电平)。
+   * _wsGen++ 作废进行中的 start()(其 await _connect 会被 _pendingConnectFail 唤醒 reject)。
+   */
+  stopTranscribe() {
+    this._wsGen++;
+    this._transcribing = false;
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
+    this._reconnectAttempt = 0;
+    this._node?.port.postMessage({ type: "mode", levelOnly: true });
+    if (this._ws) {
+      // 主动关闭: 摘掉 onclose, 否则会把 stopTranscribe 当成意外断线去重连
+      this._ws.onclose = null;
+      this._ws.close();
+    }
+    this._ws = null;
+    // 唤醒仍在等首帧连接的 start()(onclose 已被摘掉, 不会再触发 reject)
+    const wake = this._pendingConnectFail;
+    this._pendingConnectFail = null;
+    if (wake) wake();
+    this.onStatus("connected"); // 非推流态: 不再提示断线
   }
 
   /**
@@ -102,43 +205,6 @@ export class AudioCaptureLinkA {
     if (this._ws && this._ws.readyState === WebSocket.OPEN) {
       this._ws.send(JSON.stringify({ type: "set_model", asrModel: this.asrModel }));
     }
-  }
-
-  /**
-   * 启动采集。
-   * 并发保护(调用点有 4 处: 入会、静音切换、远程解除静音、设备切换):
-   * _running 只在全部就绪后才置 true, 单靠它做守卫时两次 start() 会同时穿过
-   * (中间隔着 await), 结果建出两套 ctx+worklet 往同一条 WS 发同一份 PCM
-   * -> 网关收到重复音频, 字幕重复/错乱; 且被覆盖的旧 ctx 再也 close 不掉。
-   */
-  async start() {
-    if (this._running) return;
-    if (this._starting) return this._starting;
-    const gen = this._gen;
-    const starting = (async () => {
-      await this._connect(true);
-      if (gen !== this._gen) return; // start 期间被 stop 了: 不建 worklet
-      try {
-        await this._startWorklet();
-      } catch (e) {
-        // 采集图构建失败(如 worklet 脚本 404 / CSP 拦截)时必须整套回收:
-        // 已建立的 WS 不关 -> 网关侧 roomALinks 计数虚高, 该房间会议永远判不了结束
-        this.stop();
-        throw e;
-      }
-      if (gen !== this._gen) return;
-      this._running = true;
-      console.log("[linkA] capture started");
-    })();
-    this._starting = starting;
-    try {
-      await starting;
-    } finally {
-      // 只清自己: 期间可能发生 stop()+start(), 不能把新一轮的 _starting 抹掉
-      if (this._starting === starting) this._starting = null;
-    }
-    // 若因 stop 而提前退出, 由 stop() 负责关掉已建立的 WS; 抛出以告知调用方未启动成功
-    if (gen !== this._gen) throw new Error("capture stopped during start");
   }
 
   /**
@@ -196,9 +262,9 @@ export class AudioCaptureLinkA {
     });
   }
 
-  /** 采集运行中且连接意外断开 -> 退避重连; stop() 后不再重连 */
+  /** 推流期间连接意外断开 -> 退避重连; stopTranscribe()/stop() 后不再重连 */
   _scheduleReconnect() {
-    if (!this._running || this._reconnectTimer) return;
+    if (!this._transcribing || this._reconnectTimer) return;
     const delay = this._RECONNECT_DELAYS[Math.min(this._reconnectAttempt, this._RECONNECT_DELAYS.length - 1)];
     this._reconnectAttempt++;
     // 前几次重试只提示"重连中"; 连续多轮仍不回来升级成 down, 让用户明确知道字幕已中断
@@ -206,7 +272,7 @@ export class AudioCaptureLinkA {
     console.warn(`[linkA] WS closed, reconnect in ${delay}ms (attempt ${this._reconnectAttempt})`);
     this._reconnectTimer = setTimeout(() => {
       this._reconnectTimer = null;
-      if (!this._running) return;
+      if (!this._transcribing) return;
       this._connect(false).catch(() => {}); // 失败会在 onclose 里再次调度
     }, delay);
   }
@@ -330,18 +396,23 @@ export class AudioCaptureLinkA {
 
   /**
    * 更换底层音轨(设备切换 / 降噪开关变化)。
-   * 先停止旧采集链路, 再用新轨道重建; 若当前未在采集(如静音时链路已停),
-   * 只更新轨道引用, 待后续 start() 被调用时以新轨道启动。
+   * 先拆旧采集图, 再用新轨道重建; 重建后必须**按原模式**恢复:
+   * 原本只在 level-only(转写关着)时若误调 start(), 会静默地把 PCM 推给网关 ——
+   * 用户看到的仍是"转写关闭", 但网关已经在为该房间建 ASR session。
    * @param {MediaStreamTrack} newTrack
    */
   async replaceTrack(newTrack) {
-    // 启动进行中先等它结束(成败都无所谓): 直接 stop 会让进行中的 start 作废,
+    // 启动进行中先等它结束(成败都无所谓): 直接 stop 会让进行中的 startCapture 作废,
     // 而 wasRunning 此刻还是 false -> 不会重启, 结果停在"用户以为在采集"的死状态
     if (this._starting) await this._starting.catch(() => {});
+    if (this._startingWs) await this._startingWs.catch(() => {});
     const wasRunning = this._running;
+    const wasTranscribing = this._transcribing;
     this.stop();
     this.track = newTrack;
-    if (wasRunning) await this.start();
+    if (!wasRunning) return; // 未在采集: 只更新轨道引用, 待后续 startCapture() 以新轨道启动
+    await this.startCapture();
+    if (wasTranscribing) await this.start();
   }
 
   _sendFrame(int16, sampleRate) {
@@ -370,9 +441,12 @@ export class AudioCaptureLinkA {
     this._lastSend = Date.now();
   }
 
+  /** 彻底停止: 关 WS + 拆采集图(离会/会议结束), 之后不再有电平回调 */
   stop() {
     this._running = false;
-    this._gen++; // 作废进行中的 start()(它在 await 回来后比对代际自行退出, WS 由下面关闭)
+    this._transcribing = false;
+    this._gen++;    // 作废进行中的 startCapture()(await 回来后比对代际自行退出)
+    this._wsGen++;  // 作废进行中的 start()(其 _connect 由下面唤醒并 reject)
     this._lastSettingsSig = null; // 下次采集重新报告一次, 不受上次快照抑制
     if (this._reconnectTimer) {
       clearTimeout(this._reconnectTimer);

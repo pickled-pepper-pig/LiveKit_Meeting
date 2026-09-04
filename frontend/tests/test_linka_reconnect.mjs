@@ -8,6 +8,9 @@
 //   4. stop() 后断开 -> 不再重连(主动关闭摘 onclose)
 //   5. 服务端长时间不可达 -> 退避持续到 8s 上限且不停止
 //
+// 注: 采集图与推流是两级生命周期(_running / _transcribing), 重连调度挂在**推流态**上
+//     (转写关掉时本就该断开 WS 且不再重连), 故桩里两个标志都要置位。
+//
 // 用法: node tests/test_linka_reconnect.mjs   (frontend/ 下, 需 devDeps: ws)
 import { WebSocketServer } from "ws";
 import { AudioCaptureLinkA } from "../src/core/audio/audioCaptureLinkA.js";
@@ -44,7 +47,11 @@ const mkLink = (log = []) => {
     { stop: () => {}, kind: "audio" }, // track 桩: 本测试不启动 worklet
     { room: "r1", participant: "P1", gatewayWsUrl: url, asrModel: "SenseVoiceSmall", onStatus: (s) => log.push(s) }
   );
-  link._running = true; // 绕过 start()(worklet 是浏览器专属), 让重连调度生效
+  // 两级生命周期都在浏览器专属代码里建立, 本测试只驱动 WS 状态机, 故手工置位:
+  //   _running      —— 绕过 AudioContext/worklet 构建
+  //   _transcribing —— 重连调度的真正开关(见 _scheduleReconnect), 等价于 start() 连上 WS 之后
+  link._running = true;
+  link._transcribing = true;
   return link;
 };
 
@@ -82,7 +89,7 @@ try {
   const log3 = [];
   const link3 = mkLink(log3);
   link3.stop();
-  link3._scheduleReconnect(); // 模拟意外断开调度: _running=false 必须拒绝调度
+  link3._scheduleReconnect(); // 模拟意外断开调度: stop() 后 _transcribing=false 必须拒绝调度
   ok("stop 后不再调度重连", link3._reconnectTimer === null);
 } finally {
   try { for (const c of wss.clients) c.terminate(); } catch {}

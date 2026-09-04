@@ -137,9 +137,22 @@ const activeEgress = new Map();
 
 // AEC 对照: 链路B 只对普通参会者发布的音频 track 发起,
 // 不接管会议媒体本身。worker participant 即使误发音频也不处理。
+//
+// 用 LiveKit 的 ParticipantInfo.Kind 判定(STANDARD=0 / INGRESS=1 / EGRESS=2 /
+// SIP=3 / AGENT=4), 取代原先按 identity 前缀("egress-"/"agent-")猜的做法 ——
+// 前缀黑名单改个名字就失效, kind 是服务端在入会时按 grant 打的, 客户端伪造不了。
+// kind 缺失(旧版 server 或 webhook 未带该字段)时退回前缀过滤,
+// 保持"宁可漏一个内建 participant, 也不误把媒体当成员"的方向。
+const KIND_STANDARD = 0;
+const KIND_INGRESS = 1;
+const KIND_EGRESS = 2;
+const KIND_SIP = 3;
+const KIND_AGENT = 4;
 function isUserParticipantInfo(p) {
-  // LiveKit webhook 里, 人为参会者 identity 通常不是 internal agent。
-  // 这里简单拒绝 egress-ctl 自身与明显 agent identity。
+  const kind = p?.kind;
+  if (typeof kind === "number") {
+    return kind === KIND_STANDARD || kind === KIND_SIP || kind === KIND_INGRESS;
+  }
   const id = (p?.identity || "").toLowerCase();
   return !(id.startsWith("egress-") || id.startsWith("agent-"));
 }
