@@ -117,10 +117,24 @@ export const removeRecording = (id, { room } = {}) => {
 
 // ---------------- 历史会议 ----------------
 
-/** 会议场次列表 @returns {Promise<Array>} */
-export async function listMeetings() {
-  const d = await req("/api/meetings");
-  return d.meetings ?? [];
+/**
+ * 历史页统一行集: 会议场次 + "仅录音"房间混排, 服务端排序 + 分页。
+ *
+ * 混排与"孤儿录音"判定都在 gateway 的 SQL 里做(见 sqlServerStore.listHistoryRows):
+ * 本页只持有当页若干行, 判定若放前端, 不在当页的会议其录音会被全部误判成孤儿。
+ *
+ * @param {{page?: number, pageSize?: number, from?: number|null, to?: number|null, q?: string|null}} [f]
+ *   from/to: 本地日边界的 epoch 毫秒; q: 房间名/会议名模糊词
+ * @returns {Promise<{total: number, page: number, pageSize: number, rows: Array}>}
+ */
+export async function listMeetingHistory(f = {}) {
+  const q = new URLSearchParams();
+  q.set("page", String(f.page ?? 1));
+  q.set("pageSize", String(f.pageSize ?? 20));
+  if (f.from != null && Number.isFinite(f.from)) q.set("from", String(f.from));
+  if (f.to != null && Number.isFinite(f.to)) q.set("to", String(f.to));
+  if (f.q) q.set("q", f.q);
+  return req(`/api/meetings?${q}`);
 }
 
 /**
@@ -130,42 +144,6 @@ export async function listMeetings() {
  */
 export const getMeetingTranscript = (meetingId, all = false) =>
   req(`/api/transcript-history?meetingId=${encodeURIComponent(meetingId)}${all ? "&all=1" : ""}`);
-
-/**
- * 把录音归到对应会议场次。
- * 优先精确匹配 meetingId; 早期行该列为 NULL, 退回"同房间 + 开始时间落在场次时间窗内"。
- *
- * 两者都匹配不上时进 orphans 而不是丢弃 —— Meeting 场次只在链路A(AI 转写)注册参会者时
- * 创建, "只录制没开转写"的会议根本没有场次记录, 直接丢弃会让录音在历史页凭空消失。
- *
- * @param {Array} meetings /api/meetings 结果
- * @param {Array} recordings /api/recordings 结果
- * @returns {{ byMeeting: Map<number, Array>, orphans: Array }}
- */
-export function groupRecordingsByMeeting(meetings, recordings) {
-  const byMeeting = new Map((meetings ?? []).map((m) => [m.id, []]));
-  const orphans = [];
-  const ts = (v) => (v ? new Date(v).getTime() : NaN);
-  for (const r of recordings ?? []) {
-    let hit = r.meetingId != null ? byMeeting.get(r.meetingId) : null;
-    if (!hit) {
-      const t = ts(r.startedAt);
-      for (const m of meetings ?? []) {
-        if (m.roomName !== r.roomName) continue;
-        // 结束时间未知(会议仍 active)时放宽 24h, 避免录制收尾略晚于场次结束时间就漏配
-        const start = ts(m.startedAt);
-        const end = m.endedAt ? ts(m.endedAt) : start + 24 * 3600 * 1000;
-        if (t >= start - 60_000 && t <= end + 60_000) {
-          hit = byMeeting.get(m.id);
-          break;
-        }
-      }
-    }
-    if (hit) hit.push(r);
-    else orphans.push(r);
-  }
-  return { byMeeting, orphans };
-}
 
 // ---------------- 展示格式化 ----------------
 

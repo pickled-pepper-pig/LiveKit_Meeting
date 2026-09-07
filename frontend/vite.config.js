@@ -20,6 +20,20 @@ const GW_HEADERS = process.env.INTERNAL_TOKEN
 // Phase 0: 开发时代理后端 API / WS
 // HTTPS: mkcert 本地证书, 使局域网 IP 访问也属于安全上下文(否则浏览器拒绝 getUserMedia)
 // 重新生成: cd frontend && mkcert -key-file certs/key.pem -cert-file certs/cert.pem localhost 127.0.0.1 <本机IP>
+//
+// 证书缺失时退化为 http dev server, 而不是让配置加载抛错。必须这么写的原因是:
+// 本文件在 `vite build` 时同样会被加载, 若无条件 readFileSync 一个 gitignore 的证书,
+// clean checkout / 容器里的 `npm run build` 会直接失败 —— 而 build 根本不用 TLS。
+const CERT_KEY = new URL("certs/key.pem", import.meta.url);
+const CERT_PEM = new URL("certs/cert.pem", import.meta.url);
+const HAS_CERT = fs.existsSync(CERT_KEY) && fs.existsSync(CERT_PEM);
+if (!HAS_CERT) {
+  console.warn(
+    "[vite] 未找到 certs/key.pem|cert.pem, dev server 以 http 启动。" +
+      " 局域网 IP 访问会因非安全上下文而拿不到麦克风, 生成方式见上方注释。"
+  );
+}
+
 export default defineConfig({
   plugins: [react()],
   build: {
@@ -30,10 +44,8 @@ export default defineConfig({
   server: {
     host: true,
     port: 5173,
-    https: {
-      key: fs.readFileSync("certs/key.pem"),
-      cert: fs.readFileSync("certs/cert.pem"),
-    },
+    // 证书存在才构造 https: 见上方 HAS_CERT 注释
+    https: HAS_CERT ? { key: fs.readFileSync(CERT_KEY), cert: fs.readFileSync(CERT_PEM) } : undefined,
     proxy: {
       "/api/token": {
         target: "http://localhost:7890",

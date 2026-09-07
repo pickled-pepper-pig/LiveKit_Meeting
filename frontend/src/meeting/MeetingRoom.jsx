@@ -15,7 +15,7 @@ import {
   LocalAudioTrack,
   createLocalScreenTracks,
 } from "livekit-client";
-import { AudioCaptureLinkA } from "../core/audio/audioCaptureLinkA.js";
+import { AudioCaptureLinkA, probeCaptureSupport } from "../core/audio/audioCaptureLinkA.js";
 import { TranscriptClient } from "../core/audio/transcriptClient.js";
 import DeviceSettings from "./DeviceSettings.jsx";
 import RecordingPanel from "./RecordingPanel.jsx";
@@ -68,9 +68,11 @@ function avColor(name) {
 const avInitial = (name) => (name || "?").trim().slice(0, 1).toUpperCase();
 
 // 可选识别模型(会议室顶栏切换, 会议级共享)
+// 这里刻意不写 CER 数字: 仓库里没有任何评测脚本或标注数据集能产出它(Phase 2 尚未开始),
+// 摆在用户可见的文案里等于给出无凭据的准确率承诺。要恢复必须先做 asr-service 的 CER 基准。
 const ASR_MODELS = [
-  { value: "SenseVoiceSmall", name: "SenseVoice-Small", desc: "段批处理｜CER 3.8%｜适合高准度纪要" },
-  { value: "paraformer-zh-streaming", name: "Paraformer-zh-streaming", desc: "流式 chunk｜CER 5.1%｜低延迟字幕" },
+  { value: "SenseVoiceSmall", name: "SenseVoice-Small", desc: "段批处理｜适合高准度纪要" },
+  { value: "paraformer-zh-streaming", name: "Paraformer-zh-streaming", desc: "流式 chunk｜低延迟字幕" },
 ];
 
 // 右侧面板宽度: 默认 340, 可拖拽范围 300~560, 且不挤掉视频区(至少留 480)
@@ -134,6 +136,10 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   }, []);
   useEffect(() => () => clearTimeout(stateTimer.current), []);
   const [transcripts, setTranscripts] = useState([]);
+  // 采集能力探测(纯同步、只跑一次): 不支持的浏览器不会自己报错, 只会表现为
+  // "字幕永远出不来", 必须在入会前后都显式告知原因。
+  // getUserMedia 缺失不在此列 —— 入会路径已有专门的安全上下文报错, 避免同一问题双重提示。
+  const capProbe = useMemo(() => probeCaptureSupport(), []);
   const [muted, setMuted] = useState(!micOnInit); // 创建页可选择入会时闭麦
   const [subInfo, setSubInfo] = useState({ connected: false, received: 0 });
   // 链路A 上行 WS 状态: connected | reconnecting | down (断线重连可见化)
@@ -163,6 +169,11 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   const [asrModel, setAsrModel] = useState(() => localStorage.getItem("lm_asr_model") || "SenseVoiceSmall");
   const asrModelRef = useRef(asrModel);
   asrModelRef.current = asrModel;
+  // 声纹识别(单设备多人分离): 会议级开关, 随房间元数据全员同步。默认关闭 ——
+  // 它会把 ASR 会话重建一次(与模型热切同路径), 且标签效果依赖 asr-service 声纹模型可用。
+  const [spkVoiceprint, setSpkVoiceprint] = useState(false);
+  const spkVpRef = useRef(spkVoiceprint);
+  spkVpRef.current = spkVoiceprint;
   const [hostIdentity, setHostIdentity] = useState(null);
   const hostRef = useRef(null);
   hostRef.current = hostIdentity;
@@ -259,6 +270,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   // 房间元数据 -> 本地应用(两个 apply 的 ref 在下方定义后赋值, 避免声明顺序问题)
   const applyAiTranscribeRef = useRef(null);
   const applyAsrModelRef = useRef(null);
+  const applyVoiceprintRef = useRef(null);
   // 本轮会话起点(ms, 来自房间元数据 sessionStart): 录制列表按它过滤同名房间上一场的录音
   const [sessionStartMs, setSessionStartMs] = useState(null);
   // LiveKit 房间创建时刻(ms): 房间重建即刷新, 不受上一场元数据残留影响, 是最可靠的分界
@@ -275,6 +287,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       }
       if (typeof meta?.aiTranscribe === "boolean") applyAiTranscribeRef.current?.(meta.aiTranscribe, false);
       if (typeof meta?.asrModel === "string" && meta.asrModel) applyAsrModelRef.current?.(meta.asrModel, false);
+      if (typeof meta?.spkVoiceprint === "boolean") applyVoiceprintRef.current?.(meta.spkVoiceprint, false);
       // 本轮会话起点(服务端在首位入会者 claimHost 时写入, 全员一致):
       // 录制面板用它过滤掉同名房间上一场的录音
       if (typeof meta?.sessionStart === "string" && meta.sessionStart) {
@@ -331,9 +344,11 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       setAsrModel(next);
       localStorage.setItem("lm_asr_model", next);
       const linkA = linkARef.current;
-      if (linkA?.isRunning) {
-        await linkA.setAsrModel(next).catch((e) => console.error("[linkA] setAsrModel failed", e));
-      }
+      // 与 setVoiceprint 同理, 不能用 isRunning 做门槛: 这里要区分两件事 ——
+      // "更新链路A 上的模型字段"(必须无条件)与"发控制帧"(setAsrModel 内部按连接态自行决定)。
+      // 曾条件跳过: 跳过时 linkA.asrModel 仍是旧值, 于是**下一次注册帧带旧模型**,
+      // 断线重连/重新开转写都会把刚选的模型悄悄退回上一个 —— 比当下不生效更难查。
+      if (linkA) await linkA.setAsrModel(next).catch((e) => console.error("[linkA] setAsrModel failed", e));
     }
     if (broadcast) {
       try {
@@ -351,6 +366,41 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   applyModelRef.current = applyAsrModel;
   applyAsrModelRef.current = applyAsrModel;
 
+  // 应用/广播声纹识别开关(会议级)。开启后网关以 spk_mode=diarize 重建 ASR 会话,
+  // asr-service 在房间内做在线说话人聚类, final 段附带 spk_label(会话内临时标签)。
+  // 注意 setVoiceprint 不能像 setAsrModel 那样用 isRunning 做门槛: 转写关着时 WS 未建,
+  // 但字段必须更新, 否则下次开启转写的注册帧带旧值, 开关状态会与全员不一致。
+  const applyVoiceprint = useCallback(async (next, broadcast) => {
+    next = !!next;
+    if (next !== spkVpRef.current) {
+      spkVpRef.current = next;
+      setSpkVoiceprint(next);
+      const linkA = linkARef.current;
+      if (linkA) await linkA.setVoiceprint(next).catch((e) => console.error("[linkA] setVoiceprint failed", e));
+      // 字幕流插一条标记: 标签口径在这一刻起变了(之前的句子没有标签, 之后的才有),
+      // 用户回看时需要知道分界在哪。刻意不走网关 asr_status —— 全员各自的 session 都会
+      // 因这次开关重建, 每人一条事件会把分割线刷成 N 条。
+      // 列表为空时不插(入会同步开关状态也会走到这里, 空列表插分割线会顶掉"暂无转写"提示)。
+      setTranscripts((prev) => (prev.length === 0
+        ? prev
+        : [...prev.slice(-299), { kind: "vp", on: next, endMs: Date.now() }]));
+    }
+    if (broadcast) {
+      try {
+        await authedFetch("/api/room-state", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ room: roomName, spkVoiceprint: next }),
+        });
+      } catch (e) {
+        console.warn("[ai] 广播声纹开关失败:", e.message);
+      }
+    }
+  }, [roomName]);
+  const applyVpRef = useRef(applyVoiceprint);
+  applyVpRef.current = applyVoiceprint;
+  applyVoiceprintRef.current = applyVoiceprint;
+
   // ---- Jitsi 式交互状态 ----
   const [remotes, setRemotes] = useState([]);       // {identity, tracks, handRaised, sharingAt}
   const [chat, setChat] = useState([]);             // {from, text, ts}
@@ -366,8 +416,17 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   }, []);
   const [handRaised, setHandRaised] = useState(false);
   const [panel, setPanel] = useState(null);         // null | caption | chat | people | qa
-  // 面板停靠模式: true=视频区收窄与面板并排展示; false=面板悬浮覆盖在视频上
-  const [docked, setDocked] = useState(false);
+  // 面板停靠模式: true=视频区收窄与面板并排展示; false=面板悬浮覆盖在视频上。
+  // 与 lm_identity / lm_join_mic 同一套"记忆上次选择"逻辑: 只有显式关过("0")才是关,
+  // 从没记录过时默认停靠(首次打开聊天/字幕就是并排展示, 与旧行为一致)。
+  const [docked, setDocked] = useState(() => localStorage.getItem("lm_panel_docked") !== "0");
+  // 只在用户点这个开关时落盘: 开启 AI 转写、功能引导等也会 setDocked(true),
+  // 那是"这一次要这样展示"而不是用户的偏好, 一并写进去会覆盖掉他真正的选择。
+  const toggleDocked = useCallback(() => {
+    const next = !docked;
+    setDocked(next);
+    try { localStorage.setItem("lm_panel_docked", next ? "1" : "0"); } catch {}
+  }, [docked]);
   // 右侧面板宽度(可拖拽左边缘调整, 记忆上次选择)
   const [sideWidth, setSideWidth] = useState(() => clampSideW(Number(localStorage.getItem("lm_side_w")) || 340));
   const [sideResizing, setSideResizing] = useState(false);
@@ -725,7 +784,10 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
             body: JSON.stringify({
               room: roomName,
               claimHost: identity,
-              seed: { aiTranscribe: aiOnRef.current, asrModel: asrModelRef.current },
+              seed: {
+                aiTranscribe: aiOnRef.current, asrModel: asrModelRef.current,
+                spkVoiceprint: spkVpRef.current,
+              },
             }),
           });
           const rj = await r.json().catch(() => ({}));
@@ -759,6 +821,9 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
           participant: identity,
           gatewayWsUrl: AudioCaptureLinkA.wsUrlFromLocation(),
           asrModel: asrModelRef.current,
+          // 声纹识别开关: 入会时房间元数据可能已把它打开(applyRoomMeta 早于本行执行),
+          // 必须在构造时就带上, 否则首场注册帧带 false、开启状态要等到第一次控制帧才生效
+          spkVoiceprint: spkVpRef.current,
           // 上行 WS 断线时让字幕面板可见地提示(不重连成功前用户必须能感知字幕已中断)
           onStatus: (s) => setLinkAStatus(s),
           // 采集实际生效设置: 控制台日志 + 上报服务端, 排障时能直接看出这台设备的 AEC 状态
@@ -938,12 +1003,15 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     const linkA = linkARef.current;
     if (!pub?.track) return;
     // livekit-client v2.x 本地轨道用 mute()/unmute()(异步)
+    // 判断的是"当前状态", 所以已静音时要 unmute(打开麦克风)、未静音时才 mute。
+    // (这里曾把两个分支写串: 两边都调用了与当前状态相同的方法, 按钮点了毫无变化,
+    //  且 stopTranscribe 落在错误分支上 —— 静音后链路A 仍在产出转写)
     if (pub.track.isMuted) {
-      await pub.track.mute();
-      linkA?.stopTranscribe(); // 静音者不应再产出 transcript(采集图保留, 本端描边仍需电平)
-    } else {
       await pub.track.unmute();
       if (aiOnRef.current) linkA?.start().catch((e) => console.error("[linkA] restart failed", e));
+    } else {
+      await pub.track.mute();
+      linkA?.stopTranscribe(); // 静音者不应再产出 transcript(采集图保留, 本端描边仍需电平)
     }
     setMuted(pub.track.isMuted);
     // 记住入会习惯: 创建页麦克风开关按最近一次状态展示
@@ -954,12 +1022,11 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   const toggleAiTranscribe = useCallback(() => {
     const next = !aiOnRef.current;
     applyAiRef.current(next, true);
-    // 开启时自动弹出右侧字幕面板(停靠模式, 视频与字幕并排), 让用户立刻看到转写效果;
-    // 面板已开(无论当前是哪个标签)只切到字幕页, 不关面板
-    if (next) {
-      setPanel("caption");
-      setDocked(true);
-    }
+    // 开启时自动弹出右侧字幕面板, 让用户立刻看到转写效果;
+    // 面板已开(无论当前是哪个标签)只切到字幕页, 不关面板。
+    // 停靠与否交给 docked(已按上次选择恢复) —— 这里曾强制 setDocked(true),
+    // 于是"关过悬浮"的用户每次开转写都被拽回停靠, 记忆等于没生效。
+    if (next) setPanel("caption");
   }, []);
 
   const toggleCam = useCallback(async () => {
@@ -1484,13 +1551,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
                 ? "会议录制中，点击查看录音列表"
                 : isHost ? "开始录制本次会议音频" : "录制（仅主持人可开始，点击查看录音）"
             }
-            onClick={() => {
-              // 打开时默认停靠(视频与面板并排), 与"AI转写"开启时弹字幕面板的行为一致;
-              // 再次点击是收起, 此时不动停靠偏好(收起时 docked 无视觉效果, 留着会改变下次打开形态)
-              const opening = panel !== "recording";
-              togglePanel("recording");
-              if (opening) setDocked(true);
-            }}
+            onClick={() => togglePanel("recording")}
           >
             <span className="rec-pill-dot" />
             {recording.active ? fmtClock(recording.elapsedMs) : "录制"}
@@ -1610,7 +1671,12 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
                 <LayoutIcon size={17} /> 切换为{layout === "speaker" ? "画廊" : "演讲者"}视图
               </button>
               <button className="menu-row" onClick={toggleFullscreen}><FullIcon size={17} /> {isFull ? "退出全屏" : "进入全屏"}</button>
-              {isHost && (
+              {/* 「结束全员会议」只在真的有其他人时出现: 独自开会时"全员"就是自己,
+                  点「结束会议」离会后房间随即因 empty_timeout 销毁, 效果完全相同 ——
+                  多摆一个红色危险项只会增加误点成本, 不带来任何能力。
+                  用 remotes(不含本端)判人数: 它只影响这个临时菜单是否显示, 入会瞬间
+                  列表尚未同步完导致短暂不显示, 无副作用。 */}
+              {isHost && remotes.length > 0 && (
                 <>
                   <div className="menu-sep" />
                   <button
@@ -1696,7 +1762,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
             <button
               className={`icon-btn${docked ? " on" : ""}`}
               title={docked ? "切换为悬浮覆盖视频" : "停靠到右侧(视频与面板并排显示)"}
-              onClick={() => setDocked((d) => !d)}
+              onClick={toggleDocked}
             >
               <DockIcon />
             </button>
@@ -1704,10 +1770,57 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
           </div>
 
           {panel === "caption" && (
-            <div className="side-body">
-              <div className="hint" style={{ marginTop: 0, marginBottom: 12, color: subInfo.connected ? "#3ddc84" : "#e59" }}>
-                {subInfo.connected ? `字幕通道已连接 · 已确认 ${finalTranscripts.length} 条` : "字幕通道未连接/重连中"}
+            <>
+              {/* 声纹识别(单设备多人分离): 会议级共享开关, 开启后字幕附带 说话人N 标签。
+                  标签由 asr-service 会话内聚类产生, 只在会议内稳定, 不跨会议/不存库。
+                  放在字幕面板内而非顶栏: 它是字幕的展示属性(改了归属才看得见), 顶栏那排
+                  是会议级能力开关, 语义不同; 且顶栏已排满, 加一项会把录制/参会挤下去。
+                  结构上刻意做成 side-body 的**兄弟节点**而非其子节点: .side 是 flex 列,
+                  本条 flex:none 天然常驻滚动区外。放进 side-body 就得靠 sticky+负边距+阴影
+                  三件套模拟置顶, 实测在滚动中间态会把下方内容切出半行残影。 */}
+              <div className={`vp-bar${spkVoiceprint ? " vp-on" : ""}`}>
+                <span className="vp-icon">🔉</span>
+                <span className="vp-name">声纹识别</span>
+                {/* 这里只放"状态", 完整解释交给 title: 侧栏宽度有限, 说明文字一长就被
+                    截断成「说…」—— 截断的文案比没有文案更糟, 用户会以为功能坏了。
+                    "说话人编号仅本场有效"这类必须告知但不用常驻的细节, 放 hover 里。 */}
+                <span className="vp-desc">
+                  {!aiTranscribe ? "需先开启 AI 转写" : spkVoiceprint ? "已开启 · 标注说话人N" : "未开启"}
+                </span>
+                <button
+                  className="vp-toggle"
+                  role="switch"
+                  aria-checked={!!spkVoiceprint}
+                  disabled={!aiTranscribe}
+                  title={
+                    !aiTranscribe
+                      ? "请先开启 AI 转写"
+                      : spkVoiceprint
+                        ? "声纹识别进行中：同一台设备的不同发言人会标注「说话人N」（全员同步），编号仅本场有效，点击关闭"
+                        : "开启声纹识别：区分同一台设备前的不同发言人（全员同步）"
+                  }
+                  onClick={() => applyVpRef.current(!spkVpRef.current, true)}
+                >
+                  <i />
+                </button>
               </div>
+              <div className="side-body">
+                <div className="hint" style={{ marginTop: 0, marginBottom: 12, color: subInfo.connected ? "#3ddc84" : "#e59" }}>
+                  {subInfo.connected ? `字幕通道已连接 · 已确认 ${finalTranscripts.length} 条` : "字幕通道未连接/重连中"}
+                </div>
+              {/* 能力缺失要排在最前, 且常驻不自动消失: 它不是本次会话的偶发故障,
+                  换浏览器之前一直成立, 自动消失等于没告知。
+                  两档后果不同 —— 缺 AudioWorklet 是"你的字幕必然出不来"(error);
+                  只缺 AEC 则字幕正常、但你会给其他人带回声, 所以是 warn 且要说清影响的是别人。 */}
+              {!capProbe.workletSupported ? (
+                <div className="hint" style={{ marginTop: 0, marginBottom: 12, color: "#ff5d5d" }}>
+                  当前浏览器不支持 AudioWorklet，无法采集你的语音，字幕不会出现。请改用较新版本的 Chrome / Edge。
+                </div>
+              ) : !capProbe.aecSupported ? (
+                <div className="hint" style={{ marginTop: 0, marginBottom: 12, color: "#e5b03d" }}>
+                  当前浏览器不支持回声消除（AEC），你的字幕不受影响，但你这边外放的声音会被其他人听到回声。建议改用 Chrome / Edge，或佩戴耳机。
+                </div>
+              ) : null}
               {linkAStatus !== "connected" && (
                 <div className="hint" style={{ marginTop: 0, marginBottom: 12, color: linkAStatus === "down" ? "#ff5d5d" : "#e5b03d" }}>
                   {linkAStatus === "reconnecting" ? "你的语音上行断开，正在重连…" : "你的语音上行多次重连失败，字幕暂停（其余人不受影响）"}
@@ -1729,7 +1842,8 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
                 </div>
               )}
               <TranscriptPanel items={transcripts} aiOn={aiTranscribe} />
-            </div>
+              </div>
+            </>
           )}
 
           {panel === "chat" && (
@@ -2156,10 +2270,34 @@ function TranscriptPanel({ items, aiOn }) {
             </span>
             <span className="line" />
           </div>
+        ) : it.kind === "vp" ? (
+          <div className="seg-divider" key={`vp-${idx}`}>
+            <span className="line" />
+            {/* 标签只说"发生了什么"。原先那句带了「此后的字幕按发言人标注(说话人编号
+                本场有效)」, 在窄侧栏里会把整行撑成胶囊长条, 反而看不出这是一条分界。
+                细则移到 title; 常驻的状态说明已由面板置顶条负责, 不必在此重复。 */}
+            <span className="tag" title={it.on
+              ? "此后的字幕按发言人标注，说话人编号仅本场有效"
+              : "此后不再标注说话人"}>
+              🔉 声纹识别{it.on ? "已开启" : "已关闭"}
+            </span>
+            <span className="line" />
+          </div>
         ) : (
           <div className={`seg${it.legacyTail ? " legacy-tail" : ""}`} key={idx}>
             <div className="head">
               <b>{it.participantName}</b>
+              {/* 声纹分离标签: 设备主人名字保持原样(审计口径), 标签作补充。
+                  speakerLabel 已含 "名字·说话人N" 前缀, 这里只截说话人部分展示 */}
+              {it.speakerLabel && (
+                <span className={`spk-tag${it.speakerOverlap ? " overlap" : ""}`}
+                  title={it.speakerOverlap
+                    ? "该段疑似多人同时说话，标签取最相似的发言人，仅供参考"
+                    : "声纹识别的会话内标签，跨会议不保证一致"}>
+                  {it.speakerLabel.includes("·") ? it.speakerLabel.slice(it.speakerLabel.lastIndexOf("·") + 1) : it.speakerLabel}
+                  {it.speakerOverlap ? "？" : ""}
+                </span>
+              )}
               <span>
                 {new Date(it.endMs).toLocaleTimeString()}
                 {latBadge(it)}

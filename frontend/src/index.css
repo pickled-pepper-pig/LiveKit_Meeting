@@ -118,6 +118,31 @@ input:focus { border-color: var(--accent); }
   place-items: center;
   padding: 24px;
 }
+/* 右上角常驻图标入口(历史会议 / 审计日志) */
+.pj-corner-nav {
+  position: fixed;
+  top: 18px;
+  right: 20px;
+  z-index: 2;
+  display: flex;
+  gap: 8px;
+}
+.pj-corner-btn {
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  background: rgba(28, 32, 36, .6);
+  border: 1px solid rgba(255, 255, 255, .08);
+  border-radius: 10px;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  transition: all .15s ease;
+}
+.pj-corner-btn:hover { color: var(--fg); background: var(--hover); border-color: var(--accent); }
+.pj-corner-btn:active { transform: scale(.94); }
 .pj-card {
   position: relative;
   z-index: 1;
@@ -411,12 +436,14 @@ button.pj-join-btn.primary:active { transform: translateY(1px); box-shadow: 0 4p
   transition: left .2s, background .2s;
 }
 .ai-pill.on { border-color: rgba(0, 164, 224, .55); }
-.ai-pill.on .ai-dot {
+/* 点亮只作用于转写分段(pill 首位): 模型分段共用 ai-part, 但它没有开关,
+   靠 .on 点亮会让"模型"看起来也是个已开启的开关 */
+.ai-pill.on .ai-part:first-child .ai-dot {
   background: var(--accent);
   animation: ai-pulse 1.6s ease-in-out infinite;
 }
-.ai-pill.on .ai-switch { background: var(--accent); }
-.ai-pill.on .ai-switch i { left: 13px; background: #fff; }
+.ai-pill.on .ai-part:first-child .ai-switch { background: var(--accent); }
+.ai-pill.on .ai-part:first-child .ai-switch i { left: 13px; background: #fff; }
 @keyframes ai-pulse {
   0%, 100% { box-shadow: 0 0 0 0 rgba(0, 164, 224, .5); }
   50% { box-shadow: 0 0 0 4px rgba(0, 164, 224, 0); }
@@ -1047,6 +1074,57 @@ kbd {
 }
 .side-body { flex: 1; min-height: 0; overflow: auto; padding: 12px; }
 
+/* 字幕面板顶部的「声纹识别」开关条
+   它是 .side(flex 列)里 .side-body 的**兄弟节点**, 靠 flex:none 常驻在滚动区之外 ——
+   不需要 sticky。放进 side-body 里就得用 sticky + 负边距 + 阴影三件套模拟置顶,
+   实测滚动中间态会把下方内容切出半行残影: sticky 元素与其后内容的层叠/偏移量组合
+   在不同滚动位置上不一致, 这类"看起来差不多"的视觉 bug 最难在开发机上复现。 */
+.vp-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.vp-bar .vp-icon { flex: none; font-size: 14px; filter: grayscale(1) opacity(.7); }
+.vp-bar .vp-name { flex: none; font-size: 13px; color: var(--fg); }
+.vp-bar .vp-desc {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vp-toggle {
+  position: relative;
+  flex: none;
+  width: 30px;
+  height: 17px;
+  border: none;
+  border-radius: 999px;
+  background: #3a4046;
+  cursor: pointer;
+  transition: background .2s;
+}
+.vp-toggle i {
+  position: absolute;
+  top: 3px; left: 3px;
+  width: 11px; height: 11px;
+  border-radius: 50%;
+  background: #cfd3d8;
+  transition: left .2s;
+}
+.vp-toggle:disabled { opacity: .45; cursor: not-allowed; }
+/* 开启态用绿色, 与顶栏「AI转写」的蓝色区分: 两个开关都亮时须一眼分辨各自状态 */
+.vp-bar.vp-on { border-bottom-color: rgba(61, 220, 132, .35); }
+.vp-bar.vp-on .vp-icon { filter: none; }
+.vp-bar.vp-on .vp-name { color: #3ddc84; }
+.vp-bar.vp-on .vp-toggle { background: #3ddc84; }
+.vp-bar.vp-on .vp-toggle i { left: 16px; background: #06281a; }
+
 /* 聊天 */
 .chat-list { display: flex; flex-direction: column; gap: 10px; }
 .chat-msg .who { display: flex; gap: 6px; align-items: baseline; }
@@ -1228,6 +1306,22 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
 .seg { margin-bottom: 10px; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
 .seg .head { display: flex; gap: 6px; align-items: center; font-size: 12px; color: var(--muted); }
 .seg .head b { color: var(--accent); font-size: 13px; }
+/* 声纹分离标签(说话人N): 设备主人名字旁的补充标注, 弱化于名字本身 */
+.seg .head .spk-tag {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(61, 220, 132, .45);
+  color: #3ddc84;
+  font-size: 11px;
+  line-height: 16px;
+  cursor: default;
+}
+/* 疑似重叠(多人同时说话)的标签不可信, 用黄色弱化并带问号后缀 */
+.seg .head .spk-tag.overlap {
+  border-color: rgba(242, 201, 76, .5);
+  color: #f2c94c;
+}
 .seg .txt { color: #d7dade; font-size: 13.5px; margin-top: 3px; }
 .seg.live { border-bottom-style: dashed; opacity: .9; }
 .seg.live .txt { color: var(--muted); font-style: italic; }
@@ -1537,9 +1631,6 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
 /* ============================================================
  * 历史会议页
  * ============================================================ */
-.pj-history-btn { width: 100%; background: var(--panel-2); color: var(--fg); font-size: 13.5px; }
-.pj-history-btn:hover { background: var(--hover); }
-
 .hist-wrap {
   position: relative;
   min-height: 100vh;
@@ -1563,7 +1654,9 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
 .hist-card.wide { max-width: 1240px; }
 .hist-card h1 { margin: 0; font-size: 20px; font-weight: 700; color: var(--fg); }
 .hist-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
-.hist-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+/* 筛选/刷新/返回与时间范围同处一排: 用 auto 左外边距把它们顶到行尾。
+   flex-wrap 换行时(窄屏)它会整块掉到第二行, 不会挤坏时间预设按钮。 */
+.hist-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-left: auto; }
 .hist-filter { width: 190px; padding: 7px 10px; font-size: 13px; }
 
 /* ---------- 历史会议: 时间范围筛选 / 表格 / 分页 / 详情抽屉 ---------- */
@@ -1587,14 +1680,17 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
 .hist-table-wrap { max-height: 68vh; overflow: auto; border: 1px solid var(--border); border-radius: 10px; }
 /* table-layout: fixed + colgroup: 默认 auto 布局按内容算列宽, 长会议名会把「时间」列挤到换行 */
 .hist-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 12.5px; }
-.hist-table .w-time { width: 156px; }
-.hist-table .w-title { width: auto; }
-.hist-table .w-room { width: 150px; }
-.hist-table .w-num { width: 62px; }
-.hist-table .w-status { width: 76px; }
-.hist-table .w-act { width: 64px; }
+/* 全部用百分比: table-layout: fixed 下, 只要有一列是 auto, 它就会吞掉容器的全部剩余
+   宽度 —— 之前只有「会议/房间」是 auto, 结果它撑到一千多像素, 右边四个数字列全被顶到
+   最右贴边, 中间一大片空白。六列按比例分配才能均摊。 */
+.hist-table .w-time { width: 15%; }
+.hist-table .w-title { width: 43%; }
+/* 时长最坏内容是"不足 1 分钟", 配 .dur 的 nowrap 保证不折行(折行会让行高忽高忽低) */
+.hist-table .w-dur { width: 12%; }
+.hist-table .dur { white-space: nowrap; }
+.hist-table .w-num { width: 10%; }
 .hist-table th,
-.hist-table td { padding: 9px 12px; text-align: left; border-bottom: 1px solid var(--border); }
+.hist-table td { padding: 9px 12px; text-align: center; border-bottom: 1px solid var(--border); }
 .hist-table th {
   position: sticky; top: 0; z-index: 1;
   background: #23282d; color: var(--muted);
@@ -1608,13 +1704,15 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
 .hist-table tbody tr:hover { background: rgba(255, 255, 255, .04); }
 .hist-table tbody tr:last-child td { border-bottom: none; }
 .hist-table td { color: var(--fg); }
-/* 数字列右对齐 + 等宽数字: 否则 3 位数与 4 位数错着排, 扫一眼对不上 */
-.hist-table .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+/* 全表居中(含数字列): 等宽数字仍保留, 多位数与个位数的位数宽度才一致 */
+.hist-table .num { text-align: center; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .hist-table td.num { color: var(--muted); }
 .hist-table .cell-ell { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .hist-pager { display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; font-size: 12.5px; color: var(--muted); }
-.hist-pager > span { margin-right: auto; }
+/* auto 外边距只给左侧的"共 N 条": 写成 `> span` 会把省略号也带上, 而 flex 里两个
+   auto 外边距会**平分**剩余空间 —— 结果空隙出现在省略号和末页按钮之间, 页码被劈成两坨。 */
+.hist-pager .total { margin-right: auto; }
 .hist-pager button { padding: 4px 10px; font-size: 12.5px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; }
 .hist-pager button:hover:not(:disabled) { background: var(--hover); }
 .hist-pager button:disabled { opacity: .4; cursor: default; }
@@ -1622,8 +1720,75 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
 .hist-pager .dots { padding: 0 2px; }
 .hist-pager select { padding: 4px 8px; font-size: 12.5px; }
 
-.hist-detail-btn { padding: 3px 11px; font-size: 12px; background: transparent; border: 1px solid var(--border); border-radius: 6px; color: var(--accent); }
-.hist-detail-btn:hover { background: var(--hover); }
+/* ---------------- 审计日志页 ----------------
+   复用历史页的卡片/表格/分页骨架, 这里只补审计特有的部分。
+   选择器一律用 .hist-table.audit-table (特异性 0,3,0): 审计表同时挂着两个 class,
+   若只写 .audit-table .w-time 会和上面的 .hist-table .w-time 同特异性、靠顺序决胜,
+   日后调整 CSS 顺序就会悄悄改掉列宽。 */
+.audit-gate {
+  display: flex; flex-direction: column; gap: 10px;
+  padding: 14px; margin-bottom: 12px;
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px;
+}
+.audit-gate-tip { font-size: 12.5px; line-height: 1.7; color: var(--muted); }
+.audit-gate-form { display: flex; gap: 8px; flex-wrap: wrap; }
+.audit-gate-form input {
+  padding: 8px 10px; font-size: 13px;
+  background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 8px;
+}
+.audit-gate-form input[type="password"] { width: 240px; }
+
+.audit-known {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 12.5px; color: var(--muted); white-space: nowrap; cursor: help;
+}
+.audit-known input { accent-color: var(--accent); cursor: pointer; }
+
+/* 本页操作者快捷筛选: 省掉手输长身份名, 也让人一眼看到"这一页都是谁在动" */
+.audit-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+.audit-chips-label { font-size: 12px; color: var(--muted); }
+.audit-chip {
+  padding: 3px 9px; font-size: 12px;
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: 20px; color: var(--fg);
+}
+.audit-chip:hover { background: var(--hover); }
+.audit-chip.on { border-color: var(--accent); color: var(--accent); }
+.audit-chip em { font-style: normal; color: var(--muted); margin-left: 3px; }
+
+.hist-table.audit-table { table-layout: fixed; }
+.hist-table.audit-table .w-time { width: 15%; }
+.hist-table.audit-table .w-actor { width: 15%; }
+.hist-table.audit-table .w-action { width: 10%; }
+.hist-table.audit-table .w-room { width: 15%; }
+.hist-table.audit-table .w-target { width: 35%; }
+.hist-table.audit-table .w-result { width: 10%; }
+/* 审计行是只读的, 不该长得像"点我有详情" */
+.hist-table.audit-table tbody tr { cursor: default; }
+
+.audit-actor { display: inline-flex; align-items: center; gap: 5px; }
+.audit-unverified {
+  font-size: 10.5px; padding: 0 5px; border-radius: 4px; white-space: nowrap;
+  color: var(--warn); border: 1px solid rgba(242, 201, 76, .45); cursor: help;
+}
+
+/* 详情列内容长且不规则, 左列对齐比居中好读。特异性 0,4,0 覆盖上面 th/td 的 0,2,0,
+   不需要 !important —— 基线居中的约定不该为了这一列被破坏掉。 */
+.hist-table.audit-table td.audit-detail { text-align: left; font-size: 12px; color: var(--muted); }
+.audit-target {
+  display: inline-block; margin-right: 6px; padding: 0 6px;
+  font-family: ui-monospace, monospace; font-size: 11.5px; color: var(--fg);
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: 4px;
+}
+.audit-detail-text {
+  display: inline-block; max-width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom;
+}
+
+.audit-result { font-size: 12px; font-variant-numeric: tabular-nums; }
+.audit-result.ok { color: #3ddc84; }
+.audit-result.fail { color: var(--danger); font-weight: 600; }
+
+.hint-sub { margin-top: 4px; font-size: 12px; color: var(--muted); }
 
 .hist-status {
   font-size: 11px; padding: 1px 7px; border-radius: 20px;

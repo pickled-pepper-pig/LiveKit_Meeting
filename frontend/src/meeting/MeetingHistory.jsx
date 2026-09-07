@@ -1,12 +1,12 @@
 // 历史会议页
 //
 // 数据源:
-//   /api/meetings                    会议场次(audio-gateway Meeting 表, 含转写条数)
-//   /api/recordings                  全部录音(egress-ctl Recording 表)
-//   /api/transcript-history?meetingId=  点开某场时按需加载该场转写
+//   /api/meetings?page=&pageSize=&from=&to=&q=  混排行集(会议场次 + "仅录音"房间),
+//                                             服务端排序分页, 同时带回当页各行名下的录音
+//   /api/transcript-history?meetingId=          点开某场时按需加载该场转写
 //
-// 录音归属场次: 优先 Recording.MeetingId; 早期行为 NULL 时按"同房间+时间窗"兜底
-// (见 recording.js 的 groupRecordingsByMeeting)。
+// 排序/分页/录音归属(含孤儿判定)全部在 gateway 的 SQL 侧完成: 本页只持有当页若干行,
+// 判定若放前端, 不在当页的会议其录音会被全部误判成孤儿。
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import silanLogo from "../assets/silan.png";
 import { DeleteRecordingDialog } from "./RecordingPanel.jsx";
@@ -21,10 +21,8 @@ import {
   fmtShortTime,
   fmtSize,
   getMeetingTranscript,
-  groupRecordingsByMeeting,
   isRecordingLive,
-  listMeetings,
-  listRecordings,
+  listMeetingHistory,
   removeRecording,
 } from "../core/api/recording.js";
 
@@ -329,8 +327,8 @@ function TranscriptList({ segments, cues, activeRec, activeIndex, coveringRecs, 
 // 段落播放器: 通过 registerAudio 把 <audio> 元素交给上层, 让转写列表能直接 seek;
 // 时长/播放位置回传上层用于对齐换算与高亮。
 //
-// 四个回调整个给默认空实现: "仅有录音、无转写"的兜底分组里没有转写可联动,
-// 是直接裸渲染本组件的(见文件末尾的 orphanRooms), 不给默认值就会在 <audio> 挂载时
+// 四个回调全给默认空实现: "仅有录音、无转写"的仅录音行里没有转写可联动,
+// 是直接裸渲染本组件的(见抽屉的 orphan 分支), 不给默认值就会在 <audio> 挂载时
 // 调 undefined 而整页崩掉。
 function RecordingItem({
   rec,
@@ -407,7 +405,7 @@ function RecordingItem({
 
 // 列表页的时间范围筛选: 全部按"自然日"取整(与后台常见看板一致), 近 N 天含今天,
 // 所以起点是 N-1 天前的 00:00, 不是滚动 24h。
-const RANGE_PRESETS = [
+export const RANGE_PRESETS = [
   { key: "all", label: "全部" },
   { key: "today", label: "今天" },
   { key: "7d", label: "近 7 天" },
@@ -421,7 +419,7 @@ const startOfToday = () => {
   return d.getTime();
 };
 /** @returns {[number, number]} 闭区间毫秒边界(用 ±Infinity 表示不设限) */
-function rangeBounds(range, from, to) {
+export function rangeBounds(range, from, to) {
   if (range === "today") return [startOfToday(), Infinity];
   if (range === "7d") return [startOfToday() - 6 * DAY_MS, Infinity];
   if (range === "30d") return [startOfToday() - 29 * DAY_MS, Infinity];
@@ -434,8 +432,20 @@ function rangeBounds(range, from, to) {
   return [-Infinity, Infinity];
 }
 
+/** 行展示派生: 服务端返回的行是"会议场次"或"仅录音房间"两种, 表格/抽屉共用同一套口径 */
+const rowTitle = (r) => r.title || r.roomName;
+// 是否有"标题 + 房间名"两截信息可展示。Title 目前是预留列(恒 NULL, Phase 4 AI 纪要才填),
+// 没标题时标题列就退化成房间名, 再补一遍括号等于把同一个名字写两遍。
+const rowHasTitle = (r) => !!r.title && r.title !== r.roomName;
+// 仅录音房间没有场次记录, 不知道会议起止 -> 时长留空, 而不是拿录音时间冒充
+const rowDur = (r) => (r.kind === "orphan" ? null : fmtDuration(r.startedAt, r.endedAt));
+const rowStatus = (r) =>
+  r.kind === "orphan" ? { label: "仅录音", cls: " orphan" }
+    : r.status === "active" ? { label: "进行中", cls: " active" }
+      : { label: "已结束", cls: "" };
+
 /** 页码窗口: 首尾恒显, 当前页左右各 1 页, 其余折叠成一个省略号 */
-function pageWindow(cur, pages) {
+export function pageWindow(cur, pages) {
   const out = [];
   for (let i = 1; i <= pages; i++) {
     if (i === 1 || i === pages || Math.abs(i - cur) <= 1) out.push(i);
@@ -444,11 +454,11 @@ function pageWindow(cur, pages) {
   return out;
 }
 
-function Pager({ page, pageSize, total, onPage, onPageSize }) {
+export function Pager({ page, pageSize, total, onPage, onPageSize, sizes = [10, 20, 50] }) {
   const pages = Math.max(1, Math.ceil(total / pageSize));
   return (
     <div className="hist-pager">
-      <span>共 {total} 条</span>
+      <span className="total">共 {total} 条</span>
       <button disabled={page <= 1} onClick={() => onPage(page - 1)} title="上一页">‹</button>
       {pageWindow(page, pages).map((p, i) =>
         p === "…"
@@ -461,44 +471,86 @@ function Pager({ page, pageSize, total, onPage, onPageSize }) {
       )}
       <button disabled={page >= pages} onClick={() => onPage(page + 1)} title="下一页">›</button>
       <select value={pageSize} onChange={(e) => onPageSize(Number(e.target.value))} title="每页条数">
-        {[10, 20, 50].map((n) => <option key={n} value={n}>{n} 条/页</option>)}
+        {sizes.map((n) => <option key={n} value={n}>{n} 条/页</option>)}
       </select>
     </div>
   );
 }
 
 export default function MeetingHistory({ identity, onBack }) {
-  const [meetings, setMeetings] = useState([]);
-  const [recordings, setRecordings] = useState([]);
+  const [rows, setRows] = useState([]);
+  const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [filter, setFilter] = useState("");
+  const [q, setQ] = useState("");
   const [range, setRange] = useState("all");
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(10);
+  const [pageSize, setPageSize] = useState(20);
   // 详情抽屉打开的行 key(m:<meetingId> / room:<roomName>)
   const [detailKey, setDetailKey] = useState(null);
   const [pendingDelete, setPendingDelete] = useState(null);
   const [removing, setRemoving] = useState(false);
   const [deleteError, setDeleteError] = useState(null);
 
+  // 关键词输入防抖: 每敲一个字就打一次跨服务查询没意义
+  useEffect(() => {
+    const t = setTimeout(() => setQ(filter.trim()), 350);
+    return () => clearTimeout(t);
+  }, [filter]);
+
+  const [lo, hi] = rangeBounds(range, from, to);
+  const fromMs = Number.isFinite(lo) ? lo : null;
+  const toMs = Number.isFinite(hi) ? hi : null;
+
+  // 筛选条件变化回到第一页
+  useEffect(() => { setPage(1); }, [q, range, from, to, pageSize]);
+
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [ms, rs] = await Promise.all([listMeetings(), listRecordings()]);
-      setMeetings(ms);
-      setRecordings(rs);
+      const d = await listMeetingHistory({ page, pageSize, from: fromMs, to: toMs, q });
+      setRows(d.rows ?? []);
+      setTotal(d.total ?? 0);
     } catch (e) {
       setError(e.message);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [page, pageSize, fromMs, toMs, q]);
 
   useEffect(() => { load(); }, [load]);
+
+  // 删掉当页最后一条后页码会越界(服务端会返回空页), 往前退一页
+  useEffect(() => {
+    if (!loading && !error && rows.length === 0 && total > 0 && page > 1) setPage(page - 1);
+  }, [loading, error, rows.length, total, page]);
+
+  // 抽屉的行取自当页数据: 翻页/改筛选后原行不在本页, 抽屉随之关闭
+  const detailRow = useMemo(
+    () => (detailKey ? rows.find((r) => r.key === detailKey) ?? null : null),
+    [rows, detailKey]
+  );
+  // MeetingBody 沿用"会议对象"入参(id/roomName/title/startedAt), 从行里取出同一份口径
+  const detailMeeting = useMemo(() => {
+    if (detailRow?.kind !== "meeting") return null;
+    return {
+      id: detailRow.meetingId,
+      roomName: detailRow.roomName,
+      title: detailRow.title,
+      startedAt: detailRow.startedAt,
+    };
+  }, [detailRow]);
+
+  useEffect(() => {
+    if (!detailKey) return undefined;
+    const onKey = (e) => { if (e.key === "Escape") setDetailKey(null); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [detailKey]);
 
   const handleDelete = useCallback(async () => {
     if (!pendingDelete || removing) return;
@@ -520,95 +572,6 @@ export default function MeetingHistory({ identity, onBack }) {
     }
   }, [pendingDelete, removing, load]);
 
-  const grouping = useMemo(() => groupRecordingsByMeeting(meetings, recordings), [meetings, recordings]);
-  const recByMeeting = grouping.byMeeting;
-  // 未关联任何会议场次的录音(只录制没开 AI 转写的会议没有 Meeting 记录), 按房间归组兜底展示
-  const orphanRooms = useMemo(() => {
-    const map = new Map();
-    for (const r of grouping.orphans) {
-      if (!map.has(r.roomName)) map.set(r.roomName, []);
-      map.get(r.roomName).push(r);
-    }
-    return [...map.entries()];
-  }, [grouping]);
-
-  // 会议场次与"仅录音"房间合成同一套行模型, 才能共用一张表 / 一套筛选 / 一次分页。
-  const allRows = useMemo(() => {
-    const rows = meetings.map((m) => ({
-      key: `m:${m.id}`,
-      kind: "meeting",
-      meeting: m,
-      roomName: m.roomName,
-      title: m.title || m.roomName,
-      startedAt: m.startedAt,
-      dur: fmtDuration(m.startedAt, m.endedAt),
-      participantCount: m.participantCount,
-      segmentCount: m.segmentCount ?? 0,
-      recCount: (recByMeeting.get(m.id) ?? []).length,
-    }));
-    for (const [roomName, recs] of orphanRooms) {
-      rows.push({
-        key: `room:${roomName}`,
-        kind: "orphan",
-        roomName,
-        title: roomName,
-        startedAt: recs.map((r) => r.startedAt).filter(Boolean).sort()[0] ?? null,
-        // 没有场次记录就不知道会议起止, 时长/人数留空而不是拿录音时间冒充
-        dur: null,
-        participantCount: null,
-        segmentCount: 0,
-        recCount: recs.length,
-      });
-    }
-    const ts = (v) => {
-      const n = v ? new Date(v).getTime() : 0;
-      return Number.isFinite(n) ? n : 0;
-    };
-    return rows.sort((a, b) => ts(b.startedAt) - ts(a.startedAt));
-  }, [meetings, recByMeeting, orphanRooms]);
-
-  const rows = useMemo(() => {
-    const q = filter.trim().toLowerCase();
-    const [lo, hi] = rangeBounds(range, from, to);
-    const ts = (v) => {
-      const n = v ? new Date(v).getTime() : NaN;
-      return Number.isFinite(n) ? n : null;
-    };
-    return allRows.filter((r) => {
-      if (q && !(r.roomName || "").toLowerCase().includes(q) && !(r.title || "").toLowerCase().includes(q)) return false;
-      const t = ts(r.startedAt);
-      // 时间无法解析的行(理论上不存在)保留: 宁可在筛选结果里多看见一条, 也不静默隐藏数据
-      if (t === null) return true;
-      return t >= lo && t <= hi;
-    });
-  }, [allRows, filter, range, from, to]);
-
-  // 筛选条件变化回到第一页; 删除后条数变少导致页码越界时按末页收敛
-  useEffect(() => { setPage(1); }, [filter, range, from, to, pageSize]);
-  const pages = Math.max(1, Math.ceil(rows.length / pageSize));
-  const cur = Math.min(page, pages);
-  const shown = useMemo(
-    () => rows.slice((cur - 1) * pageSize, cur * pageSize),
-    [rows, cur, pageSize]
-  );
-
-  // 抽屉要拿未筛选/未分页的全量行查: 否则一改筛选词或翻到下页, 已打开的抽屉就会自己关掉
-  const detailRow = useMemo(
-    () => (detailKey ? allRows.find((r) => r.key === detailKey) ?? null : null),
-    [allRows, detailKey]
-  );
-
-  useEffect(() => {
-    if (!detailKey) return undefined;
-    const onKey = (e) => { if (e.key === "Escape") setDetailKey(null); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [detailKey]);
-
-  const detailRecs = detailRow
-    ? (detailRow.kind === "meeting" ? recByMeeting.get(detailRow.meeting.id) ?? [] : orphanRooms.find(([rm]) => rm === detailRow.roomName)?.[1] ?? [])
-    : [];
-
   return (
     <div className="hist-wrap">
       <div className="hist-card wide">
@@ -616,16 +579,6 @@ export default function MeetingHistory({ identity, onBack }) {
           <div className="pj-brand">
             <img className="pj-logo" src={silanLogo} alt="SiLan" title="SiLan" />
             <h1>历史会议</h1>
-          </div>
-          <div className="hist-head-actions">
-            <input
-              className="hist-filter"
-              value={filter}
-              onChange={(e) => setFilter(e.target.value)}
-              placeholder="按房间名/会议名筛选…"
-            />
-            <button onClick={load}>刷新</button>
-            <button className="primary" onClick={onBack}>返回创建会议</button>
           </div>
         </div>
 
@@ -648,15 +601,26 @@ export default function MeetingHistory({ identity, onBack }) {
               <input type="date" value={to} min={from || undefined} onChange={(e) => setTo(e.target.value)} />
             </div>
           )}
+          <div className="hist-tools">
+            <input
+              className="hist-filter"
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              placeholder="按会议名/房间名筛选…"
+            />
+            <button onClick={load}>刷新</button>
+            <button className="primary" onClick={onBack}>返回创建会议</button>
+          </div>
         </div>
 
-        {loading && <div className="hint">加载中…</div>}
         {error && <div className="hint" style={{ color: "var(--warn)" }}>加载失败：{error}（audio-gateway / egress-ctl 是否已启动？）</div>}
         {deleteError && <div className="hint" style={{ color: "var(--danger)" }}>删除失败：{deleteError}</div>}
-        {!loading && !error && allRows.length === 0 && (
+        {/* 分页/筛选都在服务端, total 已是筛选后的条数, 无法再区分"库里就没数据"和
+            "有数据但没匹配上"。只有在没设任何筛选时, 空结果才能断定是前者。 */}
+        {!loading && !error && total === 0 && !q && range === "all" && (
           <div className="hint">还没有会议记录。开一场会并开启 AI 转写后，这里就会出现会议场次、转写与录音。</div>
         )}
-        {!loading && !error && allRows.length > 0 && rows.length === 0 && (
+        {!loading && !error && total === 0 && (q || range !== "all") && (
           <div className="hint">没有符合筛选条件的记录，换个时间范围或清空筛选试试。</div>
         )}
 
@@ -667,59 +631,46 @@ export default function MeetingHistory({ identity, onBack }) {
                 <colgroup>
                   <col className="w-time" />
                   <col className="w-title" />
-                  <col className="w-room" />
+                  <col className="w-dur" />
                   <col className="w-num" />
                   <col className="w-num" />
                   <col className="w-num" />
-                  <col className="w-num" />
-                  <col className="w-status" />
-                  <col className="w-act" />
                 </colgroup>
                 <thead>
                   <tr>
                     <th>时间</th>
-                    <th>会议</th>
-                    <th>房间</th>
+                    <th title="会议标题（AI 纪要生成后填充，未生成时显示房间名）；括号内为 LiveKit 房间名">会议/房间</th>
                     <th title="会议开始到结束的时长；未结束的会议不显示">时长</th>
-                    <th title="曾加入过本场的人数（含中途离开）">人数</th>
-                    <th title="AI 转写句数">转写</th>
-                    <th title="录音段数">录音</th>
-                    <th>状态</th>
-                    <th>操作</th>
+                    {/* 计数列的数字是右对齐的(.num), 表头必须同侧: 列宽拉宽后
+                        "表头靠左、数字靠右"会错开得很难看 */}
+                    <th className="num" title="曾加入过本场的人数（含中途离开）">人数</th>
+                    <th className="num" title="AI 转写句数">转写</th>
+                    <th className="num" title="录音段数">录音</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {shown.map((r) => (
+                  {rows.map((r) => (
                     <tr key={r.key} onClick={() => setDetailKey(r.key)}>
                       <td className="num">{fmtDateTime(r.startedAt)}</td>
-                      <td><span className="cell-ell" title={r.title}>{r.title}</span></td>
-                      <td><span className="hist-room cell-ell" title={r.roomName}>{r.roomName}</span></td>
-                      <td>{r.dur ?? "—"}</td>
+                      <td>
+                        <span className="cell-ell" title={rowHasTitle(r) ? `${r.title} (${r.roomName})` : r.roomName}>
+                          {rowTitle(r)}
+                          {rowHasTitle(r) && <span className="hist-room"> ({r.roomName})</span>}
+                        </span>
+                      </td>
+                      <td className="dur">{rowDur(r) ?? "—"}</td>
                       <td className="num">{r.participantCount ?? "—"}</td>
                       <td className="num">{r.segmentCount}</td>
                       <td className="num">{r.recCount}</td>
-                      <td>
-                        <span className={`hist-status${r.kind === "orphan" ? " orphan" : r.meeting.status === "active" ? " active" : ""}`}>
-                          {r.kind === "orphan" ? "仅录音" : r.meeting.status === "active" ? "进行中" : "已结束"}
-                        </span>
-                      </td>
-                      <td>
-                        <button
-                          className="hist-detail-btn"
-                          onClick={(e) => { e.stopPropagation(); setDetailKey(r.key); }}
-                        >
-                          详情
-                        </button>
-                      </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
             <Pager
-              page={cur}
+              page={page}
               pageSize={pageSize}
-              total={rows.length}
+              total={total}
               onPage={setPage}
               onPageSize={setPageSize}
             />
@@ -734,14 +685,12 @@ export default function MeetingHistory({ identity, onBack }) {
           <aside className="hist-drawer" role="dialog" aria-modal="true" aria-label="会议详情">
             <header className="hist-drawer-head">
               <div className="hist-drawer-title">
-                <b title={detailRow.title}>{detailRow.title}</b>
-                <span className={`hist-status${detailRow.kind === "orphan" ? " orphan" : detailRow.meeting.status === "active" ? " active" : ""}`}>
-                  {detailRow.kind === "orphan" ? "仅录音" : detailRow.meeting.status === "active" ? "进行中" : "已结束"}
-                </span>
+                <b title={rowTitle(detailRow)}>{rowTitle(detailRow)}</b>
+                <span className={`hist-status${rowStatus(detailRow).cls}`}>{rowStatus(detailRow).label}</span>
               </div>
               <div className="hist-drawer-meta">
                 <span>{fmtDateTime(detailRow.startedAt)}</span>
-                {detailRow.dur && <span>· {detailRow.dur}</span>}
+                {rowDur(detailRow) && <span>· {rowDur(detailRow)}</span>}
                 {detailRow.participantCount != null && <span>· {detailRow.participantCount} 人</span>}
                 <span>· {detailRow.segmentCount} 条转写</span>
                 <span>· {detailRow.recCount} 段录音</span>
@@ -751,15 +700,15 @@ export default function MeetingHistory({ identity, onBack }) {
             <div className="hist-drawer-body" key={detailRow.key}>
               {detailRow.kind === "meeting" ? (
                 <MeetingBody
-                  meeting={detailRow.meeting}
-                  recordings={detailRecs}
+                  meeting={detailMeeting}
+                  recordings={detailRow.recordings ?? []}
                   onDelete={setPendingDelete}
                 />
               ) : (
                 <>
                   <div className="hint">该会议未开启 AI 转写，因此没有转写场次记录，仅有录音。</div>
                   <div className="hist-section-title">录音</div>
-                  {detailRecs.map((r) => <RecordingItem key={r.id} rec={r} onDelete={setPendingDelete} />)}
+                  {(detailRow.recordings ?? []).map((r) => <RecordingItem key={r.id} rec={r} onDelete={setPendingDelete} />)}
                 </>
               )}
             </div>

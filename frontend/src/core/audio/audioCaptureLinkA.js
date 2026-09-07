@@ -51,6 +51,8 @@ export class AudioCaptureLinkA {
     this.gatewayWsUrl = opts.gatewayWsUrl;
     // 首页选择的识别模型: SenseVoiceSmall | paraformer-zh-streaming (透传给 gateway)
     this.asrModel = opts.asrModel || "SenseVoiceSmall";
+    // 会议级"声纹识别"开关: true 时网关以 spk_mode=diarize 建 ASR 会话(单设备多人分离)
+    this.spkVoiceprint = opts.spkVoiceprint === true;
     this.onStatus = opts.onStatus || (() => {});
     // 采集实际生效设置回调(info|null): 供上层打日志/排障用
     this.onTrackSettings = opts.onTrackSettings || (() => {});
@@ -208,6 +210,17 @@ export class AudioCaptureLinkA {
   }
 
   /**
+   * 会议内开关声纹识别: 同 setAsrModel, 走控制帧让网关重建 ASR session。
+   * 未连接时只更新字段, 下次注册帧生效(所以状态同步必须无条件调用, 不看连接态)。
+   */
+  async setVoiceprint(enabled) {
+    this.spkVoiceprint = enabled === true;
+    if (this._ws && this._ws.readyState === WebSocket.OPEN) {
+      this._ws.send(JSON.stringify({ type: "set_voiceprint", enabled: this.spkVoiceprint }));
+    }
+  }
+
+  /**
    * @param {boolean} first 首次连接(start 内): 失败走 reject;
    *   重连路径: 失败等下次退避重试, 不抛出。
    */
@@ -243,6 +256,7 @@ export class AudioCaptureLinkA {
           sampleRate: this._sr,
           channels: 1,
           asrModel: this.asrModel,
+          spkVoiceprint: this.spkVoiceprint,
         }));
         settled = true;
         this._pendingConnectFail = null;

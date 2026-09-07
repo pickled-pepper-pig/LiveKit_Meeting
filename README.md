@@ -110,11 +110,15 @@ Phase 1-F：会议业务能力
 > - 顶栏录制胶囊常驻：未录制时是入口按钮；录制中显示红点呼吸 + 计时；`stopping` 显示黄色"处理中"。
 >   `stop` 只推进到 `stopping`，终态由 `egress_ended` webhook 异步写入 → 前端每 5s 轮询到终态。
 > - 入会即拉一次录制列表，可恢复"他人已开启的录制"状态（刷新页面/晚入会同样可见）。
-> - 历史会议页：会议场次（`/api/meetings`）+ 该场转写（`/api/transcript-history?meetingId=`）
->   + 该场录音（`Recording.MeetingId` 精确匹配，早期 NULL 行按房间+时间窗兜底）。
+> - 历史会议页：**服务端真分页**的表格 + 右侧详情抽屉。行集是「会议场次」与「仅录音房间」的混排，
+>   一次 `GET /api/meetings?page=&pageSize=&from=&to=&q=` 返回 `{total,page,pageSize,rows}`，
+>   `rows[].recordings` 即该行的录音（点开抽屉直接用，不再拉全量 `/api/recordings`）；
+>   该场转写另取 `/api/transcript-history?meetingId=`。
+>   **孤儿（仅录音）判定在 SQL 侧完成**：前端只持有当页若干行，若在前端判定会把
+>   "会议落在别的页"的录音全部误判成孤儿；时间范围只作分页边界，不是孤儿的判据。
 > - **删除录音**：二次确认；先删 MinIO 对象再删库行（防孤儿文件），进行中录音 409 拒删。
 >   房间内严格校验主持人（取自 join token）；会议进行中但请求无 token → 403；
->   房间已消失（历史页）则放行并记 `AUDIT DELETE` 审计日志。
+>   房间已消失（历史页）则放行并写 `dbo.AuditLog`（该场景身份无从校验，`ActorKnown=0`）。
 > - **presigned URL 按需签**：列表接口**不**返回 `downloadUrl`（`?withUrl=1` 才签，仅测试用）；
 >   播放哪条才 `GET /api/recordings/:id/url` 签哪条，前端在行进入可视区时自动取（TTL 3600s）。
 > - **presigned URL 跨设备**：签名 host 由 egress-ctl `.env` 的 `S3_PUBLIC_ENDPOINT` 决定，
@@ -341,6 +345,7 @@ Phase 0 实验表明两条链路各有价值，最终架构按"用途"分工而�
 ```
 livikit_meeting/
 ├── infra/livekit/          # LiveKit Server + Egress + Redis + MinIO + PostgreSQL (docker compose)
+├── infra/app/              # 六个应用服务的容器编排 (compose + 共用 Dockerfile；见技术方案 §11 5.5)
 ├── backend/
 │   ├── token-service/      # 签发 LiveKit token (用户名+room), 端口 7890
 │   ├── audio-gateway/      # 接收 A/B 两链路 PCM + Fake ASR + Speaker Transcript, 端口 7882
@@ -376,10 +381,13 @@ cd backend/audio-gateway && npm i
 cd backend/egress-ctl && npm i
 
 # 以后：一键启动/停止/查看（后台 nohup + PID + logs/）
-./scripts/start-all.sh          # 启动 token/gateway/egress-ctl/plain-frontend/wss-proxy
+./scripts/start-all.sh          # 启动 token/asr-service/gateway/egress-ctl/plain-frontend/wss-proxy
 ./scripts/status.sh             # 查看运行状态与端口
 ./scripts/stop-all.sh           # 停止全部（发 SIGTERM，各服务优雅退出）
-./scripts/start-all.sh gateway  # 也可只启单个
+./scripts/start-all.sh gateway  # 也可只启单个/几个
+./scripts/stop-all.sh gateway   # 也可只停单个/几个（服务名写错会报错退出，不会退化成停全部）
+# 服务清单唯一来源是 scripts/services.sh；pid 丢失但端口有人监听时，
+# start-all.sh 会反查端口并把确认属于本服务的进程认领回 .run/（绝不 kill 现有进程）
 ```
 
 > 链路B 需在 livekit.yaml 的 `webhook.urls` 配置 `http://host.docker.internal:7889/webhook`。
@@ -401,6 +409,23 @@ cd frontend && npm i && npm run dev        # http://localhost:5173
 创建页等空闲状态直接自动刷新；会议中只显示一条提示 + 「立即更新」，绝不打断正在进行的会议。
 
 打开多个浏览器窗口（或隐身窗口），用不同姓名（Alice/Bob）加入同一会议室。
+
+### 4) 可选：把上面 2)+3) 的六个进程整体跑在容器里
+
+与宿主机进程模式**二选一**（同一组端口不能两边同时占）。设计取舍与踩过的坑记在技术方案 §11 的 5.5：
+
+```bash
+cd infra/livekit && docker compose up -d           # 基础设施栈照旧
+./scripts/stop-all.sh                              # 先停掉宿主机那六个进程
+cp infra/app/.env.example infra/app/.env           # ⚠ 至少改 ASR_MODEL_CACHE 与 S3_PUBLIC_ENDPOINT
+docker compose -f infra/app/docker-compose.yml up -d --build
+docker compose -f infra/app/docker-compose.yml ps  # 除 asr-service 外应几秒内 healthy
+```
+
+- 机密不复制：compose 的 `env_file` 直接指向各服务既有的 `.env`，`infra/app/.env` 只放部署侧可调项。
+- `ASR_MODEL_CACHE` 不指过去 = 在容器里重下 3.8G 权重，期间字幕一条不出。
+- `wss-proxy` 默认不启动，需 `--profile wss`（它依赖 mkcert 生成的本机证书，证书在 gitignore 里）。
+- 看日志：`docker compose -f infra/app/docker-compose.yml logs -f gateway`。
 
 ---
 
@@ -429,21 +454,29 @@ cd frontend && npm i && npm run dev        # http://localhost:5173
 | 服务 | 端点 | 说明 |
 |---|---|---|
 | token-service | `POST /api/token` | body `{room,identity}` → `{token,serverUrl}` |
+| token-service | `GET :7890/health` | 存活(附带 `auth`/`internalAuth`/`llm`/`auditView` 四项配置开关) |
+| asr-service | `GET :7891/health` | 存活(与 WebSocket **同端口**, `process_request` 在握手前拦截; 附 `sessions` 与各模型加载状态) |
 | audio-gateway | `GET /health` | 存活 |
-| audio-gateway | `GET /stats` | 两链路 bytes/packets/active |
+| audio-gateway | `POST /audit` | **审计落库**(内部 token); token-service 在业务动作后旁路投递, 写 `dbo.AuditLog` |
+| audio-gateway | `GET /audit-logs` | **审计查询**(内部 token, 只由 token-service 调): `?page=&pageSize=&action=&actor=&room=&from=&to=&knownOnly=`; 内存模式/库不可用 → 503 + `error` |
+| audio-gateway | `POST /audit-purge` | **立即执行一轮保留策略清理**(内部 token), 返回 `{ok,retentionDays,lastDeleted}`; 平时无需调用(启动 + 每 6h 自动) |
+| audio-gateway | `GET /metrics` | **Prometheus 文本格式**(内部 token), 约 20 个指标: 进程 / 两链路 bytes·packets·active / 参与者与房间 / ASR 会话与容量 / 持久化计数 / 保留策略。含会议规模数据故放在鉴权之后 |
+| audio-gateway | `GET /stats` | 两链路 bytes/packets/active(`/metrics` 的 JSON 前身, 保留给排障) |
 | audio-gateway | `WS /ws/audio?subscribe=1` | 订阅 transcript 事件 |
 | audio-gateway | `WS /ws/audio` | 链路A 客户端直推 PCM |
 | audio-gateway | `WS /ws/egress?room&participant&track` | 链路B Egress 接收端 |
 | audio-gateway | `GET /transcript?room=` | 该房间"最近一场" final 转写(Phase 1-D 落库) |
 | audio-gateway | `GET /transcript?meetingId=` | **指定历史场次**的 final 转写(历史会议页) |
-| audio-gateway | `GET /meetings` | 会议列表(含 segmentCount) |
+| audio-gateway | `GET /meetings` | 会议列表(含 segmentCount); **无参数时返回旧形态 `{meetings:[…]}`**, 带 `page` 时改为分页行集(见下一行) |
+| audio-gateway | `GET /meetings?page=&pageSize=&from=&to=&q=` | **历史页统一行集**(会议场次 + 仅录音房间混排, 孤儿判定/排序/筛选/计数全在 SQL 侧) → `{total,page,pageSize,rows:[{key,kind,meetingId,roomName,title,status,startedAt,endedAt,segmentCount,participantCount,recCount,recordings:[…]}]}`; `from`/`to` 为 epoch 毫秒, `pageSize` 上限 200 |
 | token-service | `POST /api/recording/start` | **开始录制**(需主持人) body `{room,title?}` + `Authorization: Bearer <join token>` → 转发 egress-ctl |
 | token-service | `POST /api/recording/stop` | **停止录制**(需主持人) body `{room}` + Bearer |
 | token-service | `GET /api/recordings[?room=&meetingId=]` | 录制列表(全员可看, 轻量: 不含签名 URL; `&withUrl=1` 才逐条签) |
 | token-service | `GET /api/recordings/:id/url` | **按需签**单条 presigned 试听/下载 URL(全员可看, TTL 3600s) |
 | token-service | `DELETE /api/recordings/:id?room=` | **删除录音**(房间内仅主持人; 房间已消失则放行+审计) |
-| token-service | `GET /api/meetings` | 历史会议场次列表(转发 gateway /meetings) |
+| token-service | `GET /api/meetings[?page=&pageSize=&from=&to=&q=]` | 历史会议列表(仅透传 query 给 gateway `/meetings`, 参数含义见上一行) |
 | token-service | `GET /api/transcript-history?room=｜?meetingId=[&all=1]` | 转写历史(默认截最近 `HISTORY_MAX=500` 条; `all=1` 取整场, 导出用) |
+| token-service | `GET /api/audit-logs` | **审计日志查询(需 `X-Audit-Token: $AUDIT_VIEW_TOKEN`)**: 参数透传给 gateway `/audit-logs`。未配置口令 → 一律 401(fail-closed); 内存模式/库不可用 → 503(**≠ 没有记录**)。前端入口: 创建页「🧾 查看审计日志」 |
 | egress-ctl | `GET :7889/health` | 存活 |
 | egress-ctl | `POST :7889/api/recording/start` | 开始录制 body `{room,title?}` (Phase 1-E) |
 | egress-ctl | `POST :7889/api/recording/stop` | 停止录制 body `{room}` 或 `{egressId}` |
@@ -458,6 +491,13 @@ cd frontend && npm i && npm run dev        # http://localhost:5173
 > 浏览器不持有；**未配置 `INTERNAL_TOKEN` 时退回全开放**（仅本机开发，启动日志会告警）。
 > 密钥不替代网络隔离：生产仍须确保 7882/7889 不对客户端可达。真权限(SSO+RBAC)属 Phase 5 后续。
 > "仅主持人"这类业务权限仍由 token-service 代理层校验。
+
+> 审计日志查询(`GET /api/audit-logs`)用**独立的只读口令 `AUDIT_VIEW_TOKEN`**(放 token-service `.env` 或仓库根 `.env`)，
+> 而不是 join token 身份白名单——因为 `/api/token` 本身无鉴权，任何人都能给任意 identity 签一枚合法令牌，
+> 拿它当凭证等于没有门槛。**未配置该口令时查询功能整体禁用(一律 401)**。
+> 已知局限: 共享口令无逐人认证、无法撤销单人，逐人审计要等 Phase 5-B 的 SSO。
+> 保留策略在 gateway `.env`: `AUDIT_RETENTION_DAYS`(默认 365, `0`=永久需显式声明) +
+> `AUDIT_PURGE_INTERVAL_MS`(默认 6h)，详见技术方案 §11 的 5.3。
 
 > 前端录制统一走 token-service(:7890) 同源入口：启停由 token-service **验签入会 join token**
 > （`roomAdmin` grant ∧ `metadata.host` 双条件）后转发 egress-ctl(:7889)；列表/URL 全员可看。

@@ -1,9 +1,11 @@
 // livikit_meeting - App 根
-// 三态视图(不引入路由库): join(创建/入会页) | meeting(会议室) | history(历史会议)
-//   识别模型/AI转写 在会议室内控制(会议级同步); 历史会议列出各场次转写与录音
+// 视图(不引入路由库): join(创建/入会页) | meeting(会议室) | history(历史会议) | audit(审计日志)
+//   识别模型/AI转写 在会议室内控制(会议级同步); 历史会议列出各场次转写与录音;
+//   审计面向运维/合规, 需要独立的只读口令(见 core/api/audit.js)
 import React, { useEffect, useState } from "react";
 import MeetingRoom from "./meeting/MeetingRoom.jsx";
 import MeetingHistory from "./meeting/MeetingHistory.jsx";
+import AuditLogView from "./meeting/AuditLogView.jsx";
 import { startUpdateCheck } from "./core/updateCheck.js";
 import silanLogo from "./assets/silan.png";
 
@@ -95,8 +97,39 @@ export default function App() {
     return <MeetingHistory identity={identity} onBack={() => setView("join")} />;
   }
 
+  if (view === "audit") {
+    return <AuditLogView onBack={() => setView("join")} />;
+  }
+
   return (
     <div className="pj-wrap">
+      {/* 右上角常驻图标入口: 历史会议 / 审计日志
+          审计真正的门槛在服务端口令(AUDIT_VIEW_TOKEN), 未配置时点进来只会
+          看到"口令无效"。刻意不按身份隐藏入口 —— 本服务在 SSO 之前无从判断谁是谁。 */}
+      <nav className="pj-corner-nav" aria-label="功能入口">
+        <button
+          type="button"
+          className="pj-corner-btn"
+          title="查看历史会议与录音"
+          aria-label="查看历史会议与录音"
+          onClick={() => setView("history")}
+        >
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M3 12a9 9 0 1 0 3-6.7" /><polyline points="3 4 3 8 7 8" /><polyline points="12 7 12 12 15.5 14" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          className="pj-corner-btn"
+          title="查看审计日志"
+          aria-label="查看审计日志"
+          onClick={() => setView("audit")}
+        >
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+            <rect x="4" y="3" width="16" height="18" rx="2" /><path d="M8 8h8" /><path d="M8 12h8" /><path d="M8 16h5" />
+          </svg>
+        </button>
+      </nav>
       <form className="pj-card" onSubmit={handleJoin}>
         <div className="pj-head">
           <div className="pj-brand">
@@ -174,16 +207,13 @@ export default function App() {
         </div>
 
         <button className="primary pj-join-btn" type="submit">创建会议</button>
-        <button className="pj-history-btn" type="button" onClick={() => setView("history")}>
-          📚 查看历史会议与录音
-        </button>
 
         <div className="pj-tips">
           <div className="pj-tips-title">使用说明</div>
           <ul>
             {/* <li>填好房间名和用户名，点「创建会议」即可入会</li> */}
             <li>房间名相同即为同一场会议；先加入的人是主持人，可管控他人麦克风/摄像头</li>
-            <li>语音转写：入会后在顶栏开启，实时字幕可在「字幕」面板查看</li>
+            {/* <li>语音转写：入会后在顶栏开启，实时字幕可在「字幕」面板查看</li> */}
             <li>请勿开 VPN，否则页面可能会无法加载</li>
           </ul>
         </div>
