@@ -17,6 +17,11 @@ function generateRoomName() {
   return s;
 }
 
+// 审计入口暂时隐藏: 功能未定稿前不让普通用户看到这个图标。
+// 只隐藏入口 —— 视图组件、/api/audit-logs 接口、服务端口令门槛都原样保留;
+// 恢复时把此开关改回 true 重新构建即可。
+const SHOW_AUDIT_ENTRY = false;
+
 export default function App() {
   // 支持邀请链接 ?room=xxx 直达指定会议室; 否则使用固定默认房间名(🎲 按钮仍可随机)
   const [roomName, setRoomName] = useState(() => {
@@ -103,7 +108,7 @@ export default function App() {
 
   return (
     <div className="pj-wrap">
-      {/* 右上角常驻图标入口: 历史会议 / 审计日志
+      {/* 右上角常驻图标入口: 历史会议 / 审计日志(暂隐藏, 见 SHOW_AUDIT_ENTRY)
           审计真正的门槛在服务端口令(AUDIT_VIEW_TOKEN), 未配置时点进来只会
           看到"口令无效"。刻意不按身份隐藏入口 —— 本服务在 SSO 之前无从判断谁是谁。 */}
       <nav className="pj-corner-nav" aria-label="功能入口">
@@ -118,17 +123,19 @@ export default function App() {
             <path d="M3 12a9 9 0 1 0 3-6.7" /><polyline points="3 4 3 8 7 8" /><polyline points="12 7 12 12 15.5 14" />
           </svg>
         </button>
-        <button
-          type="button"
-          className="pj-corner-btn"
-          title="查看审计日志"
-          aria-label="查看审计日志"
-          onClick={() => setView("audit")}
-        >
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-            <rect x="4" y="3" width="16" height="18" rx="2" /><path d="M8 8h8" /><path d="M8 12h8" /><path d="M8 16h5" />
-          </svg>
-        </button>
+        {SHOW_AUDIT_ENTRY && (
+          <button
+            type="button"
+            className="pj-corner-btn"
+            title="查看审计日志"
+            aria-label="查看审计日志"
+            onClick={() => setView("audit")}
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+              <rect x="4" y="3" width="16" height="18" rx="2" /><path d="M8 8h8" /><path d="M8 12h8" /><path d="M8 16h5" />
+            </svg>
+          </button>
+        )}
       </nav>
       <form className="pj-card" onSubmit={handleJoin}>
         <div className="pj-head">
