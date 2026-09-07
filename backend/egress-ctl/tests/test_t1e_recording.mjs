@@ -1,13 +1,23 @@
 // Phase 1-E - 录制链路自动化验证 (RoomComposite Egress -> MinIO -> SQL Server)
 //
-// 流程: 创建房间(server SDK) -> POST start -> 等 10s -> POST stop
+// 流程: 创建房间(server SDK) -> 拉起 audio_bot 推流 -> POST start -> 等 10s -> POST stop
 //       -> 轮询 GET /api/recordings 直到 completed -> 校验 presigned URL 可下载
-// 说明: 空房间录出来的是静音文件, 用于验证"发起->落盘->收尾->记账->下载"整条链路;
-//       真实人声验证请用浏览器入会后手动录制(tests 目录另有说明)。
-// 用法: node tests/test_t1e_recording.mjs
+//
+// 为什么要自己拉 audio_bot 而不是直接录空房间: 录制请求是 sourceType=SDK 且未开
+// syncSource, 但本机 LiveKit 实测仍要等房间出现**第一个发布者**才发开始信号 ——
+// 空房间会以 `Start signal not received`(HTTP 412) aborted 收尾, 于是本脚本会判失败。
+// bot 推的是 440Hz 正弦波(无头环境没有真麦克风), 录出来的文件可试听但不是人声;
+// 真实人声验证请用浏览器入会后手动录制(tests 目录另有说明)。
+//
+// 用法: node tests/test_t1e_recording.mjs [roomName]
+import { spawn } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { RoomServiceClient } from "livekit-server-sdk";
 // egress-ctl(:7889) 已启用内部鉴权: 导入即对内部端口自动带 token
 import "../../../tests/lib/internal-auth.mjs";
+
+const HERE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const CTL = "http://localhost:7889";
 const LK_URL = "http://localhost:7880";
@@ -37,9 +47,18 @@ async function get(path) {
 setTimeout(() => { console.log("[rec] WATCHDOG timeout"); process.exit(2); }, 120000);
 
 console.log(`[rec] room=${ROOM}`);
-// 1. 创建房间(空房间, egress worker 加入后房间即活跃)
+// 1. 创建房间
 await api.createRoom({ name: ROOM, emptyTimeout: 120 });
 console.log("[rec] room created");
+
+// 1.5 拉一个音频 bot 推流(见文件头): 房间没有发布者时 egress 收不到开始信号,
+//     会以 `Start signal not received` aborted 收尾 —— 那不是本脚本要验的东西。
+const bot = spawn("node", ["tests/audio_bot.mjs", ROOM, "BotA", "25"], {
+  cwd: HERE,
+  stdio: "ignore",
+});
+bot.on("exit", (code) => code !== 0 && console.log(`[rec] audio bot 提前退出 code=${code}`));
+await new Promise((r) => setTimeout(r, 4000)); // 等 bot 入会并发布轨道
 
 // 2. 开始录制
 const start = await post("/api/recording/start", { room: ROOM, title: "E2E 自动化录制" });
@@ -50,7 +69,7 @@ const recId = start.json.id;
 const dup = await post("/api/recording/start", { room: ROOM });
 check("重复 start 返回 409", dup.status === 409, `status=${dup.status}`);
 
-// 4. 等 10 秒(录制内容: 静音)
+// 4. 等 10 秒(录制内容: bot 的 440Hz 正弦波)
 console.log("[rec] recording 10s...");
 await new Promise((r) => setTimeout(r, 10000));
 
@@ -78,9 +97,11 @@ if (rec?.status === "completed") {
   if (urlRes.json.url) {
     const dl = await fetch(urlRes.json.url, { headers: { Range: "bytes=0-1" } });
     check("MinIO 文件可下载(HTTP 200/206)", dl.status === 200 || dl.status === 206, `http=${dl.status}`);
-    const head = await fetch(urlRes.json.url, { method: "HEAD" });
-    console.log(`[rec] content-type=${head.headers.get("content-type")} length=${head.headers.get("content-length")}`);
-    check("MP3 容器 content-type", String(head.headers.get("content-type")).includes("audio") || String(head.headers.get("content-type")).includes("mpeg"), head.headers.get("content-type"));
+    // content-type 取自上面那个 GET 响应, 不能再发 HEAD: presigned URL 是按方法签名的,
+    // 只签了 GET, HEAD 会被 MinIO 判成 SignatureDoesNotMatch 而返回 403(空响应头)。
+    const ct = dl.headers.get("content-type");
+    console.log(`[rec] content-type=${ct} content-range=${dl.headers.get("content-range")}`);
+    check("MP3 容器 content-type", String(ct).includes("audio") || String(ct).includes("mpeg"), String(ct));
   }
 }
 

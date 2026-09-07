@@ -1,0 +1,36 @@
+# livikit_meeting - asr-service 容器专用依赖
+#
+# ── 为什么单独一份，而不是复用 requirements.txt ──────────────────────────
+# requirements.txt 服务宿主机，那里注明「torch 由环境提供、不在此固定版本」—— 宿主机
+# 跑的是系统 python3，torch 早就装在那儿了。容器里没这个前提: 镜像就是干净环境，
+# 一切依赖都得自己装齐，包括 torch。
+#
+# ── 为什么每个版本都钉死（这是本文件存在的意义）──────────────────────────
+# 不钉的漂移**不报错**。funasr 声明依赖 torch 时不带版本约束，交给解析器就会被带到
+# 最新 torch；第一次构建时实测漂到 funasr 1.4.14 / modelscope 1.39.1 / websockets 17.1，
+# 而宿主机上跑了很久、真实会议验证过的是下面这一组:
+#   funasr 1.3.30 / modelscope 1.37.1 / numpy 1.26.4 / torch 2.8.0 / websockets 15.0.1
+# 漂移的后果不是装不上，而是识别结果与内存占用悄悄变化 —— 表现为字幕质量下降却没有任何
+# 报错可查。识别类系统最怕的就是这种"看起来在跑但结果变了"，因此这里全钉。
+#
+# ⚠ 一处**已知且有意**的差异: 解释器版本。宿主机跑的是系统 python3(实测 3.9)，
+#   容器镜像是 3.12。原因是系统 python 无法搬进容器，而 3.9 在 slim 镜像里要自己编译。
+#   这组依赖在 3.12 上必须实测过才算数 —— 见 docs/技术方案.md §11 的 5.5 小节。
+#
+# 只在本文件与 Dockerfile.asr 里使用；宿主机开发继续用 requirements.txt，两条路互不影响。
+
+torch==2.8.0
+torchaudio==2.8.0
+
+funasr==1.3.30
+modelscope==1.37.1
+numpy==1.26.4
+websockets==15.0.1
+
+# transformers 必须留在 4.x: 容器首次解析时它被带到 5.16.1(funasr 1.4 的约束)，
+# 换回 funasr 1.3.30 后仍可能被别的路径拉高。5.x 改了 AutoModel 侧的权重加载路径，
+# paraformer/ct-punc 加载会失败 —— 而失败发生在首次识别时，不是启动时。
+transformers<5
+
+# 不装 modelscope/funasr 的可选大件(opencv/timm 等): 本服务只跑 paraformer-zh-streaming
+# + ct-punc + CAM++，用不到的依赖会把镜像推高 GB 级。真需要时再按需加。

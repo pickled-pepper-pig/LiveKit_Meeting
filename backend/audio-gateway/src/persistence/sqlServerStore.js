@@ -16,7 +16,9 @@ import { normAiItems } from "./transcriptStore.js";
 // 会议"空闲宽限": 同名房间在该时间内重新入会视为同一场会议的延续
 // (断开重连、刷新页面、关掉再开 AI 转写都会让链路A 连接短暂断开 -> 会议被标记 ended);
 // 超过宽限再进同名房间 = 开新的一场, 问答/总结上下文不再混入上次会议内容。
-const MEETING_IDLE_GRACE_MS = Number(process.env.MEETING_IDLE_GRACE_MS ?? 5 * 60 * 1000);
+// 导出给 ASR 侧共用(asrSessionManager 拿它判"说话人注册表是否换场") —— 两处必须是
+// 同一个口径, 否则会出现"库里还是同一场会议, 但说话人编号已重排"的割裂。
+export const MEETING_IDLE_GRACE_MS = Number(process.env.MEETING_IDLE_GRACE_MS ?? 5 * 60 * 1000);
 
 // 幂等建表 DDL(无 GO; tedious 不支持 GO, 每个元素作为一个 batch 执行)
 const DDL = [
@@ -110,7 +112,146 @@ const DDL = [
      );
      CREATE INDEX IX_MT_MeetingId ON dbo.MeetingTodo (MeetingId);
    END`,
+  // Recording 由 egress-ctl 维护(本服务只读), 只在它启动过之后才存在。历史页统一行集
+  // (见 listHistoryRows) 要 JOIN 它, 而 SELECT 里的不存在对象是**编译期**错误 —— 整条语句
+  // 直接失败, 不是返回空。故在此幂等补一份空表(与 sql/init.sql、egress-ctl 的 DDL 同结构同
+  // 约束名, 谁先建都一样)。
+  `IF OBJECT_ID(N'dbo.Recording', N'U') IS NULL
+   BEGIN
+     CREATE TABLE dbo.Recording (
+       Id          BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_Recording PRIMARY KEY,
+       RoomName    NVARCHAR(128)         NOT NULL,
+       EgressId    NVARCHAR(64)          NULL,
+       Status      NVARCHAR(16)          NOT NULL CONSTRAINT DF_Recording_Status DEFAULT N'starting',
+       FilePath    NVARCHAR(512)         NULL,
+       FileSize    BIGINT                NULL,
+       DurationMs  BIGINT                NULL,
+       Title       NVARCHAR(256)         NULL,
+       Error       NVARCHAR(1024)        NULL,
+       StartedAt   DATETIME2(3)          NOT NULL CONSTRAINT DF_Recording_StartedAt DEFAULT SYSUTCDATETIME(),
+       EndedAt     DATETIME2(3)          NULL
+     );
+     CREATE INDEX IX_Recording_Room  ON dbo.Recording (RoomName, StartedAt);
+     CREATE INDEX IX_Recording_Egress ON dbo.Recording (EgressId);
+   END`,
+  // 历史页按 (RoomName, StartedAt) 反查录音归属, MeetingId 列由 egress-ctl 补,
+  // 这里只补索引(列不存在时跳过, 避免 egress-ctl 尚未初始化时报错)。
+  `IF COL_LENGTH(N'dbo.Recording', N'MeetingId') IS NOT NULL
+     AND NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Recording_Meeting' AND object_id = OBJECT_ID(N'dbo.Recording'))
+     CREATE INDEX IX_Recording_Meeting ON dbo.Recording (MeetingId, StartedAt);`,
+  // AuditLog (Phase 5 审计). 写入方是 token-service(它才有可信的操作者身份:
+  // join token 验签后的 identity), 但 token-service 刻意不引入 mssql 依赖 ——
+  // 经 POST /audit 走本服务落库, 与本服务已有的 gwFetch 出站方向一致。
+  //
+  // 表设计上最值得留一笔的是 ActorKnown: 身份有两种成色 —— 验签通过的 identity,
+  // 与"无从校验时记下的自报值"(如历史页删录音时房间已消失)。两者都写进 Actor,
+  // 但只有前者 ActorKnown=1。没有这一位, 审计日志会把可伪造的字符串和可信身份混在
+  // 同一列里, 事后复盘时无法判断某条记录的身份到底能不能信 —— 那等于没有审计。
+  `IF OBJECT_ID(N'dbo.AuditLog', N'U') IS NULL
+   BEGIN
+     CREATE TABLE dbo.AuditLog (
+       Id         BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_AuditLog PRIMARY KEY,
+       Actor      NVARCHAR(128)         NULL,
+       ActorKnown BIT                   NOT NULL CONSTRAINT DF_Audit_ActorKnown DEFAULT 0,
+       Action     NVARCHAR(48)          NOT NULL,
+       RoomName   NVARCHAR(128)         NULL,
+       Target     NVARCHAR(128)         NULL,
+       Detail     NVARCHAR(1024)        NULL,
+       Result     NVARCHAR(16)          NOT NULL CONSTRAINT DF_Audit_Result DEFAULT N'ok',
+       Ip         NVARCHAR(64)          NULL,
+       UserAgent  NVARCHAR(256)         NULL,
+       CreatedAt  DATETIME2(3)          NOT NULL CONSTRAINT DF_Audit_CreatedAt DEFAULT SYSUTCDATETIME()
+     );
+     CREATE INDEX IX_Audit_Created ON dbo.AuditLog (CreatedAt);
+     CREATE INDEX IX_Audit_Room ON dbo.AuditLog (RoomName, CreatedAt);
+     CREATE INDEX IX_Audit_Action ON dbo.AuditLog (Action, CreatedAt);
+   END`,
 ];
+
+// ---------------------------------------------------------------------------
+// 历史会议页: 会议场次 + "仅录音"房间的混排行集(口径说明见 listHistoryRows)
+// ---------------------------------------------------------------------------
+
+// 孤儿: 既没有指向有效场次的 MeetingId, 同房间也没有任何场次的时间窗能罩住它。
+// 与前端旧的 groupRecordingsByMeeting 同口径, 差别只是判定发生在 SQL 侧 —— 前端只持有
+// 当页若干行, 靠它判定会把"会议不在当页"的录音全部误判成孤儿。
+const ORPHAN_SQL = `(r.MeetingId IS NULL OR NOT EXISTS (SELECT 1 FROM dbo.Meeting m2 WHERE m2.Id = r.MeetingId))
+             AND NOT EXISTS (
+                  SELECT 1 FROM dbo.Meeting m
+                  WHERE m.RoomName = r.RoomName
+                    AND r.StartedAt >= DATEADD(second, -60, m.StartedAt)
+                    AND r.StartedAt <= DATEADD(second, 60, ISNULL(m.EndedAt, DATEADD(hour, 24, m.StartedAt))))`;
+
+// 一条录音"属于"某一行:
+//   meeting 行 -> MeetingId 精确命中; 早期行 MeetingId 为 NULL 时退回"同房间 + 开始时间
+//                落在场次时间窗内"(前后各容差 60s; EndedAt 缺失说明场次仍 active, 放宽
+//                24h —— 录制收尾通常略晚于场次结束时间)。场次行本身按场次时间入选, 它
+//                名下的录音不再按时间二次过滤 —— 录音属于那场会议, 与查询窗口无关。
+//   orphan 行  -> 必须再次套孤儿条件, 不能只按 RoomName: 被复用的房间可能同时有
+//                "落在某场次窗口内"的录音和孤儿录音, 只按房间名会把前者也算进仅录音行。
+//                并且要跟着 @from/@to 收敛: 仅录音行是"从这段时间的录音反推出来的伪场次"
+//                (行上显示的时间也取自范围内的录音), 若录音不按同一窗口过滤, 表里的
+//                录音段数会把范围外的也算进来, 与行的入选依据对不上。
+// p = 行, r = 录音。
+const BELONGS_SQL = `(
+       (p.Kind = N'meeting' AND (
+             r.MeetingId = p.MeetingId
+          OR (r.MeetingId IS NULL AND r.RoomName = p.RoomName
+              AND r.StartedAt >= DATEADD(second, -60, p.StartedAt)
+              AND r.StartedAt <= DATEADD(second, 60, ISNULL(p.EndedAt, DATEADD(hour, 24, p.StartedAt))))))
+    OR (p.Kind = N'orphan'  AND r.RoomName = p.RoomName AND ${ORPHAN_SQL}
+        AND (@from IS NULL OR r.StartedAt >= @from)
+        AND (@to   IS NULL OR r.StartedAt <= @to))
+    )`;
+
+// 表变量而非 #temp 表: 连接池会复用连接, 跨请求残留的 #rows 会让下一个请求一建表就报
+// "有一个已存在的对象"。表变量的作用域就是这一次提交。
+const LIST_HISTORY_SQL = `
+DECLARE @rows TABLE (
+  Kind      NVARCHAR(8)   NOT NULL,
+  MeetingId BIGINT        NULL,
+  RoomName  NVARCHAR(128) NOT NULL,
+  Title     NVARCHAR(256) NULL,
+  Status    NVARCHAR(16)  NOT NULL,
+  StartedAt DATETIME2(3)  NOT NULL,
+  EndedAt   DATETIME2(3)  NULL,
+  RowKey    NVARCHAR(160) NOT NULL
+);
+
+INSERT INTO @rows
+  SELECT N'meeting', m.Id, m.RoomName, m.Title, m.Status, m.StartedAt, m.EndedAt,
+         N'm:' + CONVERT(NVARCHAR(32), m.Id)
+  FROM dbo.Meeting m
+  WHERE (@from IS NULL OR m.StartedAt >= @from)
+    AND (@to   IS NULL OR m.StartedAt <= @to)
+    AND (@q    IS NULL OR m.RoomName LIKE @q OR m.Title LIKE @q)
+  UNION ALL
+  SELECT N'orphan', NULL, o.RoomName, NULL, N'orphan', o.FirstAt, NULL, N'room:' + o.RoomName
+  FROM (SELECT r.RoomName, MIN(r.StartedAt) AS FirstAt
+          FROM dbo.Recording r
+          WHERE ${ORPHAN_SQL}
+            AND (@from IS NULL OR r.StartedAt >= @from)
+            AND (@to   IS NULL OR r.StartedAt <= @to)
+            AND (@q    IS NULL OR r.RoomName LIKE @q)
+          GROUP BY r.RoomName) o;
+
+-- 1) 筛选后的总行数(分页器用)
+SELECT COUNT(*) AS Total FROM @rows;
+
+-- 2) 当页行 + 派生计数
+SELECT r.Kind, r.MeetingId, r.RoomName, r.Title, r.Status, r.StartedAt, r.EndedAt, r.RowKey,
+       (SELECT COUNT(*) FROM dbo.TranscriptSegment s WHERE s.MeetingId = r.MeetingId)        AS SegmentCount,
+       CASE WHEN r.Kind = N'orphan' THEN NULL
+            ELSE (SELECT COUNT(*) FROM dbo.MeetingParticipant mp WHERE mp.MeetingId = r.MeetingId) END AS ParticipantCount
+FROM @rows r
+ORDER BY r.StartedAt DESC OFFSET @off ROWS FETCH NEXT @size ROWS ONLY;
+
+-- 3) 当页各行名下的录音(点开抽屉即可用, 历史页无需再拉全量录音)
+SELECT p.RowKey, r.Id, r.RoomName, r.MeetingId, r.Status, r.FilePath, r.FileSize,
+       r.DurationMs, r.Title, r.Error, r.StartedAt AS RecStartedAt, r.EndedAt AS RecEndedAt
+FROM (SELECT * FROM @rows ORDER BY StartedAt DESC OFFSET @off ROWS FETCH NEXT @size ROWS ONLY) p
+JOIN dbo.Recording r ON ${BELONGS_SQL}
+ORDER BY p.StartedAt DESC, r.StartedAt ASC;`;
 
 export class SqlServerTranscriptStore {
   /**
@@ -562,6 +703,79 @@ export class SqlServerTranscriptStore {
   }
 
   /**
+   * 历史会议页的混排行集(会议场次 + "仅录音"房间), 服务端排序 + 分页。
+   *
+   * 为什么由本 store 出这个查询: 历史表一行可能是场次(Meeting)也可能是"只录制没开
+   * 转写"的房间(Recording 里没有对应场次)。两类行来自两张表, 只有在同一个库里用一条
+   * 语句 UNION 起来, 排序和 OFFSET 才有意义 —— 两边各自分页时页边界对不上。
+   *
+   * 孤儿判定也在这里(SQL 侧), 不再由前端拿全量 meetings 去比对:
+   *   前端只持有当页 10 行, 若靠它判定, 不在当页的会议其录音会被全部误判成孤儿。
+   * 口径与旧的 groupRecordingsByMeeting 一致:
+   *   MeetingId 命中某场次, 或 MeetingId 为 NULL 且同房间有场次时间窗罩住(前后各容差
+   *   60s; EndedAt 缺失时放宽 24h), 都不中才算孤儿。
+   *
+   * @param {{page?: number, pageSize?: number, from?: number|null, to?: number|null, q?: string|null}} opts
+   *   from/to: 本地日边界的毫秒时间戳; q: 房间名/标题模糊词(调用方负责加 %)
+   * @returns {Promise<{total: number, rows: Array}>}
+   */
+  async listHistoryRows({ page = 1, pageSize = 10, from = null, to = null, q = null } = {}) {
+    return this._run(async (pool) => {
+      const size = Math.min(200, Math.max(1, Math.floor(pageSize)));
+      const off = Math.max(0, (Math.floor(page) || 1) - 1) * size;
+      const req = pool
+        .request()
+        .input("off", sql.Int, off)
+        .input("size", sql.Int, size)
+        .input("from", sql.DateTime2, from == null ? null : new Date(from))
+        .input("to", sql.DateTime2, to == null ? null : new Date(to))
+        .input("q", sql.NVarChar, q);
+      const rs = (await req.query(LIST_HISTORY_SQL)).recordsets;
+      const [totalRs, rowRs, recRs] = [rs[0], rs[1], rs[2]];
+
+      // 当页录音按行归组: 一次查询带回, 历史页无需再拉全量 /api/recordings
+      const recs = new Map();
+      for (const r of recRs) {
+        const k = String(r.RowKey);
+        if (!recs.has(k)) recs.set(k, []);
+        recs.get(k).push({
+          id: Number(r.Id),
+          roomName: r.RoomName,
+          meetingId: r.MeetingId != null ? Number(r.MeetingId) : null,
+          status: r.Status,
+          filePath: r.FilePath,
+          fileSize: r.FileSize != null ? Number(r.FileSize) : null,
+          durationMs: r.DurationMs != null ? Number(r.DurationMs) : null,
+          title: r.Title,
+          error: r.Error,
+          startedAt: r.RecStartedAt,
+          endedAt: r.RecEndedAt,
+        });
+      }
+
+      const rows = rowRs.map((row) => {
+        const key = String(row.RowKey);
+        const list = recs.get(key) ?? [];
+        return {
+          key,
+          kind: row.Kind,
+          meetingId: row.MeetingId != null ? Number(row.MeetingId) : null,
+          roomName: row.RoomName,
+          title: row.Title,
+          status: row.Status,
+          startedAt: row.StartedAt,
+          endedAt: row.EndedAt,
+          segmentCount: Number(row.SegmentCount),
+          participantCount: row.ParticipantCount != null ? Number(row.ParticipantCount) : null,
+          recCount: list.length,
+          recordings: list,
+        };
+      });
+      return { total: Number(totalRs[0]?.Total ?? 0), rows };
+    }, { total: 0, rows: [] });
+  }
+
+  /**
    * 写入某一场的 AI 纪要(决策/待办/标题) —— Phase 4。
    *
    * 覆盖式重写: 先按 MeetingId 删旧再插新, 同一场重复生成不会产生重复行。
@@ -698,6 +912,147 @@ export class SqlServerTranscriptStore {
     }, null);
   }
 
+  /**
+   * 写一条审计日志。返回是否真正落库 —— 调用方(token-service)据此决定是否退回本地
+   * 日志留痕。审计是旁路: 写失败绝不能反过来影响业务请求, 故仍走 _run 的永不 reject。
+   * 截断长度与 DDL 列宽一致; 超长若交给驱动会直接抛"字符串将被截断"。
+   */
+  async saveAudit(e = {}) {
+    return this._run(async (pool) => {
+      await pool
+        .request()
+        .input("actor", sql.NVarChar(128), e.actor ?? null)
+        .input("actorKnown", sql.Bit, e.actorKnown ? 1 : 0)
+        .input("action", sql.NVarChar(48), String(e.action ?? "unknown").slice(0, 48))
+        .input("room", sql.NVarChar(128), e.room ? String(e.room).slice(0, 128) : null)
+        .input("target", sql.NVarChar(128), e.target ? String(e.target).slice(0, 128) : null)
+        .input("detail", sql.NVarChar(1024), e.detail ? String(e.detail).slice(0, 1024) : null)
+        .input("result", sql.NVarChar(16), String(e.result ?? "ok").slice(0, 16))
+        .input("ip", sql.NVarChar(64), e.ip ? String(e.ip).slice(0, 64) : null)
+        .input("ua", sql.NVarChar(256), e.userAgent ? String(e.userAgent).slice(0, 256) : null)
+        .query(`INSERT INTO dbo.AuditLog
+                  (Actor, ActorKnown, Action, RoomName, Target, Detail, Result, Ip, UserAgent)
+                VALUES (@actor, @actorKnown, @action, @room, @target, @detail, @result, @ip, @ua);`);
+      return true;
+    }, false);
+  }
+
+  /**
+   * 审计日志分页查询(历史页/审计页用)。筛选与计数全在 SQL 侧, 与 listHistoryRows 同一口径:
+   * 前端只持有当页若干行, 靠它做筛选会把"命中行落在别的页"漏掉。
+   *
+   * @param {{page?:number,pageSize?:number,action?:string|null,actor?:string|null,
+   *          room?:string|null,from?:number|null,to?:number|null,knownOnly?:boolean}} [opts]
+   *   from/to: epoch 毫秒(按 UTC 存, DATETIME2 直接比较); knownOnly: 只看身份经 join token 验签的记录
+   * @returns {Promise<{total:number,rows:Array}>}
+   */
+  async listAuditLogs({
+    page = 1, pageSize = 50, action = null, actor = null,
+    room = null, from = null, to = null, knownOnly = false,
+  } = {}) {
+    return this._run(async (pool) => {
+      const size = Math.min(200, Math.max(1, Math.floor(pageSize) || 50));
+      const off = Math.max(0, (Math.floor(page) || 1) - 1) * size;
+      const like = (v) => (v ? `%${String(v).replace(/[%_[\]^]/g, (c) => `[${c}]`)}%` : null);
+      const req = pool
+        .request()
+        .input("off", sql.Int, off)
+        .input("size", sql.Int, size)
+        .input("action", sql.NVarChar(48), action ? String(action).slice(0, 48) : null)
+        .input("actor", sql.NVarChar(128), actor ? String(actor).slice(0, 128) : null)
+        .input("room", sql.NVarChar(128), room ? String(room).slice(0, 128) : null)
+        .input("actorLike", sql.NVarChar(136), like(actor))
+        .input("from", sql.DateTime2, from == null ? null : new Date(from))
+        .input("to", sql.DateTime2, to == null ? null : new Date(to))
+        .input("knownOnly", sql.Bit, knownOnly ? 1 : 0);
+      // 两条 SELECT 同批提交: 共享同一份 WHERE, 不会出现"计数与当页口径不一致"。
+      const rs = (await req.query(`
+        SELECT COUNT(*) AS Total
+          FROM dbo.AuditLog a
+          WHERE (@action    IS NULL OR a.Action = @action)
+            AND (@room      IS NULL OR a.RoomName = @room)
+            AND (@actor     IS NULL OR a.Actor LIKE @actorLike)
+            AND (@from      IS NULL OR a.CreatedAt >= @from)
+            AND (@to        IS NULL OR a.CreatedAt <= @to)
+            AND (@knownOnly = 0     OR a.ActorKnown = 1);
+
+        SELECT a.Id, a.Actor, a.ActorKnown, a.Action, a.RoomName, a.Target,
+               a.Detail, a.Result, a.Ip, a.UserAgent, a.CreatedAt
+          FROM dbo.AuditLog a
+          WHERE (@action    IS NULL OR a.Action = @action)
+            AND (@room      IS NULL OR a.RoomName = @room)
+            AND (@actor     IS NULL OR a.Actor LIKE @actorLike)
+            AND (@from      IS NULL OR a.CreatedAt >= @from)
+            AND (@to        IS NULL OR a.CreatedAt <= @to)
+            AND (@knownOnly = 0     OR a.ActorKnown = 1)
+          ORDER BY a.CreatedAt DESC, a.Id DESC
+          OFFSET @off ROWS FETCH NEXT @size ROWS ONLY;`)).recordsets;
+      const total = Number(rs[0]?.[0]?.Total ?? 0);
+      const rows = (rs[1] ?? []).map((r) => ({
+        id: Number(r.Id),
+        actor: r.Actor,
+        actorKnown: !!r.ActorKnown,
+        action: r.Action,
+        room: r.RoomName,
+        target: r.Target,
+        detail: r.Detail,
+        result: r.Result,
+        ip: r.Ip,
+        userAgent: r.UserAgent,
+        createdAt: r.CreatedAt,
+      }));
+      return { total, rows };
+    }, { total: -1, rows: [], error: "db unavailable" });
+  }
+
+  /**
+   * 保留策略: 删除 cutoff 之前的审计行。
+   *
+   * 为什么必须有: 审计表只写不删, 一年后它就是库里最大的表, 而里面 99% 是再没人看的
+   * 流水。更糟的是审计内容含操作者身份与 IP —— 无保留期限本身就是一项合规问题。
+   *
+   * 分批 DELETE TOP 而不是一条 DELETE WHERE: 一次删掉百万行会撑大事务日志并长时间持锁,
+   * 而这张表正在被业务请求写入(saveAudit), 锁住它等于拖慢用户的删除/录制操作。
+   * 上限 200 轮 => 单轮最多约 100 万行, 再多留给下一轮(6h 后再见), 避免一次清理
+   * 把进程钉死在这里。
+   *
+   * 返回值语义: 用**清理前后 COUNT 的差分**测删除量, 而不是累加 @@ROWCOUNT。
+   * 差分还顺带排除了并发写入的干扰 —— @@ROWCOUNT 会把清理期间新写入的行数也算进来,
+   * 而调用方拿这个数去喂 Prometheus counter, 虚高的计数比没有计数更糟。
+   *
+   * @param {number} days 保留天数(<=0 视为禁用, 不删)
+   * @param {number} [batchSize] 每批行数
+   * @returns {Promise<{deleted:number, remaining:number}|null>} 库不可用时 null
+   */
+  async purgeAuditOlderThan(days, batchSize = 5000) {
+    if (!(Number(days) > 0)) return { deleted: 0, remaining: 0 };
+    const cutoff = new Date(Date.now() - Number(days) * 86400_000);
+    return this._run(async (pool) => {
+      const r = await pool
+        .request()
+        .input("cutoff", sql.DateTime2, cutoff)
+        .input("batch", sql.Int, Math.max(100, Math.floor(batchSize)))
+        .query(`
+          SET NOCOUNT ON;
+          DECLARE @before bigint = (SELECT COUNT_BIG(*) FROM dbo.AuditLog);
+          DECLARE @n int = 1, @rounds int = 0;
+          WHILE @n > 0 AND @rounds < 200 BEGIN
+            DELETE TOP (@batch) FROM dbo.AuditLog WITH (ROWLOCK)
+              WHERE CreatedAt < @cutoff;
+            SET @n = @@ROWCOUNT;
+            SET @rounds = @rounds + 1;
+          END
+          -- 不用 GREATEST(): 那是 SQL Server 2022+ 才有的函数, 本仓库要跑 Azure SQL Edge
+          -- 与更老的 SQL Server; CASE 全版本可用。夹 0 是因为清理期间若有并发写入,
+          -- 差分可能为负, 而它会被喂给单调递增的 Prometheus counter。
+          SELECT CASE WHEN @before >= (SELECT COUNT_BIG(*) FROM dbo.AuditLog)
+                      THEN @before - (SELECT COUNT_BIG(*) FROM dbo.AuditLog) ELSE 0 END AS Deleted,
+                 (SELECT COUNT_BIG(*) FROM dbo.AuditLog) AS Remaining;`);
+      const row = r.recordset?.[0];
+      return { deleted: Number(row?.Deleted ?? 0), remaining: Number(row?.Remaining ?? 0) };
+    }, null);
+  }
+
   async stats() {
     return this._run(async (pool) => {
       const r = await pool.request().query(`
@@ -706,7 +1061,8 @@ export class SqlServerTranscriptStore {
           (SELECT COUNT(*) FROM dbo.MeetingParticipant) AS participants,
           (SELECT COUNT(*) FROM dbo.TranscriptSegment) AS segments,
           (SELECT COUNT(*) FROM dbo.MeetingDecision) AS decisions,
-          (SELECT COUNT(*) FROM dbo.MeetingTodo) AS todos;`);
+          (SELECT COUNT(*) FROM dbo.MeetingTodo) AS todos,
+          (SELECT COUNT(*) FROM dbo.AuditLog) AS audit;`);
       const row = r.recordset[0];
       return {
         store: "mssql",
@@ -715,7 +1071,8 @@ export class SqlServerTranscriptStore {
         segments: Number(row.segments),
         decisions: Number(row.decisions),
         todos: Number(row.todos),
+        audit: Number(row.audit),
       };
-    }, { store: "mssql", meetings: -1, participants: -1, segments: -1, decisions: -1, todos: -1, error: "db unavailable" });
+    }, { store: "mssql", meetings: -1, participants: -1, segments: -1, decisions: -1, todos: -1, audit: -1, error: "db unavailable" });
   }
 }

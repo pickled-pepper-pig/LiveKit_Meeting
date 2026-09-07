@@ -1,0 +1,10 @@
+# livikit_meeting - asr-service 镜像的 torch 依赖层
+#
+# 单独一个文件只为一件事: 让 torch 这一层能被 Docker 缓存住。
+# Dockerfile.asr 先 COPY 本文件并安装，再 COPY requirements-docker.txt 安装其余依赖 ——
+# 于是改 funasr/numpy 不会让这层失效(装 torch 实测十余分钟，且几乎从不变化)。
+# 两个文件的版本必须一起看: 这里是 torch，别处是 funasr 等，拆开只为缓存分层，
+# 不为别的。
+
+torch==2.8.0
+torchaudio==2.8.0

@@ -3,7 +3,8 @@
 // 职责:
 //   1) 持有 asr-service 的一个 WS 连接(一个连接=一个 session)
 //   2) 16k mono s16le PCM -> 按 chunkSamples 攒包 -> base64 audio_chunk
-//   3) partial/final/processing 归一化为可广播的 transcript 事件(onEvent)
+//   3) partial/final/processing 归一化为可广播的 transcript 事件(onEvent);
+//      final 上的 seg.spk_sim_self 归一化为 evt.spkSim.self(声纹观测值, 见下方注释)
 //   4) 断线重连: 记录 session_id / disconnect_time / reconnect_time / lost_audio_duration,
 //      断线期间缓冲音频(上限 RECONNECT_BUFFER_MS), 重连后补发
 //
@@ -18,12 +19,18 @@ const RECONNECT_DELAYS = [1000, 2000, 4000, 8000];
 export const END_FLUSH_MS = 15000;  // end_session 后等待 finalize 结果的时间(SenseVoice 尾段 API 识别可能耗时 10s+)
 
 export class ParticipantAsrSession {
-  constructor({ room, participant, url, chunkSamples, asrModel, onEvent, onClosed, onFlushed, log }) {
+  constructor({ room, participant, url, chunkSamples, asrModel, spkMode, diarEpoch, onEvent, onClosed, onFlushed, log }) {
     this.room = room;
     this.participant = participant;
     this.url = url;
     this.chunkSamples = chunkSamples || CHUNK_SAMPLES_DEFAULT;
     this.asrModel = asrModel || "SenseVoiceSmall";
+    // "self"(默认, 只观测) | "diarize"(单采集端多人分离); 与 asrModel 同为会话级属性,
+    // 变化时由 manager 重建 session(与模型热切同一路径)
+    this.spkMode = spkMode === "diarize" ? "diarize" : "self";
+    // 场次代号(asr-service 侧说话人注册表的键). 由 manager 在建 session 时给定并在
+    // 重连时复用: 一场会议中途换值会让说话人编号重排, 屏幕上已有的标签集体跳号。
+    this.diarEpoch = diarEpoch || "";
     this.onEvent = onEvent; // (evt) => void, evt 直接可广播给订阅者
     // 进入 closed 时回调(含重连耗尽的 give_up): manager 借它从 map 摘除、释放容量名额
     this.onClosed = onClosed || (() => {});
@@ -66,6 +73,8 @@ export class ParticipantAsrSession {
           participant: this.participant,
           speakerName: this.participant,
           asrModel: this.asrModel,
+          spkMode: this.spkMode,
+          diarEpoch: this.diarEpoch,
         });
         this.sessionStartWallMs = Date.now();
       },
@@ -143,6 +152,16 @@ export class ParticipantAsrSession {
           latencyMs: this._latencyMs(),
           seg: { start: seg.start, end: seg.end },
           participantName: this.participant,
+          // 声纹观测值(asr-service 的 CAM++ 算好下发, 见 asr-service SPK_ENABLED)。
+          // 只在拿到有限数值时才挂 spkSim: 存储层按 seg.spkSim?.self 落库, 缺字段即 NULL,
+          // 挂了 {self: undefined} 反而让"没算"与"算了但值异常"分不清。
+          ...(Number.isFinite(seg.spk_sim_self) ? { spkSim: { self: seg.spk_sim_self } } : null),
+          // 说话人分离标签(spk_mode=diarize): 会话内临时标注, 仅透传给展示层。
+          // 刻意不写进 participantName/Speaker —— 那是审计口径的真实归属, 且标签
+          // 是进程内存聚类结果(重启可能重排), 落库会造出无法复现的"说话人"记录。
+          ...(typeof seg.spk_label === "string" && seg.spk_label
+            ? { speakerLabel: seg.spk_label, ...(seg.spk_overlap ? { speakerOverlap: true } : null) }
+            : null),
         }));
       }
       // end_session 的 finalize 响应(带 transcript 字段): 结果已收, 立即销毁, 不必等满冲洗窗口

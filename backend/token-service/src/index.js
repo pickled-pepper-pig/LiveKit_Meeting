@@ -14,6 +14,7 @@
 //     一人, 无需 LiveKit 不支持的 metadata CAS。
 import { AccessToken, RoomServiceClient, DataPacket_Kind, TokenVerifier } from "livekit-server-sdk";
 import { createServer } from "node:http";
+import { timingSafeEqual } from "node:crypto";
 import { readFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
@@ -72,6 +73,105 @@ function gwFetch(url, opts = {}) {
   return fetch(url, { ...opts, headers });
 }
 
+// ---- Phase 5: 审计日志 ----
+// 只记"对会议内容或他人有影响"的动作, 不记 /api/token 这类高频只读调用 —— 审计的价值
+// 在于能被翻出来读, 掺进大量正常入会记录反而会把真正要查的那条埋掉。
+//
+// 落库经 gateway 的 POST /audit(见该端点注释: 为何不给本服务装 mssql)。这里刻意
+// **不 await**: 审计是旁路, DB 抖动时不该让用户的删除/录制请求跟着变慢或失败。
+// 代价是失败无重试 —— 故落库失败时退回本地日志, 至少留一条时间线。
+/** 取操作者 IP: 经 plain-frontend 反代, 真实来源在 XFF 链最左侧一段 */
+function clientIp(req) {
+  const xff = req.headers["x-forwarded-for"];
+  if (typeof xff === "string" && xff) return xff.split(",")[0].trim();
+  return req.socket?.remoteAddress ?? null;
+}
+
+/**
+ * @param {object} req    原始请求(取 IP / UA)
+ * @param {object} e      { action, room?, target?, detail?, result?, actor?, actorKnown? }
+ *   actorKnown 必须由调用方按"身份是否来自验签通过的 join token"如实填写:
+ *   true = verifyJoinToken 返回的 identity; false = 客户端自报或无从校验。
+ */
+function audit(req, e) {
+  const entry = {
+    action: e.action,
+    room: e.room ?? null,
+    target: e.target ?? null,
+    detail: e.detail ?? null,
+    result: e.result ?? "ok",
+    actor: e.actor ?? null,
+    actorKnown: e.actorKnown === true,
+    ip: clientIp(req),
+    userAgent: req.headers["user-agent"] ?? null,
+  };
+  gwFetch(`${GATEWAY_HTTP}/audit`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(entry),
+    signal: AbortSignal.timeout(4000),
+  })
+    .then(async (r) => {
+      if (r.ok) return;
+      // 503 = gateway 在但库写不进; 4xx = 我们的载荷有问题。两种都要显式报出来,
+      // 否则"审计静默丢失"会一直无人知晓(这正是加审计之前那行的老毛病)。
+      console.error(`[audit] 落库失败 action=${entry.action} HTTP ${r.status} ${(await r.text()).slice(0, 200)}`);
+      console.log(`[audit:local] ${JSON.stringify(entry)}`);
+    })
+    .catch((err) => {
+      console.error(`[audit] 投递失败 action=${entry.action}: ${err.message}`);
+      console.log(`[audit:local] ${JSON.stringify(entry)}`);
+    });
+}
+
+// ---- Phase 5: 审计日志查看口令 ----
+// 为什么不是"验 join token + 身份白名单": 本服务的 /api/token 本身无鉴权(任何人都能
+// 为任意 identity 签一枚合法令牌), 用它当访问凭证等于没有门槛 —— 攻击者自签一枚就绕过。
+// 唯一诚实的做法是先假定本服务在 SSO(Phase 5-B)之前没有可信身份, 改用一个独立的共享口令。
+//
+// 未配置 => 审计查询功能整体禁用(fail-closed)。刻意不是"默认开放":
+// 查得到"谁删了录音"这件事本身就有价值, 不该在没人显式决策时就能被读到。
+//
+// 已知局限(必须让部署方知情): 这是**共享口令**, 无逐人认证、无法撤销单人。它挡住的是
+// "顺手就能翻到", 挡不住拿到口令的离职同事。真正的逐人审计要等 5-B 的 SSO 会话。
+const AUDIT_VIEW_TOKEN = (process.env.AUDIT_VIEW_TOKEN ?? "").trim();
+
+/** 常数时间比较; 长度不等直接短路(timingSafeEqual 对不等长会抛) */
+function auditViewOk(presented) {
+  if (!AUDIT_VIEW_TOKEN) return false;
+  if (typeof presented !== "string" || !presented) return false;
+  const a = Buffer.from(presented);
+  const b = Buffer.from(AUDIT_VIEW_TOKEN);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+/** 从 X-Audit-Token 头取口令(不走 query: query 会进 access log 与浏览器历史) */
+const auditTokenOf = (req) => {
+  const h = req.headers["x-audit-token"];
+  return Array.isArray(h) ? h[0] : typeof h === "string" ? h : "";
+};
+
+// 「谁查看了审计」要记, 但**不能每查一次记一次**: 一次排查往往是连续翻页 + 反复改筛选,
+// 十几条 audit.view 会把这次排查本身淹掉 —— 正是本文件顶部"不记高频只读调用"那条规矩
+// 要防的情形。所以按"查看会话"记: 同一来源在窗口内只留第一条。
+//
+// key 只用客户端 IP, 不含自报的 viewer: 那是任意长字符串, 进 key 等于让外部输入无界地
+// 撑大这个 Map。已知代价: 同一 NAT 后两个人先后查看, 第二个人不会另起一条 —— 但口令本来
+// 就是共享的, 本系统本就分不出个体(所以才把 actorKnown 记成 false)。
+const AUDIT_VIEW_WINDOW_MS = Number(process.env.AUDIT_VIEW_AUDIT_WINDOW_MS ?? 10 * 60_000);
+const lastAuditViewAt = new Map();
+
+/** 该来源是否应记一条 audit.view(并顺手登记本次时间) */
+function shouldAuditView(ip) {
+  const now = Date.now();
+  // 顺带清扫过期项: 查看审计是低频操作, 无需独立定时器
+  for (const [k, t] of lastAuditViewAt) if (now - t > AUDIT_VIEW_WINDOW_MS) lastAuditViewAt.delete(k);
+  const prev = lastAuditViewAt.get(ip);
+  if (prev != null && now - prev < AUDIT_VIEW_WINDOW_MS) return false;
+  lastAuditViewAt.set(ip, now);
+  return true;
+}
+
 // 允许的浏览器来源(收紧 CORS; 默认只允许本机开发源)。
 // 生产应通过 ALLOWED_ORIGINS 显式配置对外域名, 逗号分隔。
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS ?? "")
@@ -87,17 +187,37 @@ function allowOrigin(origin) {
 const API_KEY = process.env.LIVEKIT_API_KEY ?? "devkey";
 const API_SECRET = process.env.LIVEKIT_API_SECRET ?? "devsecret_please_change_in_production";
 // 默认 serverUrl (HTTPS 客户端): 经 wss 代理终结 TLS
-const LIVEKIT_URL = process.env.LIVEKIT_URL ?? "ws://localhost:7880";
+//
+// ⚠ LIVEKIT_URL / LIVEKIT_INSECURE_URL 只给**浏览器**用(是 /api/token 响应里的 serverUrl)，
+// 必须是客户端可达的地址; 本服务自己调 LiveKit API 走 LIVEKIT_API_URL。
+// 容器化之前两者必然同值，所以历史上只有一个变量; 现在混用会定向失败 ——
+// 浏览器拿到 ws://livekit:7880 这种容器内名字根本连不通，而服务端拿宿主机 IP 则可能
+// 绕一圈出容器。症状是「入会失败」或「房间状态接口超时」，而 /health 一切正常。
+// 三个 URL 都用 `||` 而不是 `??`: 写 `LIVEKIT_URL=`(清空某项的常见写法)在 `??` 下是
+// 合法的非空回退条件，于是 serverUrl 会变成空串 —— 客户端表现为"入会失败"且日志无异常。
+// 容器编排里"变量存在但留空"更是常态(compose 的 ${VAR:-} 就产生空串)。
+const LIVEKIT_URL = process.env.LIVEKIT_URL || "ws://localhost:7880";
 // 明文 ws serverUrl (免 CA 隧道客户端): 请求带 X-Livekit-Insecure: 1 时返回
 const LIVEKIT_INSECURE_URL =
-  process.env.LIVEKIT_INSECURE_URL ?? "ws://192.0.36.195:7880";
+  process.env.LIVEKIT_INSECURE_URL || "ws://192.0.36.195:7880";
+// 服务端调用 RoomServiceClient 的地址。未配置时回退 LIVEKIT_URL，
+// 这样宿主机部署(两者本来就相同)无需新增配置。
+const LIVEKIT_API_URL =
+  (process.env.LIVEKIT_API_URL ?? "").trim() || LIVEKIT_URL;
 
 // ---- 特权接口鉴权: 验签 join token(LiveKit AccessToken) 取代 body 自报 caller ----
 // join token 的 payload 本来就带着 identity 与 video grant, 用本服务自持的
 // API_SECRET 即可验签 —— LiveKit 服务端也是这么验的, 不引入额外信任锚。
 // 返回 { identity, room, admin }; 验签失败/过期返回 null。
 const tokenVerifier = new TokenVerifier(API_KEY, API_SECRET);
-async function verifyJoinToken(req, room) {
+
+/**
+ * 验签 join token 并返回 { identity, room, admin } 或 null(验签失败/过期/无 Bearer)。
+ * 不校验"令牌房间是否等于本次操作的房间" —— 那是 verifyJoinToken 的职责。
+ * 单独拆出来是为了给只读接口做审计归属: 读转写不需要房间匹配(本来就要按 query 里的
+ * room/meetingId 取数), 但审计仍然需要知道是谁在读。
+ */
+async function readIdentity(req) {
   const h = String(req.headers.authorization ?? "");
   if (!h.startsWith("Bearer ")) return null;
   try {
@@ -106,11 +226,17 @@ async function verifyJoinToken(req, room) {
     // 实测 livekit-server-sdk 2.18: verify() 返回体里 identity 在 JWT 的 sub 字段,
     // 没有 grants.identity —— 写错这里会让全部特权接口静默 401。
     const identity = grants.sub ?? grants.identity ?? "";
-    if (!identity || v.room !== room) return null; // 跨房 token 不通用
-    return { identity, room: v.room, admin: v.roomAdmin === true };
+    if (!identity) return null;
+    return { identity, room: v.room ?? "", admin: v.roomAdmin === true };
   } catch {
     return null;
   }
+}
+
+// 返回 { identity, room, admin }; 验签失败/过期/跨房 一律 null。
+async function verifyJoinToken(req, room) {
+  const id = await readIdentity(req);
+  return id && id.room === room ? id : null; // 跨房 token 不通用
 }
 
 /** 取 LiveKit 房间 metadata(解析失败按空对象); 房间不存在返回 null */
@@ -152,7 +278,7 @@ const server = createServer(async (req, res) => {
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
     // Authorization: 特权接口经 Bearer <join token> 验签(见 verifyJoinToken),
     // 浏览器跨源携带该头需要在此显式放行, 否则预检直接失败
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Audit-Token");
   }
   if (req.method === "OPTIONS") {
     res.writeHead(origin && allowOrigin(origin) ? 204 : 403);
@@ -161,6 +287,26 @@ const server = createServer(async (req, res) => {
   }
 
   const url = new URL(req.url, `http://${req.headers.host}`);
+
+  // ---- 存活探针 ----
+  // 与 gateway / egress-ctl 的 /health 对齐, 让运维能用同一条探活命令覆盖全部服务
+  // (此前本服务没有 /health, status.sh 只能靠 PID + 端口判断进程是否还活着)。
+  // 刻意只报"进程在跑", 不做 LLM / LiveKit / 上游连通性检查: 那些依赖挂掉时本服务
+  // 仍然健康、仍能签发令牌与转发, 把探针写成 503 会让编排系统重启一个本来没问题的进程。
+  // 放在 CORS 之后、鉴权之前: 探针不含业务数据, 且 k8s/kubelet 不会带内部 token。
+  if (url.pathname === "/health") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({
+      ok: true,
+      uptimeSec: Math.round(process.uptime()),
+      auth: ALLOWED_ORIGINS.length > 0,
+      internalAuth: INTERNAL_TOKEN.length > 0,
+      llm: Boolean(LLM_API_KEY),
+      // 审计查询是否启用(未配 AUDIT_VIEW_TOKEN 即整体禁用) —— 部署后据此确认功能开关
+      auditView: AUDIT_VIEW_TOKEN.length > 0,
+    }));
+    return;
+  }
 
   if (url.pathname === "/api/token" && req.method === "POST") {
     // body: { room: string, identity: string }
@@ -185,7 +331,7 @@ const server = createServer(async (req, res) => {
     let admin = false;
     try {
       admin = await shouldGrantAdmin(
-        new RoomServiceClient(LIVEKIT_URL, API_KEY, API_SECRET),
+        new RoomServiceClient(LIVEKIT_API_URL, API_KEY, API_SECRET),
         room,
         identity
       );
@@ -251,7 +397,7 @@ const server = createServer(async (req, res) => {
       return send(403, { error: "只能以本人身份声明主持人" });
     }
     try {
-      const rsc = new RoomServiceClient(LIVEKIT_URL, API_KEY, API_SECRET);
+      const rsc = new RoomServiceClient(LIVEKIT_API_URL, API_KEY, API_SECRET);
       // 读取现有元数据并合并(避免各字段互相覆盖)
       const rooms = await rsc.listRooms([room]);
       if (!rooms.length) return send(409, { error: "房间不存在(可能已无人)" });
@@ -266,6 +412,7 @@ const server = createServer(async (req, res) => {
       }
       if (typeof payload.aiTranscribe === "boolean") meta.aiTranscribe = payload.aiTranscribe;
       if (typeof payload.asrModel === "string" && payload.asrModel) meta.asrModel = payload.asrModel.slice(0, 64);
+      if (typeof payload.spkVoiceprint === "boolean") meta.spkVoiceprint = payload.spkVoiceprint;
       const isNewRound = Boolean(meta.ended && (payload.seed || payload.claimHost)) || !meta.host;
       if (payload.claimHost && !meta.host) {
         meta.host = String(payload.claimHost).slice(0, 128);
@@ -279,6 +426,7 @@ const server = createServer(async (req, res) => {
       if (payload.seed && typeof payload.seed === "object") {
         if (typeof meta.aiTranscribe !== "boolean" && typeof payload.seed.aiTranscribe === "boolean") meta.aiTranscribe = payload.seed.aiTranscribe;
         if (!meta.asrModel && typeof payload.seed.asrModel === "string" && payload.seed.asrModel) meta.asrModel = payload.seed.asrModel.slice(0, 64);
+        if (typeof meta.spkVoiceprint !== "boolean" && typeof payload.seed.spkVoiceprint === "boolean") meta.spkVoiceprint = payload.seed.spkVoiceprint;
       }
       await rsc.updateRoomMetadata(room, JSON.stringify(meta));
       // roomCreatedAt: 房间创建时刻(ISO)。房间因 empty_timeout 销毁后重建即刷新,
@@ -323,7 +471,7 @@ const server = createServer(async (req, res) => {
     if (!auth) return send(401, { error: "需要有效的会议令牌" });
     const caller = auth.identity;
     try {
-      const rsc = new RoomServiceClient(LIVEKIT_URL, API_KEY, API_SECRET);
+      const rsc = new RoomServiceClient(LIVEKIT_API_URL, API_KEY, API_SECRET);
       const meta = await readRoomMeta(rsc, room);
       if (meta === null) return send(409, { error: "房间不存在(可能已无人)" });
       // 双条件缺一不可: admin grant 只是签发时的乐观授予(存在并发窗口),
@@ -340,6 +488,8 @@ const server = createServer(async (req, res) => {
       if (payload.end === true) {
         meta.ended = true;
         await rsc.updateRoomMetadata(room, JSON.stringify(meta));
+        // 记在广播之后: 元数据写失败(抛异常)时不该留下一条"某人结束了会议"的假记录
+        audit(req, { action: "meeting.end", room, actor: caller, actorKnown: true });
         setTimeout(async () => {
           try {
             await rsc.deleteRoom(room);
@@ -405,6 +555,12 @@ const server = createServer(async (req, res) => {
         }
       }
       console.log(`[moderate] ${caller} -> ${target}: ${JSON.stringify(done)}`);
+      // 强制静音是"对他人"的操作, 且被控端 UI 只会显示"被主持人静音"却看不到是谁 ——
+      // 服务端不留这条, 事后就无从对证。detail 记具体轨与方向(mute/unmute 都是管控)。
+      audit(req, {
+        action: "moderate.mute", room, target,
+        detail: JSON.stringify(done), actor: caller, actorKnown: true,
+      });
       return send(200, { ok: true, done });
     } catch (e) {
       console.error(`[moderate] 失败 room=${room}: ${e.message}`);
@@ -435,13 +591,17 @@ const server = createServer(async (req, res) => {
       req.method === "POST" &&
       (url.pathname === "/api/recording/start" || url.pathname === "/api/recording/stop");
     let forwardBody = payload;
+    // 审计要记操作者, 但 auth 是下面 if 块里的局部量 —— 提到外层保存身份,
+    // 否则转发处的审计会拿到一个不存在的变量(ReferenceError)。
+    let controlActor = null;
     if (isControl) {
       const room = String(payload.room ?? "").trim();
       if (!room) return send(400, { error: "room is required" });
       const auth = await verifyJoinToken(req, room);
       if (!auth) return send(401, { error: "需要有效的会议令牌" });
+      controlActor = auth.identity;
       try {
-        const meta = await readRoomMeta(new RoomServiceClient(LIVEKIT_URL, API_KEY, API_SECRET), room);
+        const meta = await readRoomMeta(new RoomServiceClient(LIVEKIT_API_URL, API_KEY, API_SECRET), room);
         if (meta === null) return send(409, { error: "房间不存在(可能已无人)" });
         if (!meta.host) return send(403, { error: "本场会议尚未指定主持人，暂时无法操作录制" });
         if (!auth.admin || meta.host !== auth.identity) return send(403, { error: "仅主持人可开始或停止录制" });
@@ -462,14 +622,17 @@ const server = createServer(async (req, res) => {
     //   房间 metadata, 无从校验, 放行但记审计日志 —— 由 Phase 5-B(session)关闭,
     //   本步(LiveKit 权限化)只覆盖"会中"场景。
     const mDel = url.pathname.match(/^\/api\/recordings\/(\d+)$/);
+    let delAudit = null;
     if (req.method === "DELETE" && mDel) {
       const room = String(url.searchParams.get("room") ?? "").trim();
       let note = "无 join token 且房间已消失(历史录音), 未校验";
       const auth = room ? await verifyJoinToken(req, room) : null;
+      let delActor = null;
+      let delActorKnown = false;
       let meta = null;
       if (room) {
         try {
-          meta = await readRoomMeta(new RoomServiceClient(LIVEKIT_URL, API_KEY, API_SECRET), room);
+          meta = await readRoomMeta(new RoomServiceClient(LIVEKIT_API_URL, API_KEY, API_SECRET), room);
         } catch (e) {
           // LiveKit 不可达不能当"房间已消失"放行(与旧版一致回 409)
           return send(409, { error: `校验失败: ${e.message}` });
@@ -479,21 +642,51 @@ const server = createServer(async (req, res) => {
         if (!meta.host) return send(403, { error: "本场会议尚未指定主持人，暂时无法删除录音" });
         if (!auth.admin || meta.host !== auth.identity) return send(403, { error: "仅主持人可删除录音" });
         note = `主持人校验通过(${auth.identity})`;
+        delActor = auth.identity;
+        delActorKnown = true;
       } else if (!auth && meta) {
         return send(403, { error: "会议进行中，请在会议室内由主持人删除本场录音" });
       }
-      console.log(`[recording] AUDIT DELETE id=${mDel[1]} room=${room || "-"} (${note})`);
+      // 403 分支在上面已经 return, 不会走到这里 —— 所以落到这里的删除要么校验通过,
+      // 要么就是历史录音的"无从校验"路径(ActorKnown=0 如实标出)。
+      // 原先这里是一行 console.log(全系统唯一的"审计"), 已由统一审计通道取代。
+      delAudit = {
+        action: "recording.delete",
+        room: room || null,
+        target: `recording:${mDel[1]}`,
+        detail: note,
+        actor: delActor,
+        actorKnown: delActorKnown,
+      };
     }
 
     const target = EGRESS_CTL_HTTP + req.url;
     try {
       const r = await gwFetch(target, {
         method: req.method,
+        // 只带 Content-Type, 不透传 req.headers: 原始头里的 host/connection/content-length
+        // 会与新 body 冲突(转发时 body 被重写过), 而 Authorization 是本服务自持的 join token,
+        // 不该发给内部录制服务。
         headers: req.method === "POST" ? { "Content-Type": "application/json" } : undefined,
         body: req.method === "POST" ? JSON.stringify(forwardBody) : undefined,
         signal: AbortSignal.timeout(20000),
       });
       const text = await r.text();
+      // 审计记"转发后的真实结果": 上游 409(已有录制)/404(无进行中)同样是发生过一次
+      // 尝试的事实 —— 只记成功会漏掉"谁在什么时候试过但没成功"这半个问题。
+      const result = r.ok ? "ok" : "fail";
+      if (delAudit) audit(req, { ...delAudit, result });
+      else if (isControl) {
+        audit(req, {
+          action: url.pathname === "/api/recording/start" ? "recording.start" : "recording.stop",
+          room: String(payload.room ?? "") || null,
+          detail: `上游 HTTP ${r.status}`,
+          result,
+          // 能走到这里的必然过了主持人双条件校验, 身份来自验签 => actorKnown 恒真
+          actor: controlActor,
+          actorKnown: Boolean(controlActor),
+        });
+      }
       res.writeHead(r.status, { "Content-Type": "application/json" });
       res.end(text || JSON.stringify({ error: `egress-ctl 返回空响应 (HTTP ${r.status})` }));
     } catch (e) {
@@ -518,6 +711,21 @@ const server = createServer(async (req, res) => {
       res.end(JSON.stringify(obj));
     };
     if (!room && !meetingId) return send(400, { error: "room or meetingId is required" });
+    // 导出(=all=1)才记审计: 问答每问一次就会拉一次历史, 那是高频正常调用,
+    // 记进去只会把真正要查的那几条淹没。导出是"整场内容离开了会议边界"这个动作,
+    // 才是要留痕的。身份用 readIdentity 而不是 verifyJoinToken —— 按 meetingId 取数时
+    // 令牌房间与被读场次本就可能不同(历史页就是跨房读), 强行房间匹配会把身份丢成 null。
+    const who = all ? await readIdentity(req) : null;
+    if (all) {
+      audit(req, {
+        action: "transcript.export",
+        room: room || (who?.room ?? null) || null,
+        target: meetingId ? `meeting:${meetingId}` : `room:${room}`,
+        detail: meetingId ? "整场导出" : "整场导出(按房间最近一场)",
+        actor: who?.identity ?? null,
+        actorKnown: Boolean(who),
+      });
+    }
     // 只取链路A(真实 ASR); 链路B 是 A/B 对照用的 Fake, 不应混进纪要上下文
     const pick = (data) => (Array.isArray(data?.segments) ? data.segments : [])
       .filter((s) => String(s.link ?? "A") === "A")
@@ -556,10 +764,13 @@ const server = createServer(async (req, res) => {
   }
 
   // ---- 历史会议列表(代理 audio-gateway /meetings, 全员可看) ----
-  // resp: { meetings: [{ id, roomName, title, status, startedAt, endedAt, segmentCount }] }
+  // 无参数: { meetings: [{ id, roomName, title, status, startedAt, endedAt, segmentCount }] }
+  // 带分页参数(?page=&pageSize=&from=&to=&q=): { total, page, pageSize, rows: [...] }
+  //   —— 会议场次与"仅录音"房间的混排行集, 排序/分页/孤儿判定都在 gateway 的 SQL 里做。
+  // 这里只做 query 透传, 不参与语义(参数含义见 gateway /meetings)。
   if (url.pathname === "/api/meetings" && req.method === "GET") {
     try {
-      const r = await gwFetch(`${GATEWAY_HTTP}/meetings`, { signal: AbortSignal.timeout(8000) });
+      const r = await gwFetch(`${GATEWAY_HTTP}/meetings${url.search}`, { signal: AbortSignal.timeout(8000) });
       const data = await r.json().catch(() => ({}));
       res.writeHead(r.ok ? 200 : 502, { "Content-Type": "application/json" });
       res.end(JSON.stringify(r.ok ? data : { error: data?.error ?? `gateway HTTP ${r.status}` }));
@@ -569,6 +780,46 @@ const server = createServer(async (req, res) => {
       res.end(JSON.stringify({ error: `会议列表不可用: ${e.message}` }));
     }
     return;
+  }
+
+  // ---- Phase 5: 审计日志查询(面向浏览器, 需查看口令) ----
+  // 闸门见文件顶部 AUDIT_VIEW_TOKEN 注释。口令错/未配置一律 401 —— 不回"功能未开启"
+  // 之类的区分信息, 免得给探测者免费提示本部署有没有启用这个功能。
+  if (url.pathname === "/api/audit-logs" && req.method === "GET") {
+    const send = (code, obj) => {
+      res.writeHead(code, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(obj));
+    };
+    if (!auditViewOk(auditTokenOf(req))) {
+      return send(401, { error: "查看口令无效或未配置(AUDIT_VIEW_TOKEN)" });
+    }
+
+    // 「谁查看了审计」本身是一次需要留痕的访问 —— 审计日志的读取权限就是它自己的价值所在。
+    // 但按查看会话节流(见 shouldAuditView), 否则一次排查的十几次翻页会把审计自己埋掉。
+    // actorKnown 刻意填 false: 口令是共享的, 我们只知道"某个持票人", 无法区分个体;
+    // 填 true 会谎称本系统能识别到具体某个人。viewer 由调用方自报, 仅作线索。
+    const viewer = String(url.searchParams.get("viewer") ?? "").trim().slice(0, 128);
+    if (shouldAuditView(clientIp(req) ?? "unknown")) {
+      audit(req, {
+        action: "audit.view",
+        target: url.searchParams.get("action") ? `action=${url.searchParams.get("action")}` : null,
+        detail: `查看审计日志｜查询者自报: ${viewer || "(未填)"}｜凭共享查看口令(个体不可区分)`,
+        actor: viewer || null,
+        actorKnown: false,
+      });
+    }
+
+    try {
+      const r = await gwFetch(`${GATEWAY_HTTP}/audit-logs${url.search}`, {
+        signal: AbortSignal.timeout(8000),
+      });
+      const data = await r.json().catch(() => ({}));
+      // 503 原样透传: "库不可用/内存模式查不到"与"查到了但零条"必须由界面区分展示
+      return send(r.ok ? 200 : r.status === 503 ? 503 : 502, r.ok ? data : { error: data?.error ?? `gateway HTTP ${r.status}` });
+    } catch (e) {
+      console.error(`[audit-logs] 查询失败: ${e.message}`);
+      return send(502, { error: `审计日志不可用: ${e.message}` });
+    }
   }
 
   // ---- 采集能力/实际生效设置上报(排障用) ----
@@ -629,6 +880,19 @@ const server = createServer(async (req, res) => {
       return send(200, { answer: "本次会议转写内容较少，无法生成有效总结。" });
     }
     if (!LLM_API_KEY) return send(500, { error: "LLM_API_KEY 未配置（backend/token-service/.env）" });
+
+    // 问答会把整场转写发给**外部** LLM 网关 —— 这是一次会议内容离开系统边界的动作,
+    // 值得留痕(与导出同源)。放在所有兜底分支之后: 内容较少/无转写/无 key 这几种情况
+    // 压根没调用 LLM, 记一条"某人提交了问答"反而是噪声。
+    // 记的是问题本身而不是答案: 答案可能长达数千字且能从会话复现, 问题才是意图记录。
+    const who = await readIdentity(req);
+    audit(req, {
+      action: "qa.ask",
+      room: String(payload.room ?? "") || who?.room || null,
+      detail: `问题: ${question.slice(0, 300)}｜上下文 ${messages.length} 段`,
+      actor: who?.identity ?? null,
+      actorKnown: Boolean(who),
+    });
 
     try {
       const answer = await callLlm(question, messages);

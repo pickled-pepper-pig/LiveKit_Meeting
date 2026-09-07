@@ -7,8 +7,9 @@
 --   (或用 SSMS / Azure Data Studio 打开执行)
 --
 -- 说明:
---   1) 本脚本创建数据库 livikit 及 Meeting / MeetingParticipant / TranscriptSegment 三张表,
---      与 gateway 侧 SqlServerTranscriptStore / MemoryTranscriptStore 字段一一对应。
+--   1) 本脚本创建数据库 livikit 及下列 7 张表(见各段编号), 与 gateway 侧
+--      SqlServerTranscriptStore / MemoryTranscriptStore 字段一一对应。
+--      运行时以 sqlServerStore.js 里幂等执行的 DDL 为准, 本脚本用于手动初始化或 DBA 评审。
 --   2) gateway 首次连接时也会自动幂等执行同构的建库/建表逻辑,
 --      本脚本用于手动预先初始化、交给 DBA 评审或临时查询。
 --   3) 幂等: 库存在则跳过建库, 表存在则跳过建表, 可重复执行。
@@ -165,5 +166,34 @@ BEGIN
         CreatedAt     DATETIME2(3)          NOT NULL CONSTRAINT DF_MT_CreatedAt DEFAULT SYSUTCDATETIME()
     );
     CREATE INDEX IX_MT_MeetingId ON dbo.MeetingTodo (MeetingId);
+END
+GO
+
+-- ----------------------------------------------------------------------------
+-- 7. 审计日志 (AuditLog)  -- Phase 5
+--    只写不改的流水。写入方是 token-service(只有它验签过 join token, 才有可信的
+--    操作者身份), 经 gateway 的 POST /audit 转调落库 —— token-service 不直连数据库。
+--    ActorKnown: Actor 是否来自验签通过的 identity。0 表示无从校验时记下的自报值
+--    (如历史页删录音时房间已消失)。没有这一位, 可信身份和可伪造字符串会混在同一列。
+--    列定义与 src/persistence/sqlServerStore.js 的 DDL 保持一致(运行时以那份为准)。
+-- ----------------------------------------------------------------------------
+IF OBJECT_ID(N'dbo.AuditLog', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.AuditLog (
+        Id         BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_AuditLog PRIMARY KEY,
+        Actor      NVARCHAR(128)         NULL,
+        ActorKnown BIT                   NOT NULL CONSTRAINT DF_Audit_ActorKnown DEFAULT 0,
+        Action     NVARCHAR(48)          NOT NULL,
+        RoomName   NVARCHAR(128)         NULL,
+        Target     NVARCHAR(128)         NULL,
+        Detail     NVARCHAR(1024)        NULL,
+        Result     NVARCHAR(16)          NOT NULL CONSTRAINT DF_Audit_Result DEFAULT N'ok',
+        Ip         NVARCHAR(64)          NULL,
+        UserAgent  NVARCHAR(256)         NULL,
+        CreatedAt  DATETIME2(3)          NOT NULL CONSTRAINT DF_Audit_CreatedAt DEFAULT SYSUTCDATETIME()
+    );
+    CREATE INDEX IX_Audit_Created ON dbo.AuditLog (CreatedAt);
+    CREATE INDEX IX_Audit_Room ON dbo.AuditLog (RoomName, CreatedAt);
+    CREATE INDEX IX_Audit_Action ON dbo.AuditLog (Action, CreatedAt);
 END
 GO

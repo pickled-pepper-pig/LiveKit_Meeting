@@ -225,6 +225,43 @@ class MemoryTranscriptStore {
   }
 
   /**
+   * 与 SqlServerTranscriptStore.listHistoryRows 同构, 但只能覆盖"会议场次"这一半:
+   * 录音行(dbo.Recording)始终在 SQL 里, 内存模式下拿不到, 因此不产出"仅录音"行、
+   * rows[].recordings 恒为空。DB_ENABLED=false 只是无 DB 的演示环境, 不做双份实现。
+   */
+  async listHistoryRows({ page = 1, pageSize = 10, from = null, to = null, q = null } = {}) {
+    const size = Math.min(200, Math.max(1, Math.floor(pageSize) || 10));
+    const cur = Math.max(1, Math.floor(page) || 1);
+    const kw = q ? q.replace(/^%|%$/g, "").toLowerCase() : null;
+    const hit = (s) => !kw || String(s ?? "").toLowerCase().includes(kw);
+    const all = await this.listMeetings();
+    const rows = all
+      .filter((m) => {
+        const t = m.startedAt ? new Date(m.startedAt).getTime() : NaN;
+        if ((from != null || to != null) && Number.isFinite(t)) {
+          if (from != null && t < from) return false;
+          if (to != null && t > to) return false;
+        }
+        return hit(m.roomName) || hit(m.title);
+      })
+      .map((m) => ({
+        key: `m:${m.id}`,
+        kind: "meeting",
+        meetingId: m.id,
+        roomName: m.roomName,
+        title: m.title ?? null,
+        status: m.status,
+        startedAt: m.startedAt,
+        endedAt: m.endedAt ?? null,
+        segmentCount: m.segmentCount,
+        participantCount: m.participantCount ?? null,
+        recCount: 0,
+        recordings: [],
+      }));
+    return { total: rows.length, rows: rows.slice((cur - 1) * size, cur * size) };
+  }
+
+  /**
    * 写入某一场的 AI 纪要(决策/待办/标题) —— 与 SqlServerTranscriptStore.saveMeetingAi 同构。
    * 覆盖式重写(整表替换该场), title 只在当前为 NULL 时写入。
    */
@@ -280,6 +317,39 @@ class MemoryTranscriptStore {
       decisions: (this.decisions.get(mid) ?? []).map((r) => ({ ...r })),
       todos: (this.todos.get(mid) ?? []).map((r) => ({ ...r })),
     };
+  }
+
+  /**
+   * 与 SqlServerTranscriptStore.saveAudit 同构, 但内存模式无库可写: 只打一行结构化
+   * 日志留痕, 不存进内存(审计是只写不改的流水, 放进无上限的 Map 只会在长跑中吃掉内存,
+   * 而进程一重启它就没了 —— 那不是审计, 是假装审计)。
+   * 返回值语义与 SQL 版一致: "已留痕, 调用方无需再自己兜底打日志"。
+   */
+  async saveAudit(e = {}) {
+    const f = (v, max = 128) => String(v ?? "-").replace(/[\r\n\t]+/g, " ").slice(0, max);
+    console.log(
+      `[audit] action=${f(e.action, 48)} result=${f(e.result ?? "ok", 16)} ` +
+        `actor=${f(e.actor)}${e.actorKnown ? "" : "(unverified)"} room=${f(e.room)} ` +
+        `target=${f(e.target)} detail=${f(e.detail, 1024)}`
+    );
+    return true;
+  }
+
+  /**
+   * 与 SqlServerTranscriptStore.listAuditLogs 同构, 但内存模式**根本没有审计存储**
+   * (见 saveAudit 注释: 只写不改的流水放进无上限 Map 会吃内存, 重启即丢)。
+   *
+   * 这里刻意返回 total:-1 + error 而不是 { total: 0, rows: [] }:
+   * 空结果会让界面显示"没有任何操作记录", 那是**假的安全感** —— 实际是"这里查不到"。
+   * 调用方必须把 error 显式呈现给用户。
+   */
+  async listAuditLogs() {
+    return { total: -1, rows: [], error: "当前为内存模式(DB_ENABLED=false), 审计未落库、无法查询" };
+  }
+
+  /** 内存模式无库可清: 空操作(返回契约与 SQL 版一致, 调用方无需分情况处理) */
+  async purgeAuditOlderThan() {
+    return { deleted: 0, remaining: 0 };
   }
 
   async stats() {

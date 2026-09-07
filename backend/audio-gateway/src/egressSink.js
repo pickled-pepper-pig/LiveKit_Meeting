@@ -30,6 +30,17 @@ export function attachEgressSink(wss, { feedParticipant, linkStats, activeLinks 
     activeLinks.B.add(ws);
     console.log(`[egress-sink(链路B)] connected: room=${room} participant=${participant} track=${track}`);
 
+    // 必须挂 error 监听器: ws 的协议错误(畸形帧/非法 opcode)emit 成 socket 的 "error",
+    // 无监听器时 EventEmitter 会抛成 uncaught exception => **整个 gateway 进程退出**。
+    // terminate() 会接着触发下面的 close, 所以 activeLinks.B / connections 仍能正常清理。
+    ws.on("error", (err) => {
+      console.error(
+        `[egress-sink(链路B)] 连接异常, 断开该对端(不影响其他会议) room=${room} ` +
+          `code=${err?.code ?? err?.constructor?.name}: ${err?.message ?? err}`
+      );
+      try { ws.terminate(); } catch { /* 已断开: 正是要的效果 */ }
+    });
+
     // 文本帧: {muted:true} 等 (仅记录, 不参与 ASR 分段)
     ws.on("message", (data, isBinary) => {
       if (!isBinary) {

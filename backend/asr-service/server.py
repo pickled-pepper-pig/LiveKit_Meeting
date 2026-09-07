@@ -6,12 +6,24 @@
 #                              服务端累积整段(能量 VAD 静音切分)后识别, 只出 final
 #
 # 协议(与 audio-gateway/src/asr/asrAdapter.js 对应, JSON over 原生 WebSocket):
-#   收 {action:"start_session", room, participant, speaker_name, asr_model}
+#   收 {action:"start_session", room, participant, speaker_name, asr_model, spk_mode?,
+#       diar_epoch?}
 #     -> {session_started:true, session_id}
+#     spk_mode:   "self"(默认, 兼容旧网关) | "diarize"(单采集端多人分离)
+#     diar_epoch: 场次代号(网关给该房间当前会议生成的稳定值)。说话人注册表按
+#                 (room, diar_epoch) 归并, 换一场会议就是新的一册; 缺字段时退化为按
+#                 房间归并(旧网关行为, 会跨会议继承质心 —— 见 _room_speakers 注释)
 #   收 {action:"audio_chunk", audio:base64(pcm_s16le_16k_mono)}
 #     -> {text} partial(累积全文, 仅 paraformer)
 #     -> {processing:true} SenseVoice 识别中信号
-#     -> {segments:[{text,start,end}]} final(秒, 相对会话开始)
+#     -> {segments:[{text,start,end,spk_sim_self?,spk_label?,spk_overlap?}]} final(秒, 相对会话开始)
+#        spk_sim_self:  本段语音与该采集端既往声纹的 cosine(SPK_ENABLED=true 且历史样本足够时)
+#        spk_label:     会议内说话人标签(如 "Alice·说话人2"), 仅 spk_mode=diarize 且
+#                       SPK_ENABLED=true 时下发; 是进程内存里的临时聚类结果, 不建声纹库,
+#                       服务重启/场次变更后编号重排
+#        spk_overlap:   true 表示该段声纹与多个已见说话人都相似(疑似多人同时说话),
+#                       此时 spk_label 给的是最相似的那个, 前端应弱化展示
+#        spk_sim_self 本身仍只是观测值; 改写归属仅发生在 diarize 模式的标签展示层
 #   收 {action:"end_session"} -> {transcript, segments:[...]}
 
 import asyncio
@@ -28,12 +40,14 @@ import urllib.error
 import urllib.request
 import uuid
 import wave
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 from websockets.asyncio.server import serve
+from websockets.http11 import Headers
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | asr | %(message)s")
 log = logging.getLogger("asr-service")
@@ -71,10 +85,58 @@ class Cfg:
         "HOTWORD_FILE",
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "resources", "semiconductor_vocab.txt"),
     )
+    # ---- 说话人相似度(CAM++, 第一档: 只观测不改写归属) ----
+    # 默认关闭: 阈值尚未用真实录音标定, 且本档刻意不改 Speaker。关闭时整条链路
+    # 行为与加这个功能之前逐字节相同(不加载模型、不占额外内存、final 不带新字段)。
+    spk_enabled: bool = os.getenv("SPK_ENABLED", "false") == "true"
+    # 短于该时长的语音段不出声纹: CAM++ 虽然 0.3s 也能返回向量(实测), 但那种向量
+    # 主要是噪声, "相似度低"和"本人但只说了半个字"无法区分, 只会污染观测数据。
+    spk_min_dur: float = float(os.getenv("SPK_MIN_DUR", "1.5"))
+    # 每个 (房间, 参会者) 轨迹保留的最近段数上限(仅作内存封顶, 不再参与算相似度)。
+    spk_traj_max: int = int(os.getenv("SPK_TRAJ_MAX", "20"))
+    # 相似度门槛, 一值两用: ① 告警参考线 ② 轨迹写入门槛(低于它的段不进轨迹)。
+    # 0.45 来自 AliMeeting Eval 人工标注的客观标定(同人不同时刻 vs 同会议异人
+    # 27841 对实测): 等错误率 0.7% @ 0.45, 冒名放行 ≤1% 对应 0.45。
+    # 注意那是贴耳耳机麦的结果, 线上是浏览器麦克风 + AEC + Opus, 真实误报只会更高,
+    # 所以 0.45 只能当**下限**用, 上线前必须用自己链路的录音再校一次。
+    spk_sim_threshold: float = float(os.getenv("SPK_SIM_THRESHOLD", "0.45"))
+    # 连续多少段低于门槛就判定"这不再是本人"并冻结基线。必须是 2 而不是 1:
+    # 单段低相似度在嘈杂会议里很常见(咳嗽、远处电视串进麦、半句话), 一段就冻结会
+    # 把本人锁在门外。实测 2 段在 AliMeeting 上是 100% 检出 / 0 误报。
+    spk_freeze_after: int = max(2, int(os.getenv("SPK_FREEZE_AFTER", "2")))
+    # 冻结后连续多少段"像本人"才解冻(迟滞, 与上面那条对称)。不设这条, 一次很长的
+    # 串音会把轨迹永久锁死 —— 真本人回来后每一段都被当成冒名, 再也进不来。
+    # 为什么数段数而不是看墙上时间: ① 离线回放(verify_spk_alimeeting.py)按顺序喂段,
+    # 时间门控永不触发, 量出来的数与线上行为不一致; ② 按时间解冻会让真本人在会议里
+    # 连续几分钟都被当成冒名(告警刷屏), 而他重新开口只需要几段就能被认出来。
+    spk_unfreeze_after: int = max(2, int(os.getenv("SPK_UNFREEZE_AFTER", "3")))
+    # ---- 第二档: 单采集端多人分离(spk_mode="diarize") ----
+    # 段相似度 >= 该值即归入已有说话人; 低于全部已知说话人则新建。取自 AliMeeting
+    # 全量混录评测(8 场 x 3 段): 非重叠段归属均值 ~99%, 0.45 与第一档同一标定。
+    diar_match_thr: float = float(os.getenv("DIAR_MATCH_THR", "0.45"))
+    # 与两个已知说话人都相似到只差该值以内 -> 疑似两人同时说话(段向量是两人的混合),
+    # 下发 spk_overlap=true 而不是硬判。依据: 裸跑评测里判错几乎全部落在重叠窗口,
+    # 而重叠在真实会议里占 25%~57%, 硬判等于把这部分错误全部署出去。
+    diar_ambiguous_margin: float = float(os.getenv("DIAR_AMBIGUOUS_MARGIN", "0.08"))
+    # 每个房间最多跟踪多少个说话人(防御: 噪声段会不断制造新簇, 封顶止损)
+    diar_max_speakers: int = int(os.getenv("DIAR_MAX_SPEAKERS", "8"))
+    # 注册表闲置多久后回收。自打键里加了场次代号, 这一条就**只负责回收垃圾**:
+    # 跨会议隔离由 epoch 保证(新一场永远取新键, 与旧键不可能相同), 不依赖这里的时长。
+    # 原先是 21600(6h)且只按房间名建键 —— 那正是"隔一两小时再开一场仍继承上一场质心"
+    # 事故的其中一半原因。现在收紧到 2h 只是少留点垃圾, 但仍要大于任何一次会议内的
+    # 静默间隔, 否则开会中途没人说话一段时间就会把在册说话人清光、编号从 1 重排
+    # (屏幕上已有的标签集体跳号)。
+    diar_ttl: float = float(os.getenv("DIAR_TTL", "7200"))
 
 
 CFG = Cfg()
 SR = 16000
+
+# 本服务认识的模型名(仅用于校验/告警, 见 start_session)。
+# 注意这不是能力清单: 实际选哪条识别路径由 kind 判定决定 —— 只有 SenseVoiceSmall 走
+# SvSession, 其余一律 ParaSession。所以新增模型时必须同时改 kind 判定, 光往这里加名字
+# 只会得到一个"名字合法但仍跑 paraformer"的假象。
+KNOWN_ASR_MODELS = frozenset({"SenseVoiceSmall", "paraformer-zh-streaming"})
 
 # ======================= 热词纠错(术语表, 两条识别路径共用) =======================
 # 为什么不是模型级热词: 本地 paraformer-zh-streaming(funasr 1.3.30)没有模型级 hotword
@@ -315,6 +377,312 @@ def add_punctuation(text: str) -> str:
     return text
 
 
+# =============== 说话人声纹 (CAM++ embedding, 第一档只观测) ===============
+# 为什么在 asr-service 算而不是 gateway: gateway 的依赖只有 mssql + ws, 绝不能为了
+# 声纹把 torch/funasr 塞进去(镜像体积、启动时间、崩溃面全都翻一个量级)。相似度必须在
+# 音频还在这里的时候算完, 只把一个小数随 final 下发。
+#
+# 第一档的边界: 只产出 SpkSimSelf(这段语音与"这个采集端既往声纹"的相似度),
+# **不改写 Speaker、不建声纹库、不下发判定结论**。改归属要等阈值标定完(第二档)。
+SPK_MODEL_ID = "iic/speech_campplus_sv_zh-cn_16k-common"
+
+_spk_model = None
+# 有会话显式请求过 spk_mode=diarize(见 get_spk_model 的加载条件)
+_spk_requested = False
+
+
+def get_spk_model():
+    """懒加载 CAM++; 失败返回 None 并由调用方降级为"不下发相似度"。
+
+    与 get_punc_model 同样的取舍: 声纹是观测项, 加载失败不该拖垮字幕主链路,
+    所以吞掉异常返回 None(对比 get_streaming_model —— 那个失败就是致命的, 直接抛)。
+
+    加载条件有两个: SPK_ENABLED 总闸, 或至少有一个会话显式请求过 spk_mode=diarize。
+    后者是刻意的: 前端"声纹识别"按钮是用户的显式操作, 不该因为部署忘配环境变量而
+    变成死按钮; 反过来, 两者都没有时一个字节都不多算(默认行为与本功能加入前相同)。
+    """
+    global _spk_model
+    if not (CFG.spk_enabled or _spk_requested):
+        return None
+    with _model_lock:
+        if _spk_model is None:
+            try:
+                from funasr import AutoModel
+
+                log.info(f"加载声纹模型 {SPK_MODEL_ID} (device={CFG.device})…")
+                _spk_model = AutoModel(
+                    model=SPK_MODEL_ID, disable_pbar=True, disable_update=True, device=CFG.device
+                )
+                log.info("CAM++ 声纹模型加载完成")
+            except Exception as e:
+                log.warning(f"声纹模型加载失败, 说话人相似度关闭: {e}")
+                return None
+    return _spk_model
+
+
+def compute_spk_embedding(segment):
+    """一段 PCM(float32, 归一化) -> 192 维单位声纹向量; 不可用时返回 None。
+
+    实测(CPU): 模型加载 1.1s, 推理 ~16ms/2s 音频(RTF≈0.009), 0.3s 音频即可返回向量。
+    归一化成单位向量后, 点积即等于 cosine, 调用方不必再各自算范数。
+    """
+    m = get_spk_model()
+    if m is None:
+        return None
+    try:
+        res = m.generate(input=np.asarray(segment, dtype=np.float32), fs=SR)
+        row = res[0] if isinstance(res, (list, tuple)) and res else res
+        if not isinstance(row, dict):
+            return None
+        # 不 import torch 判类型: funasr 各版本返回值里向量可能是张量也可能是 ndarray,
+        # 用 duck typing 找"能转成一维数组的那个值", 顺带兼容键名变化。
+        vec = row.get("spk_embedding")
+        if vec is None:
+            vec = next((v for v in row.values() if hasattr(v, "reshape") or hasattr(v, "detach")), None)
+        if vec is None:
+            return None
+        if hasattr(vec, "detach"):
+            vec = vec.detach().cpu().numpy()
+        v = np.asarray(vec, dtype=np.float32).reshape(-1)
+        n = float(np.linalg.norm(v))
+        if v.size == 0 or not np.isfinite(n) or n == 0:
+            return None
+        return (v / n).astype(np.float32)
+    except Exception as e:  # noqa: BLE001 - 观测项失败绝不能影响字幕
+        log.warning(f"[spk] embedding 计算失败(忽略): {e}")
+        return None
+
+
+def spk_mid_slice(segment):
+    """取语音段中间 SPK_MAX_AUDIO_SEC 秒用于出声纹(见 SPK_MAX_AUDIO_SEC 注释)。"""
+    n = int(SPK_MAX_AUDIO_SEC * SR)
+    if len(segment) <= n:
+        return segment
+    start = (len(segment) - n) // 2
+    return segment[start : start + n]
+
+
+async def spk_self_sim(key, segment):
+    """算本段与该采集端既往声纹的 cosine; 返回 (相似度 或 None, 历史段数)。
+
+    太短的段直接跳过: 不是"算不出", 而是算出来的数没有解释力 —— 分不清"换了人"
+    和"本人只说了半句话", 放进观测数据里只会把阈值往错的方向带。
+    """
+    if segment is None or len(segment) < int(CFG.spk_min_dur * SR):
+        return None, 0
+    emb = await run_infer(_spk_ex, compute_spk_embedding, spk_mid_slice(segment))
+    if emb is None:
+        return None, 0
+    return spk_similarity(key, emb)
+
+
+# ---- 既往声纹轨迹 ----
+# 按 (房间, 参会者) 而不是按 session: session 会因模型热切/重连/end_session 反复重建,
+# per-session 质心会被反复清零, 导致每场会议前几句永远判不出东西。
+#
+# 刻意只用进程内存、不存 embedding 到库里: 第一档要的是"共设备换人时相似度会不会掉"
+# 这组观测数据, 建声纹库属于第二档(涉及他人生物特征存储, 得先过权限与合规)。
+# 代价: 服务重启后轨迹丢失, 每场会议头几段的 SpkSimSelf 为 NULL —— 可接受。
+#
+# 为什么是"冻结基线 + 门控写入", 而不是滑动窗口:
+#   滑动窗口(只留最近 N 段)看着能跟上音色变化, 实则把要检出的东西吸收进了基线。
+#   换人后冒名者的向量被写进窗口, 质心在十几段内被他完全占据, 相似度先掉到 0.18
+#   再一路爬回 0.86(实测) —— 静态两两 cosine 99% 分得开, 在线换人却只检出 32%。
+#   把窗口从 20 缩到 5 只是把"永远不掉"变成"只掉 3 段", 没修到根因:
+#   根因不是历史太长, 而是冒名者的向量进了历史。
+#   修法只有两条: 低于门槛的段一律不写入轨迹; 连续低到一定次数就冻结基线。
+#   实测(AliMeeting Eval 近场人工标注): 换人检出 22% -> 100%, 本人全程误报 0.0% -> 0.0%。
+SPK_MIN_HISTORY = int(os.getenv("SPK_MIN_HISTORY", "2"))    # 可比所需的最少历史段数
+SPK_TRAJ_TTL = float(os.getenv("SPK_TRAJ_TTL", "21600"))    # 轨迹闲置多久后丢弃(默认 6h)
+SPK_TRAJ_MAX_KEYS = int(os.getenv("SPK_TRAJ_MAX_KEYS", "2000"))  # 轨迹条数硬上限
+
+# win 只装"通过门槛的可信段", 因此窗口本身就是冻结的基线, 不必另存质心字段。
+# run/frozen 的含义见 Cfg 里 SPK_FREEZE_AFTER 与 SPK_UNFREEZE_AFTER 的注释。
+_spk_traj = {}          # key -> {"win": deque(单位向量), "run": 迟滞计数, "frozen", "last"}
+_spk_lock = threading.Lock()
+
+
+def spk_key(room, participant):
+    return (room or "", participant or "")
+
+
+def spk_similarity(key, emb):
+    """返回 (与本人基线的 cosine, 比对时的可信历史段数); 历史不足时相似度为 None。
+
+    与"最近若干段质心"最关键的区别: 比的是**本人基线**, 而一段能不能进基线由它像不
+    像本人决定 —— 不像就不进。否则轨迹会被冒名者反向占领(见上方注释), 而那正是本
+    功能唯一要检出的现象。
+
+    历史不足的唯一含义是: 这条轨迹里还没有"本人"证据。门槛因此设在 SPK_MIN_HISTORY
+    (默认 2)而不是 1 —— 拿首段自身当基线必然得到 cosine=1.0, 那是假数据, 会把阈值
+    标定直接带偏。样本不足时这段仍然入窗(否则永远攒不够), 只是不下发数值。
+    """
+    thr = CFG.spk_sim_threshold
+    now = time.time()
+    with _spk_lock:
+        traj = _spk_traj.get(key)
+        if traj is None:
+            traj = {"win": deque(maxlen=CFG.spk_traj_max), "run": 0, "frozen": False, "last": now}
+            _spk_traj[key] = traj
+        prev_n = len(traj["win"])
+        sim = None
+        if prev_n:
+            base = np.mean(list(traj["win"]), axis=0)
+            sim = float(np.dot(base / max(float(np.linalg.norm(base)), 1e-9), emb))
+
+        # run = 朝"该改变状态"方向**连续**的段数: 未冻结时数低分段(攒够就冻结), 冻结时
+        # 数高分段(攒够就解冻)。方向一换必须归零而不是置 1 —— 置 1 会让冻结期的低分段
+        # 给高分段留个 1 的底, 少一段就解冻(实测如此), 那等于把迟滞缩短了一段。
+        if sim is None:
+            run = 0
+        elif traj["frozen"]:
+            run = traj["run"] + 1 if sim >= thr else 0
+        else:
+            run = traj["run"] + 1 if sim < thr else 0
+
+        if traj["frozen"]:
+            # 冻结期基线一个字都不改, 所以只有迟滞计数能把它放出来: 连续够多段像本人
+            # 才算真本人回来了。冒名者达不到门槛, 因此这条不会把设备交出去。
+            traj["run"] = run
+            if run >= CFG.spk_unfreeze_after:
+                traj["frozen"] = False
+                traj["run"] = 0
+                traj["win"].append(emb)
+        elif prev_n < SPK_MIN_HISTORY or sim is None or sim >= thr:
+            # 样本不足时无条件入窗: 门槛要保护的是"已经建立的本人基线", 此刻还没有
+            # 基线可言。若在这里也讲门控, 一个质量差的种子段(咳嗽/串音)会让轨迹永远
+            # 攒不到 SPK_MIN_HISTORY, 甚至冻死在一个噪声向量上 —— 而那会让该参会者的
+            # SpkSimSelf 从此长期为 NULL, 比误报更难发现。
+            traj["run"] = 0
+            traj["win"].append(emb)
+        else:
+            # 低分段一律不入库: 它就是那个冒名者, 写进去等于让轨迹跟着换人
+            if run >= CFG.spk_freeze_after:
+                traj["frozen"] = True
+                run = 0  # 换向即归零, 否则解冻会把冻结时的计数一起算上
+            traj["run"] = run
+        traj["last"] = now
+
+        if prev_n < SPK_MIN_HISTORY:
+            return None, prev_n
+        return sim, prev_n
+
+
+def spk_prune(now=None):
+    """清掉长期不活跃 / 超量的轨迹与房间说话人注册表, 返回 (TTL 淘汰数, 超额淘汰数)。
+
+    必须有人定期调: 房间名是复用的但参会者每场都换, 不淘汰就等于每个见过的
+    (房间, 人) 组合都永久占一条轨迹, 只涨不跌。
+    """
+    now = now if now is not None else time.time()
+    cutoff = now - SPK_TRAJ_TTL
+    with _spk_lock:
+        stale = [k for k, t in _spk_traj.items() if t["last"] < cutoff]
+        for k in stale:
+            _spk_traj.pop(k, None)
+        evicted = 0
+        over = len(_spk_traj) - SPK_TRAJ_MAX_KEYS
+        if over > 0:
+            # 按最后活跃时间升序淘汰最老的, 保证正在开的会议不会被误清
+            for k, _ in sorted(_spk_traj.items(), key=lambda kv: kv[1]["last"])[:over]:
+                _spk_traj.pop(k, None)
+                evicted += 1
+        for r in [r for r, v in _room_speakers.items() if v["last"] < now - CFG.diar_ttl]:
+            _room_speakers.pop(r, None)
+    return len(stale), evicted
+
+
+# ---- 场次级说话人注册表(spk_mode="diarize": 单采集端多人分离) ----
+# 与 _spk_traj 的本质区别: 那边回答"这还是设备主人吗"(一个基线、低分即异常),
+# 这边回答"这是房间里的哪个人"(多质心、每人都是正当说话人)。冒名者在第一档是
+# 要丢弃的污染, 在第二档是要立册的新说话人 —— 语义相反, 两张表刻意不共用。
+#
+# 在线增量最近质心, 而非离线聚类(AliMeeting 评测里的 scipy 层次聚类): 流式服务
+# 没有"全部段在手"的时刻。评测证明了细粒度段 + 最近质心在数据上成立(非重叠段
+# 归属 ~99%), 离线聚类的两个已知病也顺手避开:
+#   1) 人数多判(24 段里 23 段): 重叠段自成一簇。这里用"匹配不到已有质心才新建"+
+#      重叠余量告警压制, 而不是事后 sweep 选 k。
+#   2) 质心被污染: 质心只吸收与自己相似度 >= 门槛的段, 与第一档的门控教训一致。
+# 进程内存、不落库: 标签只在会议内有意义, 跨会议保持身份一致需要注册环节, 是另一档
+# 合规决策(存他人生物特征)。重启/淘汰后编号重排, 前端文案不可承诺跨场稳定。
+#
+# 键是 (房间, 场次代号) 而不是光房间名 —— 这是 2026-09-04「全场都是说话人1」事故的
+# 根因之一: 房间名会被复用, 而 diar_ttl 长到 6h、会议结束又不清理, 于是新会议第一句
+# 就命中上一场留下的质心, 直接被判成"说话人1", 新建分支再也不会触发。场次代号由网关
+# 生成(见 participantAsrSession 的 diarEpoch), 同一场会议内所有人共用同一个值, 换新
+# 一场必然是新值, 因此注册表天然按会议隔离; diar_ttl 降级成"只回收崩溃残留"的兜底。
+_room_speakers = {}     # (room, epoch) -> {"list": [{"name","sum","n","last"}], "last": ts}
+
+
+def diarize_key(room, epoch):
+    """场次级注册表键. epoch = 网关下发的场次代号(见 start_session 的 diar_epoch)。
+
+    旧网关不带该字段 -> 退化成 (room, ""), 等价于本修复前"按房间"的旧行为。
+    同一场会议内所有参会者共用同一个 epoch, 因此多个麦克风看到的同一个人拿到同一个
+    编号; 换一场必然换 epoch, 上一场的质心再也不会被这一场命中。
+    """
+    return (room or "", str(epoch) if epoch not in (None, "") else "")
+
+
+def diarize_assign(key, label, emb):
+    """段向量归属到该场次内的某个说话人; 返回 (展示标签, 是否疑似重叠)。
+
+    key 是 diarize_key(room, epoch) 的返回值, 不是房间名 —— 传房间名就等于把历次
+    会议并成一张表(见 _room_speakers 注释里的事故)。
+
+    两个已知失效面, 都选"承认不确定"而不是硬判:
+      重叠: 两人同时说话的段向量是混合体, 与两个质心都不远不近。判给谁都是 50%
+            错误率, 所以最相似的两名差距在余量内时下发 overlap 标记(评测中判错
+            几乎全部集中在这里)。
+      封顶: 噪声/电视串音会不断制造新簇, diar_max_speakers 到顶后不再新建,
+            后来的陌生人并入最接近的已有簇(错并 < 标签爆炸)。
+    """
+    thr = CFG.diar_match_thr
+    now = time.time()
+    with _spk_lock:
+        reg = _room_speakers.get(key)
+        if reg is None:
+            # 该房间的第一句(本场次): 顺手丢弃这个房间**其它场次**留下的注册表。
+            # 一个房间名同一时刻只可能有一场会议在跑(epoch 只在网关判定空场后才换),
+            # 所以别的 epoch 一定是历史遗留 —— 当场清掉比等 diar_ttl 干脆: 既让旧会议
+            # 的质心立刻失效(本事故的直接症状), 也让内存里每个房间只保留当前一册。
+            for stale in [k for k in _room_speakers if k[0] == key[0] and k != key]:
+                _room_speakers.pop(stale, None)
+            reg = {"list": [], "last": now}
+            _room_speakers[key] = reg
+        sims = []
+        for sp in reg["list"]:
+            c = np.asarray(sp["sum"], dtype=np.float64) / max(sp["n"], 1)
+            nc = float(np.linalg.norm(c))
+            sims.append(float(np.dot(c / max(nc, 1e-9), emb)) if nc > 0 else -1.0)
+        order = sorted(range(len(sims)), key=lambda i: -sims[i])
+        best = order[0] if order else None
+        overlap = bool(
+            len(order) >= 2 and sims[order[0]] >= thr and sims[order[1]] >= thr - CFG.diar_ambiguous_margin
+        )
+        if best is None and len(reg["list"]) < CFG.diar_max_speakers:
+            idx = len(reg["list"])
+            reg["list"].append({"name": f"{label}·说话人{idx + 1}",
+                                "sum": np.asarray(emb, dtype=np.float64).copy(), "n": 1, "last": now})
+        elif best is not None and sims[best] >= thr:
+            sp = reg["list"][best]
+            sp["sum"] = sp["sum"] + np.asarray(emb, dtype=np.float64)
+            sp["n"] += 1
+            sp["last"] = now
+            idx = best
+        elif len(reg["list"]) < CFG.diar_max_speakers:
+            # 谁都不像 -> 新说话人。这是分离功能的正路(第 2/3 个人开口), 与第一档
+            # "低分段丢弃"相反是刻意的: 那边的低分是异常, 这边的低分是新人。
+            idx = len(reg["list"])
+            reg["list"].append({"name": f"{label}·说话人{idx + 1}",
+                                "sum": np.asarray(emb, dtype=np.float64).copy(), "n": 1, "last": now})
+        else:
+            idx = best if best is not None else 0
+        reg["last"] = now
+        name = reg["list"][idx]["name"] if reg["list"] else None
+        return name, overlap
+
+
 # ============================ 会话状态 ============================
 
 # paraformer 流式参数 (与 jitsi 一致: 当前块 600ms, encoder 6s / decoder 2.4s 上下文)
@@ -348,10 +716,35 @@ class ParaSession:
         self.utter_start_sample = 0
         self.utter_start_wall = time.time()
         self.last_text_wall = time.time()
+        # 本句的原始音频(SenseVoice 那条路径由 SvSession 自己攒段, paraformer 只留文本,
+        # 所以算声纹要自己留)。只保留最近 SPK_MAX_AUDIO_SEC: 声纹要的是音色, 长句里
+        # 多出来的部分全是冗余, 留满 60s 等于每路白占几 MB。
+        self.spk_buf = []
+        self.spk_samples = 0
+
+    def _spk_push(self, audio: np.ndarray):
+        self.spk_buf.append(audio)
+        self.spk_samples += len(audio)
+        limit = int(SPK_MAX_AUDIO_SEC * SR)
+        while self.spk_samples > limit and self.spk_buf:
+            self.spk_samples -= len(self.spk_buf.pop(0))
+
+    def _spk_take(self):
+        """取出并清空本句音频(算声纹用); 句尾必须清, 否则下一句会把上一句也算进去。"""
+        if not self.spk_buf:
+            return None
+        buf = np.concatenate(self.spk_buf)
+        self.spk_buf = []
+        self.spk_samples = 0
+        return buf
 
     def feed(self, audio: np.ndarray):
         """返回 (partial 累积全文 或 None, final段 或 None)"""
         final = self._check_timeout_locked()
+        if final is not None:
+            # 声纹音频必须在 push 本帧**之前**取: 此刻 buf 里正好是刚结束那句的音频
+            final["audio"] = self._spk_take()
+        self._spk_push(audio)
         m = get_streaming_model()
         res = m.generate(
             input=audio,
@@ -395,7 +788,12 @@ class ParaSession:
         return seg
 
     def on_timer(self):
-        return self._check_timeout_locked()
+        seg = self._check_timeout_locked()
+        # 会议场景下 paraformer 的 final 绝大多数由这里产生(说话停顿后模型不再返文本,
+        # 靠定时收尾), 所以这条路径同样要带音频, 否则声纹会漏掉最常见的情况。
+        if seg is not None:
+            seg["audio"] = self._spk_take()
+        return seg
 
     def flush(self):
         """end_session: is_final 冲刷 + 收尾 final"""
@@ -417,7 +815,11 @@ class ParaSession:
             log.warning(f"paraformer flush 失败: {e}")
         if not self.emitted:
             return None
-        return self._pop_final(time.time())
+        seg = self._pop_final(time.time())
+        # end_session 收尾这句同样要带上音频(这条路径不走 feed, 没有 _check_timeout_locked)
+        if seg is not None:
+            seg["audio"] = self._spk_take()
+        return seg
 
 
 class SvSession:
@@ -509,9 +911,23 @@ def sv_recognize_filter(segment):
 # funasr 模型推理串行化(单线程保证顺序 + 模型线程安全); SenseVoice API 是 I/O 用独立池
 _infer_ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="funasr")
 _sv_ex = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sv-api")
+# 声纹必须再单独一个池, 两个都不能复用:
+#   - _infer_ex 是 max_workers=1, 这个"单线程"是 paraformer 流式 cache 的顺序与线程安全
+#     保证; 声纹塞进去等于跟 ASR 抢同一把串行锁, 单次只有 ~16ms 但每句都要一次,
+#     会议高峰期会排在识别后面堆积, 直接体现为字幕延迟。
+#   - _sv_ex 是 max_workers=4 且为 SenseVoice 的 HTTP I/O 而开; CAM++ 是 CPU 推理,
+#     并发调用同一个模型实例不安全。
+# CAM++ 与 paraformer 不共享任何 cache, 只需串行于自身。
+_spk_ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="spk")
 
-sessions = {}          # sid -> {"ws", "kind", "st", "model", "label"}
+# 算声纹最多用语音段的这截(取中段): CAM++ 是"整段一个向量"的模型, 60s 长句子里
+# 混着停顿、呼吸、甚至别人插话, 全喂进去得到的向量反而更糊。
+SPK_MAX_AUDIO_SEC = float(os.getenv("SPK_MAX_AUDIO_SEC", "10.0"))
+
+sessions = {}          # sid -> {"ws", "kind", "st", "model", "label", "spk_key"}
 sessions_lock = threading.Lock()
+# 进程启动时刻(模块导入即记录, 含模型预热), 供 /health 报 uptimeSec
+_STARTED_AT = time.monotonic()
 
 
 async def run_infer(ex, fn, *args):
@@ -527,18 +943,77 @@ async def send(ws, obj):
 
 async def _timer_loop():
     """paraformer 静音超时句尾检测(会议场景说话停顿时模型不再返回文本, 需定时收尾)"""
+    ticks = 0
     while True:
         await asyncio.sleep(0.5)
+        ticks += 1
+        # 轨迹/注册表清理: 总闸或 diarize 请求任一成立都要跑(注册表只在 diarize 下有内容,
+        # 但 diarize 可以不走 SPK_ENABLED, 见 get_spk_model)
+        if (CFG.spk_enabled or _spk_requested) and ticks % 120 == 0:  # 每分钟一次, 成本可忽略
+            try:
+                stale, evicted = spk_prune()
+                if stale or evicted:
+                    log.info(f"[spk] 轨迹清理: TTL 过期 {stale}, 超量淘汰 {evicted}")
+            except Exception as e:  # noqa: BLE001
+                log.warning(f"[spk] 轨迹清理失败(忽略): {e}")
         for sid, sess in list(sessions.items()):
             if sess.get("kind") != "para":
                 continue
             try:
                 seg = await run_infer(_infer_ex, sess["st"].on_timer)
                 if seg and seg.get("text"):
+                    # 必须过 attach_spk_self: 它会 pop 掉 audio(numpy 数组), 否则下面的
+                    # send -> json.dumps 直接抛 TypeError, 这句 final 就丢了
+                    await attach_spk_self(sess, seg)
                     await send(sess["ws"], {"segments": [seg]})
                     log.info(f"[agg-final] {sid} {sess.get('label')}: '{seg['text'][:60]}'")
             except Exception as e:
                 log.warning(f"timer check {sid} 失败: {e}")
+
+
+async def attach_spk_self(sess, seg):
+    """给 final 段补声纹字段, 并剔除内部用的 audio 字段。
+
+    audio 必须在任何分支下都被 pop 掉: 它是 numpy 数组, 一旦跟着 send() 走 json.dumps
+    会直接抛 TypeError, 把这条 final 整个丢掉(字幕少一句)。所以放在函数第一行、
+    在所有提前 return 之前。
+
+    只算一次 embedding 同时喂两件事: self 相似度(第一档)与房间内归属(第二档)。
+    CAM++ 实测 ~16ms/2s, 算两遍是白付一倍延迟, 而这两个数出自同一个向量才是自洽的。
+    """
+    audio = seg.pop("audio", None)
+    if audio is None or not sess.get("spk_key"):
+        return
+    key = sess["spk_key"]
+    want_diar = sess.get("spk_mode") == "diarize"
+    # 生效条件与 get_spk_model 保持一致: 总闸开, 或本会话显式请求了 diarize
+    if not (CFG.spk_enabled or want_diar):
+        return
+    if len(audio) < int(CFG.spk_min_dur * SR):
+        # 太短不出向量: 与 spk_self_sim 同一判据(见其注释), 两档共用同一个门槛
+        return
+    try:
+        emb = await run_infer(_spk_ex, compute_spk_embedding, spk_mid_slice(audio))
+        if emb is None:
+            return
+        sim, n = spk_similarity(key, emb)
+        if sim is not None:
+            seg["spk_sim_self"] = round(sim, 4)
+            # 每次 final 一条: 这批数值就是阈值标定的原始数据, 事后从库里查不如当场留下
+            log.info(f"[spk-self] {sess.get('label')} sim={sim:.3f} n={n} '{seg.get('text', '')[:30]}'")
+        if want_diar:
+            # 注册表键用 sess["diar_key"] = (房间, 场次), 不是 spk_key: 后者按
+            # (房间, 参会者) 归并本人基线, 是**跨会议延续**的(同一人下次开会还能被认成
+            # 本人), 而说话人编号只在会议内有意义。两者混用会连带改掉第一档的行为。
+            name, overlap = diarize_assign(sess["diar_key"], sess.get("label") or "", emb)
+            if name:
+                seg["spk_label"] = name
+                if overlap:
+                    seg["spk_overlap"] = True
+                log.info(f"[spk-diar] {sess.get('label')} -> {name}"
+                         f"{' (疑似重叠)' if overlap else ''} '{seg.get('text', '')[:30]}'")
+    except Exception as e:  # noqa: BLE001 - 观测项失败不能影响字幕下发
+        log.warning(f"[spk] 相似度计算异常(忽略): {e}")
 
 
 async def handle_conn(ws):
@@ -556,18 +1031,43 @@ async def handle_conn(ws):
             if action == "start_session":
                 model = msg.get("asr_model") or "paraformer-zh-streaming"
                 kind = "sv" if model == "SenseVoiceSmall" else "para"
+                # 非 SenseVoice 一律走 paraformer(见 kind 判定), 于是拼错的模型名会
+                # **静默变成 paraformer** —— 用户选了别的模型却毫无察觉, 只在字幕里
+                # 留下 model=xxx 与实测不符。这里必须出声, 否则这类问题只能靠翻日志比对
+                # 才发现(2026-09-04 排查会议内切模型不生效时就是这么绕的)。
+                # 空值不告警: 旧客户端不带 asr_model, 走的是文档化的默认模型。
+                if model not in KNOWN_ASR_MODELS:
+                    log.warning(
+                        f"未知 asr_model={model!r}, 已降级为 paraformer-zh-streaming"
+                        f"(可选: {sorted(KNOWN_ASR_MODELS)})"
+                        f" room={msg.get('room')} participant={msg.get('participant')}"
+                    )
                 st = SvSession() if kind == "sv" else ParaSession()
+                want_diar = msg.get("spk_mode") == "diarize"
+                global _spk_requested
+                if want_diar and not _spk_requested:
+                    _spk_requested = True   # 见 get_spk_model: 显式请求可越过 SPK_ENABLED
                 sess = {
                     "kind": kind,
                     "st": st,
                     "model": model,
                     "label": msg.get("speaker_name") or msg.get("participant") or "",
                     "ws": ws,
+                    # 声纹轨迹按 (房间, 参会者) 归并, 见 _spk_traj 注释
+                    "spk_key": spk_key(msg.get("room"), msg.get("participant")),
+                    # 说话人注册表按 (房间, 场次) 归并, 见 _room_speakers 注释。
+                    # diar_epoch 由网关生成(同一场会议内全员相同, 换一场必不同);
+                    # 缺字段时退化为 (房间, "") = 本修复前的按房间行为。
+                    "diar_key": diarize_key(msg.get("room"), msg.get("diar_epoch")),
+                    # 会话级声纹模式: 缺省 "self" 保证旧网关(不发该字段)行为不变
+                    "spk_mode": "diarize" if want_diar else "self",
                 }
                 with sessions_lock:
                     sessions[sid] = sess
                 log.info(
-                    f"session {sid} start model={model} room={msg.get('room')} participant={msg.get('participant')}"
+                    f"session {sid} start model={model} room={msg.get('room')}"
+                    f" participant={msg.get('participant')} spk_mode={sess['spk_mode']}"
+                    f" epoch={sess['diar_key'][1] or '(未提供)'}"
                 )
                 await send(ws, {"session_started": True, "session_id": sid})
 
@@ -584,6 +1084,7 @@ async def handle_conn(ws):
                     if partial:
                         await send(ws, {"text": partial})
                     if final and final.get("text"):
+                        await attach_spk_self(sess, final)
                         await send(ws, {"segments": [final]})
                         log.info(f"[para-final] {sid} {sess['label']}: '{final['text'][:60]}'")
                 else:
@@ -594,7 +1095,11 @@ async def handle_conn(ws):
                         segment, s, e = fin
                         text = await run_infer(_sv_ex, sv_recognize_filter, segment)
                         if text:
-                            await send(ws, {"segments": [{"text": text, "start": s, "end": e}]})
+                            # 直接在要下发的 seg 上挂 audio 再算: attach 会 pop 掉 audio
+                            # 并就地写 spk_sim_self, 不需要再搬一次字段
+                            seg = {"text": text, "start": s, "end": e, "audio": segment}
+                            await attach_spk_self(sess, seg)
+                            await send(ws, {"segments": [seg]})
                             log.info(f"[sv-final] {sid} {sess['label']}: '{text[:60]}'")
 
             elif action == "end_session":
@@ -603,6 +1108,7 @@ async def handle_conn(ws):
                     if sess["kind"] == "para":
                         seg = await run_infer(_infer_ex, sess["st"].flush)
                         if seg and seg.get("text"):
+                            await attach_spk_self(sess, seg)
                             segments.append(seg)
                     else:
                         t = sess["st"].tail()
@@ -610,7 +1116,9 @@ async def handle_conn(ws):
                             segment, s, e = t
                             text = await run_infer(_sv_ex, sv_recognize_filter, segment)
                             if text:
-                                segments.append({"text": text, "start": s, "end": e})
+                                seg = {"text": text, "start": s, "end": e, "audio": segment}
+                                await attach_spk_self(sess, seg)
+                                segments.append(seg)
                 await send(ws, {
                     "transcript": " ".join(s["text"] for s in segments),
                     "segments": segments,
@@ -661,7 +1169,7 @@ async def _shutdown(server, timer_task):
     # 取消不掉, 且 ThreadPoolExecutor 的 worker 是非守护线程 —— 解释器退出前(atexit)
     # 仍会 join 它。所以最坏退出时间 = 一次推理/一次模型加载的耗时(实测预热期被 kill 约 10s),
     # 这是可接受的下界: 硬杀会连累 audio-gateway 那侧的会话无法正常收尾。
-    for ex in (_infer_ex, _sv_ex):
+    for ex in (_infer_ex, _sv_ex, _spk_ex):
         try:
             ex.shutdown(wait=False, cancel_futures=True)
         except TypeError:  # Python < 3.9 无 cancel_futures
@@ -670,11 +1178,70 @@ async def _shutdown(server, timer_task):
     log.info("已优雅退出")
 
 
+# ---------------------------------------------------------------------------
+# 存活探针: 与 WebSocket 同端口挂一个 HTTP GET /health
+#
+# websockets 的 process_request 钩子在**握手之前**收到所有请求, 返回 Response 即直接
+# 应答、不进入 WebSocket 流程; 返回 None 才继续握手。所以_plain HTTP 探针和 WS 连接
+# 可以共用 7891 这一个端口, 不必为探针另开端口(也就无需改网关配置/防火墙)。
+#
+# 两个实测踩到的坑(websockets 15.0.1, 与旧版文档不同):
+#   1. connection.respond() 是**同步**方法(内部走 protocol.reject), 不是协程。
+#      `return await connection.respond(...)` 会 await 一个 Response 而抛异常,
+#      被框架吞成 500 —— 探针永远不绿。
+#   2. Response.headers 是 websockets.datastructures.Headers, 虽然实现了
+#      MutableMapping, 但 respond() 已经塞过一个 content-type; 再 setitem 会撞上
+#      重复键抛 MultipleValuesError。必须**整体替换**成新的 Headers。
+# ---------------------------------------------------------------------------
+async def health_probe(connection, request):
+    if request.path != "/health":
+        return None  # 继续正常的 WebSocket 握手
+
+    with sessions_lock:
+        active = len(sessions)
+    body = json.dumps(
+        {
+            "ok": True,
+            "uptimeSec": round(time.monotonic() - _STARTED_AT),
+            "sessions": active,
+            # 模型是首次使用时惰性加载的, 预热未完成时这三项为 false 属正常,
+            # 因此**不参与 ok 判定**。探针只回答"进程还活着吗",
+            # 写 503 会让编排系统去重启一个其实没问题的进程。
+            "models": {
+                "streaming": _streaming_model is not None,
+                "punc": _punc_model is not None,
+                "spk": _spk_model is not None,
+            },
+            "spkEnabled": CFG.spk_enabled,
+        }
+    ).encode("utf-8")
+
+    resp = connection.respond(200, "")
+    resp.body = body
+    resp.headers = Headers(
+        [
+            ("Content-Type", "application/json"),
+            ("Content-Length", str(len(body))),
+            ("Cache-Control", "no-store"),
+        ]
+    )
+    return resp
+
+
 async def main():
-    async with serve(handle_conn, CFG.host, CFG.port, max_size=16 * 1024 * 1024) as server:
+    async with serve(
+        handle_conn,
+        CFG.host,
+        CFG.port,
+        max_size=16 * 1024 * 1024,
+        process_request=health_probe,
+    ) as server:
         log.info(
             f"ASR 服务监听 ws://{CFG.host}:{CFG.port} "
             f"(SenseVoice API={CFG.sv_base_url} model={CFG.sv_model} key={'ok' if CFG.sv_api_key else 'MISSING!'})"
+        )
+        log.info(
+            f"声纹相似度: {'开(min_dur=' + str(CFG.spk_min_dur) + 's)' if CFG.spk_enabled else '关(SPK_ENABLED=true 开启)'}"
         )
 
         # 信号处理必须在**预热之前**装好: 模型加载要几十秒, 这段窗口里收到 SIGTERM
@@ -707,6 +1274,12 @@ async def main():
                     await run_infer(_infer_ex, get_model)
                 except Exception as e:
                     log.error(f"模型预热失败(首 session 会重试): {e}")
+            # CAM++ 预热(实测加载 1.1s, 很便宜)。放独立池, 不跟 paraformer 抢锁。
+            if CFG.spk_enabled and not stopping.is_set():
+                try:
+                    await run_infer(_spk_ex, get_spk_model)
+                except Exception as e:
+                    log.error(f"声纹模型预热失败(首段会重试): {e}")
             await stopping.wait()
         finally:
             for sig in installed:

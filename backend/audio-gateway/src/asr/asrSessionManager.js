@@ -5,10 +5,15 @@
 //   1) 容量限制(ASR_MAX_SESSIONS), 超限发 asr_status: capacity_exceeded
 //   2) partial/final/status 事件统一回调给 gateway(index.js) 广播
 //   3) asrModel 透传: 首个 link A 连接的注册帧决定该 participant session 的模型
+//   4) diarEpoch 透传: 该房间当前会议的场次代号, 交给 asr-service 作说话人注册表的键
+//      (同一场会议内全员共用一个值; 换一场必须换值, 见 _epochForRoom)
 //
 // 说明: "one participant -> one active ASR session"。
 
+import { randomUUID } from "node:crypto";
+
 import { ParticipantAsrSession, END_FLUSH_MS } from "./participantAsrSession.js";
+import { MEETING_IDLE_GRACE_MS } from "../persistence/sqlServerStore.js";
 
 export class AsrSessionManager {
   constructor({ url, chunkSamples, maxSessions, onTranscript, onStatus, log }) {
@@ -21,40 +26,98 @@ export class AsrSessionManager {
     this.sessions = new Map(); // `${room}:${participant}` -> ParticipantAsrSession
     this._rebuildAt = new Map(); // key -> 上次由音频帧触发重建的时刻(5s 冷却)
     this._lastModel = new Map(); // key -> 最近一次请求的模型(自动重建时沿用)
+    this._lastSpkMode = new Map(); // key -> 最近一次请求的声纹模式(自动重建时沿用)
+    // room -> { epoch, lastLive }  该房间当前会议的场次代号, 见 _epochForRoom
+    this._roomEpoch = new Map();
   }
 
   key(room, participant) {
     return `${room}:${participant}`;
   }
 
-  getOrCreate({ room, participant, asrModel }) {
+  /**
+   * 该房间当前会议的场次代号(送 asr-service 作说话人注册表的键)。
+   *
+   * 为什么需要它: asr-service 的注册表原先只按房间名归并, 而房间名是复用的、注册表
+   * 又长到 6h 不清 —— 于是隔了一两个小时再开一场, 第一句话就命中上一场留下的质心,
+   * 全员被判成"说话人1", 新建说话人的分支根本不触发(2026-09-04 实测事故)。
+   *
+   * 换场的判据: 该房间**最后一个 ASR session 销毁后**空窗超过 MEETING_IDLE_GRACE_MS
+   * (即最后一个人离开/关掉 AI 转写, 且隔了这么久才有人再进来)。刻意复用持久层"同名
+   * 房间多久内重新入会算同一场"的同一个常量: 空窗短于宽限时库里本来就还是同一场会议
+   * (问答/总结上下文接着算), 此时重排说话人编号会让屏幕上已有的标签跳号, 比继承更有害。
+   * 空窗的起点取"最后一个 session 销毁的时刻"(见 _markLive), 不是会议开始时刻 —— 用
+   * 后者会把开过 10 分钟、刚结束 1 分钟的会议误判成"空场 11 分钟"而错误换场。
+   */
+  _epochForRoom(room) {
+    const st = this._roomEpoch.get(room)
+      ?? { epoch: randomUUID(), lastLive: Date.now() };
+    this._roomEpoch.set(room, st);
+    let live = false;
+    for (const s of this.sessions.values()) {
+      if (s.room === room) { live = true; break; }
+    }
+    if (!live) {
+      const idleMs = Date.now() - st.lastLive;
+      if (idleMs > MEETING_IDLE_GRACE_MS) {
+        this.log(`[asr] ${room} 空场 ${Math.round(idleMs / 1000)}s > 宽限 -> 说话人注册表换场`
+          + ` (旧 epoch=${st.epoch.slice(0, 8)}…)`);
+        st.epoch = randomUUID();
+        st.lastLive = Date.now();
+      }
+    }
+    return st.epoch;
+  }
+
+  /** 该房间此刻有活跃 ASR session -> 刷新空窗计时起点 */
+  _markLive(room) {
+    const st = this._roomEpoch.get(room);
+    if (st) st.lastLive = Date.now();
+  }
+
+  getOrCreate({ room, participant, asrModel, spkVoiceprint }) {
     const key = this.key(room, participant);
-    const model = asrModel || "SenseVoiceSmall";
+    // 两个控制帧各只带自己那一维(set_model 不带开关、set_voiceprint 不带模型),
+    // 未提供的一维沿用最近值 —— 否则"开声纹后再切模型"会把声纹静默关掉, 反之亦然
+    const model = asrModel || this._lastModel.get(key) || "SenseVoiceSmall";
+    const spkMode = spkVoiceprint === undefined
+      ? (this._lastSpkMode.get(key) || "self")
+      : (spkVoiceprint ? "diarize" : "self");
     this._lastModel.set(key, model);
+    this._lastSpkMode.set(key, spkMode);
     const existing = this.sessions.get(key);
     // closed/closing 的 session 不可复用:
     //   - closing: 客户端断开后 15s 内重连(如刷新页面)必须新建, 否则音频被永久丢弃
     //   - closed:  重连耗尽 give_up 后 WS 已死; 若仍"复用"它, feed 静默丢弃、
     //              字幕永久死亡且不再重连 —— 必须重建
     if (existing && existing.state !== "closed" && existing.state !== "closing") {
-      // 模型未变 -> 复用现有 session
-      if (existing.asrModel === model) return existing;
-      // 会议内切换了识别模型:
-      //   1) 送完不足一个 chunk 的残余音频 -> end_session 冲刷时一并识别, 旧模型文本不丢
-      //   2) end() 触发 asr-service end_session: 旧模型已积累话段立即出 final(带旧 asrModel)
-      //   3) 分割线事件(model_switching)必须等旧 session 销毁(其冲刷 final 全部广播完,
+      // 模型与声纹模式都未变 -> 复用现有 session
+      if (existing.asrModel === model && existing.spkMode === spkMode) return existing;
+      // 会议内切换了识别模型或声纹开关(两者共用重建路径):
+      //   1) 送完不足一个 chunk 的残余音频 -> end_session 冲刷时一并识别, 旧配置文本不丢
+      //   2) end() 触发 asr-service end_session: 旧会话已积累话段立即出 final(带旧 asrModel)
+      //   3) 分割线事件必须等旧 session 销毁(其冲刷 final 全部广播完,
       //      SenseVoice 尾段 API 识别可能耗时数秒)后再发 -> 前端先见旧文本、再见分割线
-      this.log(`[asr] model changed ${existing.asrModel} -> ${model} for ${key}, restarting session`);
+      this.log(`[asr] config changed for ${key}: model ${existing.asrModel} -> ${model},`
+        + ` spkMode ${existing.spkMode} -> ${spkMode}, restarting session`);
       existing.flushResidual();
+      const switchingModel = existing.asrModel !== model;
       existing.onFlushed = (s) => {
-        this.onStatus?.({
-          type: "asr_status",
-          status: "model_switching",
-          room,
-          participant,
-          fromModel: s.asrModel,
-          toModel: model,
-        });
+        this.onStatus?.(switchingModel
+          ? {
+            type: "asr_status",
+            status: "model_switching",
+            room,
+            participant,
+            fromModel: s.asrModel,
+            toModel: model,
+          }
+          : {
+            type: "asr_status",
+            status: spkMode === "diarize" ? "voiceprint_on" : "voiceprint_off",
+            room,
+            participant,
+          });
       };
       existing.end();
     }
@@ -84,6 +147,10 @@ export class AsrSessionManager {
       url: this.url,
       chunkSamples: this.chunkSamples,
       asrModel: model,
+      spkMode,
+      // 场次代号在此刻定下并固化进 session: 之后重建(断线重连/刷新页面)若重新取值,
+      // 会把一场开到一半的会议切成两册 -> 同一人在会议中途换了编号。
+      diarEpoch: this._epochForRoom(room),
       onEvent: (evt) => {
         if (evt.type === "transcript") this.onTranscript?.(evt);
         else this.onStatus?.(evt);
@@ -94,10 +161,14 @@ export class AsrSessionManager {
           this.sessions.delete(key);
           this.log(`[asr] session removed from manager ${key} (capacity released)`);
         }
+        // 空窗计时起点: 每次有 session 销毁都刷新, 于是"空场多久"量的是最后一个 session
+        // 销毁至今, 而不是会议开始至今(见 _epochForRoom)
+        this._markLive(room);
       },
       log: this.log,
     });
     this.sessions.set(key, session);
+    this._markLive(room);
     session.start();
     return session;
   }
@@ -113,7 +184,11 @@ export class AsrSessionManager {
       if (Date.now() - last < 5000) return;
       this._rebuildAt.set(key, Date.now());
       this.log(`[asr] ${key} session 缺失(state=${s?.state ?? "none"}), 由音频帧触发重建`);
-      s = this.getOrCreate({ room, participant, asrModel: this._lastModel.get(key) });
+      s = this.getOrCreate({
+        room, participant,
+        asrModel: this._lastModel.get(key),
+        spkVoiceprint: this._lastSpkMode.get(key) === "diarize",
+      });
       if (!s) return;
     }
     s.feedPcm(pcm16kS16le);
@@ -146,5 +221,8 @@ export class AsrSessionManager {
     this.sessions.clear();
     this._rebuildAt.clear();
     this._lastModel.clear();
+    this._lastSpkMode.clear();
+    // 进程退出: 注册表随 asr-service 一起消失, 不留"上一场"的场次代号
+    this._roomEpoch.clear();
   }
 }

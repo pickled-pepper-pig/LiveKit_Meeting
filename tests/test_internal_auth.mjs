@@ -45,11 +45,21 @@ const children = [];
  * 起一个服务实例。
  * - 基础 env 里强制 INTERNAL_TOKEN="": 本文件 import 的 internal-auth.mjs 会把仓库根
  *   .env 的 token 读进 process.env, 不显式清空会让"未配置"用例假通过。
- * - 就绪探测只要求"端口有响应": token-service 目前没有 /health(未匹配路径 404),
- *   用 r.ok 探会一直超时。
+ *   AUDIT_VIEW_TOKEN 同理 —— 各服务自带的 .env 会被 dotenv 读进来(它只在 process.env
+ *   未定义时才写入), 开发者本机配了口令就会让"未配置即禁用"的用例假失败。
+ * - 就绪探测只要求"端口有响应": 只要 /health 能建立连接就算起来,
+ *   不校验状态码 —— 各服务对探针的判定口径不同(gateway 在依赖未就绪时可能返回非 200)。
  */
 async function start(label, cwd, entry, port, env = {}) {
-  const base = { ...process.env, INTERNAL_TOKEN: "", AUDIO_GATEWAY_PORT: String(port), EGRESS_CTL_PORT: String(port), TOKEN_SERVICE_PORT: String(port) };
+  const base = {
+    ...process.env,
+    INTERNAL_TOKEN: "",
+    AUDIT_VIEW_TOKEN: "",
+    AUDIT_RETENTION_DAYS: "365",
+    AUDIO_GATEWAY_PORT: String(port),
+    EGRESS_CTL_PORT: String(port),
+    TOKEN_SERVICE_PORT: String(port),
+  };
   const p = spawn("node", [entry], {
     cwd,
     env: { ...base, ...env },
@@ -135,8 +145,100 @@ let gwAuth = await start("gw-auth", GW, "src/index.js", GW_PORT, {
   ok("WS query token -> 握手成功(egress 容器场景)", (await wsHandshake(`${wsBase}?internal_token=${TOK}&room=r`)) === true);
   // query 里带错 token 必须同样被拒(否则 query 成了绕过口)
   ok("WS query 错 token -> 握手被拒", (await wsHandshake(`${wsBase}?internal_token=wrong`)) === false);
+
+  // ---- /metrics: 敏感度与 /stats 同级, 必须在鉴权之后 ----
+  ok("/metrics 无 token -> 401", (await fetch(`${GW_HTTP}/metrics`)).status === 401);
+  {
+    const mr = await fetch(`${GW_HTTP}/metrics`, { headers: HDR });
+    const body = await mr.text();
+    ok("/metrics 带 token -> 200", mr.status === 200, `status=${mr.status}`);
+    ok(
+      "/metrics Content-Type 是 Prometheus 文本格式",
+      /^text\/plain(;.*version=0\.0\.4|version=0\.0\.4)/.test(mr.headers.get("content-type") ?? ""),
+      mr.headers.get("content-type")
+    );
+    // 逐行校验可解析性: 一个 NaN/Infinity 或漏了值的行会让 Prometheus **整份**抓取失败,
+    // 而不是只丢一行 —— 所以这里必须验所有样本行, 不能抽查。
+    const bad = body.split("\n").filter((l) => l && !l.startsWith("#")).filter((l) => {
+      const m = l.match(/^(?:[a-zA-Z_:][a-zA-Z0-9_:]*(?:\{[^}]*\})?)\s+(-?[\d.eE+]+|NaN|\+Inf|-Inf)$/);
+      return !m || !Number.isFinite(Number(m[1]));
+    });
+    ok("/metrics 每个样本行都是合法有限值", bad.length === 0, bad.slice(0, 3).join(" | "));
+    ok("/metrics 含 livikit_gateway_up 1", /^livikit_gateway_up 1$/m.test(body));
+    ok("/metrics 含链路A/B 两条带标签序列", /livikit_audio_link_active\{link="A"\}/.test(body) && /link="B"/.test(body));
+    ok("/metrics 含保留策略天数", /^livikit_audit_retention_days 365$/m.test(body));
+    // counter 必须单调: 累计值与"上一轮值"若混用同一个指标, 第二轮就会回退
+    ok("/metrics counter 与上一轮值是不同指标",
+      /^livikit_audit_purge_deleted_total /m.test(body) && /^livikit_audit_purge_last_deleted /m.test(body));
+    const dup = [...new Set(body.split("\n").filter((l) => l && !l.startsWith("#")).map((l) => l.split(" ")[0]))];
+    ok("/metrics 无重复样本行", dup.length === body.split("\n").filter((l) => l && !l.startsWith("#")).length);
+  }
+
+  // ---- /audit-logs: 内存模式必须报"查不到", 不能伪装成"没有记录" ----
+  ok("/audit-logs 无 token -> 401", (await fetch(`${GW_HTTP}/audit-logs`)).status === 401);
+  {
+    const ar = await fetch(`${GW_HTTP}/audit-logs?page=1&pageSize=10`, { headers: HDR });
+    const aj = await ar.json().catch(() => ({}));
+    ok("/audit-logs 内存模式 -> 503(而非 total:0)", ar.status === 503, `status=${ar.status}`);
+    ok("/audit-logs 503 带可读原因", typeof aj.error === "string" && aj.error.length > 0, JSON.stringify(aj));
+  }
 }
 kill(gwAuth);
+await sleep(400);
+
+// ================= 2b. 畸形 WS 帧不得杀死进程 =================
+// ws 的协议错误会 emit 成 socket 的 "error" 事件; 连接上没挂 error 监听器时,
+// EventEmitter 会把它抛成 uncaught exception => 整个 gateway 退出。
+// 那就是随手可得的 DoS: 任何能摸到端口的人发一帧畸形数据, 全服务器所有会议的
+// 转写与字幕一起断。此用例锁住"发完坏帧进程还活着"。
+//
+// 返回值语义: 未拿到 HTTP 101 时返回 false；仅当握手成功且畸形帧处理后
+// 服务仍可响应时返回 true，以免在未进入 WebSocket 协议层时得出误导性的存活结论。
+function sendMalformedFrame() {
+  return new Promise((resolve) => {
+    let upgraded = false;
+    const sock = net.connect(GW_PORT, "127.0.0.1", () => {
+      const key = Buffer.from(Array.from({ length: 16 }, () => Math.floor(Math.random() * 256))).toString("base64");
+      sock.write(
+        `GET /ws/audio HTTP/1.1\r\nHost: 127.0.0.1:${GW_PORT}\r\n` +
+        `Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\n` +
+        `Sec-WebSocket-Version: 13\r\nx-internal-token: ${TOK}\r\n\r\n`
+      );
+    });
+    sock.on("data", (buf) => {
+      if (upgraded) return;
+      if (buf.toString("utf8").split("\r\n")[0].includes(" 101 ")) {
+        upgraded = true;
+        // 0x8d = FIN + opcode 13(保留操作码, 协议非法); 后跟 0x00 载荷长度字节
+        try { sock.write(Buffer.from([0x8d, 0x00])); } catch { /* 断链由下面的存活探测裁决 */ }
+      }
+    });
+    // 崩与不崩都靠"服务端还能不能应答"裁决, 所以坏帧发出后留足处理时间
+    setTimeout(async () => {
+      try { sock.destroy(); } catch { /* 已断开 */ }
+      if (!upgraded) return resolve(false);
+      try {
+        const r = await fetch(`${GW_HTTP}/health`, { signal: AbortSignal.timeout(1500) });
+        resolve(r.status === 200);
+      } catch {
+        resolve(false);
+      }
+    }, 1200);
+  });
+}
+
+console.log("\n== gateway: 畸形 WS 帧只断该连接, 不崩进程 ==");
+let gwRobust = await start("gw-robust", GW, "src/index.js", GW_PORT, {
+  DB_ENABLED: "false", ASR_ENABLED: "false", INTERNAL_TOKEN: TOK,
+});
+{
+  const alive = await sendMalformedFrame();
+  ok("发畸形帧后 gateway 进程仍存活", alive, alive ? "" : "进程已退出(未挂 ws error 监听器)");
+  ok("畸形帧后 /health 仍 200", (await fetch(`${GW_HTTP}/health`)).status === 200);
+  // 坏帧之后正常握手必须照常工作(证明只是那一条连接被断开)
+  ok("畸形帧后正常 WS 仍可握手", (await wsHandshake("/ws/audio", HDR)) === true);
+}
+kill(gwRobust);
 await sleep(400);
 
 // ================= 3. egress-ctl =================
@@ -192,6 +294,12 @@ let tk = await start("tk-allow", TK, "src/index.js", TK_PORT, {
   GATEWAY_HTTP: "http://127.0.0.1:1", EGRESS_CTL_HTTP: "http://127.0.0.1:1",
 });
 {
+  // /health 必须无需内部 token 且无需 Origin 即可访问: 探针由编排系统发起, 两者都不带
+  const h = await fetch(`${TK_HTTP}/health`);
+  const hj = await h.json().catch(() => ({}));
+  ok("/health 无 token 无 Origin -> 200", h.status === 200, `status=${h.status}`);
+  ok("/health 报告 ok=true", hj.ok === true, JSON.stringify(hj));
+  ok("/health 报告 internalAuth=false(本用例未配置)", hj.internalAuth === false);
   const bad = await fetch(`${TK_HTTP}/api/meetings`, { headers: { Origin: "https://evil.example.com" } });
   ok("未列入的 Origin 不回显 ACAO", bad.headers.get("access-control-allow-origin") === null);
   const badOpt = await fetch(`${TK_HTTP}/api/token`, { method: "OPTIONS", headers: { Origin: "https://evil.example.com" } });
@@ -207,6 +315,60 @@ let tk = await start("tk-allow", TK, "src/index.js", TK_PORT, {
     noOrigin.status !== 403 && noOrigin.status !== 401, `status=${noOrigin.status}`);
 }
 kill(tk);
+await sleep(300);
+
+// ================= 4b. token-service: 审计查询口令闸门 =================
+// 这是 fail-closed 的闸门, 两种状态都必须验: 未配置时**任何人都不给查**,
+// 配错/没带时同样拒绝。若只测"配对了一个就放行", 很容易写出默认开放的实现。
+console.log("\n== token-service: 审计查询口令(AUDIT_VIEW_TOKEN) ==");
+const VIEW_TOK = "audit-view-secret-ABC";
+let tkAudit = await start("tk-audit", TK, "src/index.js", TK_PORT, {
+  AUDIT_VIEW_TOKEN: VIEW_TOK,
+  GATEWAY_HTTP: "http://127.0.0.1:1", EGRESS_CTL_HTTP: "http://127.0.0.1:1",
+});
+{
+  const at = (h = {}) => fetch(`${TK_HTTP}/api/audit-logs?page=1&pageSize=5`, { headers: h });
+  ok("/api/audit-logs 不带口令 -> 401", (await at()).status === 401);
+  ok("/api/audit-logs 错口令 -> 401", (await at({ "X-Audit-Token": "nope" })).status === 401);
+  ok("/api/audit-logs 空口令 -> 401", (await at({ "X-Audit-Token": "" })).status === 401);
+  // 口令正确后进到路由; 上游是死端口 => 502, 关键是不得是 401(说明闸门误拒)
+  const good = await at({ "X-Audit-Token": VIEW_TOK });
+  ok("/api/audit-logs 正确口令 -> 进到路由(非 401)", good.status !== 401, `status=${good.status}`);
+  ok("/api/audit-logs 正确口令 -> 上游不可达时 502", good.status === 502, `status=${good.status}`);
+  // /health 必须免鉴权(编排系统探针不带任何凭据), 且能反映该功能是否启用
+  const hj = await (await fetch(`${TK_HTTP}/health`)).json();
+  ok("/health 免口令可访问", hj.ok === true, JSON.stringify(hj));
+  ok("/health 报告 auditView=true(本用例已配置)", hj.auditView === true);
+  // 预检必须放行 X-Audit-Token, 否则跨源场景下浏览器根本发不出这个头。
+  // 必须带 Origin: 无 Origin 时 OPTIONS 一律 403 且不回显任何 CORS 头(见 CORS 段),
+  // 那是设计如此(非浏览器调用不需要 CORS), 不带 Origin 会让这条断言恒定失败。
+  const opt = await fetch(`${TK_HTTP}/api/audit-logs`, {
+    method: "OPTIONS",
+    headers: { Origin: "https://meeting.example.internal" },
+  });
+  ok("跨源预检 -> 204", opt.status === 204, `status=${opt.status}`);
+  ok(
+    "预检 Allow-Headers 含 X-Audit-Token",
+    /x-audit-token/i.test(opt.headers.get("access-control-allow-headers") ?? ""),
+    opt.headers.get("access-control-allow-headers")
+  );
+  ok("无 Origin 的 OPTIONS 仍被拒(非浏览器调用不需要 CORS)",
+    (await fetch(`${TK_HTTP}/api/audit-logs`, { method: "OPTIONS" })).status === 403);
+}
+kill(tkAudit);
+await sleep(300);
+
+// 未配置口令 => 功能整体禁用。必须单独起实例: 同一进程内 AUDIT_VIEW_TOKEN 是启动期常量。
+let tkNoAudit = await start("tk-noaudit", TK, "src/index.js", TK_PORT, {
+  GATEWAY_HTTP: "http://127.0.0.1:1", EGRESS_CTL_HTTP: "http://127.0.0.1:1",
+});
+{
+  const r = await fetch(`${TK_HTTP}/api/audit-logs?page=1&pageSize=5`, { headers: { "X-Audit-Token": VIEW_TOK } });
+  ok("未配置 AUDIT_VIEW_TOKEN 时任何口令都 -> 401", r.status === 401, `status=${r.status}`);
+  const hj = await (await fetch(`${TK_HTTP}/health`)).json();
+  ok("/health 报告 auditView=false(未配置)", hj.auditView === false, JSON.stringify(hj));
+}
+kill(tkNoAudit);
 cleanup();
 
 console.log(`\n结果: ${pass} passed, ${fail} failed${fail ? "  << 需修复" : ""}`);

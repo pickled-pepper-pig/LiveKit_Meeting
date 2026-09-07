@@ -82,6 +82,37 @@ function internalOk(req, url) {
   return !!got && safeEq(got, INTERNAL_TOKEN);
 }
 
+// ---- Phase 5: 审计日志保留策略 ----
+// 审计表只写不删会变成库里最大的表, 且其中含操作者身份与 IP —— 没有保留期限本身就是
+// 一项合规问题。默认 365 天; AUDIT_RETENTION_DAYS=0 表示永久保留(须由部署方显式声明,
+// 因为"永久"在多数合规框架里意味着更重的删除义务, 不该是随手配出来的默认)。
+const AUDIT_RETENTION_DAYS = Number(process.env.AUDIT_RETENTION_DAYS ?? 365);
+const AUDIT_PURGE_INTERVAL_MS = Number(process.env.AUDIT_PURGE_INTERVAL_MS ?? 6 * 3600_000);
+// lastDeleted = 上一轮删除数, totalDeleted = 自启动累计。两个都要:
+// 指标 livikit_audit_purge_deleted_total 是 counter(单调累计), 若拿 lastDeleted 去填,
+// 第二轮删得比第一轮少就会**倒退**, 而 Prometheus 遇到 counter 回退会判定目标重启过、
+// 直接丢弃该点并打出 counter-reset 告警 —— 一个假的重启信号。
+const auditPurge = { lastAt: 0, lastDeleted: 0, totalDeleted: 0, failed: 0, lastError: "", runs: 0 };
+
+async function purgeAuditNow(trigger = "timer") {
+  if (!(AUDIT_RETENTION_DAYS > 0)) return;
+  const r = await transcriptStore.purgeAuditOlderThan(AUDIT_RETENTION_DAYS);
+  auditPurge.runs += 1;
+  auditPurge.lastAt = Date.now();
+  if (!r) {
+    auditPurge.failed += 1;
+    auditPurge.lastError = "清理失败(库不可用)";
+    console.error(`[audit-purge] ${trigger} 清理失败: 数据库不可用, 下轮重试`);
+    return;
+  }
+  auditPurge.lastError = "";
+  auditPurge.lastDeleted = r.deleted;
+  auditPurge.totalDeleted += r.deleted;
+  if (r.deleted > 0) {
+    console.log(`[audit-purge] ${trigger}: 删除 ${AUDIT_RETENTION_DAYS} 天前的审计 ${r.deleted} 条(表内余 ${r.remaining})`);
+  }
+}
+
 // ASR 目标采样率: 无论上游(链路A/Egress)是多少, 统一归一到此值 (文档 §7)
 const ASR_SAMPLE_RATE = Number(process.env.ASR_TARGET_SAMPLE_RATE ?? 16000);
 const normalizer = new AudioNormalizer({ targetSampleRate: ASR_SAMPLE_RATE, channels: 1 });
@@ -325,6 +356,123 @@ const httpServer = createServer(async (req, res) => {
     }));
     return;
   }
+  // ---- Phase 5: Prometheus 指标 ----
+  // 为什么放内部鉴权**之后**: 这些指标带会议名/参与人数(store.meetings、participants),
+  // 敏感度与 /stats 同级。/health 才是唯一免鉴权的端点(它只有 ok 与计数)。
+  // 代价: Prometheus 抓取方必须配 x-internal-token —— 这是有意的, 不该为了省一个
+  // header 把会议规模暴露给任何能摸到 7882 端口的人。
+  //
+  // 命名遵循 Prometheus 约定(基础名 + _total/_seconds 后缀), 每个指标带 HELP/TYPE。
+  // 值必须是裸数字: NaN/Infinity 会让整个抓取失败(Prometheus 拒绝整份文本而非单行),
+  // 所以统一过 m() 归一到 0。
+  if (url.pathname === "/metrics") {
+    const m = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+    const store = await transcriptStore.stats();
+    const asr = asrManager ? asrManager.stats() : { enabled: false, active: 0, capacity: 0 };
+    const mem = process.memoryUsage();
+    const rooms = new Set([...participants.values()].map((p) => p.room));
+    const out = [];
+    const line = (name, help, type, labels, value) => {
+      out.push(`# HELP ${name} ${help}`, `# TYPE ${name} ${type}`);
+      out.push(`${name}${labels ? `{${labels}}` : ""} ${m(value)}`);
+    };
+
+    line("livikit_gateway_up", "Always 1 when the gateway serves metrics.", "gauge", "", 1);
+    line("livikit_gateway_uptime_seconds", "Process uptime.", "counter", "", process.uptime());
+    line(
+      "livikit_gateway_process_resident_bytes",
+      "Resident set size of the gateway process.",
+      "gauge",
+      "",
+      mem.rss
+    );
+    line(
+      "livikit_gateway_heap_used_bytes",
+      "V8 heap currently in use.",
+      "gauge",
+      "",
+      mem.heapUsed
+    );
+
+    // 两条链路各自一份带 link 标签的序列(链路A=浏览器 Worklet, B=Egress)
+    out.push(
+      "# HELP livikit_audio_link_bytes_total PCM bytes received per link.",
+      "# TYPE livikit_audio_link_bytes_total counter",
+      "# HELP livikit_audio_link_packets_total PCM frames received per link.",
+      "# TYPE livikit_audio_link_packets_total counter",
+      "# HELP livikit_audio_link_active Active connections per link.",
+      "# TYPE livikit_audio_link_active gauge"
+    );
+    for (const link of ["A", "B"]) {
+      out.push(
+        `livikit_audio_link_bytes_total{link="${link}"} ${m(linkStats[link].bytes)}`,
+        `livikit_audio_link_packets_total{link="${link}"} ${m(linkStats[link].packets)}`,
+        `livikit_audio_link_active{link="${link}"} ${m(activeLinks[link].size)}`
+      );
+    }
+
+    line("livikit_participants", "Tracked participants across both links.", "gauge", "", participants.size);
+    line("livikit_rooms", "Rooms with at least one tracked participant.", "gauge", "", rooms.size);
+    line("livikit_transcript_watchers", "Subtitle subscribers (/ws/audio?subscribe).", "gauge", "", transcriptWatchers.size);
+
+    line("livikit_asr_enabled", "1 when ASR forwarding is enabled.", "gauge", "", asr.enabled ? 1 : 0);
+    line("livikit_asr_sessions_active", "Live ASR sessions.", "gauge", "", asr.active ?? 0);
+    line("livikit_asr_sessions_capacity", "Max concurrent ASR sessions.", "gauge", "", asr.capacity ?? 0);
+
+    line("livikit_store_meetings_total", "Meeting rows persisted.", "gauge", "", store.meetings);
+    line("livikit_store_segments_total", "Transcript segments persisted.", "gauge", "", store.segments);
+    line("livikit_store_audit_rows", "Rows currently in dbo.AuditLog.", "gauge", "", store.audit ?? -1);
+    // 库不可用时 store.stats() 返回 -1: 直接把 -1 交给告警规则比伪装成 0 有用得多。
+    line("livikit_store_available", "1 when the transcript store answers.", "gauge", "", store.error ? 0 : 1);
+
+    line(
+      "livikit_audit_purge_runs_total",
+      "Audit retention sweeps performed since boot.",
+      "counter",
+      "",
+      auditPurge.runs
+    );
+    line(
+      "livikit_audit_purge_deleted_total",
+      "Audit rows removed by the retention policy since boot.",
+      "counter",
+      "",
+      auditPurge.totalDeleted
+    );
+    line(
+      "livikit_audit_purge_last_deleted",
+      "Audit rows removed by the most recent retention sweep.",
+      "gauge",
+      "",
+      auditPurge.lastDeleted
+    );
+    line(
+      "livikit_audit_purge_last_timestamp_seconds",
+      "Unix time of the last retention sweep (0 = never).",
+      "gauge",
+      "",
+      auditPurge.lastAt ? auditPurge.lastAt / 1000 : 0
+    );
+    line(
+      "livikit_audit_purge_failures_total",
+      "Retention sweeps that could not run (store unavailable).",
+      "counter",
+      "",
+      auditPurge.failed
+    );
+    line(
+      "livikit_audit_retention_days",
+      "Configured audit retention window (0 = keep forever).",
+      "gauge",
+      "",
+      AUDIT_RETENTION_DAYS
+    );
+
+    res.writeHead(200, { "Content-Type": "text/plain; version=0.0.4; charset=utf-8" });
+    res.end(out.join("\n") + "\n");
+    return;
+  }
+
   // ---- Track 1: 转写查询接口 ----
   // 两种用法:
   //   /transcript?room=X             该房间"最近一场"(实时问答上下文用)
@@ -355,8 +503,41 @@ const httpServer = createServer(async (req, res) => {
     res.end(JSON.stringify({ room, meeting, count: segments.length, segments }));
     return;
   }
+  // ---- 历史会议列表 ----
+  // 两种形态由"是否传分页参数"决定:
+  //   无参数           -> { meetings: [...] }        旧形态(全量场次), 供既有脚本/测试用
+  //   ?page=&pageSize= -> { total, page, pageSize, rows: [...] }
+  //                       会议场次 + "仅录音"房间的混排行集, 服务端排序分页。
+  // 混排与孤儿判定都必须在这里(SQL 侧)做, 不能由前端拉两个接口再拼: 见
+  // sqlServerStore.listHistoryRows。
+  // 可选: from/to(毫秒时间戳)、q(房间名/标题模糊词) —— 由 token-service 透传。
   if (url.pathname === "/meetings") {
-    json(200, { meetings: await transcriptStore.listMeetings() });
+    const page = url.searchParams.get("page");
+    const pageSize = url.searchParams.get("pageSize");
+    if (page == null && pageSize == null) {
+      json(200, { meetings: await transcriptStore.listMeetings() });
+      return;
+    }
+    const num = (v, dft) => {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? Math.floor(n) : dft;
+    };
+    // 缺参时 searchParams.get 返回 null, 而 Number(null) === 0 —— 直接取数会把"不限"
+    // 变成"1970-01-01", 时间筛选悄悄把所有行过滤掉。必须先挡掉空串/null。
+    const ts = (v) => {
+      if (v == null || v === "") return null;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : null;
+    };
+    const kw = (url.searchParams.get("q") ?? "").trim();
+    const size = Math.min(200, num(pageSize, 10));
+    const cur = num(page, 1);
+    // LIKE 的通配符要转义: 用户搜 "100%" 不该变成前缀匹配
+    const q = kw ? `%${kw.replace(/[[\]%]/g, (c) => `[${c}]`)}%` : null;
+    const { total, rows } = await transcriptStore.listHistoryRows({
+      page: cur, pageSize: size, from: ts(url.searchParams.get("from")), to: ts(url.searchParams.get("to")), q,
+    });
+    json(200, { total, page: cur, pageSize: size, rows });
     return;
   }
 
@@ -392,6 +573,76 @@ const httpServer = createServer(async (req, res) => {
     return json(405, { error: "method not allowed" });
   }
 
+  // ---- Phase 5: 审计日志写入(供 token-service 服务端转调) ----
+  // 为什么审计由 token-service 发过来、而不是本服务自己记: 只有它做过 join token 验签,
+  // 才有可信的操作者身份; 本服务看到的每个请求都是 token-service 转发的, 无从分辨是谁。
+  // 为什么不干脆给 token-service 装个 mssql 直连: 那会把 DB 凭据扩散到第二个服务,
+  // 而写审计本来就是 fire-and-forget, 不值得为此多一条连接串和一套建表逻辑。
+  //
+  // 本端点自身不再写审计 —— 否则一条审计会再生一条, 无限递归。
+  // 返回 ok:false 表示没落库(库不可用), 调用方据此退回本地日志留痕。
+  if (url.pathname === "/audit" && req.method === "POST") {
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (e) {
+      return json(e.statusCode ?? 400, { error: e.message });
+    }
+    if (!body.action) return json(400, { error: "action is required" });
+    const ok = await transcriptStore.saveAudit({
+      actor: body.actor,
+      actorKnown: body.actorKnown === true,
+      action: body.action,
+      room: body.room,
+      target: body.target,
+      detail: body.detail,
+      result: body.result,
+      ip: body.ip,
+      userAgent: body.userAgent,
+    });
+    return json(ok ? 200 : 503, { ok });
+  }
+
+  // ---- Phase 5: 审计日志查询(供 token-service 转调) ----
+  // 与 POST /audit 一样落在内部鉴权之后: 本端点只被 token-service 调用, 面向浏览器的
+  // 口令闸门在 token-service 那一层(见其 /api/audit-logs)。
+  // 本端点自身不写审计 —— 否则每次查看审计都会再生一条查看记录, 无限递归。
+  if (url.pathname === "/audit-logs" && req.method === "GET") {
+    const num = (k, d) => {
+      const v = url.searchParams.get(k);
+      if (v == null || v === "") return d;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : d;
+    };
+    const str = (k) => {
+      const v = url.searchParams.get(k);
+      return v && v.trim() ? v.trim() : null;
+    };
+    const out = await transcriptStore.listAuditLogs({
+      page: num("page", 1),
+      pageSize: num("pageSize", 50),
+      action: str("action"),
+      actor: str("actor"),
+      room: str("room"),
+      from: num("from", null),
+      to: num("to", null),
+      knownOnly: url.searchParams.get("knownOnly") === "1",
+    });
+    // total:-1 = 查不了(库不可用/内存模式)。必须与"查到了但零条"区分开,
+    // 否则界面显示"没有操作记录", 那是假的安全感。
+    if (out.total < 0) return json(503, { error: out.error ?? "audit store unavailable" });
+    return json(200, out);
+  }
+
+  // ---- 审计保留策略: 立即执行一轮清理(运维排障/验证配置用) ----
+  // 正常情况由启动 + 每 6h 的定时器代劳; 这个端点用于"改了 AUDIT_RETENTION_DAYS 后
+  // 不想等下一个周期"。它只删已超期的行, 幂等, 反复调用无副作用。
+  if (url.pathname === "/audit-purge" && req.method === "POST") {
+    await purgeAuditNow("manual");
+    if (auditPurge.lastError) return json(503, { error: auditPurge.lastError });
+    return json(200, { ok: true, retentionDays: AUDIT_RETENTION_DAYS, lastDeleted: auditPurge.lastDeleted });
+  }
+
   json(404, { error: "not found" });
 });
 
@@ -408,7 +659,30 @@ const transcriptWatchers = new Set();
 // (客户端/测试端按此固定长度填充, 不再受短 header 截断影响)
 const HEADER_SIZE = 256;
 
+/**
+ * 必须给每个连接挂 error 监听器。
+ *
+ * ws 把协议错误(畸形帧、超长头、非法 opcode 等)emit 成 socket 上的 "error" 事件;
+ * EventEmitter 在没有监听器时会把 error 当作 uncaught exception 抛出 —— 那就是
+ * **整个进程退出**, 不是"这条连接断掉"。后果: 任何人连上端口随手发一帧畸形数据,
+ * 就能让全服务器所有会议的转写与字幕一起断, 是一个随手可得的 DoS。
+ *
+ * (实测复现: 一个 opcode=13 的裸帧即 RangeError: Invalid WebSocket frame, gateway 退出)
+ *
+ * 这里只记日志 + 关连接, 不重连也不计入任何指标: 协议错误是**对端的错**, 本端无从恢复。
+ * 用 terminate() 而非 close(): 对端帧已经非法, 再走正常关闭握手只会再次撞上同一个坏帧。
+ */
+function guardSocketErrors(ws, label, req) {
+  ws.on("error", (err) => {
+    const ip = req.socket?.remoteAddress ?? "?";
+    const code = err?.code ?? err?.constructor?.name ?? "Error";
+    console.error(`[gateway] ${label} 连接异常, 断开该对端(不影响其他会议) ip=${ip} code=${code}: ${err?.message ?? err}`);
+    try { ws.terminate(); } catch { /* 已断开: 正是要的效果 */ }
+  });
+}
+
 wss.on("connection", (ws, req) => {
+  guardSocketErrors(ws, "audio", req);
   let identity = null;
 
   ws.on("message", (data, isBinary) => {
@@ -427,11 +701,16 @@ wss.on("connection", (ws, req) => {
         );
         // Phase 1-A: 链路A REGISTER 即建 ASR session(start_session 等首个 chunk 后送音频)
         // asrModel 由客户端注册帧携带(首页选择): SenseVoiceSmall / paraformer-zh-streaming
+        // spkVoiceprint 同样由注册帧携带(会议级"声纹识别"开关, 房间元数据同步全员)
         if (identity.link === "A") {
           asrManager?.getOrCreate({
             room: identity.room,
             participant: identity.participant,
             asrModel: identity.asrModel,
+            // 旧客户端不发该字段 -> undefined -> manager 沿用最近值; 不可写 === false
+            // 强推 self, 否则重连注册会把已开的声纹静默关掉
+            ...(identity.spkVoiceprint === undefined
+              ? null : { spkVoiceprint: identity.spkVoiceprint === true }),
           });
           // Track 1: 记录参会者加入 + 房间链路A 连接计数(用于会议结束判定)
           transcriptStore.markParticipantJoined(identity.room, identity.participant);
@@ -443,7 +722,9 @@ wss.on("connection", (ws, req) => {
       return;
     }
 
-    // 文本控制帧(注册完成后): { type:"set_model", asrModel } -> 以新模型重建该参与者 session
+    // 文本控制帧(注册完成后):
+    //   { type:"set_model", asrModel }         -> 以新模型重建该参与者 session
+    //   { type:"set_voiceprint", enabled }     -> 开关声纹识别(同样重建 session, 见 manager)
     if (!isBinary) {
       try {
         const ctrl = JSON.parse(Buffer.isBuffer(data) ? data.toString("utf8") : String(data));
@@ -453,6 +734,15 @@ wss.on("connection", (ws, req) => {
             room: identity.room,
             participant: identity.participant,
             asrModel: ctrl.asrModel,
+          });
+        }
+        if (ctrl?.type === "set_voiceprint" && identity?.link === "A") {
+          const on = ctrl.enabled === true;
+          console.log(`[gateway] set_voiceprint room=${identity.room} participant=${identity.participant} -> ${on}`);
+          asrManager?.getOrCreate({
+            room: identity.room,
+            participant: identity.participant,
+            spkVoiceprint: on,
           });
         }
       } catch { /* 非 JSON 的杂帧忽略 */ }
@@ -602,6 +892,17 @@ httpServer.listen(PORT, () => {
       console.error(`[persist] 运行期对账失败: ${e.message}`);
     }
   }, 5 * 60_000).unref();
+
+  // 审计日志保留策略: 启动即清一次 + 每 AUDIT_PURGE_INTERVAL_MS 一轮。
+  // 启动就清是因为进程可能长期不重启, 只靠定时器等第一轮要等到天亮;
+  // 而"清得比写慢"就是这张表无限增长的成因。
+  purgeAuditNow("boot");
+  setInterval(() => purgeAuditNow("timer"), AUDIT_PURGE_INTERVAL_MS).unref();
+  console.log(
+    AUDIT_RETENTION_DAYS > 0
+      ? `[audit] 保留策略: ${AUDIT_RETENTION_DAYS} 天 (每 ${Math.round(AUDIT_PURGE_INTERVAL_MS / 3600000)}h 清理一次)`
+      : "[audit] ⚠ 保留策略: 永久保留 (AUDIT_RETENTION_DAYS=0) — 含身份与 IP 的流水不过期, 生产建议设上限"
+  );
 });
 
 // ---- 优雅关闭 ----

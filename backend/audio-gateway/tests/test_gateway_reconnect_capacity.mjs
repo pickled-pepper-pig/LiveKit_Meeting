@@ -127,7 +127,9 @@ function mkClient(room, participant) {
     { stop: () => {}, kind: "audio" },
     { room, participant, gatewayWsUrl: GW_WS, asrModel: "SenseVoiceSmall", onStatus: () => {} }
   );
-  link._running = true; // 绕过 start()(worklet 浏览器专属), 让重连调度按真实路径走
+  // 绕过 start()(worklet 浏览器专属): _running 只用于采集图相关的判定,
+  // 真正让重连调度生效的是下面的 _transcribing(见 _scheduleReconnect)。
+  link._running = true;
   const state = { mode: "silence", frames: 0, statusLog: [] };
   link.onStatus = (s) => state.statusLog.push(s);
   const sine16 = (() => {
@@ -136,7 +138,9 @@ function mkClient(room, participant) {
     return a;
   })();
   const silence16 = new Int16Array(16000);
-  link._connect(true).catch(() => {});
+  // 置位时机与 start() 完全一致: 首次连接**成功后**才进入转写态(连接前断开则不重连,
+  // 与生产同义 —— 生产下 start() 此时已 reject, _transcribing 同样不会置位)。
+  link._connect(true).then(() => { link._transcribing = true; }).catch(() => {});
   const ticker = setInterval(() => {
     if (!link._ws || link._ws.readyState !== WebSocket.OPEN) return;
     link._sendFrame(state.mode === "sine" ? sine16 : silence16, 16000);
