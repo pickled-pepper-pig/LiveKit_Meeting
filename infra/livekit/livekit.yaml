@@ -31,7 +31,13 @@ webhook:
   # 且**不会**自动复用 keys 里的第一项 —— 少了它服务直接启动失败。
   urls:
     # 链路B事件驱动: LiveKit -> egress-ctl (webhook receiver)
-    # egress-ctl 跑在宿主机时用 host.docker.internal; 若也容器化则用服务名
+    # egress-ctl 无论跑在宿主机还是 infra/app 那个栈里，都发布在宿主机 7889，
+    # 所以这里恒为 host.docker.internal:7889。
+    # 不要改成服务名(如 http://egress-ctl:7889): 两个栈是**独立**的 compose 项目、
+    # 各有各的网络，LiveKit 解析不到应用栈的服务名。跨栈共享网络只在 infra/app
+    # 那份 compose 的头部注释里说明了为什么不划算。
+    # ⚠ 端口写死在这里，因此 infra/app/.env 的 EGRESS_PUBLISH_PORT 一旦改，
+    #   这里的 7889 必须同步改 —— 不同步的症状是录制状态卡住几分钟才对(靠对账兜底)。
     - http://host.docker.internal:7889/webhook
 logging:
   level: info

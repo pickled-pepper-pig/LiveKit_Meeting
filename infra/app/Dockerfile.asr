@@ -1,0 +1,106 @@
+# livikit_meeting - ASR 服务镜像 (FunASR / paraformer-zh-streaming)
+#
+# 构建(上下文是仓库根):
+#   docker build -f infra/app/Dockerfile.asr -t livikit/asr-service .
+#
+# ── 为什么单独一份 Dockerfile ───────────────────────────────────────────
+# 与五个 Node 服务(Dockerfile.app)唯一的共同点是「都要仓库布局」，其余全不同：
+# 运行时是 python、依赖体积在 GB 级、模型权重需要卷、推理要限线程数。合并只会让
+# 两边都多出对方不需要的层。
+#
+# ── 模型权重刻意不进镜像 ────────────────────────────────────────────────
+# paraformer-zh-streaming + ct-punc + CAM++ 等六个模型实测 3.8G。烧进镜像的代价是
+# 镜像 GB 级、每次换模型都要重建，而 funasr 首次加载会自行下载 —— 也就是说镜像里
+# 那 3.8G 只是「别人机器上的一份缓存」，不是必需产物。
+# 因此这里只把 MODELSCOPE_CACHE 指到 /models(由 compose bind mount)。modelscope 确实
+# 尊重该变量(modelscope/utils/file_utils.py 里是它的默认缓存根)，不是我们自造的约定。
+# 症状提示: 卷没挂上不会构建失败，而是**容器启动后首次识别时静默重下 3.8G**，
+# 期间字幕完全不出。compose 里那条 mount 不要省。
+#
+# ── torch 为什么要单独一层、还要可配 index ─────────────────────────────
+# requirements.txt 里 torch 是被注释掉的(宿主机上由 conda 提供)。镜像里必须显式装，
+# 且必须钉版本: funasr 声明依赖 torch 时不带版本约束，交给解析器会被带到最新版，
+# 与本机实测通过的组合(funasr 1.3.30 + torch 2.8.0)漂移。这类漂移**不报错**，
+# 只是识别结果与内存占用悄悄变化，最难查。
+# 单独成层是因为它最慢、又最不常变: 改 requirements 里的 websockets 不必重装 torch。
+# index 由 PIP_INDEX_URL / PIP_EXTRA_INDEX_URL 注入 —— PyPI 的 torch 轮子在 x86_64 上
+# 带 CUDA 依赖(体积数百 MB 且需要 GPU)，走 download.pytorch.org/whl/cpu 才拿到
+# +cpu 版；arm64 上 PyPI 默认轮子本身就是 CPU 版(nvidia-* 依赖有 x86_64 门控)，
+# 两个 index 都留着对两种架构都正确。
+#
+# ── 为什么 apt 装 libgomp1 ──────────────────────────────────────────────
+# python:3.12-slim 里没有 libgomp(实测 ldconfig 命中 0)。torch 的 CPU 推理靠它做
+# OpenMP 并行，缺了是导入期 dlopen 失败，报的是看不懂的 ImportError。
+# 只装这一个包，不装 build-essential: 本文件安装的包全部有当轮架构的 wheel，
+# 装编译器只会让镜像大几百 MB。若日后加了需要编译的依赖，再补回来。
+
+ARG PYTHON_BASE=python:3.12-slim
+FROM ${PYTHON_BASE}
+
+ARG PIP_PACKAGES_DIR=/opt/venv
+# 两个 index 用 ARG 定义、再转成 ENV: ARG 只在构建期存在，而 pip 的镜像源在构建期与
+# 运行期(容器内手工装包)都可能需要换。默认值保持上游规范地址，换网络时只需
+# --build-arg / compose 的 build.args，不必改仓库。
+ARG PIP_INDEX_URL=https://pypi.org/simple
+ARG PIP_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cpu
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_INDEX_URL=${PIP_INDEX_URL} \
+    PIP_EXTRA_INDEX_URL=${PIP_EXTRA_INDEX_URL}
+
+RUN apt-get update -qq \
+ && apt-get install -y --no-install-recommends libgomp1 \
+ && rm -rf /var/lib/apt/lists/*
+
+# 虚拟环境而不是系统 site-packages: 让 PYTHONPATH 之类的 hack 没有存在的必要。
+RUN python -m venv "${PIP_PACKAGES_DIR}"
+ENV PATH="${PIP_PACKAGES_DIR}/bin:${PATH}"
+
+# 依赖分两步装, 顺序很关键: torch 先装(单独一层), 其余后装。
+# 反过来(先 COPY requirements-docker.txt 再装 torch)会让 requirements 文件的任何改动
+# 都击穿 torch 层 —— 装 torch 实测要十几分钟，而那层几乎永不变化。
+COPY backend/asr-service/requirements-torch.txt /tmp/reqs-torch.txt
+# 两个 index 同时生效: PyPI 的 torch 轮子在 x86_64 上带 CUDA 依赖，
+# download.pytorch.org/whl/cpu 上的 +cpu 版才是这里要的；pip 会自行挑可用的那个。
+RUN pip install -r /tmp/reqs-torch.txt
+
+COPY backend/asr-service/requirements-docker.txt /tmp/reqs.txt
+RUN pip install -r /tmp/reqs.txt
+
+# 仓库布局(同 Dockerfile.app 的理由): server.py 按 __file__ 上溯两级找
+# ../../resources/semiconductor_vocab.txt 取默认热词表。
+WORKDIR /app/backend/asr-service
+COPY backend/asr-service/ ./
+COPY resources/ /app/resources/
+
+# 非 root: uid 与 Node 服务一致(1000)，共享卷时权限预期统一。
+# /models 提前建好并 chown: bind mount 的宿主机目录若不存在，docker 会以 root 建出来，
+# 容器内就写不进去(表现为下模型时报权限错误)。
+RUN useradd -m -u 1000 app \
+ && mkdir -p /models \
+ && chown -R app:app /models "${PIP_PACKAGES_DIR}"
+USER app
+
+# 权重缓存根 + 监听地址。
+# ASR_SERVICE_HOST 的代码默认是 127.0.0.1，容器里那样等于只监听回环 ——
+# 同网络内的 audio-gateway 会连不上，且症状是「连接被拒绝」而不是「找不到主机」，
+# 很容易往网络方向查错。故在这里 baked 成 0.0.0.0。
+ENV MODELSCOPE_CACHE=/models \
+    ASR_SERVICE_HOST=0.0.0.0 \
+    ASR_SERVICE_PORT=7891 \
+    ASR_DEVICE=cpu \
+    # CPU 部署的关键一项: torch/OpenMP 默认按宿主核数起线程，容器限了 CPU 也照起。
+    # 多个 ASR 会话并发时线程互相抢核，表现为识别延迟抖动而非报错。compose 里按
+    # 实际分配的 CPU 数覆盖它。
+    OMP_NUM_THREADS=4
+
+EXPOSE 7891
+
+# 没有 .env 进镜像(同 Dockerfile.app): server.py 的 _load_dotenv() 读同目录 .env，
+# 文件不存在时静默跳过，配置全部来自 compose。
+# 入口直接用 python: main() 里用 loop.add_signal_handler 装 SIGTERM/SIGINT，且刻意
+# 装在任何模型预热之前 —— 因此不需要 exec 包装脚本，也不存在 PID 1 收不到信号的问题。
+CMD ["python", "server.py"]

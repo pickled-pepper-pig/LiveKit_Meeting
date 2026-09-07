@@ -1,0 +1,49 @@
+# 构建上下文是仓库根(见 infra/app/Dockerfile.app)：四个 node 服务都跨目录依赖
+# shared/ 与 resources/, plain-frontend 还要 frontend/dist, 所以只能整仓做上下文。
+# 上下文一旦变大，每次改一行代码都要重新上传几百 MB —— 下面这些必须排除。
+
+# 宿主机依赖目录: 体积大(约 280MB)且含 **darwin** 的原生二进制, 拷进 linux 镜像
+# 不仅白占体积, 还会让 @livekit/rtc-ffi-bindings 这类包在运行时加载到错误平台的 .node。
+# 镜像内一律用 package-lock.json 重新 npm ci。
+**/node_modules
+
+# 前端产物由镜像内的构建阶段生成; 宿主机 dist 只在 dev override 里以 bind mount 覆盖
+frontend/dist
+
+# 机密: .env 一律不进镜像。配置全部由 compose 的 environment/env_file 注入 ——
+# 既避免密钥烧进镜像层(能被 docker history 翻出来), 也让换配置不必重新构建。
+**/.env
+**/.env.local
+.env
+
+# 运行时产物与本地资源
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+logs/
+.run/
+.tmp/
+*.log
+*.pcm
+*.wav
+*.mp3
+*.mp4
+*.webm
+coverage/
+
+# mkcert 本地证书: 不烧进镜像, 由 compose 以只读 bind mount 提供
+infra/livekit/certs
+**/*.pem
+
+# 版本库与编辑器
+.git
+.gitignore
+.idea
+.vscode
+.DS_Store
+
+# 测试数据/离线素材不需要进运行时镜像
+backend/asr-service/tests
+backend/asr-service/tools
+backend/asr-service/bench_*.py
+docs/

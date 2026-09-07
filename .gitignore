@@ -20,3 +20,7 @@ logs/
 # 本地自签证书(mkcert), 不入库
 certs/
 *.pem
+
+# ASR 模型权重的默认挂载点(infra/app/docker-compose.yml 的 ASR_MODEL_CACHE 默认值)。
+# 里面是 GB 级权重, 绝不能入库; 真正复用宿主机缓存时该变量会指向 ~/.cache/modelscope。
+infra/app/asr-models/

@@ -42,7 +42,13 @@ const GATEWAY_WS = process.env.GATEWAY_WS ?? "ws://localhost:7882";
 const INTERNAL_TOKEN = (process.env.INTERNAL_TOKEN ?? "").trim();
 
 const LIVEKIT_HTTP = process.env.LIVEKIT_HTTP ?? "http://127.0.0.1:7880";
-const LIVEKIT_PORT = Number(process.env.LIVEKIT_PORT ?? 7880);
+// WS 升级走裸 TCP 管道, 需要 host/port 而非完整 URL, 故从 LIVEKIT_HTTP 解析而不是
+// 再引入一个可能与之矛盾的变量。端口优先取 URL 里显式写的, 缺省回退 LIVEKIT_PORT。
+const LIVEKIT_ORIGIN = new URL(LIVEKIT_HTTP);
+const LIVEKIT_HOST = LIVEKIT_ORIGIN.hostname;
+const LIVEKIT_PORT = Number(
+  LIVEKIT_ORIGIN.port || process.env.LIVEKIT_PORT || 7880
+);
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -59,6 +65,16 @@ const MIME = {
 const server = http.createServer((req, res) => {
   const urlPath = req.url.split("?")[0];
 
+  // 本进程是浏览器直连的第一跳, 转发给 token-service 时必须补 XFF,
+  // 否则 token-service 只能看到 127.0.0.1 —— 审计日志里的 Ip 列会全部退化成代理地址。
+  // 前面若已有可信代理(当前部署没有), 追加到既有链尾而不是覆盖。
+  const peerIp = req.socket.remoteAddress ?? "";
+  const incomingXff = req.headers["x-forwarded-for"];
+  const forwardedFor =
+    typeof incomingXff === "string" && incomingXff.trim()
+      ? `${incomingXff.trim()}, ${peerIp}`
+      : peerIp;
+
   // 1) API 代理 -> token-service
   //    /api/token 额外把响应里的 serverUrl 改写为同源地址(浏览器用什么 host 访问, 就用什么 host 连信令)
   if (urlPath.startsWith("/api/")) {
@@ -71,6 +87,7 @@ const server = http.createServer((req, res) => {
           ...req.headers,
           host: apiTarget.host,
           "x-livekit-insecure": "1",
+          "x-forwarded-for": forwardedFor,
         },
       },
       (proxyRes) => {
@@ -166,7 +183,10 @@ server.on("upgrade", (req, socket, head) => {
   if (urlPath.startsWith("/rtc")) {
     // 信令 WS(客户端回退路径/RTC over TCP 场景): 重建升级请求原样透传到 LiveKit
     rawPipes.add(socket);
-    const upstream = net.connect(LIVEKIT_PORT, "127.0.0.1", () => {
+    // 目标主机从 LIVEKIT_HTTP 取, 不能写死 127.0.0.1: 宿主机上两者恰好等价,
+    // 而本服务容器化后 LiveKit 在宿主机(host.docker.internal)，写死等于连自己 ->
+    // 信令 WS 全部连不上，页面表现为"正在连接"卡死，而 /api 一切正常、很难联想到这里。
+    const upstream = net.connect(LIVEKIT_PORT, LIVEKIT_HOST, () => {
       const headerLines = Object.entries(req.headers)
         .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(", ") : v}`)
         .join("\r\n");
@@ -202,16 +222,22 @@ function handleAudioClient(client, req) {
   let closed = false;
   // 修复竞态: upstream 未就绪前客户端(链路A)可能已发送注册帧/PCM,
   // 若此时直接丢弃会导致 gateway 永远收不到 identity 注册。
-  const pending = [];
+  // 缓存里必须连同帧类型一起存 —— 见下面 client "message" 的注释。
+  const pending = []; // { data, isBinary }
   const closeBoth = () => {
     if (closed) return;
     closed = true;
     try { client.close(); } catch {}
     try { upstream.close(); } catch {}
   };
-  client.on("message", (d) => {
-    if (upstream.readyState === WebSocket.OPEN) upstream.send(d);
-    else pending.push(d); // upstream 连接中先缓存, open 后统一 flush
+  // 客户端 -> 网关也必须保留帧类型(与下面网关 -> 客户端是同一个坑, 之前只修了那一边):
+  // ws 的 message 回调给的是 Buffer, 转发时不带 {binary: isBinary} 会一律发成**二进制帧**,
+  // 而网关正是用 !isBinary 区分"JSON 帧(注册帧 / 控制帧)"与"256 字节头 + PCM"。
+  // 后果: 链路A 的 {type:"set_model"} / {type:"set_voiceprint"} 控制帧被当成 PCM 丢弃
+  //       -> 会议内切识别模型、开声纹识别全部毫无反应(直连网关却正常, 极难从日志发现)。
+  client.on("message", (d, isBinary) => {
+    if (upstream.readyState === WebSocket.OPEN) upstream.send(d, { binary: isBinary });
+    else pending.push({ data: d, isBinary }); // upstream 连接中先缓存, open 后统一 flush
   });
   client.on("close", () => {
     console.log(`[pf] client close: ${req.url}`);
@@ -220,7 +246,7 @@ function handleAudioClient(client, req) {
   client.on("error", closeBoth);
   upstream.on("open", () => {
     console.log(`[pf] upstream open: ${req.url}`);
-    for (const d of pending) upstream.send(d);
+    for (const { data, isBinary } of pending) upstream.send(data, { binary: isBinary });
     pending.length = 0;
   });
   // 关键: 转发时必须保留帧类型(isBinary)。ws 库 message 回调默认给 Buffer,
