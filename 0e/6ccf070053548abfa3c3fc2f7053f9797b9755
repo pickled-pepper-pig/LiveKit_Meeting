@@ -1,0 +1,31 @@
+scripts/deploy.sh
+  s_165033091e1dcc::t_9921520332032c 1-354
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.2",
+  "base_commit_sha": "0e6ccf070053548abfa3c3fc2f7053f9797b9755",
+  "prompts": {},
+  "sessions": {
+    "s_165033091e1dcc": {
+      "agent_id": {
+        "tool": "trae",
+        "id": "6a9e147f3360cc04bb43f91b",
+        "model": "Silan-Qwen-Flash"
+      },
+      "human_author": "phil_will <937467769@qq.com>",
+      "custom_attributes": {
+        "session_id": "6a9e147f3360cc04bb43f91b",
+        "tool_name": "RunCommand",
+        "external_session_id": "6a9e147f3360cc04bb43f91b",
+        "source_scene": "agent",
+        "client_type": "ide",
+        "runtime_client": "trae-tob-git-ai",
+        "tool_use_id": "6a9f59e63360cc04bb441f16",
+        "operation_id": "6a9f59e63360cc04bb441f16",
+        "display_model_name": "Silan-Qwen-Flash",
+        "edit_kind": "bash"
+      }
+    }
+  }
+}
