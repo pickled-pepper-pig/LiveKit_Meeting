@@ -171,6 +171,22 @@ export class ParticipantAsrSession {
       return;
     }
 
+    // 本场已识别出的说话人数(asr-service 在数量变化时下发): 归并到 asr_status 广播给
+    // 展示层。与 speakerLabel 同理只进展示、不落库。
+    // 注意这是**事实**(注册了几个人), 不是"能不能分开发言人"的结论 —— 服务端刻意只报
+    // 数量: 实测证明无法从声纹分布可靠区分"确实只有一个人在说"与"多人声纹相近分不开",
+    // 猜错的代价是把正确的标签扣掉并弹出假警告。两种可能性交给前端一并说明。
+    if (Number.isInteger(data.spk_count) && data.spk_count >= 0) {
+      this.onEvent({
+        type: "asr_status",
+        status: "spk_count",
+        count: data.spk_count,
+        room: this.room,
+        participant: this.participant,
+      });
+      return;
+    }
+
     if (data.error) {
       this.log(`[asr:${this.room}:${this.participant}] error ${data.error}`);
     }

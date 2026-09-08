@@ -285,6 +285,69 @@ ok("TTL 到期的场次注册表被清", k("old") not in server._room_speakers)
 ok("diar_ttl 不小于 1h(防止开会中途静默一会儿就把在册说话人清光)",
    server.CFG.diar_ttl >= 3600, f"{server.CFG.diar_ttl}s")
 
+# ============ [7] overlap 段只借标签, 不写质心 ============
+# 这是第二档真正有效的根因修复: 混合段一旦被写进质心, 簇轮廓被灌满, 后面谁来都"像",
+# 人数就数不出来。离线复验 09-04 那份 251s 会议录音: 修之前默认参数只出 2 人, 修之后
+# 默认参数直接出 3 人(第三人 @02:19.6, 与真值吻合)。
+# 反过来说, 此前"必须把 SV_SILENCE_THRESHOLD 调到 0.040 才出 3 人"是在用切分参数掩盖
+# 质心污染 —— 污染才是根因, 阈值不是(见 .env.example 里的阈值扫描结论)。
+print("\n[7] overlap 段不污染质心")
+reset()
+server.diarize_assign(k("wo"), "A", unit(0))
+server.diarize_assign(k("wo"), "A", unit(1))
+n_before = [sp["n"] for sp in server._room_speakers[k("wo")]["list"]]
+name, ov = server.diarize_assign(k("wo"), "A", mix(0, 1))
+reg = server._room_speakers[k("wo")]
+ok("overlap 段仍拿到借用标签(前端要显示'最像谁'+问号)", name is not None and ov is True, f"{name} ov={ov}")
+ok("overlap 段不写入任何质心(各簇 n 都不涨)",
+   [sp["n"] for sp in reg["list"]] == n_before, f"{n_before} -> {[sp['n'] for sp in reg['list']]}")
+ok("overlap 段不额外立册(人数不因混合段虚增)", server.spk_count(k("wo")) == 2,
+   str(server.spk_count(k("wo"))))
+server.diarize_assign(k("wo"), "A", unit(0))
+ok("overlap 之后纯段照常归并且 n 增长(不写质心没有连带伤害)",
+   server._room_speakers[k("wo")]["list"][0]["n"] == n_before[0] + 1,
+   str([sp["n"] for sp in server._room_speakers[k("wo")]["list"]]))
+
+# ============ [8] spk_count: 只报事实, 不做推断 ============
+# 曾经实现过一版"可分性判定"(判不可分就停止发标签 + 前端告警), 被三份真实录音证伪 ——
+# 质心最小间距与人数不成单调关系:
+#   09-04      确实 3 人,   最小间距 0.335
+#   09-07      两人分不开,  最小间距 0.236
+#   AliMeeting 约 4~5 人,   最小间距 0.120  ← 人数最多的那份间距反而最小
+# 那版判据还在 AliMeeting 上误降级 15/35 段(正确结果被扣掉标签 + 弹假警告)。任何阈值都
+# 只能在"误降级正确答案"和"漏掉真故障"之间选, 所以只上报注册数, 结论交给用户看事实。
+print("\n[8] spk_count 只报事实")
+reset()
+ok("从没说过话 -> 0(不能凭空假设有一个人在说)", server.spk_count(k("cnt0")) == 0)
+server.diarize_assign(k("cnt"), "A", unit(0))
+ok("首段之后为 1", server.spk_count(k("cnt")) == 1)
+server.diarize_assign(k("cnt"), "A", unit(0))
+ok("同一人复言不改变人数", server.spk_count(k("cnt")) == 1)
+server.diarize_assign(k("cnt"), "A", unit(1))
+ok("第二个人出现 -> 2", server.spk_count(k("cnt")) == 2)
+# 端到端: 4 个正交音色轮流发言 —— 正是用户要的场景("多人轮流说话、音频不怎么重叠")
+reset()
+for emb in (unit(0), unit(0), unit(1), unit(0), unit(2), unit(1), unit(3), unit(0), unit(1)):
+    server.diarize_assign(k("cnt4"), "A", emb)
+ok("轮流发言的 4 个音色端到端数出 4 人", server.spk_count(k("cnt4")) == 4,
+   str(server.spk_count(k("cnt4"))))
+reset()
+
+
+def orth(d):
+    """比 unit 更宽的正交基: 要喂的数量超过 8 个(封顶用例), 不能只借 8 维"""
+    v = np.zeros(64, np.float32)
+    v[d] = 1.0
+    return v
+
+
+for i in range(server.CFG.diar_max_speakers + 5):
+    server.diarize_assign(k("cap"), "A", orth(i))
+ok("人数封顶在 diar_max_speakers(封顶是防御, 不是数不完就罢工)",
+   server.spk_count(k("cap")) == server.CFG.diar_max_speakers,
+   f"{server.spk_count(k('cap'))} / {server.CFG.diar_max_speakers}")
+ok("封顶后仍照常输出标签", server.diarize_assign(k("cap"), "A", orth(0))[0] is not None)
+
 reset()
 print(f"\n===== {PASS}/{PASS + FAIL} 通过 =====")
 sys.exit(1 if FAIL else 0)

@@ -17,13 +17,18 @@
 #     -> {text} partial(累积全文, 仅 paraformer)
 #     -> {processing:true} SenseVoice 识别中信号
 #     -> {segments:[{text,start,end,spk_sim_self?,spk_label?,spk_overlap?}]} final(秒, 相对会话开始)
-#        spk_sim_self:  本段语音与该采集端既往声纹的 cosine(SPK_ENABLED=true 且历史样本足够时)
-#        spk_label:     会议内说话人标签(如 "Alice·说话人2"), 仅 spk_mode=diarize 且
-#                       SPK_ENABLED=true 时下发; 是进程内存里的临时聚类结果, 不建声纹库,
-#                       服务重启/场次变更后编号重排
+#        spk_sim_self:  本段语音与该采集端既往声纹的 cosine。下发条件是
+#                       「SPK_ENABLED=true 或本会话 spk_mode=diarize」且历史样本足够
+#                       (与 get_spk_model 的加载条件一致; 历史不足时只缺这一个字段)
+#        spk_label:     会议内说话人标签(如 "Alice·说话人2"), 仅 spk_mode=diarize 时下发
+#                       (显式请求会越过 SPK_ENABLED 总闸 —— 用户的手动开关不该是死按钮);
+#                       是进程内存里的临时聚类结果, 不建声纹库, 服务重启/场次变更后编号重排
 #        spk_overlap:   true 表示该段声纹与多个已见说话人都相似(疑似多人同时说话),
 #                       此时 spk_label 给的是最相似的那个, 前端应弱化展示
 #        spk_sim_self 本身仍只是观测值; 改写归属仅发生在 diarize 模式的标签展示层
+#     -> {spk_count:int}  仅 spk_mode=diarize: 本场目前已识别出的说话人数, 数量变化时才发
+#        (0/1/2...)。刻意只报事实、不报推断 —— 曾实现过"可分性判定"(判不可分就停止发标签
+#        + 前端告警), 被三份真实录音证伪, 误降级会把正确结果扣成没标签。见 spk_count 注释
 #   收 {action:"end_session"} -> {transcript, segments:[...]}
 
 import asyncio
@@ -31,6 +36,7 @@ import base64
 import io
 import json
 import logging
+import math
 import os
 import re
 import signal
@@ -72,7 +78,7 @@ _load_dotenv()
 
 @dataclass
 class Cfg:
-    port: int = int(os.getenv("ASR_SERVICE_PORT", "7891"))
+    port: int = int(os.getenv("ASR_SERVICE_PORT", "18891"))
     host: str = os.getenv("ASR_SERVICE_HOST", "127.0.0.1")
     device: str = os.getenv("ASR_DEVICE", "cpu")
     sv_api_key: str = os.getenv("SENSEVOICE_API_KEY", os.getenv("LLM_API_KEY", ""))
@@ -200,7 +206,13 @@ def apply_hotwords(text: str) -> str:
 
 # ============================ SenseVoice API (SiLAN 网关) ============================
 
-SV_SILENCE_THRESHOLD = 0.025
+# 判静音的**绝对**能量门限(RMS)。之所以要能按设备调: 这个值是绝对量, 而各台机器的
+# 输入增益差好几倍 —— 实测同一间会议室两份录音的语音帧能量 p50 分别是 0.0319 与 0.0674,
+# 默认 0.025 在前一份上只高出 2.1dB, 语音/静音判定持续抖动, 攒段几乎只能靠 SV_MAX_BUFFER
+# 硬切, 段内混入多人 -> 声纹/字幕同时变糊。
+# 注意它是**绝对阈值、对增益零自适应**, 所以调它属于"按设备校准", 不是全局调优:
+# 调太高会把轻语整段切碎, 太低则切不开。默认值保持历史行为不变。
+SV_SILENCE_THRESHOLD = float(os.getenv("SV_SILENCE_THRESHOLD", "0.025"))
 # ---- 攒段(Endpointing)参数: 字幕延迟的主要决定因素, 均可用环境变量调 ----
 # 实测(2026-09-03, measure_latency.mjs): 外部 API "说完→出字" p50 仅 0.65s,
 # 而 "段首→出字" p50 高达 14.57s —— 延迟几乎全部来自攒段, 调这两个参数比换模型有效。
@@ -213,7 +225,7 @@ SV_SILENCE_DURATION = float(os.getenv("SV_SILENCE_DURATION", "0.8"))
 SV_MAX_BUFFER = float(os.getenv("SV_MAX_BUFFER", "15.0"))
 SV_MIN_SEGMENT_DURATION = 0.5
 SV_MIN_TEXT_LENGTH = 4
-SV_SPEECH_THRESHOLD = 0.010
+SV_SPEECH_THRESHOLD = float(os.getenv("SV_SPEECH_THRESHOLD", "0.010"))
 # ---- 质量/幻觉过滤的"音量"两道门限: 可用环境变量调, 默认值即推荐值 ----
 #   SV_MIN_SEGMENT_ENERGY: 整段 RMS 低于此值直接丢弃(视为噪声/远场轻语);
 #   SV_MIN_SPEECH_RATIO:   帧能量 >= SV_SPEECH_THRESHOLD 的帧占比低于此值也丢弃。
@@ -318,6 +330,11 @@ def call_sensevoice_api(audio_np: np.ndarray):
         log.error(f"[SenseVoice] API HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:300]}")
     except Exception as e:
         log.error(f"[SenseVoice] API 异常: {e}")
+    # 走到这里就是这次转写**丢了一段**: 本函数返回 None 时调用方直接不发 final,
+    # 用户侧表现是"说了话但没字幕", 且现场不留任何可见痕迹(日志会被翻不到)。
+    # 这是本服务唯一会静默丢内容的路径, 必须有一个能告警的计数器盯着。
+    metric_inc("livikit_asr_sv_api_errors_total",
+               help_text="SenseVoice API calls that failed; each lost one transcript segment.")
     return None
 
 
@@ -460,20 +477,6 @@ def spk_mid_slice(segment):
         return segment
     start = (len(segment) - n) // 2
     return segment[start : start + n]
-
-
-async def spk_self_sim(key, segment):
-    """算本段与该采集端既往声纹的 cosine; 返回 (相似度 或 None, 历史段数)。
-
-    太短的段直接跳过: 不是"算不出", 而是算出来的数没有解释力 —— 分不清"换了人"
-    和"本人只说了半句话", 放进观测数据里只会把阈值往错的方向带。
-    """
-    if segment is None or len(segment) < int(CFG.spk_min_dur * SR):
-        return None, 0
-    emb = await run_infer(_spk_ex, compute_spk_embedding, spk_mid_slice(segment))
-    if emb is None:
-        return None, 0
-    return spk_similarity(key, emb)
 
 
 # ---- 既往声纹轨迹 ----
@@ -636,6 +639,15 @@ def diarize_assign(key, label, emb):
             几乎全部集中在这里)。
       封顶: 噪声/电视串音会不断制造新簇, diar_max_speakers 到顶后不再新建,
             后来的陌生人并入最接近的已有簇(错并 < 标签爆炸)。
+
+    overlap 段**只借用最近质心的标签展示, 不写进质心**。原先的缺陷是这里算出了
+    overlap 却照常执行"归并并平均"([2026-09 实测: 默认参数下 83% 的段被判重叠,
+    等于质心长期被混合向量灌满]): 混合向量既污染归属它的簇, 也让后来真正独白的
+    同一人相似度被拉低。混合段本来就是"不知道是谁", 让它参与塑造"谁"的轮廓没有道理。
+
+    这一条修好之后, 09-04 那份会议录音用**默认参数**就能出 3 人(第三人 @02:19.6,
+    与真值吻合) —— 此前"必须把 SV_SILENCE_THRESHOLD 调到 0.040 才出 3 人"其实是在
+    用切分参数掩盖质心污染。污染才是根因。
     """
     thr = CFG.diar_match_thr
     now = time.time()
@@ -660,16 +672,19 @@ def diarize_assign(key, label, emb):
         overlap = bool(
             len(order) >= 2 and sims[order[0]] >= thr and sims[order[1]] >= thr - CFG.diar_ambiguous_margin
         )
+        # 归属与"是否写入质心"分开判: overlap 段可以借用标签, 但不配塑造质心
+        write = not overlap
         if best is None and len(reg["list"]) < CFG.diar_max_speakers:
             idx = len(reg["list"])
             reg["list"].append({"name": f"{label}·说话人{idx + 1}",
                                 "sum": np.asarray(emb, dtype=np.float64).copy(), "n": 1, "last": now})
         elif best is not None and sims[best] >= thr:
-            sp = reg["list"][best]
-            sp["sum"] = sp["sum"] + np.asarray(emb, dtype=np.float64)
-            sp["n"] += 1
-            sp["last"] = now
             idx = best
+            if write:
+                sp = reg["list"][best]
+                sp["sum"] = sp["sum"] + np.asarray(emb, dtype=np.float64)
+                sp["n"] += 1
+                sp["last"] = now
         elif len(reg["list"]) < CFG.diar_max_speakers:
             # 谁都不像 -> 新说话人。这是分离功能的正路(第 2/3 个人开口), 与第一档
             # "低分段丢弃"相反是刻意的: 那边的低分是异常, 这边的低分是新人。
@@ -681,6 +696,25 @@ def diarize_assign(key, label, emb):
         reg["last"] = now
         name = reg["list"][idx]["name"] if reg["list"] else None
         return name, overlap
+
+
+def spk_count(key):
+    """本场目前识别出的说话人数; 会话尚无音频时为 0。
+
+    刻意**只报事实, 不做推断**。曾实现过一版"可分性判定"(用归属分数的离隙/质心间距
+    推断"本场能不能分开人", 判不可分就停止发标签), 在三份真实录音上被证伪 —— 质心最小
+    间距与"到底几个人"根本不成单调关系:
+      * 09-04      确实 3 人,   最小间距 0.335
+      * 09-07      两人分不开,  最小间距 0.236
+      * AliMeeting 约 4~5 人,   最小间距 0.120  ← 人数最多的一份, 间距反而最小
+    而当年那版判据在 AliMeeting 上误降级 15/35 段(正确的结果被扣掉标签 + 弹出假警告)。
+    任何阈值都只能在"误降级正确答案"和"漏掉真故障"之间选, 所以这里退回到能确证的那件事:
+    到底注册了几个人。数量停在 1 是观察结果, 不是结论 —— 由前端把两种可能都讲给用户,
+    而不是替他断言。
+    """
+    with _spk_lock:
+        reg = _room_speakers.get(key)
+        return len(reg["list"]) if reg else 0
 
 
 # ============================ 会话状态 ============================
@@ -928,11 +962,116 @@ sessions = {}          # sid -> {"ws", "kind", "st", "model", "label", "spk_key"
 sessions_lock = threading.Lock()
 # 进程启动时刻(模块导入即记录, 含模型预热), 供 /health 报 uptimeSec
 _STARTED_AT = time.monotonic()
+# 收到退出信号后置真: 让 /readyz 先转红, 编排系统停止把新会话派过来, 而 /health(存活)
+# 保持 200 直到进程真的退完 —— 关闭中重启一个正在收尾的进程只会丢掉在途转写。
+_SHUTTING_DOWN = False
+
+# ---- Phase 5.4: Prometheus 指标 ----
+#
+# 手写而不是引入 prometheus_client: 本服务只有个位数指标, 而多一个依赖就多一条
+# "CPU 版镜像里为什么有 Prometheus 客户端"的疑问; gateway / token-service 的 /metrics
+# 也都是手写的, 三处共用同一套约定(值必须有限、counter 单调、标签只用固定枚举)。
+#
+# 标签**只允许代码里的固定枚举**: 房间名/参会者/模型名等外部输入一律先归一化再进标签,
+# 否则时间序列随会议数无界增长(Prometheus 的高基数事故)。
+_metrics_lock = threading.Lock()
+_counters = {}       # (name, labels) -> float
+_observations = {}   # (name, labels) -> [sum, count]
+_helps = {}          # name -> HELP 文本(首次登记时带上, 渲染时统一输出)
+
+
+def metric_inc(name, labels="", by=1, help_text=""):
+    with _metrics_lock:
+        if help_text and name not in _helps:
+            _helps[name] = help_text
+        key = (name, labels)
+        cur = _counters.get(key, 0.0) + float(by)
+        _counters[key] = cur if math.isfinite(cur) else 0.0
+
+
+def metric_observe(name, seconds, labels=""):
+    """时长观测 -> _sum / _count 两条 counter(不算分位数: 桶宽在没数据前先定都是猜)"""
+    s = float(seconds)
+    if not math.isfinite(s) or s < 0:
+        return
+    with _metrics_lock:
+        acc = _observations.setdefault((name, labels), [0.0, 0])
+        acc[0] += s
+        acc[1] += 1
+
+
+def _sample(name, labels, value):
+    v = float(value)
+    return "{0}{1} {2}".format(
+        name, "{%s}" % labels if labels else "", v if math.isfinite(v) else 0.0
+    )
+
+
+def render_metrics(gauges):
+    """gauges: [(name, help, value, labels)] —— 由探针现算(会话数等), 不长期持有。
+
+    同名多标签(如 model_loaded 的三种模型)必须共享一份 HELP/TYPE: 重复声明会被
+    promtool 判为格式错误, 部分严格抓取端会直接拒绝整份文本。
+    """
+    out = []
+    emitted = set()
+
+    def header(name, help_text, mtype):
+        if name in emitted:
+            return
+        emitted.add(name)
+        out.append(f"# HELP {name} {help_text}")
+        out.append(f"# TYPE {name} {mtype}")
+
+    for name, help_text, value, labels in gauges:
+        header(name, help_text, "gauge")
+        out.append(_sample(name, labels, value))
+    with _metrics_lock:
+        helps = dict(_helps)
+        items = sorted(_counters.items())
+        obs = sorted(_observations.items())
+    for (name, labels), value in items:
+        header(name, helps.get(name, "Cumulative count."), "counter")
+        out.append(_sample(name, labels, value))
+    for (name, labels), (total, count) in obs:
+        for full, val in ((name + "_sum", total), (name + "_count", count)):
+            header(full, f"{helps.get(name, 'Duration observations.')} ({'sum' if full.endswith('_sum') else 'count'}).", "counter")
+            out.append(_sample(full, labels, val))
+    return "\n".join(out) + "\n"
+
+
+# 线程池 -> 指标里的池名。显式登记而不是读 ex._thread_name_prefix(私有属性, 随版本漂移):
+# 池名是对运维有意义的固定枚举, 值得写死在这里。
+_POOL_NAMES = {_infer_ex: "funasr", _sv_ex: "sv_api", _spk_ex: "spk"}
+
+# final 段的模型标签: 与 sessions_total 同一套枚举(sensevoice / paraformer),
+# 两条指标必须能直接相除(丢段率 = sv_api_errors / final{model="sensevoice"}),
+# 标签口径不一致就等于算不出来。
+FINAL_HELP = "Transcript segments produced (final), by engine kind."
+
+
+def metric_final(sess):
+    # 用 .get 而不是 sess["kind"]: 本函数在 attach_spk_self 里被调用, 而那里的 sess
+    # 允许是"只有 spk_key 的精简 dict"(测试与部分调用路径就是这样)。指标是旁路观测,
+    # 它一旦能抛 KeyError 就会把一段本该发出去的字幕连带丢掉 —— 观测永远不该影响被观测
+    # 的东西。取不到 kind 就归 unknown, 顶多这一条标签不准, 不该整段没了。
+    kind = sess.get("kind")
+    metric_inc(
+        "livikit_asr_final_segments_total",
+        'model="sensevoice"' if kind == "sv" else 'model="paraformer"' if kind == "para" else 'model="unknown"',
+        help_text=FINAL_HELP,
+    )
 
 
 async def run_infer(ex, fn, *args):
-    return await asyncio.get_running_loop().run_in_executor(ex, fn, *args)
-
+    # 计的是"排队 + 执行"的总时长(不是纯执行): 对 max_workers=1 的 funasr 池, 排队时间
+    # 才是字幕延迟的直接来源 —— 单看执行耗时会显示一切正常, 而用户看到的是字幕慢半拍。
+    pool = _POOL_NAMES.get(ex, "other")
+    started = time.monotonic()
+    try:
+        return await asyncio.get_running_loop().run_in_executor(ex, fn, *args)
+    finally:
+        metric_observe("livikit_asr_infer_duration_seconds", time.monotonic() - started, f'pool="{pool}"')
 
 async def send(ws, obj):
     try:
@@ -980,8 +1119,13 @@ async def attach_spk_self(sess, seg):
 
     只算一次 embedding 同时喂两件事: self 相似度(第一档)与房间内归属(第二档)。
     CAM++ 实测 ~16ms/2s, 算两遍是白付一倍延迟, 而这两个数出自同一个向量才是自洽的。
+
+    顺带在这里计一次 final: para 的 feed/on_timer/flush 与 sv 的切段/tail 共五条出点
+    都必须经过本函数(它负责 pop 掉 audio, 漏过一次那条 final 就会在 json.dumps 处抛
+    TypeError), 所以它是"这段真的产出了"的结构性必经点 —— 比在五处各自埋点更不容易漏。
     """
     audio = seg.pop("audio", None)
+    metric_final(sess)
     if audio is None or not sess.get("spk_key"):
         return
     key = sess["spk_key"]
@@ -990,7 +1134,8 @@ async def attach_spk_self(sess, seg):
     if not (CFG.spk_enabled or want_diar):
         return
     if len(audio) < int(CFG.spk_min_dur * SR):
-        # 太短不出向量: 与 spk_self_sim 同一判据(见其注释), 两档共用同一个门槛
+        # 太短不出向量: 不是"算不出", 而是算出来的数没有解释力 —— 分不清"换了人"
+        # 和"本人只说了半句话", 放进观测数据里只会把阈值往错的方向带。两档共用这一个门槛。
         return
     try:
         emb = await run_infer(_spk_ex, compute_spk_embedding, spk_mid_slice(audio))
@@ -1012,6 +1157,12 @@ async def attach_spk_self(sess, seg):
                     seg["spk_overlap"] = True
                 log.info(f"[spk-diar] {sess.get('label')} -> {name}"
                          f"{' (疑似重叠)' if overlap else ''} '{seg.get('text', '')[:30]}'")
+            # 说话人数只在**变化**时下发(前端拿它做"目前识别出 N 人"的提示)。
+            # 刻意不推断"能不能分开发言人" —— 见 spk_count 注释里那三条实测数据。
+            n_spk = spk_count(sess["diar_key"])
+            if n_spk != sess.get("spk_n"):
+                sess["spk_n"] = n_spk
+                await send(sess["ws"], {"spk_count": n_spk})
     except Exception as e:  # noqa: BLE001 - 观测项失败不能影响字幕下发
         log.warning(f"[spk] 相似度计算异常(忽略): {e}")
 
@@ -1042,11 +1193,11 @@ async def handle_conn(ws):
                         f"(可选: {sorted(KNOWN_ASR_MODELS)})"
                         f" room={msg.get('room')} participant={msg.get('participant')}"
                     )
-                st = SvSession() if kind == "sv" else ParaSession()
                 want_diar = msg.get("spk_mode") == "diarize"
                 global _spk_requested
                 if want_diar and not _spk_requested:
                     _spk_requested = True   # 见 get_spk_model: 显式请求可越过 SPK_ENABLED
+                st = (SvSession() if kind == "sv" else ParaSession())
                 sess = {
                     "kind": kind,
                     "st": st,
@@ -1064,6 +1215,14 @@ async def handle_conn(ws):
                 }
                 with sessions_lock:
                     sessions[sid] = sess
+                # 标签用 kind 而不是原始 model 字符串: 后者来自网关(最终来自浏览器),
+                # 拼错/新增取值都会让标签集合无界增长。真实模型名不一致的情况已有上面的
+                # "未知 asr_model" 告警覆盖, 不必靠指标标签留证据。
+                metric_inc(
+                    "livikit_asr_sessions_total",
+                    f'model="{"sensevoice" if kind == "sv" else "paraformer"}"',
+                    help_text="ASR sessions started, by engine kind.",
+                )
                 log.info(
                     f"session {sid} start model={model} room={msg.get('room')}"
                     f" participant={msg.get('participant')} spk_mode={sess['spk_mode']}"
@@ -1183,7 +1342,7 @@ async def _shutdown(server, timer_task):
 #
 # websockets 的 process_request 钩子在**握手之前**收到所有请求, 返回 Response 即直接
 # 应答、不进入 WebSocket 流程; 返回 None 才继续握手。所以_plain HTTP 探针和 WS 连接
-# 可以共用 7891 这一个端口, 不必为探针另开端口(也就无需改网关配置/防火墙)。
+# 可以共用 18891 这一个端口, 不必为探针另开端口(也就无需改网关配置/防火墙)。
 #
 # 两个实测踩到的坑(websockets 15.0.1, 与旧版文档不同):
 #   1. connection.respond() 是**同步**方法(内部走 protocol.reject), 不是协程。
@@ -1193,20 +1352,123 @@ async def _shutdown(server, timer_task):
 #      MutableMapping, 但 respond() 已经塞过一个 content-type; 再 setitem 会撞上
 #      重复键抛 MultipleValuesError。必须**整体替换**成新的 Headers。
 # ---------------------------------------------------------------------------
+def _proc_rss_bytes():
+    """进程 RSS, 尽量不依赖 psutil(镜像里没有)。Linux 读 cgroup, 其次 /proc, 最后 rusage。
+
+    为什么非要这个数: 本服务的内存下限是被实测钉住的(CPU 版三模型稳态 3.8~4.0G),
+    容器上限一度写 4g 就必被 OOMKill。rss 爬向 limits 是 OOM 前唯一的可见前兆,
+    比"字幕莫名停住 + docker inspect 里 OOMKilled=true"好定位得多。
+    读不到就返回 0(而不是省略样本): 缺一个样本远好过让整份抓取失败。
+    """
+    try:
+        for path in (
+            "/sys/fs/cgroup/memory.current",              # cgroup v2
+            "/sys/fs/cgroup/memory/memory.usage_in_bytes",  # cgroup v1
+        ):
+            if os.path.exists(path):
+                with open(path, "r") as f:
+                    v = int(f.read().strip())
+                if v > 0:
+                    return v
+        with open("/proc/self/statm", "r") as f:
+            return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    except Exception:
+        pass
+    # macOS(本机开发/离线评测)既没有 cgroup 也没有 /proc: 退回 rusage。
+    # 它是**峰值** RSS 而非当前值, 对"内存有没有爬向 limits"这个用途偏保守(只会高估)。
+    # 必须限定在非 Linux: ru_maxrss 在 Darwin 上是字节、在 Linux 上是 KB, 单位不一致;
+    # Linux 走到这里说明前两条路都读不到, 宁缺毋滥, 也不能报一个单位错了的数。
+    try:
+        import resource
+        if os.uname().sysname == "Darwin":
+            return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    except Exception:
+        pass
+    return 0
+
+
+async def _http_response(connection, status, content_type, body: bytes):
+    """同端口裸 HTTP 应答。两个实测坑(见原 /health 注释): respond 是同步方法; headers 必须整体替换。"""
+    resp = connection.respond(status, "")
+    resp.body = body
+    resp.headers = Headers(
+        [
+            ("Content-Type", content_type),
+            ("Content-Length", str(len(body))),
+            ("Cache-Control", "no-store"),
+        ]
+    )
+    return resp
+
+
 async def health_probe(connection, request):
-    if request.path != "/health":
+    if request.path not in ("/health", "/readyz", "/metrics"):
         return None  # 继续正常的 WebSocket 握手
 
     with sessions_lock:
         active = len(sessions)
+
+    # ---- 就绪: 与存活分开答两个不同的问题 ----
+    # 本服务**确实**有一个"还没准备好"的窗口(模型惰性加载), 这一点与 token-service 不同,
+    # 所以语义分离在这里是有内容的、不是多写一个把同一件事说两遍的端点:
+    #   /health 回答"进程还活着吗"   —— 永远 200(除非进程真死了), 编排系统据此**不**重启
+    #   /readyz 回答"能接新会话吗"   —— 预热未完成或正在收尾时 503, 据此摘除流量
+    # 两者合一的后果(此前就是这样): 冷启动那一分钟探针红 → restart → 又要加载一分钟 →
+    # 又红, "模型加载中"被编排系统误判成"进程坏了"。
+    if request.path == "/readyz":
+        warming = _streaming_model is None or (_punc_model is None and CFG.punc_enabled)
+        ready = (not _SHUTTING_DOWN) and (not warming)
+        body = json.dumps(
+            {
+                "ready": ready,
+                "shuttingDown": _SHUTTING_DOWN,
+                "warming": warming,
+                "sessions": active,
+            }
+        ).encode("utf-8")
+        return await _http_response(
+            connection, 200 if ready else 503, "application/json", body
+        )
+
+    # ---- Prometheus 指标: 只报本服务自己的事实 ----
+    # 会话数/模型状态在 /health 也出现, 但那是"当前快照给运维看一眼"; 这里的 counter
+    # 是给长期趋势与告警用的(rate 会话增速、推理耗时均值、SenseVoice 丢段率)。
+    if request.path == "/metrics":
+        gauges = [
+            ("livikit_asr_up", "Always 1 when this service serves metrics.", 1, ""),
+            ("livikit_asr_uptime_seconds", "Process uptime (includes model warm-up).",
+             time.monotonic() - _STARTED_AT, ""),
+            ("livikit_asr_sessions_active", "Live ASR sessions right now.", active, ""),
+            ("livikit_asr_process_resident_bytes",
+             "Process RSS (cgroup usage where available); watch it approach the container limit.",
+             _proc_rss_bytes(), ""),
+            ("livikit_asr_model_loaded", "1 once the model is resident (lazy-loaded on first use).",
+             1 if _streaming_model is not None else 0, 'model="paraformer"'),
+            ("livikit_asr_model_loaded", "1 once the model is resident (lazy-loaded on first use).",
+             1 if _punc_model is not None else 0, 'model="ct_punc"'),
+            ("livikit_asr_model_loaded", "1 once the model is resident (lazy-loaded on first use).",
+             1 if _spk_model is not None else 0, 'model="campplus"'),
+            ("livikit_asr_spk_enabled", "1 when the SPK_ENABLED master switch is on.",
+             1 if CFG.spk_enabled else 0, ""),
+            ("livikit_asr_sv_configured", "1 when a SenseVoice API key is configured.",
+             1 if CFG.sv_api_key else 0, ""),
+        ]
+        return await _http_response(
+            connection, 200,
+            "text/plain; version=0.0.4; charset=utf-8",
+            render_metrics(gauges).encode("utf-8"),
+        )
+
     body = json.dumps(
         {
             "ok": True,
+            "ready": not _SHUTTING_DOWN,
             "uptimeSec": round(time.monotonic() - _STARTED_AT),
             "sessions": active,
             # 模型是首次使用时惰性加载的, 预热未完成时这三项为 false 属正常,
             # 因此**不参与 ok 判定**。探针只回答"进程还活着吗",
             # 写 503 会让编排系统去重启一个其实没问题的进程。
+            # "能不能接新会话"由 /readyz 回答(那里 warming 才计入 503)。
             "models": {
                 "streaming": _streaming_model is not None,
                 "punc": _punc_model is not None,
@@ -1215,17 +1477,7 @@ async def health_probe(connection, request):
             "spkEnabled": CFG.spk_enabled,
         }
     ).encode("utf-8")
-
-    resp = connection.respond(200, "")
-    resp.body = body
-    resp.headers = Headers(
-        [
-            ("Content-Type", "application/json"),
-            ("Content-Length", str(len(body))),
-            ("Cache-Control", "no-store"),
-        ]
-    )
-    return resp
+    return await _http_response(connection, 200, "application/json", body)
 
 
 async def main():
@@ -1251,7 +1503,10 @@ async def main():
         stopping = asyncio.Event()
 
         def _on_signal(sig_name):
+            global _SHUTTING_DOWN
             log.info(f"收到信号 {sig_name}")
+            # 先转 red 再收尾: 编排系统据此摘流量, /health 保持 200 直到进程真退完
+            _SHUTTING_DOWN = True
             stopping.set()
 
         installed = []

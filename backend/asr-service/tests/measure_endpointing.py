@@ -9,7 +9,7 @@ asr-service 的 SenseVoiceSmall 路径(与生产链路同一段代码: SvSession
 
 用法: python3 backend/asr-service/tests/measure_endpointing.py
 可选: --configs 1.5:30,0.8:15  (格式 SV_SILENCE_DURATION:SV_MAX_BUFFER)
-      --port 7899
+      --port 18899
 """
 import argparse
 import asyncio
@@ -32,7 +32,7 @@ SERVER = HERE.parent / "server.py"
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--configs", default="1.5:30,0.8:15")
-ap.add_argument("--port", type=int, default=7899)
+ap.add_argument("--port", type=int, default=18899)
 args = ap.parse_args()
 
 # ---- 素材: SenseVoice 自带中文例句(真实语音, 纯音会被幻觉过滤) ----

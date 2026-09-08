@@ -10,6 +10,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 // target: 目标元素选择器(空 -> 卡片居中); place: 卡片优先摆放的方位; panel: 该步要切出的面板
+//   dev: 该步要圈住「设备设置」浮层(条件渲染, 需上层先把它展开)
 export const TOUR_STEPS = [
   {
     id: "welcome", icon: "👋", title: "欢迎来到会议纪要",
@@ -27,6 +28,16 @@ export const TOUR_STEPS = [
     panel: "caption", title: "AI 实时转写",
     desc: "点这个开关，大家的发言会实时变成字幕显示在右侧。旁边的按钮可以换识别模型（SenseVoice / Paraformer）：你一换，所有人跟着一起换；字幕里会画出一条分割线，上面是旧模型转的，下面是新模型转的。",
     action: "ai",
+  },
+  {
+    id: "voiceprint", icon: "🔉", target: "[data-tour=voiceprint]", place: "bottom",
+    panel: "caption", title: "声纹识别（区分说话人）",
+    desc: "一台设备前坐着好几个人时，开这个能让字幕标出「说话人1 / 说话人2」，所有人看到的标注一致。它要先开启上一步的 AI 转写才可用；编号只在本场会议内有效，不跨会议、不进档案。两个人声音很像时可能分不开，离麦克风近一些会更准。",
+  },
+  {
+    id: "audio", icon: "🎙", target: "[data-tour=dev-audio]", place: "right",
+    dev: true, title: "回声消除 / 降噪 / 自动增益",
+    desc: "这三项是浏览器对你的麦克风做的处理，默认全开：回声消除避免别人从你这里听到外放回音，降噪压掉风扇空调声，自动增益把忽大忽小的音量拉平。右侧徽标是浏览器实际生效值 —— 勾上不代表一定生效。它们直接影响字幕质量，声纹分人也受影响，识别不准时可以回这里调。",
   },
   {
     id: "rec", icon: "⏺", target: "[data-tour=record]", place: "bottom",

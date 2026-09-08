@@ -1,0 +1,70 @@
+# 声纹功能回归 CI
+#
+# 为什么单独给这四个测试建 CI: 声纹链路的失败模式几乎都是**静默失效**
+# (字幕少一句、SpkSimSelf 恒 NULL、全场"说话人1"), 没有任何报错可查 ——
+# 全靠这几个回归兜底, 而它们此前只能手工按文件头注释逐个跑, 改坏了没人知道。
+# 四个测试各自锁住一段真实踩过的坑:
+#   asr-service/tests/test_speaker_similarity.py  第一档: 基线冻结/门控写入、降级、audio 泄漏
+#   asr-service/tests/test_diarize.py             第二档: 场次隔离(diar_epoch)、质心、生效门
+#   audio-gateway/tests/test_spk_sim_passthrough.mjs  观测值 协议->事件->落库 三段透传
+#   audio-gateway/tests/test_voiceprint_diarize.mjs   开关下发、标签透传、审计边界、epoch 换场
+#
+# 依赖为什么这么薄: server.py 对 funasr/torch 全部是函数内惰性导入(模型只在实际推理时
+# 加载, 测试用假模型替换), 所以 Python 作业只装 requirements-docker.txt 里的
+# numpy/websockets 两个钉死版本即可, 不必在 CI 里拖 GB 级 torch。
+# 版本与容器钉死一致 —— 测试恰好依赖 websockets 的 asyncio.server/http11 路径,
+# 漂版本可能导入失败, 宁可比 CI 老也不比它新。
+
+name: voiceprint-regression
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# 同一分支的新提交直接取消旧跑; 本套件 <1 分钟, 不值得排队
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  asr-python:
+    name: asr-service 声纹单测 (第一档 + 第二档)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: backend/asr-service
+    steps:
+      - uses: actions/checkout@v4
+      # 与容器镜像(Dockerfile.asr: python:3.12)对齐; 宿主机是 3.9, 两个都要绿
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 安装最小依赖
+        run: pip install "numpy==1.26.4" "websockets==15.0.1"
+      - name: 第一档 · 说话人相似度(轨迹/降级/audio 泄漏)
+        run: python tests/test_speaker_similarity.py
+      - name: 第二档 · 场次内说话人归属(diar_epoch/质心/生效门)
+        run: python tests/test_diarize.py
+
+  gateway-node:
+    name: audio-gateway 声纹透传单测
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: backend/audio-gateway
+    steps:
+      - uses: actions/checkout@v4
+      # 与容器基础镜像(node:22-alpine)与本地开发(v22)对齐
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      # 测试只 import ws(经 AsrSessionManager), 但 npm ci 成本低且能顺带保证 lockfile 可装
+      - name: 安装依赖
+        run: npm ci --no-audit --no-fund
+      - name: spkSim 观测值透传(协议->事件->落库)
+        run: node tests/test_spk_sim_passthrough.mjs
+      - name: 声纹开关与 diar_epoch 换场
+        run: node tests/test_voiceprint_diarize.mjs

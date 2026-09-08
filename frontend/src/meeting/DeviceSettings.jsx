@@ -1,15 +1,46 @@
 // livikit_meeting - 设备设置面板(Jitsi 式浮层)
 // 样式对齐截图: 浮动面板(无遮罩), 顶部"麦克风 / 扬声器"分组,
-// 每项: 左侧蓝色竖条(选中) + 对勾(选中) + 设备名; 底部"降噪"勾选行。
-// 切换麦克风或降噪开关由 onMicChange(restartTrack) 重新获取音轨,
+// 每项: 左侧蓝色竖条(选中) + 对勾(选中) + 设备名; 底部浏览器处理开关(回声消除/降噪/自动增益)。
+// 切换麦克风或任一开关由 onMicChange(restartTrack) 重新获取音轨,
 // MeetingRoom 同步调用 linkA.replaceTrack() 让 ASR 消费新轨道 PCM。
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 
 const DEFAULT_AUDIO = {
   echoCancellation: true,
   noiseSuppression: true,
   autoGainControl: true,
   channelCount: 1,
+};
+
+// 三个浏览器处理开关。勾选态是**请求值**(restartTrack 下发的约束), 右侧徽标是
+// getSettings 读回的**实际生效值** —— 两者可以背离: 有的内核会忽略约束, Safari
+// 干脆不回报 NS/AGC。只画勾会让用户以为"勾了=AEC 在工作"。
+// title 里的取舍说明是给"想关掉开关"的人看的: 默认全开是对的, 关掉的代价要说清楚。
+const TOGGLES = [
+  {
+    key: "echoCancellation",
+    label: "回声消除 (AEC)",
+    tip: "消除外放被麦克风收回造成的回声。关闭后你的字幕不受影响，但其他参会人会从你这里听到回声。",
+  },
+  {
+    key: "noiseSuppression",
+    label: "降噪",
+    tip: "压制稳态背景噪声（风扇/空调）。对识别通常有利，但个别内核会连轻声细语一起削弱。",
+  },
+  {
+    key: "autoGainControl",
+    label: "自动增益",
+    tip: "把音量拉到统一水平。离麦远近不一时更稳定；声纹/音量判据依赖绝对音量时，过强增益可能带来波动。",
+  },
+];
+
+// 实际生效徽标三态: true 已生效 / false 未生效 / null 浏览器不回报(Safari 的 NS、AGC)
+const effBadge = (captureInfo, key) => {
+  if (!captureInfo) return null; // 首次采集报告还没回来, 不猜
+  const v = captureInfo[key];
+  if (v === true) return { cls: "ok", text: "已生效" };
+  if (v === false) return { cls: "bad", text: "未生效" };
+  return { cls: "na", text: "浏览器未回报" };
 };
 
 const micGroupLabel = (i, fallback) => fallback || `麦克风 ${i + 1}`;
@@ -19,9 +50,15 @@ export default function DeviceSettings({
   room,
   audioPub,
   micSettings,
+  captureInfo,
+  aecSupported,
   onMicChange,
   onSpeakerChange,
   onClose,
+  // 功能引导圈住本浮层时置 true: 忽略「点外部就关闭」。引导遮罩虽 pointer-events:none,
+  // 但卡片上的「下一步」等按钮仍会冒泡到 document 的 mousedown, 于是每点一次浮层就自己
+  // 关掉、目标随之消失, 引导卡片退回居中 —— 圈不住任何东西。
+  pinned = false,
 }) {
   const [micDevices, setMicDevices] = useState([]);
   const [speakerDevices, setSpeakerDevices] = useState([]);
@@ -35,6 +72,13 @@ export default function DeviceSettings({
   const [err, setErr] = useState("");
   // setSinkId 在 Safari 上不可用, 此时不提供输出设备切换
   const sinkSupported = typeof HTMLMediaElement !== "undefined" && "setSinkId" in HTMLMediaElement.prototype;
+  // 引导(audio 步)锚点: .dev-popover 是 max-height:70vh + overflow-y:auto, 设备一多
+  // 这三个开关就落在折叠线以下。引导按 getBoundingClientRect 量位置, 那时量到的是
+  // "被滚动容器裁掉"的矩形 —— 光圈会画在浮层外的空白处, 圈错地方。故进入该步时滚进视野。
+  const tourAnchorRef = useRef(null);
+  useEffect(() => {
+    if (pinned) tourAnchorRef.current?.scrollIntoView({ block: "nearest" });
+  }, [pinned]);
 
   // ---- 枚举设备 + 读取当前选中 ----
   useEffect(() => {
@@ -74,6 +118,7 @@ export default function DeviceSettings({
 
   // 点击外部关闭(挂在 mousedown 阶段, 避免冒泡误触)
   useEffect(() => {
+    if (pinned) return undefined; // 引导期间不自动关, 见 props 注释
     const onDoc = (e) => {
       const el = e.target;
       if (el.closest?.(".dev-popover")) return;
@@ -84,7 +129,7 @@ export default function DeviceSettings({
     // 用 mousedown: 避免按下时触发, 抬起时浮层已卸载造成的"卡顿"
     document.addEventListener("mousedown", onDoc);
     return () => document.removeEventListener("mousedown", onDoc);
-  }, [onClose]);
+  }, [onClose, pinned]);
 
   // ---- 麦克风选择 / 降噪开关变更: 统一走 restartTrack, 失败回退 ----
   const applyMic = async (settings) => {
@@ -187,16 +232,39 @@ export default function DeviceSettings({
 
       <div className="dev-divider" />
 
-      <button
-        type="button"
-        className="dev-toggle-row"
-        onClick={() => changeToggle("noiseSuppression", !toggles.noiseSuppression)}
-      >
-        <span className={`dev-cb${toggles.noiseSuppression ? " on" : ""}`}>
-          {toggles.noiseSuppression && <CheckIcon size={12} />}
-        </span>
-        <span className="dev-label">降噪</span>
-      </button>
+      {/* data-tour: 功能引导(audio 步)圈住的是这一整组而非单个开关, 故包一层容器作锚点。
+          .dev-popover 不是 flex, 子项本就是块级堆叠, 多包一层不改变布局。 */}
+      <div data-tour="dev-audio">
+        {TOGGLES.map((t) => {
+          // 浏览器根本不认得 AEC 约束时(老内核), 开关勾上也不会生效 —— 与其给一个
+          // 拨了没用的勾, 不如明确告知"不支持", 并给出真正有效的建议(换浏览器/戴耳机)
+          const unsupported = t.key === "echoCancellation" && aecSupported === false;
+          const badge = effBadge(captureInfo, t.key);
+          const tip = unsupported
+            ? "当前浏览器不支持回声消除（AEC），勾选不会生效。建议改用 Chrome / Edge，或佩戴耳机"
+            : t.tip;
+          return (
+            <button
+              key={t.key}
+              type="button"
+              className="dev-toggle-row"
+              title={tip}
+              disabled={unsupported}
+              onClick={() => changeToggle(t.key, !toggles[t.key])}
+            >
+              <span className={`dev-cb${toggles[t.key] && !unsupported ? " on" : ""}`}>
+                {toggles[t.key] && !unsupported && <CheckIcon size={12} />}
+              </span>
+              <span className="dev-label">{t.label}</span>
+              {badge && !unsupported && (
+                <span className={`dev-eff ${badge.cls}`} title={`浏览器实际生效值: ${badge.text}`}>
+                  {badge.text}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
     </div>
   );
 }

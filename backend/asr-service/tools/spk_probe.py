@@ -216,14 +216,41 @@ def print_forensics(f, channel=None):
 
 # ============================ 2. 声纹与聚类 ============================
 
+def make_vad(AutoModel, max_seg_ms, device):
+    """按 max_seg_ms 建 VAD。
+
+    为什么必须在**构造期**传 max_single_segment_time 而不是 generate() 传参:
+    funasr 的 generate() 只回填 max_end_silence_time 一个覆盖项, 其余 kwargs 不进
+    vad_opts(fsmn_vad_streaming/model.py 的 forward 里只有 `kwargs.get("max_end_silence_time")`);
+    而 max_single_segment_time 是 VADXOptions 构造时读的, 默认 **60000ms**。
+    实测(2026-09-07, 4 分钟真实会议录音): generate 传 3000/8000/15000 三种值,
+    切出来都是 26 段/最长 47.7s(纹丝不动); 改构造期传 3000 才变成 87 段/最长 3.0s。
+    也就是说本工具此前以为段上限是 15s, 实际跑的是 60s —— 段粒度差数倍, 而段粒度直接
+    决定声纹向量有多"糊", 之前据此标出的阈值与换人时刻都偏乐观, 不可再用。
+    """
+    return AutoModel(
+        model=VAD_MODEL, disable_pbar=True, disable_update=True,
+        device=device, max_single_segment_time=int(max_seg_ms),
+    )
+
+
 def vad_segments(vad, audio, sr, max_seg_ms=15000, end_silence_ms=800):
     """切段。用本地 fsmn-vad(与 asr-service 同一套模型缓存)。
+
+    max_seg_ms 保留在签名里仅为兼容旧调用; 真正的单段上限由 make_vad 在构造期决定,
+    这里**不能**再往 generate() 传(传了也不生效, 见 make_vad 注释)。
 
     end_silence_ms 默认 800 是为了对齐线上 SenseVoice 路径的 SV_SILENCE_DURATION=0.8:
     fsmn-vad 的默认尾静音很长(实测 1.2s 的间隔根本不切, 整段 13.6s 合成一段), 用它切
     出来的"段"比线上实际送识别的段粗得多, 声纹向量也就比线上更糊 —— 标出来的阈值偏乐观。
+
+    仍要注意: fsmn-vad 切出来的段与**线上真实攒段并不等价**。线上 SenseVoice 用的不是
+    fsmn-vad, 而是 server.SvSession 的能量 VAD(判静音看绝对能量 SV_SILENCE_THRESHOLD)。
+    实测同一份 4 分钟录音: fsmn-vad 22 段/中位 5.3s, 线上 SvSession 29 段/中位 6.2s。
+    要复现线上段粒度请用 SvSession 回放, 别用本函数(2026-09-07 踩坑: 用本函数的段长
+    分布下过"段太粗是声纹失败根因"的错误结论, 真因是能量阈值)。
     """
-    res = vad.generate(input=audio, fs=sr, max_single_segment_time=max_seg_ms,
+    res = vad.generate(input=audio, fs=sr,
                        max_end_silence_time=end_silence_ms)
     row = res[0] if isinstance(res, (list, tuple)) and res else res
     raw = row.get("value") if isinstance(row, dict) else None
@@ -652,7 +679,9 @@ def main():
     ap.add_argument("--pcm-channels", type=int, default=1, help="裸 PCM 通道数(默认 1)")
     ap.add_argument("--min-dur", type=float, default=None,
                     help="参与分析的最短语音段(秒), 默认取线上 SPK_MIN_DUR")
-    ap.add_argument("--max-seg-ms", type=int, default=15000, help="VAD 单段上限(毫秒)")
+    ap.add_argument("--max-seg-ms", type=int, default=15000,
+                    help="VAD 单段上限(毫秒), 默认 15000。仅在构造期生效(见 make_vad); "
+                         "线上攒段是 SvSession 能量 VAD, 段粒度与此不同")
     ap.add_argument("--end-silence-ms", type=int, default=800,
                     help="VAD 尾静音判句尾(毫秒), 默认 800 对齐线上 SV_SILENCE_DURATION")
     ap.add_argument("--kmax", type=int, default=6, help="聚类扫描的最大类数(默认 6)")
@@ -677,7 +706,7 @@ def main():
     from funasr import AutoModel
 
     log("加载本地 VAD…")
-    vad = AutoModel(model=VAD_MODEL, disable_pbar=True, disable_update=True, device=server.CFG.device)
+    vad = make_vad(AutoModel, args.max_seg_ms, server.CFG.device)
     asr = None
     if args.asr:
         log("加载本地 ASR(供换人处人工核对)…")

@@ -319,29 +319,38 @@ ok("取的是中段(避开句首句尾的呼吸声)", mid[0] > 0, f"first={mid[0
 
 
 # ==================== 6. 短音频门槛 ====================
+# 走生产入口 attach_spk_self 而不是单独的服务函数: 裁剪与 min_dur 判据只有一份实现,
+# 测试若测一份"只有测试在用"的包装, 生产路径改坏了也照样全绿。
 print("\n[6] 短音频门槛")
 
 
 async def t6():
     reset_traj()
-    _原 = server.compute_spk_embedding
+    _原_en, _原 = server.CFG.spk_enabled, server.compute_spk_embedding
     calls = []
+    server.CFG.spk_enabled = True
     server.compute_spk_embedding = lambda seg: (calls.append(len(seg)) or unit([1, 0, 0, 0]))
+
+    async def feed(seg_audio):
+        seg = {"text": "t", "audio": seg_audio}
+        await server.attach_spk_self({"spk_key": server.spk_key("r", "t6")}, seg)
+        return seg
+
     try:
-        sim, n = await server.spk_self_sim(
-            server.spk_key("r", "short"), np.ones(int((server.CFG.spk_min_dur - 0.5) * server.SR), np.float32)
-        )
-        ok("低于 min_dur 直接跳过(不产出没解释力的数)", sim is None and n == 0 and not calls, f"calls={calls}")
+        short = await feed(np.ones(int((server.CFG.spk_min_dur - 0.5) * server.SR), np.float32))
+        ok("低于 min_dur 直接跳过(不产出没解释力的数)",
+           "spk_sim_self" not in short and not calls, f"calls={calls}")
 
         enough = np.ones(int((server.CFG.spk_min_dur + 0.5) * server.SR), np.float32)
-        sim, _ = await server.spk_self_sim(server.spk_key("r", "long"), enough)
-        ok("达标段会调用 embedding", len(calls) == 1)
-        ok("历史不足仍不下发", sim is None)
+        seg = await feed(enough)
+        ok("达标段会调用 embedding", len(calls) == 1, f"calls={calls}")
+        ok("历史不足仍不下发", "spk_sim_self" not in seg)
 
         for _ in range(3):  # 攒够历史 + 触发一次超长段
-            await server.spk_self_sim(server.spk_key("r", "cut"), np.ones(int(30 * server.SR), np.float32))
+            await feed(np.ones(int(30 * server.SR), np.float32))
         ok("超长段送进模型前被裁到上限", max(calls) == want, f"{max(calls)} vs {want}")
     finally:
+        server.CFG.spk_enabled = _原_en
         server.compute_spk_embedding = _原
         reset_traj()
 

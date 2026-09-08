@@ -209,6 +209,43 @@ try {
   } finally {
     mgr2.closeAll();
   }
+
+  // ===== 8. 说话人数透传: {"spk_count": n} -> asr_status 事件 =====
+  // 服务端把"本场注册了几个人"下发给展示层。网关必须转成前端认得的事件, 否则字幕面板
+  // 上那句"目前识别出 N 人"永远出不来。
+  const mgr3 = new AsrSessionManager({
+    url, chunkSamples: 320, maxSessions: 6,
+    onTranscript: () => {}, onStatus: (e) => statuses.push(e), log: () => {},
+  });
+  try {
+    mgr3.getOrCreate({ room: "sep", participant: "Alice", spkVoiceprint: true });
+    for (let i = 0; i < 40 && mgr3.sessions.get("sep:Alice")?.state !== "connected"; i++) await sleep(50);
+    const ws3 = [...wss.clients].at(-1);
+    ws3.send(JSON.stringify({ spk_count: 3 }));
+    await sleep(150);
+    const c3 = statuses.at(-1);
+    ok("spk_count -> asr_status(spk_count)",
+      c3?.status === "spk_count" && c3?.count === 3, JSON.stringify(c3));
+    ok("事件带 room/participant(前端按会议归属展示)",
+      c3?.room === "sep" && c3?.participant === "Alice", JSON.stringify(c3));
+
+    ws3.send(JSON.stringify({ spk_count: 0 }));
+    await sleep(150);
+    ok("人数回到 0 同样透传(前端要收起提示)",
+      statuses.at(-1)?.status === "spk_count" && statuses.at(-1)?.count === 0,
+      JSON.stringify(statuses.at(-1)));
+
+    // 非整数/负数(脏数据或旧版本服务端的别的字段)不得误触发提示
+    const before = statuses.length;
+    ws3.send(JSON.stringify({ spk_count: "3" }));
+    ws3.send(JSON.stringify({ spk_count: null }));
+    ws3.send(JSON.stringify({ spk_count: -1 }));
+    await sleep(150);
+    ok("非合法人数的 spk_count 不产生事件", statuses.length === before,
+      JSON.stringify(statuses.slice(before)));
+  } finally {
+    mgr3.closeAll();
+  }
 } finally {
   mgr.closeAll();
   wss.close();
