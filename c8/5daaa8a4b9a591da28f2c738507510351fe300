@@ -1,0 +1,56 @@
+backend/audio-gateway/src/asr/participantAsrSession.js
+  s_165033091e1dcc::t_9921520332032c 174-189
+frontend/src/meeting/TourModal.jsx
+  s_165033091e1dcc::t_9921520332032c 13,32-41
+backend/asr-service/tools/spk_probe.py
+  s_165033091e1dcc::t_9921520332032c 219-236,240-242,246-251,253,682-684,709
+backend/audio-gateway/src/gateObserver.js
+  s_165033091e1dcc::t_9921520332032c 17-37,40-47,54-65
+backend/audio-gateway/tests/test_voiceprint_diarize.mjs
+  s_165033091e1dcc::t_9921520332032c 212-248
+backend/asr-service/tests/test_diarize.py
+  s_165033091e1dcc::t_9921520332032c 288-350
+frontend/src/meeting/DeviceSettings.jsx
+  s_165033091e1dcc::t_9921520332032c 3-4,6,15-45,53-54,58-61,75-81,121,132,235-267
+backend/audio-gateway/.env.example
+  s_165033091e1dcc::t_9921520332032c 7,14,26,33-57
+backend/asr-service/server.py
+  s_165033091e1dcc::t_9921520332032c 20-25,29-31,39,81,209-215,228,333-337,642-650,675-676,683-687,701-719,965-967,969-1000,1003-1074,1122-1125,1128,1137-1138,1160-1165,1200,1218-1225,1345,1355-1403,1405,1410-1461,1465,1471,1480,1506,1508-1509
+backend/asr-service/tests/test_speaker_similarity.py
+  s_165033091e1dcc::t_9921520332032c 322-323,329,331,333-338,340-342,345-347,350,353
+.github/workflows/voiceprint-regression.yml
+  s_165033091e1dcc::t_9921520332032c 1-70
+backend/asr-service/tests/measure_endpointing.py
+  s_165033091e1dcc::t_9921520332032c 12,35
+backend/asr-service/.env.example
+  s_165033091e1dcc::t_9921520332032c 6,33-48,113-124
+  s_165033091e1dcc::t_597c11e866e706 125
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.2",
+  "base_commit_sha": "c85daaa8a4b9a591da28f2c738507510351fe300",
+  "prompts": {},
+  "sessions": {
+    "s_165033091e1dcc": {
+      "agent_id": {
+        "tool": "trae",
+        "id": "6a9e147f3360cc04bb43f91b",
+        "model": "Silan-Qwen-Flash"
+      },
+      "human_author": "phil_will <937467769@qq.com>",
+      "custom_attributes": {
+        "display_model_name": "Silan-Qwen-Flash",
+        "edit_kind": "bash",
+        "source_scene": "agent",
+        "session_id": "6a9e147f3360cc04bb43f91b",
+        "external_session_id": "6a9e147f3360cc04bb43f91b",
+        "tool_use_id": "6a9f59633360cc04bb441eda",
+        "runtime_client": "trae-tob-git-ai",
+        "operation_id": "6a9f59633360cc04bb441eda",
+        "client_type": "ide",
+        "tool_name": "RunCommand"
+      }
+    }
+  }
+}
