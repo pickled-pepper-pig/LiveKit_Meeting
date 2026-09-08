@@ -1,5 +1,5 @@
 // 端到端冒烟: 模拟链路A(注册帧带 asrModel + 256B header PCM) -> gateway -> asr-service -> transcript 广播
-// gateway(:7882) 已启用内部鉴权: WS 握手加 x-internal-token
+// gateway(:18882) 已启用内部鉴权: WS 握手加 x-internal-token
 import RawWebSocket from "ws";
 import { patchWebSocket } from "../../../tests/lib/internal-auth.mjs";
 const WebSocket = patchWebSocket(RawWebSocket);
@@ -9,7 +9,7 @@ const pcm = fs.readFileSync("/tmp/sv_test.wav").subarray(44); // 16k s16le mono
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // 1) 订阅者
-const sub = new WebSocket("ws://localhost:7882/ws/audio?subscribe=1");
+const sub = new WebSocket("ws://localhost:18882/ws/audio?subscribe=1");
 const events = [];
 sub.on("message", (b) => {
   try { events.push(JSON.parse(b.toString())); } catch {}
@@ -17,7 +17,7 @@ sub.on("message", (b) => {
 await new Promise((r) => sub.on("open", r));
 
 // 2) 链路A 发布者
-const pub = new WebSocket("ws://localhost:7882/ws/audio");
+const pub = new WebSocket("ws://localhost:18882/ws/audio");
 await new Promise((r) => pub.on("open", r));
 pub.send(JSON.stringify({
   link: "A", room: "e2e-room", participant: "alice", track: "client-aec",

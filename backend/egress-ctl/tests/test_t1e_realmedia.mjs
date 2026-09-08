@@ -8,10 +8,10 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, existsSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-// egress-ctl(:7889) 已启用内部鉴权: 导入即对内部端口自动带 token
+// egress-ctl(:18889) 已启用内部鉴权: 导入即对内部端口自动带 token
 import "../../../tests/lib/internal-auth.mjs";
 
-const CTL = "http://localhost:7889";
+const CTL = "http://localhost:18889";
 const ROOM = `room-rec-real-${Date.now()}`;
 const RECORD_SEC = 15;
 

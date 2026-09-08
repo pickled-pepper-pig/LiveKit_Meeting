@@ -12,7 +12,7 @@
 #
 # ── 两栈之间怎么互相访问: 一律 host.docker.internal ─────────────────────
 # 实测(本机 Docker Desktop): 从另一网络的容器里访问 host.docker.internal，既能打到
-# 宿主机上的进程(:7890)，也能打到**容器发布到宿主机的端口**(:7880)。因此跨栈地址统一
+# 宿主机上的进程(:18890)，也能打到**容器发布到宿主机的端口**(:18880)。因此跨栈地址统一
 # 走它，两个栈就都不必假设对方是容器还是宿主机 —— 下面任一栈整个退回宿主机进程
 # (start-all.sh) 都还能跑，不需要改这里的任何变量。
 #
@@ -95,25 +95,25 @@ services:
       - path: ../../backend/token-service/.env
         required: false
     environment:
-      TOKEN_SERVICE_PORT: "7890"
+      TOKEN_SERVICE_PORT: "18890"
       # 转写/会议/审计都要经 gateway，录制要经 egress-ctl: 同栈用服务名
-      GATEWAY_HTTP: http://gateway:7882
-      EGRESS_CTL_HTTP: http://egress-ctl:7889
+      GATEWAY_HTTP: http://gateway:18882
+      EGRESS_CTL_HTTP: http://egress-ctl:18889
       # 本服务自调 LiveKit API(RoomServiceClient) 的地址。与下面给浏览器的
       # LIVEKIT_URL 刻意分开: 浏览器要宿主机可达，本服务在容器内。
       # 注意这个 compose 变量带 ws:// 前缀，与 egress-ctl 用的 *_HTTP_* 不通用 ——
       # 两处若共用一个变量，改一处必错一处(scheme 不同)。
-      LIVEKIT_API_URL: ${LIVEKIT_WS_API_URL:-ws://host.docker.internal:7880}
+      LIVEKIT_API_URL: ${LIVEKIT_WS_API_URL:-ws://host.docker.internal:18880}
       # 下面两个只进 /api/token 响应(浏览器用)。留空即沿用代码默认值，
       # 由 infra/livekit/.env 里的值决定客户端实际连哪儿 —— 见 .env.example 注释。
       LIVEKIT_URL: ${LIVEKIT_PUBLIC_URL:-}
       LIVEKIT_INSECURE_URL: ${LIVEKIT_INSECURE_URL:-}
     ports:
-      # 只绑回环: 浏览器一律经 plain-frontend 同源代理访问，7890 不需要对局域网开放。
+      # 只绑回环: 浏览器一律经 plain-frontend 同源代理访问，18890 不需要对局域网开放。
       # 留端口映射是给本机的 curl/scripts/status.sh 用。
-      - "127.0.0.1:${TOKEN_PUBLISH_PORT:-7890}:7890"
+      - "127.0.0.1:${TOKEN_PUBLISH_PORT:-18890}:18890"
     healthcheck:
-      test: ["CMD", "node", "/healthcheck.mjs", "7890"]
+      test: ["CMD", "node", "/healthcheck.mjs", "18890"]
       interval: 15s
       timeout: 5s
       retries: 3
@@ -139,18 +139,25 @@ services:
       - path: ../../backend/audio-gateway/.env
         required: false
     environment:
-      AUDIO_GATEWAY_PORT: "7882"
-      ASR_URL: ws://asr-service:7891
+      AUDIO_GATEWAY_PORT: "18882"
+      ASR_URL: ws://asr-service:18891
       # ⚠ DB_HOST 在宿主机 .env 里是 localhost，容器里的 localhost 是它自己 ——
       # 症状是转写全程不落库、日志里只有 connect ECONNREFUSED。这里必须覆盖。
       DB_HOST: ${DB_HOST:-host.docker.internal}
-      DB_PORT: ${DB_PORT:-1433}
+      DB_PORT: ${DB_PORT:-18433}
+      # 会中滚动摘要：本服务只负责判断"该摘一轮了"并把活派给 token-service(它才持有
+      # LLM)。留空即整档关闭 —— 关闭不影响转写/字幕/落库，只让长会议问答退化成
+      # "只看最近若干条"。据此可用 /metrics 的 livikit_rolling_summary_enabled 自检。
+      # 刻意不写 depends_on: token-service: gateway：二者会成环(token-service 已依赖
+      # gateway)，而摘要派单失败本就是可重试的(游标不动，下一轮转写再触发)。
+      TOKEN_SERVICE_HTTP: http://token-service:18890
+      ROLLING_SUMMARY_EVERY_SEGS: ${ROLLING_SUMMARY_EVERY_SEGS:-150}
     ports:
-      - "127.0.0.1:${GATEWAY_PUBLISH_PORT:-7882}:7882"
+      - "127.0.0.1:${GATEWAY_PUBLISH_PORT:-18882}:18882"
     # ASR 不参与 depends_on: 模型冷启动要几十秒(首次还要下权重)，把整条链路押在它身上
     # 会让"ASR 挂了"放大成"会议系统整体起不来"。网关本身有重连(见 asrSessionManager)。
     healthcheck:
-      test: ["CMD", "node", "/healthcheck.mjs", "7882"]
+      test: ["CMD", "node", "/healthcheck.mjs", "18882"]
       interval: 15s
       timeout: 5s
       retries: 3
@@ -175,31 +182,31 @@ services:
       - path: ../../backend/egress-ctl/.env
         required: false
     environment:
-      EGRESS_CTL_PORT: "7889"
-      LIVEKIT_SERVER_URL: ${LIVEKIT_API_HTTP:-http://host.docker.internal:7880}
+      EGRESS_CTL_PORT: "18889"
+      LIVEKIT_SERVER_URL: ${LIVEKIT_API_HTTP:-http://host.docker.internal:18880}
       # 这个 URL 由**egress 容器**去连(LiveKit 发起的 Track/RoomComposite egress)，
-      # 不是本进程自己连，所以绝不能写 gateway:7882 —— 那是本栈的服务名，
+      # 不是本进程自己连，所以绝不能写 gateway:18882 —— 那是本栈的服务名，
       # egress 容器在另一个网络里解析不出来。症状是录制卡在 starting 直到超时。
-      EGRESS_GATEWAY_WS: ws://host.docker.internal:${GATEWAY_PUBLISH_PORT:-7882}/ws/egress
+      EGRESS_GATEWAY_WS: ws://host.docker.internal:${GATEWAY_PUBLISH_PORT:-18882}/ws/egress
       DB_HOST: ${DB_HOST:-host.docker.internal}
-      DB_PORT: ${DB_PORT:-1433}
-      S3_ENDPOINT: ${S3_ENDPOINT:-http://host.docker.internal:9000}
+      DB_PORT: ${DB_PORT:-18433}
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://host.docker.internal:18900}
       # presigned 下载/试听 URL 的签名地址 —— 与上面那个**必须不同默认值**，别顺手合并:
       # S3_ENDPOINT 是**本容器**去连 MinIO(host.docker.internal 只有容器里有 DNS)，
       # S3_PUBLIC_ENDPOINT 会原样写进签名 URL 交给**浏览器**解析，而 host.docker.internal
       # 在宿主机/浏览器里根本不存在(实测 node fetch 直接 ENOTFOUND)。
       # 所以默认是 localhost(同机浏览器可用)，跨设备时改成宿主机 IP。
-      S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-http://localhost:9000}
+      S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-http://localhost:18900}
     ports:
       # 必须对所有网卡开放(不能只 127.0.0.1): LiveKit 在 infra 栈的容器里，
-      # 它发 webhook 走的是 host.docker.internal:7889。
+      # 它发 webhook 走的是 host.docker.internal:18889。
       # 实测 Docker Desktop 下连 127.0.0.1 映射都能被 host.docker.internal 打到，
       # 但 Linux 上不能 —— 这里按两端都成立的写法来。
       # 暴露面与宿主机部署时一致(该进程本来就 bind 全网卡)，且有 INTERNAL_TOKEN 鉴权、
       # /webhook 走 LiveKit JWT 验签。
-      - "${EGRESS_PUBLISH_BIND:-0.0.0.0}:${EGRESS_PUBLISH_PORT:-7889}:7889"
+      - "${EGRESS_PUBLISH_BIND:-0.0.0.0}:${EGRESS_PUBLISH_PORT:-18889}:18889"
     healthcheck:
-      test: ["CMD", "node", "/healthcheck.mjs", "7889"]
+      test: ["CMD", "node", "/healthcheck.mjs", "18889"]
       interval: 15s
       timeout: 5s
       retries: 3
@@ -225,7 +232,7 @@ services:
         required: false
     environment:
       ASR_SERVICE_HOST: 0.0.0.0
-      ASR_SERVICE_PORT: "7891"
+      ASR_SERVICE_PORT: "18891"
       ASR_DEVICE: ${ASR_DEVICE:-cpu}
       MODELSCOPE_CACHE: /models
       # CPU 推理线程数须与 cpus 限制一致，否则线程抢核导致延迟抖动。
@@ -249,7 +256,7 @@ services:
       # 已在宿主机跑过 ASR 的机器请在 infra/app/.env 指过去，见 .env.example。
       - ${ASR_MODEL_CACHE:-./asr-models}:/models
     ports:
-      - "127.0.0.1:${ASR_PUBLISH_PORT:-7891}:7891"
+      - "127.0.0.1:${ASR_PUBLISH_PORT:-18891}:18891"
     healthcheck:
       # 探针与 WS 同端口(server.py 的 process_request 钩子)，无鉴权。
       # start_period 给到 10 分钟: 权重已在宿主机缓存时预热约 1 分钟，
@@ -259,7 +266,7 @@ services:
           "CMD",
           "python",
           "-c",
-          "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:7891/health',timeout=3).status==200 else 1)",
+          "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:18891/health',timeout=3).status==200 else 1)",
         ]
       interval: 30s
       timeout: 6s
@@ -289,21 +296,21 @@ services:
       - path: ../../.env
         required: false
     environment:
-      PLAIN_FRONTEND_PORT: "8080"
-      TOKEN_API: http://token-service:7890
-      GATEWAY_WS: ws://gateway:7882
+      PLAIN_FRONTEND_PORT: "18080"
+      TOKEN_API: http://token-service:18890
+      GATEWAY_WS: ws://gateway:18882
       # 信令同源代理的目标(HTTP PSRPC + WS 升级都用这一份，见该文件注释)。
       # 与 egress-ctl 共用 *_API_HTTP: 两处都要 http:// 的 LiveKit 地址。
-      LIVEKIT_HTTP: ${LIVEKIT_API_HTTP:-http://host.docker.internal:7880}
+      LIVEKIT_HTTP: ${LIVEKIT_API_HTTP:-http://host.docker.internal:18880}
     ports:
       # 对局域网开放: 第二台设备经 SSH 隧道/直连访问的就是这个端口
-      - "${FRONTEND_PUBLISH_BIND:-0.0.0.0}:${FRONTEND_PUBLISH_PORT:-8080}:8080"
+      - "${FRONTEND_PUBLISH_BIND:-0.0.0.0}:${FRONTEND_PUBLISH_PORT:-18080}:18080"
     depends_on:
       token-service: { condition: service_healthy }
       gateway: { condition: service_healthy }
     healthcheck:
       # 该服务没有 /health(纯静态+代理)。探静态首页: 200 即活着。
-      test: ["CMD", "node", "/healthcheck.mjs", "8080", "/"]
+      test: ["CMD", "node", "/healthcheck.mjs", "18080", "/"]
       interval: 15s
       timeout: 5s
       retries: 3
@@ -328,19 +335,19 @@ services:
         DEPS_FROM: backend/audio-gateway
         ENTRY: wss-proxy.cjs
     environment:
-      WSS_PROXY_PORT: "7443"
-      LIVEKIT_WS: ${LIVEKIT_WS:-ws://host.docker.internal:7880}
+      WSS_PROXY_PORT: "18443"
+      LIVEKIT_WS: ${LIVEKIT_WS:-ws://host.docker.internal:18880}
     volumes:
       # mkcert 证书: 只读挂载，不进镜像(私钥烧进镜像层等于泄露，且换证书要重建)。
       # 证书是 gitignore 的本机产物，缺失时该服务直接起不来 —— 属预期，
       # 不用 wss(只用 localhost 或 SSH 隧道)时不必启动本服务。
       - ${WSS_CERT_DIR:-../../infra/livekit/certs}:/app/infra/livekit/certs:ro
     ports:
-      - "${WSS_PUBLISH_BIND:-0.0.0.0}:${WSS_PUBLISH_PORT:-7443}:7443"
+      - "${WSS_PUBLISH_BIND:-0.0.0.0}:${WSS_PUBLISH_PORT:-18443}:18443"
     healthcheck:
       # 没有 HTTP 探针可言(TLS 服务，无明文端点)。只验端口在听: 证书加载失败会在
       # 启动阶段就退出，容器根本进不到 healthy。
-      test: ["CMD", "nc", "-z", "127.0.0.1", "7443"]
+      test: ["CMD", "nc", "-z", "127.0.0.1", "18443"]
 
 # 两个入口(frontend/wss-proxy)与 token/gateway 的启动顺序由 depends_on 保证；
 # asr-service 刻意独立 —— 它最慢且挂了不影响入会与录制，只影响字幕。

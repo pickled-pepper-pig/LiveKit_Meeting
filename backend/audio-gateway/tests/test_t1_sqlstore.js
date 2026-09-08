@@ -1,7 +1,7 @@
 // Track 1 - 转写持久化验证: 直接验证 SqlServerTranscriptStore 真正落库到 SQL Server
 //
 // 用法:
-//   node test_t1_sqlstore.js            # 默认连 localhost:1433 sa/YourStrong@Passw0rd livikit
+//   node test_t1_sqlstore.js            # 默认连 localhost:18433 sa/YourStrong@Passw0rd livikit
 //   DB_HOST=... DB_PORT=... DB_USER=... DB_PASSWORD=... node test_t1_sqlstore.js
 //
 // 验证点:
@@ -12,7 +12,7 @@ import { SqlServerTranscriptStore } from "../src/persistence/sqlServerStore.js";
 
 const cfg = {
   host: process.env.DB_HOST ?? "localhost",
-  port: Number(process.env.DB_PORT ?? 1433),
+  port: Number(process.env.DB_PORT ?? 18433),
   user: process.env.DB_USER ?? "sa",
   password: process.env.DB_PASSWORD ?? "YourStrong@Passw0rd",
   database: process.env.DB_NAME ?? "livikit",

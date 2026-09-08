@@ -7,19 +7,19 @@
 //   4. 结束会议后房间被真正销毁(listRooms 查不到)
 //
 // 用法: node backend/token-service/tests/test_host_permission.mjs
-// 前置: livekit-server(7880) + token-service(7890) 已启动
+// 前置: livekit-server(18880) + token-service(18890) 已启动
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { AccessToken, RoomServiceClient } from "livekit-server-sdk";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const API = process.env.API_BASE ?? "http://localhost:7890";
+const API = process.env.API_BASE ?? "http://localhost:18890";
 const BOT = path.join(here, "..", "..", "egress-ctl", "tests", "audio_bot.mjs");
 const TS = Date.now();
 const ROOM = `perma-${TS}`;
 const OTHER_ROOM = `permb-${TS}`;
-const LK_URL = process.env.LIVEKIT_WS ?? "ws://localhost:7880";
+const LK_URL = process.env.LIVEKIT_WS ?? "ws://localhost:18880";
 const KEY = process.env.LK_API_KEY ?? "devkey";
 const SECRET = process.env.LK_API_SECRET ?? "devsecret_please_change_in_production";
 const RSC = new RoomServiceClient(LK_URL, KEY, SECRET);

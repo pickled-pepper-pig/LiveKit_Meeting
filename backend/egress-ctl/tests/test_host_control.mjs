@@ -1,6 +1,6 @@
 // 主持人管控 /api/moderate 回归验证
 // 用法: node tests/test_host_control.mjs
-// 前置: livekit-server(7880) + token-service(7890) 已启动
+// 前置: livekit-server(18880) + token-service(18890) 已启动
 //
 // 与旧版差异: 操作者身份一律取自 Authorization 里的 join token(JWT sub),
 // body 里自报的 caller 已废弃。令牌经产品链路 /api/token 签发, bot 用同一枚令牌入会。
@@ -10,9 +10,9 @@ import path from "node:path";
 import { RoomServiceClient } from "livekit-server-sdk";
 
 const ROOM = `hosttest-${Date.now().toString(36)}`;
-const API = "http://localhost:7890";
+const API = "http://localhost:18890";
 const RSC = new RoomServiceClient(
-  "ws://localhost:7880",
+  "ws://localhost:18880",
   "devkey",
   "devsecret_please_change_in_production"
 );

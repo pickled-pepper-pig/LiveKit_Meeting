@@ -7,7 +7,7 @@
 //   4. completed 录音(房间已消失)删除 -> 200, MinIO 对象与 DB 行都被清掉
 //   5. 再删同一条 -> 404
 //
-// 前置: livekit + token-service(7890) + egress-ctl(7889) + mssql-dev + minio
+// 前置: livekit + token-service(18890) + egress-ctl(18889) + mssql-dev + minio
 // 用法: node tests/test_recording_delete.mjs
 import { spawn } from "node:child_process";
 import { readFileSync, existsSync } from "node:fs";
@@ -28,7 +28,7 @@ function loadDotenv(dir) {
 }
 loadDotenv(path.join(ROOT, "backend", "egress-ctl"));
 
-const API = "http://localhost:7890";
+const API = "http://localhost:18890";
 const ROOM = `room-del-${Date.now()}`;
 
 let pass = 0, fail = 0;
@@ -91,7 +91,7 @@ try {
   // 等 webhook 收尾到 completed
   pool = await new sql.ConnectionPool({
     server: process.env.DB_HOST ?? "localhost",
-    port: Number(process.env.DB_PORT ?? 1433),
+    port: Number(process.env.DB_PORT ?? 18433),
     database: process.env.DB_NAME ?? "livikit",
     user: process.env.DB_USER ?? "sa",
     password: process.env.DB_PASSWORD ?? "YourStrong@Passw0rd",
@@ -124,7 +124,7 @@ try {
 
   // MinIO 对象已删除(HeadObject -> NotFound)
   s3 = new S3Client({
-    endpoint: process.env.S3_ENDPOINT ?? "http://localhost:9000",
+    endpoint: process.env.S3_ENDPOINT ?? "http://localhost:18900",
     region: process.env.S3_REGION ?? "us-east-1",
     forcePathStyle: true,
     credentials: {

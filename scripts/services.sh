@@ -7,12 +7,12 @@
 # 依赖调用方先定义 $ROOT(仓库根)与 $NODE_PATH_GATEWAY。
 NODE_PATH_GATEWAY="${NODE_PATH_GATEWAY:-$ROOT/backend/audio-gateway/node_modules}"
 SERVICES=(
-  "token|7890|$ROOT/backend/token-service|node src/index.js"
-  "asr-service|7891|$ROOT/backend/asr-service|python3 server.py"
-  "gateway|7882|$ROOT/backend/audio-gateway|node src/index.js"
-  "egress-ctl|7889|$ROOT/backend/egress-ctl|node src/index.mjs"
-  "plain-frontend|8080|$ROOT/infra/livekit|env NODE_PATH=$NODE_PATH_GATEWAY node plain-frontend.cjs"
-  "wss-proxy|7443|$ROOT/infra/livekit|env NODE_PATH=$NODE_PATH_GATEWAY node wss-proxy.cjs"
+  "token|18890|$ROOT/backend/token-service|node src/index.js"
+  "asr-service|18891|$ROOT/backend/asr-service|python3 server.py"
+  "gateway|18882|$ROOT/backend/audio-gateway|node src/index.js"
+  "egress-ctl|18889|$ROOT/backend/egress-ctl|node src/index.mjs"
+  "plain-frontend|18080|$ROOT/infra/livekit|env NODE_PATH=$NODE_PATH_GATEWAY node plain-frontend.cjs"
+  "wss-proxy|18443|$ROOT/infra/livekit|env NODE_PATH=$NODE_PATH_GATEWAY node wss-proxy.cjs"
 )
 
 # 只取服务名(给"未知服务"的报错与校验用), 从 SERVICES 派生而非另写一份清单。

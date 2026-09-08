@@ -40,7 +40,7 @@ function loadDotenv(dir) {
 }
 loadDotenv(path.join(here, ".."));
 
-const CTL = "http://localhost:7889";
+const CTL = "http://localhost:18889";
 const ROOT3 = path.resolve(here, "..", "..", ".."); // livikit_meeting/
 const SUF = Date.now();
 const ROOM = `room-rec-${SUF}`;
@@ -65,7 +65,7 @@ const del = async (id) => {
   return { status: r.status, json: await r.json().catch(() => ({})) };
 };
 const restartCtl = async () => {
-  execSync(`kill $(lsof -ti tcp:7889 -sTCP:LISTEN) 2>/dev/null; true`, { stdio: "ignore" });
+  execSync(`kill $(lsof -ti tcp:18889 -sTCP:LISTEN) 2>/dev/null; true`, { stdio: "ignore" });
   await sleep(1000);
   execSync(`( nohup ./scripts/start-all.sh egress-ctl > /tmp/egress-ctl-test.log 2>&1 < /dev/null & )`, { cwd: ROOT3, stdio: "ignore" });
   for (let i = 0; i < 20; i++) {
@@ -105,7 +105,7 @@ setTimeout(() => { console.log("WATCHDOG timeout"); process.exit(2); }, 240000);
 try {
   pool = await new sql.ConnectionPool({
     server: process.env.DB_HOST ?? "localhost",
-    port: Number(process.env.DB_PORT ?? 1433),
+    port: Number(process.env.DB_PORT ?? 18433),
     database: process.env.DB_NAME ?? "livikit",
     user: process.env.DB_USER ?? "sa",
     password: process.env.DB_PASSWORD ?? "YourStrong@Passw0rd",
@@ -124,10 +124,10 @@ try {
   await sleep(10000);
 
   // kill 掉 egress-ctl: 此刻 egress_ended webhook 要么丢失、要么靠 livekit 自身重试补投
-  execSync(`kill $(lsof -ti tcp:7889 -sTCP:LISTEN) 2>/dev/null; true`, { stdio: "ignore" });
+  execSync(`kill $(lsof -ti tcp:18889 -sTCP:LISTEN) 2>/dev/null; true`, { stdio: "ignore" });
   await sleep(1000);
   const api = new LiveKitAPI({
-    host: process.env.LIVEKIT_SERVER_URL ?? "http://localhost:7880",
+    host: process.env.LIVEKIT_SERVER_URL ?? "http://localhost:18880",
     apiKey: "devkey",
     secret: process.env.LIVEKIT_API_SECRET ?? "devsecret_please_change_in_production",
   });

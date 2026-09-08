@@ -11,7 +11,7 @@
 //
 // 存储: egress 落盘走 egress 配置里的默认 storage(MinIO, 见 docker-compose.yml 的
 //       configs.egress-config), 本服务只负责发起与记账;
-//       presigned URL 用本服务可达的 endpoint(默认 http://localhost:9000)签发。
+//       presigned URL 用本服务可达的 endpoint(默认 http://localhost:18900)签发。
 import {
   S3Client, HeadBucketCommand, CreateBucketCommand, GetObjectCommand, DeleteObjectCommand,
 } from "@aws-sdk/client-s3";
@@ -48,8 +48,8 @@ export class RecordingService {
     // 卡死判定阈值: 非终态记录持续超过该时长仍未收尾, 对账时自动判定失败(解开死锁)
     this.reconcileGraceMs = Number(reconcileGraceMs) || 5 * 60_000;
     this.s3cfg = {
-      endpoint: s3.endpoint ?? "http://localhost:9000",
-      signEndpoint: s3.signEndpoint ?? s3.endpoint ?? "http://localhost:9000",
+      endpoint: s3.endpoint ?? "http://localhost:18900",
+      signEndpoint: s3.signEndpoint ?? s3.endpoint ?? "http://localhost:18900",
       accessKey: s3.accessKey ?? "livikitmgmt",
       secretKey: s3.secretKey ?? "livikitmgmt_secret",
       bucket: s3.bucket ?? "egress",

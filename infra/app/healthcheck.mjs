@@ -1,8 +1,8 @@
 // livikit_meeting - 容器健康探针
 //
 // 用法(由 infra/app/docker-compose.yml 的 healthcheck 调用):
-//   node /healthcheck.mjs 7890
-//   node /healthcheck.mjs 7882 /health      # 与默认路径相同时可省略
+//   node /healthcheck.mjs 18890
+//   node /healthcheck.mjs 18882 /health      # 与默认路径相同时可省略
 //
 // ── 为什么不是 curl/wget ───────────────────────────────────────────────
 // node:22-alpine 里两者都没有。为此 apk add curl 会让每个镜像多几 MB 与一条
@@ -11,7 +11,7 @@
 // 单独一个文件能被 node --check、能本地手跑、能一眼看出退出码语义。
 //
 // ── 为什么必须带 token ─────────────────────────────────────────────────
-// gateway(:7882) 与 egress-ctl(:7889) 除 /health 外全部接口都要内部 token，
+// gateway(:18882) 与 egress-ctl(:18889) 除 /health 外全部接口都要内部 token，
 // 而 /health 刻意免鉴权(只有 ok 与计数)。这里仍然透传 INTERNAL_TOKEN:
 // 万一将来有人把 /health 也收进鉴权范围，探针会立刻变红 —— 宁可探针跟着一起改，
 // 也不要出现「容器健康但所有真实调用 401」这种编排系统在替它掩盖的故障。

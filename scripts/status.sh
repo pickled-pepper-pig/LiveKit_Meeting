@@ -17,7 +17,7 @@ for pidf in "$RUN_DIR"/*.pid; do
 done
 
 echo "--- 端口监听 ---"
-for p in 7890:token 7891:asr-service 7882:gateway 7889:egress-ctl 8080:plain-frontend 7443:wss-proxy; do
+for p in 18890:token 18891:asr-service 18882:gateway 18889:egress-ctl 18080:plain-frontend 18443:wss-proxy; do
   port="${p%%:*}"; label="${p#*:}"
   if lsof -ti "tcp:$port" -sTCP:LISTEN >/dev/null 2>&1; then
     echo "  :$port ($label) LISTENING"

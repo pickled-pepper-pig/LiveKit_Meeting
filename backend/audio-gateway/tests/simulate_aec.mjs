@@ -7,12 +7,12 @@
 //     Bob  : 模拟"AEC 残留泄漏"(≈-33dB, 远端声音漏进本地麦克风的水平) -> 应低电平或不触发
 //   以此演示 AEC 对照实验里"谁在说话/谁是泄漏"如何从电平区分。
 // 用法: node tests/simulate_aec.mjs
-// gateway(:7882) 已启用内部鉴权: WS 握手加 x-internal-token
+// gateway(:18882) 已启用内部鉴权: WS 握手加 x-internal-token
 import RawWebSocket from "ws";
 import { patchWebSocket } from "../../../tests/lib/internal-auth.mjs";
 const WebSocket = patchWebSocket(RawWebSocket);
 
-const GATEWAY = "ws://localhost:7882/ws/audio";
+const GATEWAY = "ws://localhost:18882/ws/audio";
 
 function synthPcm(durationMs, freq, amp, sampleRate = 48000) {
   const n = Math.floor((sampleRate * durationMs) / 1000);

@@ -26,7 +26,7 @@ services:
   livekit:
     image: livekit/livekit-server:v1.9
     command: --config /etc/livekit.yaml
-    # livekit.yaml 里的 webhook 地址是 host.docker.internal:7889(egress-ctl)。
+    # livekit.yaml 里的 webhook 地址是 host.docker.internal:18889(egress-ctl)。
     # Docker Desktop 自带该域名，Linux 上必须显式 host-gateway —— 缺了它的症状是
     # LiveKit 正常、录制也能起，但 webhook 全丢(egress-ctl 只能靠周期对账兜底，
     # 表现为录制状态要等几分钟才更新)。
@@ -44,9 +44,10 @@ services:
       # 跨设备/公网访问必须填宿主机可达 IP, 否则客户端拿到 ICE 地址也连不通。
       NODE_IP: "${NODE_IP:-}"
     ports:
-      - "7880:7880"          # WebSocket (信令)
-      - "7881:7881"          # RTC TCP
-      - "50000-50100:50000-50100/udp"   # RTC UDP
+      # 宿主侧与容器侧同号(该服务监听口由同目录 livekit.yaml 决定，已一并改为 18xxx)
+      - "18880:18880"        # WebSocket (信令)
+      - "18881:18881"        # RTC TCP
+      - "18500-18600:18500-18600/udp"   # RTC UDP(101 个端口; 防火墙需整段放行)
     volumes:
       - ./livekit.yaml:/etc/livekit.yaml:ro
 
@@ -59,7 +60,9 @@ services:
     image: redis:7-alpine
     command: redis-server
     ports:
-      - "6380:6379"
+      # redis 在容器内监听 6379(livekit/egress 都走服务名 livekit-redis:6379, 不经宿主机)。
+      # 这里只是给宿主机留一条调试入口，故只改宿主侧。
+      - "18380:6379"
 
   # ---- 链路B依赖：Egress 把音轨落盘/转发 ----
   # 按需启动: docker compose -f infra/livekit/docker-compose.yml up -d egress
@@ -72,7 +75,7 @@ services:
   egress:
     image: livekit/egress:latest
     # 同上: egress 要把 PCM 推到应用栈的 audio-gateway，地址是 egress-ctl 传进来的
-    # EGRESS_GATEWAY_WS(host.docker.internal:7882)。Linux 上缺这条就是
+    # EGRESS_GATEWAY_WS(host.docker.internal:18882)。Linux 上缺这条就是
     # 「录制显示成功但转写一条没有」。
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -87,7 +90,8 @@ services:
       - target: /etc/egress.yaml
         source: egress-config
     ports:
-      - "7888:7888"          # health
+      # 宿主与容器同号: health_port 由下方 configs.egress-config 定义(我们的配置)，已一并改
+      - "18888:18888"        # health
     restart: unless-stopped
 
   # ---- 对象存储 (Egress 输出 + 会议录制) ----
@@ -98,8 +102,11 @@ services:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:?请先配置 infra/livekit/.env}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?请先配置 infra/livekit/.env}
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      # 只改宿主侧: 容器内仍是 9000/9001 —— egress 配置里写的是服务名+容器内端口
+      # (endpoint: http://minio:9000)，那里跟着改会直接连不上。
+      # 宿主侧端口对应 infra/app/.env 的 S3_ENDPOINT / S3_PUBLIC_ENDPOINT。
+      - "18900:9000"
+      - "18901:9001"
     volumes:
       - minio-data:/data
 
@@ -111,7 +118,8 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请先配置 infra/livekit/.env}
       POSTGRES_DB: ${POSTGRES_DB:-livikit}
     ports:
-      - "5432:5432"
+      # 只改宿主侧: 容器内仍是 5432(postgres 镜像固定)。当前业务代码未使用该库。
+      - "18432:5432"
     volumes:
       - pg-data:/var/lib/postgresql/data
 
@@ -128,7 +136,9 @@ services:
       MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:-YourStrong@Passw0rd}
       MSSQL_PID: Developer
     ports:
-      - "1433:1433"
+      # 只改宿主侧: 容器内仍是 1433(azure-sql-edge 镜像固定)。
+      # 对应 infra/app/.env 的 DB_PORT 与各服务 .env 的 DB_PORT。
+      - "18433:1433"
     volumes:
       - mssql-data:/var/opt/mssql
 
@@ -149,12 +159,13 @@ configs:
       api_secret: ${LIVEKIT_API_SECRET:?}
 
       # LiveKit 内部保持明文 ws; 对外 wss 由 Caddy 反代终结 TLS
-      ws_url: ws://livekit:7880
+      # 端口必须与 livekit.yaml 的 port: 18880 一致(egress 容器直连 livekit 容器的监听口)
+      ws_url: ws://livekit:18880
 
       # 本地/内网用明文 ws 时必须设为 true, 否则 egress 拒绝连接
       insecure: true
 
-      health_port: 7888
+      health_port: 18888
 
       # Track/Participant Egress 所需（最终落盘由 storage 完成）
       storage:

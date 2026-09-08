@@ -1,4 +1,4 @@
-// 回归脚本共享: 直连内部服务(audio-gateway:7882 / egress-ctl:7889)时自动带上内部 token。
+// 回归脚本共享: 直连内部服务(audio-gateway:18882 / egress-ctl:18889)时自动带上内部 token。
 //
 // 背景: Phase 5-A 起, 这两个端口的接口除 /health(/webhook) 外必须带
 //       header `x-internal-token`。生产链路里 token 由 token-service / plain-frontend
@@ -34,7 +34,7 @@ export const AUTH_HEADER = "x-internal-token";
 export const AUTH_QUERY = "internal_token";
 
 /** 需要带 token 的端口: 默认两个内部服务, spawn 出的隔离实例用 markInternalPort 追加 */
-const internalPorts = new Set(["7882", "7889"]);
+const internalPorts = new Set(["18882", "18889"]);
 export function markInternalPort(port) {
   internalPorts.add(String(port));
 }

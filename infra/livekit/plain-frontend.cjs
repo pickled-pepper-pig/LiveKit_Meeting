@@ -5,12 +5,12 @@
 //       浏览器打开 http://localhost:<port> -> 天然安全上下文, 全程免 CA。
 // 本服务职责(全部走单端口同源):
 //   1) 静态托管 frontend/dist
-//   2) /api/*    -> 代理到 token-service(7890); 并把返回的 serverUrl 改写为
+//   2) /api/*    -> 代理到 token-service(18890); 并把返回的 serverUrl 改写为
 //                  浏览器实际访问的同源地址(避免浏览器直连 LiveKit IP 被
 //                  Chrome PNA/网络策略拦截 -> "could not establish signal connection: Failed to fetch")
-//   3) /rtc*     -> HTTP(PSRPC fetch 信令)与 WebSocket 升级 都转发到 LiveKit(7880),
+//   3) /rtc*     -> HTTP(PSRPC fetch 信令)与 WebSocket 升级 都转发到 LiveKit(18880),
 //                  使信令与页面同源, 远端设备只需一条隧道
-//   4) /ws/audio -> WebSocket 转发到 audio-gateway(7882), 支撑链路A PCM 直推 + 字幕订阅
+//   4) /ws/audio -> WebSocket 转发到 audio-gateway(18882), 支撑链路A PCM 直推 + 字幕订阅
 // 运行:
 //   NODE_PATH=/Users/apple/Projects/silan/meeting/livikit_meeting/backend/audio-gateway/node_modules \
 //     node infra/livekit/plain-frontend.cjs
@@ -23,7 +23,7 @@ const { WebSocketServer, WebSocket } = require("ws");
 // 可被 require(esm) 同步加载(Node >= 20.19 / 22.12 默认支持)。
 const { installShutdown, runSteps } = require("../../shared/shutdown.mjs");
 
-const PORT = Number(process.env.PLAIN_FRONTEND_PORT ?? 8080);
+const PORT = Number(process.env.PLAIN_FRONTEND_PORT ?? 18080);
 const DIST = path.join(__dirname, "..", "..", "frontend", "dist");
 
 // 加载仓库根 .env(跨服务共享配置 INTERNAL_TOKEN)
@@ -36,18 +36,18 @@ const DIST = path.join(__dirname, "..", "..", "frontend", "dist");
   }
 })();
 
-const TOKEN_API = process.env.TOKEN_API ?? "http://localhost:7890";
-const GATEWAY_WS = process.env.GATEWAY_WS ?? "ws://localhost:7882";
-// gateway(:7882) 已启用内部共享密钥鉴权; WS 握手无法自定义 header, 只能以 query 透传。
+const TOKEN_API = process.env.TOKEN_API ?? "http://localhost:18890";
+const GATEWAY_WS = process.env.GATEWAY_WS ?? "ws://localhost:18882";
+// gateway(:18882) 已启用内部共享密钥鉴权; WS 握手无法自定义 header, 只能以 query 透传。
 const INTERNAL_TOKEN = (process.env.INTERNAL_TOKEN ?? "").trim();
 
-const LIVEKIT_HTTP = process.env.LIVEKIT_HTTP ?? "http://127.0.0.1:7880";
+const LIVEKIT_HTTP = process.env.LIVEKIT_HTTP ?? "http://127.0.0.1:18880";
 // WS 升级走裸 TCP 管道, 需要 host/port 而非完整 URL, 故从 LIVEKIT_HTTP 解析而不是
 // 再引入一个可能与之矛盾的变量。端口优先取 URL 里显式写的, 缺省回退 LIVEKIT_PORT。
 const LIVEKIT_ORIGIN = new URL(LIVEKIT_HTTP);
 const LIVEKIT_HOST = LIVEKIT_ORIGIN.hostname;
 const LIVEKIT_PORT = Number(
-  LIVEKIT_ORIGIN.port || process.env.LIVEKIT_PORT || 7880
+  LIVEKIT_ORIGIN.port || process.env.LIVEKIT_PORT || 18880
 );
 
 const MIME = {
@@ -123,7 +123,7 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  // 2) LiveKit PSRPC 信令代理: POST /rtc... (fetch 信令) -> 7880
+  // 2) LiveKit PSRPC 信令代理: POST /rtc... (fetch 信令) -> 18880
   //    livekit-client v2 默认 fetch(PSRPC) 建信令, 必须与页面同源以避开 PNA/CORS
   if (urlPath.startsWith("/rtc")) {
     const target = new URL(LIVEKIT_HTTP);

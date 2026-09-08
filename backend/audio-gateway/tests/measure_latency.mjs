@@ -7,7 +7,7 @@ import sql from "mssql";
 
 const cfg = {
   server: "localhost",
-  port: 1433,
+  port: 18433,
   user: "sa",
   password: process.env.MSSQL_SA_PASSWORD ?? "YourStrong@Passw0rd",
   database: "livikit",

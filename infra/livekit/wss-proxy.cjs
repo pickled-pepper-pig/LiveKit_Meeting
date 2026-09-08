@@ -4,7 +4,7 @@
 // 依赖 ws 模块(与 audio-gateway 共用), 运行:
 //   NODE_PATH=/Users/apple/Projects/silan/meeting/livikit_meeting/backend/audio-gateway/node_modules \
 //     node infra/livekit/wss-proxy.cjs
-// 对外: wss://<宿主机IP>:7443  ->  ws://127.0.0.1:7880 (LiveKit)
+// 对外: wss://<宿主机IP>:18443  ->  ws://127.0.0.1:18880 (LiveKit)
 // 证书: infra/livekit/certs (mkcert 生成, 客户端设备需信任同一 CA)
 const { createServer } = require("node:https");
 const { readFileSync } = require("node:fs");
@@ -14,8 +14,8 @@ const { WebSocketServer, WebSocket } = require("ws");
 // 可被 require(esm) 同步加载(Node >= 20.19 / 22.12 默认支持)。
 const { installShutdown, runSteps } = require("../../shared/shutdown.mjs");
 
-const PORT = Number(process.env.WSS_PROXY_PORT ?? 7443);
-const LIVEKIT_WS = process.env.LIVEKIT_WS ?? "ws://127.0.0.1:7880";
+const PORT = Number(process.env.WSS_PROXY_PORT ?? 18443);
+const LIVEKIT_WS = process.env.LIVEKIT_WS ?? "ws://127.0.0.1:18880";
 const CERT_DIR = path.join(__dirname, "certs");
 
 const server = createServer({

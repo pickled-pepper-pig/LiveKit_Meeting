@@ -1,7 +1,7 @@
 // 验证核查结论: 是否有 Recording 长期卡在 starting/recording/stopping
 import sql from "mssql";
 const pool = await new sql.ConnectionPool({
-  server: "localhost", port: 1433, user: "sa",
+  server: "localhost", port: 18433, user: "sa",
   password: process.env.MSSQL_SA_PASSWORD ?? "YourStrong@Passw0rd",
   database: "livikit", options: { encrypt: false, trustServerCertificate: true },
   pool: { max: 2 },

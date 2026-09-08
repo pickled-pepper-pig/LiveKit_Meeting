@@ -5,7 +5,7 @@
 //      -> 广播 RoomMetadataChanged -> 各客户端 applyRoomMeta 命中 ended -> endMeeting()
 //      -> 延迟 5s 后 deleteRoom 真正销毁房间
 //
-// 前置: livekit-server(7880) + token-service(7890) 已启动
+// 前置: livekit-server(18880) + token-service(18890) 已启动
 // 用法: node backend/token-service/tests/test_end_meeting.mjs
 //
 // 与旧版差异: 特权接口不再接受 body 里自报的 caller, 一律要求 Authorization: Bearer <join token>
@@ -16,11 +16,11 @@ import { fileURLToPath } from "node:url";
 import { RoomServiceClient } from "livekit-server-sdk";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const API = process.env.API_BASE ?? "http://localhost:7890";
+const API = process.env.API_BASE ?? "http://localhost:18890";
 const BOT = path.join(here, "..", "..", "egress-ctl", "tests", "audio_bot.mjs");
 const ROOM = `room-end-${Date.now()}`;
 const BOT_SEC = 45; // 覆盖整个测试窗口
-const LK_URL = process.env.LIVEKIT_WS ?? "ws://localhost:7880";
+const LK_URL = process.env.LIVEKIT_WS ?? "ws://localhost:18880";
 const RSC = new RoomServiceClient(
   LK_URL,
   process.env.LK_API_KEY ?? "devkey",

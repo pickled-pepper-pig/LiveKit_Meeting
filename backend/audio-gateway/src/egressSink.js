@@ -8,7 +8,7 @@ import { WebSocketServer } from "ws";
 //
 // 链路B约定:
 //   egress 通过 websocket_url 的 query 参数标识来源, 例如:
-//     ws://gateway:7882/ws/egress?room=<room>&participant=<identity>&track=<trackID>
+//     ws://gateway:18882/ws/egress?room=<room>&participant=<identity>&track=<trackID>
 //   egress 会发送 二进制帧(PCM) 与 文本帧({muted:true/false} 等事件)。
 //
 // 本模块把收到的 PCM 归一为 audio-gateway 的 per-participant 处理,

@@ -2,7 +2,7 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import fs from "node:fs";
 
-// dev proxy 访问 gateway(:7882) 需要内部 token。Vite 的 .env 只注入 import.meta.env,
+// dev proxy 访问 gateway(:18882) 需要内部 token。Vite 的 .env 只注入 import.meta.env,
 // 不会进 process.env, 故在此显式读仓库根 .env(INTERNAL_TOKEN 等跨服务配置)。
 if (!process.env.INTERNAL_TOKEN) {
   const envFile = new URL("../.env", import.meta.url);
@@ -43,33 +43,33 @@ export default defineConfig({
   },
   server: {
     host: true,
-    port: 5173,
+    port: 18173,
     // 证书存在才构造 https: 见上方 HAS_CERT 注释
     https: HAS_CERT ? { key: fs.readFileSync(CERT_KEY), cert: fs.readFileSync(CERT_PEM) } : undefined,
     proxy: {
       "/api/token": {
-        target: "http://localhost:7890",
+        target: "http://localhost:18890",
         changeOrigin: true,
       },
       // 问答/转写历史/会议状态等均走 token-service
       "/api/": {
-        target: "http://localhost:7890",
+        target: "http://localhost:18890",
         changeOrigin: true,
       },
       "/ws/audio": {
-        target: "ws://localhost:7882",
+        target: "ws://localhost:18882",
         ws: true,
         changeOrigin: true,
         // gateway 已启用内部鉴权; token 只在 dev server 与 gateway 之间流转, 不进浏览器
         headers: GW_HEADERS,
       },
       "/health": {
-        target: "http://localhost:7882",
+        target: "http://localhost:18882",
         changeOrigin: true,
         headers: GW_HEADERS,
       },
       "/stats": {
-        target: "http://localhost:7882",
+        target: "http://localhost:18882",
         changeOrigin: true,
         headers: GW_HEADERS,
       },

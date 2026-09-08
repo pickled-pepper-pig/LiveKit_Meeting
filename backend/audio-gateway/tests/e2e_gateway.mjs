@@ -2,13 +2,13 @@
 // 模拟链路A：以 WebSocket 把合成的正弦波 PCM 推给 gateway，
 // 验证 Fake ASR 能正确归属 participant 并产出 transcript。
 // 用法: node tests/e2e_gateway.mjs
-// gateway(:7882) 已启用内部鉴权: WS 握手加 x-internal-token
+// gateway(:18882) 已启用内部鉴权: WS 握手加 x-internal-token
 import RawWebSocket from "ws";
 import { patchWebSocket } from "../../../tests/lib/internal-auth.mjs";
 const WebSocket = patchWebSocket(RawWebSocket);
 import { createServer } from "node:http";
 
-const GATEWAY = "ws://localhost:7882/ws/audio";
+const GATEWAY = "ws://localhost:18882/ws/audio";
 
 function synthPcm(durationMs, freq, sampleRate = 48000) {
   const n = Math.floor((sampleRate * durationMs) / 1000);

@@ -8,7 +8,7 @@ const wav = fs.readFileSync("/tmp/sv_test.wav");
 const pcm = wav.subarray(44);
 
 async function runModel(model) {
-  const ws = new WebSocket("ws://localhost:7891");
+  const ws = new WebSocket("ws://localhost:18891");
   await new Promise((res, rej) => { ws.on("open", res); ws.on("error", rej); });
   ws.send(JSON.stringify({ action: "start_session", room: "smoke", participant: "p1", speaker_name: "p1", asr_model: model }));
   const events = [];

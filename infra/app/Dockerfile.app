@@ -100,7 +100,7 @@ COPY infra/app/healthcheck.mjs /healthcheck.mjs
 USER node
 
 # EXPOSE 仅作文档用途：容器间通信走服务名 DNS，不需要发布端口
-EXPOSE 7890 7882 7889 8080 7443
+EXPOSE 18890 18882 18889 18080 18443
 
 # ARG 不能用在运行期指令里(容器里没有 ARG)，所以把两个构建参数转成 ENV 带给入口脚本。
 ENV SVC_DIR=${SVC_DIR} ENTRY=${ENTRY} NODE_ENV=production

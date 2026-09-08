@@ -14,13 +14,13 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { RoomServiceClient } from "livekit-server-sdk";
-// egress-ctl(:7889) 已启用内部鉴权: 导入即对内部端口自动带 token
+// egress-ctl(:18889) 已启用内部鉴权: 导入即对内部端口自动带 token
 import "../../../tests/lib/internal-auth.mjs";
 
 const HERE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-const CTL = "http://localhost:7889";
-const LK_URL = "http://localhost:7880";
+const CTL = "http://localhost:18889";
+const LK_URL = "http://localhost:18880";
 const ROOM = process.argv[2] ?? `room-rec-e2e-${Date.now()}`;
 
 const api = new RoomServiceClient(LK_URL, "devkey", "devsecret_please_change_in_production");

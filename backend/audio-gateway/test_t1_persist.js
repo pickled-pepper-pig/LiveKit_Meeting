@@ -3,7 +3,7 @@
 //   2) 断开连接 -> 触发参会者离开 + 会议结束
 //   3) 查询 /transcript?room= 与 /meetings 验证持久化结果
 // 用法: node test_t1_persist.js <wav> <participant> [room]
-// gateway(:7882) 已启用内部鉴权: WS 握手加 header, 本脚本用 http.get 故手工带 token
+// gateway(:18882) 已启用内部鉴权: WS 握手加 header, 本脚本用 http.get 故手工带 token
 import { WebSocket as RawWebSocket } from "ws";
 import { patchWebSocket, authHeaders } from "../../tests/lib/internal-auth.mjs";
 const WebSocket = patchWebSocket(RawWebSocket);
@@ -13,8 +13,8 @@ import http from "node:http";
 const WAV = process.argv[2] || "/tmp/p1c/alice.wav";
 const PARTICIPANT = process.argv[3] || "Alice";
 const ROOM = process.argv[4] || `room-t1`;
-const GATEWAY = "ws://localhost:7882/ws/audio";
-const HTTP = "http://localhost:7882";
+const GATEWAY = "ws://localhost:18882/ws/audio";
+const HTTP = "http://localhost:18882";
 const CHUNK_BYTES = 9600 * 2;
 const HEADER_SIZE = 256;
 

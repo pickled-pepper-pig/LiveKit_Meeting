@@ -7,13 +7,13 @@
 #   git 历史里, 换密钥也洗不掉。
 #   注意 LiveKit 的 YAML **不会**展开 ${VAR}, 所以只能走环境变量, 不能在本文件里插值。
 
-port: 7880
+port: 18880
 bind_addresses:
   - ""
 rtc:
-  tcp_port: 7881
-  port_range_start: 50000
-  port_range_end: 50100
+  tcp_port: 18881
+  port_range_start: 18500
+  port_range_end: 18600
   use_external_ip: false
   # node_ip 不写死: 由 compose 的 NODE_IP 注入。留空 => LiveKit 自行探测,
   # 单机自测没问题; 但跨设备验证必须填宿主机局域网 IP, 否则它上报的是容器内网地址
@@ -31,14 +31,14 @@ webhook:
   # 且**不会**自动复用 keys 里的第一项 —— 少了它服务直接启动失败。
   urls:
     # 链路B事件驱动: LiveKit -> egress-ctl (webhook receiver)
-    # egress-ctl 无论跑在宿主机还是 infra/app 那个栈里，都发布在宿主机 7889，
-    # 所以这里恒为 host.docker.internal:7889。
-    # 不要改成服务名(如 http://egress-ctl:7889): 两个栈是**独立**的 compose 项目、
+    # egress-ctl 无论跑在宿主机还是 infra/app 那个栈里，都发布在宿主机 18889，
+    # 所以这里恒为 host.docker.internal:18889。
+    # 不要改成服务名(如 http://egress-ctl:18889): 两个栈是**独立**的 compose 项目、
     # 各有各的网络，LiveKit 解析不到应用栈的服务名。跨栈共享网络只在 infra/app
     # 那份 compose 的头部注释里说明了为什么不划算。
     # ⚠ 端口写死在这里，因此 infra/app/.env 的 EGRESS_PUBLISH_PORT 一旦改，
-    #   这里的 7889 必须同步改 —— 不同步的症状是录制状态卡住几分钟才对(靠对账兜底)。
-    - http://host.docker.internal:7889/webhook
+    #   这里的 18889 必须同步改 —— 不同步的症状是录制状态卡住几分钟才对(靠对账兜底)。
+    - http://host.docker.internal:18889/webhook
 logging:
   level: info
   json: false

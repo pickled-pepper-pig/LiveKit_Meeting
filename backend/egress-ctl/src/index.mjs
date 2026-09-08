@@ -13,7 +13,7 @@
 //   webhook:
 //     api_key: devkey
 //     urls:
-//       - http://host.docker.internal:7889/webhook
+//       - http://host.docker.internal:18889/webhook
 //
 // 运行:
 //   npm start
@@ -44,15 +44,15 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
   }
 })();
 
-const API_URL = process.env.LIVEKIT_SERVER_URL ?? "http://localhost:7880";
+const API_URL = process.env.LIVEKIT_SERVER_URL ?? "http://localhost:18880";
 const API_KEY = process.env.LIVEKIT_API_KEY ?? "devkey";
 const API_SECRET = process.env.LIVEKIT_API_SECRET ?? "devsecret_please_change_in_production";
-const GATEWAY_WS = process.env.EGRESS_GATEWAY_WS ?? "ws://host.docker.internal:7882/ws/egress";
-const PORT = Number(process.env.EGRESS_CTL_PORT ?? 7889);
+const GATEWAY_WS = process.env.EGRESS_GATEWAY_WS ?? "ws://host.docker.internal:18882/ws/egress";
+const PORT = Number(process.env.EGRESS_CTL_PORT ?? 18889);
 
 // ---- Phase 5-A: 内部共享密钥鉴权 ----
 // 本服务的 /api/recording/* 是危险口子(强杀录制/删录音/触发对账), 历史上零鉴权,
-// 全靠"网络约定"认为 7889 不对客户端可达。现改为: 除 /webhook(由 LiveKit JWT 验签)
+// 全靠"网络约定"认为 18889 不对客户端可达。现改为: 除 /webhook(由 LiveKit JWT 验签)
 // 与 /health(存活探针)外, 全部要求内部 token。未配置 INTERNAL_TOKEN => 全开放(仅开发)。
 const INTERNAL_TOKEN = (process.env.INTERNAL_TOKEN ?? "").trim();
 const AUTH_ENABLED = INTERNAL_TOKEN.length > 0;
@@ -85,15 +85,15 @@ const TRACK_AUTOSTART = (process.env.EGRESS_TRACK_AUTOSTART ?? "false") === "tru
 // ---- Phase 1-E: 会议录制 (RoomCompositeEgress 混音音频 -> MinIO) ----
 const DB = {
   host: process.env.DB_HOST ?? "localhost",
-  port: Number(process.env.DB_PORT ?? 1433),
+  port: Number(process.env.DB_PORT ?? 18433),
   user: process.env.DB_USER ?? "sa",
   password: process.env.DB_PASSWORD ?? "YourStrong@Passw0rd",
   database: process.env.DB_NAME ?? "livikit",
   encrypt: (process.env.DB_ENCRYPT ?? "false") === "true",
 };
 const S3 = {
-  endpoint: process.env.S3_ENDPOINT ?? "http://localhost:9000",
-  signEndpoint: process.env.S3_PUBLIC_ENDPOINT ?? "http://localhost:9000",
+  endpoint: process.env.S3_ENDPOINT ?? "http://localhost:18900",
+  signEndpoint: process.env.S3_PUBLIC_ENDPOINT ?? "http://localhost:18900",
   accessKey: process.env.S3_ACCESS_KEY ?? "livikitmgmt",
   secretKey: process.env.S3_SECRET_KEY ?? "livikitmgmt_secret",
   bucket: process.env.S3_BUCKET ?? "egress",

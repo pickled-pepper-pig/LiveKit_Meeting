@@ -47,7 +47,7 @@ export class RecordingStore {
   constructor(config = {}) {
     this.cfg = {
       host: config.host ?? "localhost",
-      port: Number(config.port ?? 1433),
+      port: Number(config.port ?? 18433),
       user: config.user ?? "sa",
       password: config.password ?? "",
       database: config.database ?? "livikit",

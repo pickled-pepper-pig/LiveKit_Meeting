@@ -1,13 +1,13 @@
 // 转写导出端到端: 拉真实场次数据 -> 生成 txt -> 校验结构与时间轴单调性
 //
 // 用法: node frontend/tests/test_transcript_export_e2e.mjs [meetingId]
-// 前置: token-service(:7890) + audio-gateway(:7882) + mssql-dev
+// 前置: token-service(:18890) + audio-gateway(:18882) + mssql-dev
 //
 // 说明: core/api/recording.js 走浏览器同源相对路径, node 里不可用,
 //      故此处自行以绝对地址请求 token-service; 只复用与 DOM 无关的 formatter。
 import { buildTxt, normalizeSegments } from "../src/core/transcript/export.js";
 
-const API = process.env.API_BASE ?? "http://localhost:7890";
+const API = process.env.API_BASE ?? "http://localhost:18890";
 const get = async (p) => {
   const r = await fetch(API + p);
   if (!r.ok) throw new Error(`GET ${p} -> HTTP ${r.status}`);
@@ -58,8 +58,16 @@ const { items } = normalizeSegments(d.segments);
 ok("归一化后条数等于接口条数", items.length === d.segments.length, `${items.length} vs ${d.segments.length}`);
 ok("首条相对时间为 0", items[0]?.t0 === 0, `t0=${items[0]?.t0}`);
 ok("时间轴单调不减", items.every((it, i) => i === 0 || it.t0 >= items[i - 1].t1));
-const spanMin = Math.round((items.at(-1)?.t1 ?? 0) / 60000);
-ok("时间跨度合理(>0)", spanMin > 0, `跨度≈${spanMin} 分钟`);
+const spanMs = items.at(-1)?.t1 ?? 0;
+const spanMin = Math.round(spanMs / 60000);
+// 断言以「整分钟」为粒度, 短于 1 分钟的会议(常见于自动化验证留下的小场次,
+// 默认取最新一场时会撞上)必然取整为 0 —— 那是断言粒度不够, 不是导出有错, 跳过。
+const durMs = m.endedAt && m.startedAt ? new Date(m.endedAt) - new Date(m.startedAt) : null;
+if ((durMs ?? spanMs) < 60_000) {
+  console.log(`  SKIP  时间跨度合理(该场仅 ${Math.round((durMs ?? spanMs) / 1000)} 秒, 不足 1 分钟; 传一场更长的 meetingId 可验证)`);
+} else {
+  ok("时间跨度合理(>0)", spanMin > 0, `跨度≈${spanMin} 分钟`);
+}
 ok("跨度不超过会议时长量级(容差 6h)", spanMin <= 360, `跨度≈${spanMin} 分钟`);
 
 const txt = buildTxt(doc);

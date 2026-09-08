@@ -20,7 +20,7 @@ const [ROOM, IDENTITY, DUR_SEC, FREQ] = [
 //   LK_ADMIN=1             自行签发并带上 roomAdmin(仅需服务端管控权限的场景)
 //   默认                    自行签发普通成员令牌
 // 注: 特权接口(/api/moderate 等)现在只认 join token, bot 若走默认分支将无法测试主持人路径。
-const URL = process.env.LIVEKIT_WS ?? "ws://localhost:7880";
+const URL = process.env.LIVEKIT_WS ?? "ws://localhost:18880";
 const KEY = "devkey";
 const SECRET = "devsecret_please_change_in_production";
 const SAMPLE_RATE = 48000;

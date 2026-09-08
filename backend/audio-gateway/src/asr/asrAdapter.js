@@ -1,6 +1,6 @@
 // ASR 服务协议适配层: backend/asr-service (从 jitsi/silan-asr-service 迁移)
 //
-// 契约(JSON over 原生 WebSocket, 默认 ws://localhost:7891):
+// 契约(JSON over 原生 WebSocket, 默认 ws://localhost:18891):
 //   发 {action:"start_session", room, participant, speaker_name, asr_model, spk_mode?, diar_epoch?}
 //     -> {session_started:true, session_id}
 //     spk_mode: "self"(默认) | "diarize"(单采集端多人分离, asr-service 侧会议内聚类)

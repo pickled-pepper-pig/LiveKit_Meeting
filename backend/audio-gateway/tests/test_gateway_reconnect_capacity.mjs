@@ -18,7 +18,7 @@
 import { spawn } from "node:child_process";
 import { WebSocket as RawWebSocket, WebSocketServer } from "ws";
 import { AudioCaptureLinkA } from "../../../frontend/src/core/audio/audioCaptureLinkA.js";
-// gateway(:7882) 已启用内部鉴权: WS 握手加 header, fetch 自动带 token
+// gateway(:18882) 已启用内部鉴权: WS 握手加 header, fetch 自动带 token
 import { markInternalPort, patchWebSocket } from "../../../tests/lib/internal-auth.mjs";
 const WebSocket = patchWebSocket(RawWebSocket);
 
@@ -34,7 +34,7 @@ const ok = (name, cond, extra = "") => {
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const GW_PORT = 17882;
+const GW_PORT = 18782;
 markInternalPort(GW_PORT);
 const GW_HTTP = `http://127.0.0.1:${GW_PORT}`;
 const GW_WS = `ws://127.0.0.1:${GW_PORT}/ws/audio`;

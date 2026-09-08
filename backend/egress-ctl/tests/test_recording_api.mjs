@@ -1,20 +1,20 @@
-// Phase 1-F 录制闭环回归: 经 token-service(:7890 前端同源入口) 走完
+// Phase 1-F 录制闭环回归: 经 token-service(:18890 前端同源入口) 走完
 //   主持人校验 -> 开始 -> 重复开始 -> 列表 -> 停止 -> 轮询终态 -> presigned 下载 -> 场次关联
 //
-// 前置: livekit-server(7880) + egress + MinIO + mssql-dev + token-service(7890)
-//       + audio-gateway(7882) + egress-ctl(7889) 均已启动
+// 前置: livekit-server(18880) + egress + MinIO + mssql-dev + token-service(18890)
+//       + audio-gateway(18882) + egress-ctl(18889) 均已启动
 // 用法: node tests/test_recording_api.mjs
 //
-// 与 test_t1e_realmedia.mjs 的区别: 那个直接打 egress-ctl(:7889) 验证媒体本身;
+// 与 test_t1e_realmedia.mjs 的区别: 那个直接打 egress-ctl(:18889) 验证媒体本身;
 // 本脚本验证前端实际调用的链路(token-service 转发 + 权限 + 场次关联)。
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-// egress-ctl(:7889)/gateway(:7882) 已启用内部鉴权: 导入即对内部端口自动带 token
+// egress-ctl(:18889)/gateway(:18882) 已启用内部鉴权: 导入即对内部端口自动带 token
 import "../../../tests/lib/internal-auth.mjs";
 
-const API = "http://localhost:7890";      // 前端同源入口
-const GATEWAY = "http://localhost:7882";  // 场次/转写
+const API = "http://localhost:18890";      // 前端同源入口
+const GATEWAY = "http://localhost:18882";  // 场次/转写
 const ROOM = `room-ui-${Date.now()}`;
 const RECORD_SEC = 12;
 

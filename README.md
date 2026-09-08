@@ -122,7 +122,7 @@ Phase 1-F：会议业务能力
 > - **presigned URL 按需签**：列表接口**不**返回 `downloadUrl`（`?withUrl=1` 才签，仅测试用）；
 >   播放哪条才 `GET /api/recordings/:id/url` 签哪条，前端在行进入可视区时自动取（TTL 3600s）。
 > - **presigned URL 跨设备**：签名 host 由 egress-ctl `.env` 的 `S3_PUBLIC_ENDPOINT` 决定，
->   默认 `http://localhost:9000` 只有本机能试听；局域网其他设备需改成宿主机 IP。
+>   默认 `http://localhost:18900` 只有本机能试听；局域网其他设备需改成宿主机 IP。
 >
 > **转写导出说明**：历史页每场转写区可导出 **txt**（纯文本，含说话人与相对时间；本项目只用于会后看文字记录，
 > 不做播放器/剪辑工具的字幕格式，故不提供 vtt/srt）。
@@ -176,19 +176,20 @@ Phase 1-F：会议业务能力
 > **Phase 1-D 说明**：`DB_ENABLED=true` 时 final 转写落 SQL Server（Meeting/MeetingParticipant/TranscriptSegment），
 > 未配置回退内存实现；本地开发用 Azure SQL Edge（arm64 原生，compose 的 `mssql-dev`），生产改 `.env` 的 `DB_*` 即可切公司库。
 >
-> **Phase 1-E 说明**：录制控制 API 在 egress-ctl(:7889)：
+> **Phase 1-E 说明**：录制控制 API 在 egress-ctl(:18889)：
 > `POST /api/recording/start|stop`（手动触发，RoomCompositeEgress audioOnly→MP3 落 MinIO bucket=egress）、
 > `GET /api/recordings[?room]`（轻量列表，不含签名 URL）、`GET /api/recordings/:id/url`（按需签）、
 > `DELETE /api/recordings/:id`（删除记录 + MinIO 对象）。
 > egress_ended webhook 自动收尾 Recording 表（路径/大小/时长/终态）。
 > 自动化验证：`node backend/egress-ctl/tests/test_t1e_realmedia.mjs`（双 bot 入会→录制→下载→频谱校验双路混音 9/9 通过）。
-> Phase 1-F 前端链路验证（走 token-service :7890 同源入口，覆盖权限/状态机/场次关联）：
+> Phase 1-F 前端链路验证（走 token-service :18890 同源入口，覆盖权限/状态机/场次关联）：
 > - `node backend/egress-ctl/tests/test_recording_api.mjs`（23 项：403/401/400/409、录制→stopping→completed、列表默认不签名/withUrl=1 才签/单条端点可下载、多场次转写不串场）
 > - `node backend/egress-ctl/tests/test_recording_meeting_link.mjs`（7 项：Recording.MeetingId 回填与按场次过滤）
 > - `node backend/egress-ctl/tests/test_recording_delete.mjs`（10 项：进行中 409、非主持人 403、会中无令牌 403、历史页放行、MinIO+DB 双清、重复删除 404）
 > - `node backend/token-service/tests/test_end_meeting.mjs`（12 项：**主持人结束全员会议** —— 无令牌 401、冒名声明他人为主持人 403、非主持人 403 且不写标记、主持人 200 且 ended=true、双 bot 各自收到 `RoomMetadataChanged(ended)` 广播、结束后 `listRooms` 断言房间被 `deleteRoom` 真正销毁）
 > - `node backend/token-service/tests/test_host_permission.mjs`（20 项：**join token 验签权限化** —— 无凭据/错误密钥自签/跨房令牌一律 401，非主持人带 admin 令牌伪造 `caller` 仍 403 且不改动房间状态，主持人**刷新重连后仍是主持人**（普通成员重连仍 403），结束后房间真消失）
 > - `node backend/egress-ctl/tests/test_host_control.mjs`（19 项：闭麦/开麦双向、定向控制帧、404/400 边界、403/401 权限）
+> - `node backend/egress-ctl/tests/test_ai_transcribe_reset.mjs`（10 项：**会议级开关不跨场泄漏** —— 单人开着转写直接离开(不点结束会议)后重开同名会议，AI 转写必须回到默认关；他人已开启时中途入会者须跟随、不得被新成员默认值冲掉；中途入会不漂移 `sessionStart`/`host`）
 >
 > **结束会议的两个入口**：工具栏「结束会议」= 本端离开（主持人离开时其余人等 15s 宽限期判定结束）；
 > 「更多 → 结束全员会议」（仅主持人可见，二次确认）= `POST /api/moderate {end:true}` 写房间元数据，
@@ -198,8 +199,8 @@ Phase 1-F：会议业务能力
 > **转写导出验证**：
 > - `node frontend/tests/test_transcript_export.mjs`（26 项纯函数单测：时间原点归零、重叠收缩、脏数据过滤、时刻格式、BOM/CRLF、文件名清洗）
 > - `node frontend/tests/test_transcript_export_e2e.mjs [meetingId]`（真实库数据端到端：条数一致、时间轴单调、txt 行数对齐；产物落 `/tmp/transcript-meeting<id>.txt` 供人工核验）
->   强制验证 `all=1` 绕开截断：`HISTORY_MAX=5 TOKEN_SERVICE_PORT=7895 node backend/token-service/src/index.js` 后
->   `API_BASE=http://localhost:7895 EXPECT_TRUNCATED=1 node frontend/tests/test_transcript_export_e2e.mjs`
+>   强制验证 `all=1` 绕开截断：`HISTORY_MAX=5 TOKEN_SERVICE_PORT=18895 node backend/token-service/src/index.js` 后
+>   `API_BASE=http://localhost:18895 EXPECT_TRUNCATED=1 node frontend/tests/test_transcript_export_e2e.mjs`
 
 **Phase 1-A 首要事项**：把 Fake ASR 替换为对 `funasr_meeting` 的 API/WebSocket 调用，继续遵守"**不修改 `funasr_meeting`，由 `livikit_meeting` 通过 API/WebSocket 调用**"的原则。
 
@@ -347,10 +348,10 @@ livikit_meeting/
 ├── infra/livekit/          # LiveKit Server + Egress + Redis + MinIO + PostgreSQL (docker compose)
 ├── infra/app/              # 六个应用服务的容器编排 (compose + 共用 Dockerfile；见技术方案 §11 5.5)
 ├── backend/
-│   ├── token-service/      # 签发 LiveKit token (用户名+room), 端口 7890
-│   ├── audio-gateway/      # 接收 A/B 两链路 PCM + Fake ASR + Speaker Transcript, 端口 7882
-│   └── egress-ctl/         # 对房间内每路音轨发起 Track Egress -> gateway, 端口 7889
-├── frontend/               # React + LiveKit 会议 UI (进房/音视频/字幕/AEC 采集), 端口 5173
+│   ├── token-service/      # 签发 LiveKit token (用户名+room), 端口 18890
+│   ├── audio-gateway/      # 接收 A/B 两链路 PCM + Fake ASR + Speaker Transcript, 端口 18882
+│   └── egress-ctl/         # 对房间内每路音轨发起 Track Egress -> gateway, 端口 18889
+├── frontend/               # React + LiveKit 会议 UI (进房/音视频/字幕/AEC 采集), 端口 18173
 ├── scripts/                # 后台启动/停止/状态/build-frontend (daemon 化)
 └── docs/
 ```
@@ -390,7 +391,7 @@ cd backend/egress-ctl && npm i
 # start-all.sh 会反查端口并把确认属于本服务的进程认领回 .run/（绝不 kill 现有进程）
 ```
 
-> 链路B 需在 livekit.yaml 的 `webhook.urls` 配置 `http://host.docker.internal:7889/webhook`。
+> 链路B 需在 livekit.yaml 的 `webhook.urls` 配置 `http://host.docker.internal:18889/webhook`。
 > 日志在 `logs/<name>.log`；启动前超过 `LOG_MAX_BYTES`（默认 10MB）会轮转为 `.1`…（留 5 份），
 > 常驻不重启的部署改用 `scripts/logrotate.livikit.conf`。
 
@@ -398,9 +399,9 @@ cd backend/egress-ctl && npm i
 
 ```bash
 # 开发模式（热更新）
-cd frontend && npm i && npm run dev        # http://localhost:5173
+cd frontend && npm i && npm run dev        # http://localhost:18173
 
-# 或构建产物（dist），由 plain-frontend(:8080) 托管，免 CA 跨设备时走 SSH 隧道访问
+# 或构建产物（dist），由 plain-frontend(:18080) 托管，免 CA 跨设备时走 SSH 隧道访问
 ./scripts/build-frontend.sh                # 改完前端代码后执行即可，无需重启服务
 ```
 
@@ -454,8 +455,8 @@ docker compose -f infra/app/docker-compose.yml ps  # 除 asr-service 外应几�
 | 服务 | 端点 | 说明 |
 |---|---|---|
 | token-service | `POST /api/token` | body `{room,identity}` → `{token,serverUrl}` |
-| token-service | `GET :7890/health` | 存活(附带 `auth`/`internalAuth`/`llm`/`auditView` 四项配置开关) |
-| asr-service | `GET :7891/health` | 存活(与 WebSocket **同端口**, `process_request` 在握手前拦截; 附 `sessions` 与各模型加载状态) |
+| token-service | `GET :18890/health` | 存活(附带 `auth`/`internalAuth`/`llm`/`auditView` 四项配置开关) |
+| asr-service | `GET :18891/health` | 存活(与 WebSocket **同端口**, `process_request` 在握手前拦截; 附 `sessions` 与各模型加载状态) |
 | audio-gateway | `GET /health` | 存活 |
 | audio-gateway | `POST /audit` | **审计落库**(内部 token); token-service 在业务动作后旁路投递, 写 `dbo.AuditLog` |
 | audio-gateway | `GET /audit-logs` | **审计查询**(内部 token, 只由 token-service 调): `?page=&pageSize=&action=&actor=&room=&from=&to=&knownOnly=`; 内存模式/库不可用 → 503 + `error` |
@@ -477,19 +478,19 @@ docker compose -f infra/app/docker-compose.yml ps  # 除 asr-service 外应几�
 | token-service | `GET /api/meetings[?page=&pageSize=&from=&to=&q=]` | 历史会议列表(仅透传 query 给 gateway `/meetings`, 参数含义见上一行) |
 | token-service | `GET /api/transcript-history?room=｜?meetingId=[&all=1]` | 转写历史(默认截最近 `HISTORY_MAX=500` 条; `all=1` 取整场, 导出用) |
 | token-service | `GET /api/audit-logs` | **审计日志查询(需 `X-Audit-Token: $AUDIT_VIEW_TOKEN`)**: 参数透传给 gateway `/audit-logs`。未配置口令 → 一律 401(fail-closed); 内存模式/库不可用 → 503(**≠ 没有记录**)。前端入口: 创建页「🧾 查看审计日志」 |
-| egress-ctl | `GET :7889/health` | 存活 |
-| egress-ctl | `POST :7889/api/recording/start` | 开始录制 body `{room,title?}` (Phase 1-E) |
-| egress-ctl | `POST :7889/api/recording/stop` | 停止录制 body `{room}` 或 `{egressId}` |
-| egress-ctl | `GET :7889/api/recordings[?room=&meetingId=]` | 录制列表(默认不签 URL; `&withUrl=1` 才带 presigned) |
-| egress-ctl | `GET :7889/api/recordings/:id/url` | 单条录制 presigned URL |
-| egress-ctl | `DELETE :7889/api/recordings/:id` | 删除录制(MinIO 对象 + 库行); 权限由 token-service 校验 |
+| egress-ctl | `GET :18889/health` | 存活 |
+| egress-ctl | `POST :18889/api/recording/start` | 开始录制 body `{room,title?}` (Phase 1-E) |
+| egress-ctl | `POST :18889/api/recording/stop` | 停止录制 body `{room}` 或 `{egressId}` |
+| egress-ctl | `GET :18889/api/recordings[?room=&meetingId=]` | 录制列表(默认不签 URL; `&withUrl=1` 才带 presigned) |
+| egress-ctl | `GET :18889/api/recordings/:id/url` | 单条录制 presigned URL |
+| egress-ctl | `DELETE :18889/api/recordings/:id` | 删除录制(MinIO 对象 + 库行); 权限由 token-service 校验 |
 
-> ⚠️ egress-ctl(:7889) 与 audio-gateway(:7882) 已启用**内部共享密钥鉴权**（Phase 5-A）：
+> ⚠️ egress-ctl(:18889) 与 audio-gateway(:18882) 已启用**内部共享密钥鉴权**（Phase 5-A）：
 > 除 `/health`（及 egress-ctl 的 `/webhook`，走 LiveKit JWT 验签）外，上表所有直连接口
 > 都必须带 `x-internal-token: $INTERNAL_TOKEN`（WS 握手用 `?internal_token=`）。
 > token 配置在仓库根 `.env`，由 token-service / plain-frontend / vite dev proxy 在服务端注入，
 > 浏览器不持有；**未配置 `INTERNAL_TOKEN` 时退回全开放**（仅本机开发，启动日志会告警）。
-> 密钥不替代网络隔离：生产仍须确保 7882/7889 不对客户端可达。真权限(SSO+RBAC)属 Phase 5 后续。
+> 密钥不替代网络隔离：生产仍须确保 18882/18889 不对客户端可达。真权限(SSO+RBAC)属 Phase 5 后续。
 > "仅主持人"这类业务权限仍由 token-service 代理层校验。
 
 > 审计日志查询(`GET /api/audit-logs`)用**独立的只读口令 `AUDIT_VIEW_TOKEN`**(放 token-service `.env` 或仓库根 `.env`)，
@@ -499,8 +500,8 @@ docker compose -f infra/app/docker-compose.yml ps  # 除 asr-service 外应几�
 > 保留策略在 gateway `.env`: `AUDIT_RETENTION_DAYS`(默认 365, `0`=永久需显式声明) +
 > `AUDIT_PURGE_INTERVAL_MS`(默认 6h)，详见技术方案 §11 的 5.3。
 
-> 前端录制统一走 token-service(:7890) 同源入口：启停由 token-service **验签入会 join token**
-> （`roomAdmin` grant ∧ `metadata.host` 双条件）后转发 egress-ctl(:7889)；列表/URL 全员可看。
+> 前端录制统一走 token-service(:18890) 同源入口：启停由 token-service **验签入会 join token**
+> （`roomAdmin` grant ∧ `metadata.host` 双条件）后转发 egress-ctl(:18889)；列表/URL 全员可看。
 > `Recording.MeetingId` 记录录制所属场次(audio-gateway 的 Meeting.Id)；早期行为 NULL，
 > 历史页按 `room + 时间窗` 兜底匹配。
 > presigned URL 的 host 由 egress-ctl `.env` 的 `S3_PUBLIC_ENDPOINT` 决定，
@@ -512,7 +513,7 @@ docker compose -f infra/app/docker-compose.yml ps  # 除 asr-service 外应几�
 
 参见 `.env.example`。Phase 0 用 devkey/devsecret；生产环境替换为强密钥并关闭 CORS 宽松设置。
 
-两个跨服务共享配置放**仓库根 `.env`**（各 node 服务先读自身目录再读仓库根）：`INTERNAL_TOKEN`（:7882/:7889 内部共享密钥，留空=全开放，仅本机开发）、`ALLOWED_ORIGINS`（:7890 的 CORS 白名单，逗号分隔，留空=不限制）。生成密钥：`node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"`。
+两个跨服务共享配置放**仓库根 `.env`**（各 node 服务先读自身目录再读仓库根）：`INTERNAL_TOKEN`（:18882/:18889 内部共享密钥，留空=全开放，仅本机开发）、`ALLOWED_ORIGINS`（:18890 的 CORS 白名单，逗号分隔，留空=不限制）。生成密钥：`node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"`。
 
 ---
 

@@ -4,7 +4,7 @@
 // 并开 AI 转写; 本脚本在无头环境下等价模拟 —— 直接向 Meeting 表插入一行, 再走
 // token-service 开始录制, 断言 egress-ctl 把该 Meeting.Id 写进了 Recording.MeetingId。
 //
-// 前置: livekit + token-service(7890) + egress-ctl(7889) + mssql-dev
+// 前置: livekit + token-service(18890) + egress-ctl(18889) + mssql-dev
 // 用法: node tests/test_recording_meeting_link.mjs
 import { spawn } from "node:child_process";
 import { readFileSync, existsSync } from "node:fs";
@@ -23,7 +23,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
   }
 })();
 
-const API = "http://localhost:7890";
+const API = "http://localhost:18890";
 const ROOM = `room-link-${Date.now()}`;
 
 let pass = 0, fail = 0;
@@ -63,7 +63,7 @@ try {
   // 模拟"该房间已有一场 AI 转写会议": 插入 Meeting 行(与 audio-gateway 同表同结构)
   pool = await new sql.ConnectionPool({
     server: process.env.DB_HOST ?? "localhost",
-    port: Number(process.env.DB_PORT ?? 1433),
+    port: Number(process.env.DB_PORT ?? 18433),
     database: process.env.DB_NAME ?? "livikit",
     user: process.env.DB_USER ?? "sa",
     password: process.env.DB_PASSWORD ?? "YourStrong@Passw0rd",

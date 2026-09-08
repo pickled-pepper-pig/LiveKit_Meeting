@@ -14,7 +14,7 @@
 //      - token-service 配置 ALLOWED_ORIGINS 后, 未列入的 Origin 不回显且 OPTIONS 403
 //
 // 用法: node tests/test_internal_auth.mjs
-// 说明: 全部使用隔离端口 spawn 子进程, 不依赖也不干扰 7882/7889/7890 上的实例。
+// 说明: 全部使用隔离端口 spawn 子进程, 不依赖也不干扰 18882/18889/18890 上的实例。
 import { spawn } from "node:child_process";
 import net from "node:net";
 import path from "node:path";
@@ -287,7 +287,7 @@ await sleep(300);
 
 // ================= 4. token-service CORS =================
 console.log("\n== token-service: CORS 白名单 ==");
-// 内部上游指向确定不存在的端口: 否则转发会打到本机在跑的 7882/7889,
+// 内部上游指向确定不存在的端口: 否则转发会打到本机在跑的 18882/18889,
 // 结果随生产实例状态漂移(带不带 token、鉴权开没开), 断言变得不可复现。
 let tk = await start("tk-allow", TK, "src/index.js", TK_PORT, {
   ALLOWED_ORIGINS: "https://meeting.example.internal",

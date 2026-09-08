@@ -90,14 +90,14 @@ USER app
 # 很容易往网络方向查错。故在这里 baked 成 0.0.0.0。
 ENV MODELSCOPE_CACHE=/models \
     ASR_SERVICE_HOST=0.0.0.0 \
-    ASR_SERVICE_PORT=7891 \
+    ASR_SERVICE_PORT=18891 \
     ASR_DEVICE=cpu \
     # CPU 部署的关键一项: torch/OpenMP 默认按宿主核数起线程，容器限了 CPU 也照起。
     # 多个 ASR 会话并发时线程互相抢核，表现为识别延迟抖动而非报错。compose 里按
     # 实际分配的 CPU 数覆盖它。
     OMP_NUM_THREADS=4
 
-EXPOSE 7891
+EXPOSE 18891
 
 # 没有 .env 进镜像(同 Dockerfile.app): server.py 的 _load_dotenv() 读同目录 .env，
 # 文件不存在时静默跳过，配置全部来自 compose。
