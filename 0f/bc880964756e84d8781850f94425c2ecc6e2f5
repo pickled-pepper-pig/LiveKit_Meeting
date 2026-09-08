@@ -1,0 +1,127 @@
+backend/audio-gateway/tests/measure_latency.mjs
+  s_165033091e1dcc::t_9921520332032c 10
+backend/egress-ctl/tests/audio_bot.mjs
+  s_165033091e1dcc::t_9921520332032c 23
+backend/audio-gateway/tests/simulate_aec.mjs
+  s_165033091e1dcc::t_9921520332032c 10,15
+infra/app/docker-compose.yml
+  s_165033091e1dcc::t_9921520332032c 15,98,100-101,106,112,114,116,142-143,147-154,156,160,185-186,188,190,192-193,199,202,207,209,235,259,269,299-301,304,307,313,338-339,346,350
+scripts/services.sh
+  s_165033091e1dcc::t_9921520332032c 10-15
+backend/audio-gateway/tests/test_t1_sqlstore.js
+  s_165033091e1dcc::t_9921520332032c 4,15
+scripts/status.sh
+  s_165033091e1dcc::t_9921520332032c 20
+backend/audio-gateway/tests/smoke_asr_real.mjs
+  s_165033091e1dcc::t_9921520332032c 11
+scripts/build-frontend.sh
+  s_165033091e1dcc::t_9921520332032c 4,13
+backend/egress-ctl/tests/test_recording_api.mjs
+  s_165033091e1dcc::t_9921520332032c 1,4-5,8,13,16-17
+backend/token-service/tests/test_end_meeting.mjs
+  s_165033091e1dcc::t_9921520332032c 8,19,23
+README.md
+  s_165033091e1dcc::t_9921520332032c 125,179,185,192,202-203,351-354,394,402,404,458-459,481-488,493,503-504,516
+backend/audio-gateway/tests/e2e_gateway.mjs
+  s_165033091e1dcc::t_9921520332032c 5,11
+backend/audio-gateway/tests/test_gateway_reconnect_capacity.mjs
+  s_165033091e1dcc::t_9921520332032c 21,37
+backend/audio-gateway/tests/monitor_aec.mjs
+  s_165033091e1dcc::t_9921520332032c 9,14-15
+backend/egress-ctl/tests/test_t1e_realmedia.mjs
+  s_165033091e1dcc::t_9921520332032c 11,14
+backend/audio-gateway/src/egressSink.js
+  s_165033091e1dcc::t_9921520332032c 11
+infra/livekit/livekit.yaml
+  s_165033091e1dcc::t_9921520332032c 10,14-16,34-36,40-41
+infra/livekit/wss-proxy.cjs
+  s_165033091e1dcc::t_9921520332032c 7,17-18
+.env.example
+  s_165033091e1dcc::t_9921520332032c 11,14-17,19,22,28-29,35,43
+backend/egress-ctl/tests/test_recording_reconcile.mjs
+  s_165033091e1dcc::t_9921520332032c 43,68,108,127,130
+backend/audio-gateway/tests/smoke_e2e_linkA.mjs
+  s_165033091e1dcc::t_9921520332032c 2,12,20
+tests/lib/internal-auth.mjs
+  s_165033091e1dcc::t_9921520332032c 1,37
+backend/egress-ctl/src/recordingStore.js
+  s_165033091e1dcc::t_9921520332032c 50
+backend/egress-ctl/tests/test_host_control.mjs
+  s_165033091e1dcc::t_9921520332032c 3,13,15
+infra/app/healthcheck.mjs
+  s_165033091e1dcc::t_9921520332032c 4-5,14
+backend/audio-gateway/test_p1a_asr.js
+  s_165033091e1dcc::t_9921520332032c 3,12
+backend/audio-gateway/tests/e2e_egress.mjs
+  s_165033091e1dcc::t_9921520332032c 7,13,16
+frontend/vite.config.js
+  s_165033091e1dcc::t_9921520332032c 5,46,51,56,60,67,72
+infra/app/Dockerfile.app
+  s_165033091e1dcc::t_9921520332032c 103
+infra/livekit/docker-compose.yml
+  s_165033091e1dcc::t_9921520332032c 29,47-50,63-65,78,93-94,105-109,121-122,139-141,162-163,168
+infra/app/.env.example
+  s_165033091e1dcc::t_9921520332032c 65-66,72,74,76-77,81-82,87-90,93,96,106
+backend/audio-gateway/tests/check_stuck_state.mjs
+  s_165033091e1dcc::t_9921520332032c 4
+backend/audio-gateway/tests/smoke_asr_service.mjs
+  s_165033091e1dcc::t_9921520332032c 13
+backend/egress-ctl/src/recordingService.js
+  s_165033091e1dcc::t_9921520332032c 14,51-52
+backend/audio-gateway/src/asr/asrAdapter.js
+  s_165033091e1dcc::t_9921520332032c 3
+backend/egress-ctl/tests/test_recording_meeting_link.mjs
+  s_165033091e1dcc::t_9921520332032c 7,26,66
+infra/app/Dockerfile.asr
+  s_165033091e1dcc::t_9921520332032c 93,100
+backend/token-service/tests/test_host_permission.mjs
+  s_165033091e1dcc::t_9921520332032c 10,17,22
+backend/token-service/.env.example
+  s_165033091e1dcc::t_9921520332032c 13,16,18-19,48,50
+backend/audio-gateway/test_t1_persist.js
+  s_165033091e1dcc::t_9921520332032c 6,16-17
+backend/egress-ctl/tests/test_recording_delete.mjs
+  s_165033091e1dcc::t_9921520332032c 10,31,94,127
+backend/egress-ctl/.env.example
+  s_165033091e1dcc::t_9921520332032c 5,8,10,15,25-26
+infra/livekit/plain-frontend.cjs
+  s_165033091e1dcc::t_9921520332032c 8,11,13,26,39-41,44,50,126
+backend/egress-ctl/src/index.mjs
+  s_165033091e1dcc::t_9921520332032c 16,47,50-51,55,88,95-96
+backend/audio-gateway/tests/e2e_normalize_44k.mjs
+  s_165033091e1dcc::t_9921520332032c 5,10
+tests/test_internal_auth.mjs
+  s_165033091e1dcc::t_9921520332032c 17,290
+backend/egress-ctl/tests/test_t1e_recording.mjs
+  s_165033091e1dcc::t_9921520332032c 17,22-23
+frontend/tests/test_transcript_export_e2e.mjs
+  s_165033091e1dcc::t_9921520332032c 4,10,61-70
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.2",
+  "base_commit_sha": "0fbc880964756e84d8781850f94425c2ecc6e2f5",
+  "prompts": {},
+  "sessions": {
+    "s_165033091e1dcc": {
+      "agent_id": {
+        "tool": "trae",
+        "id": "6a9e147f3360cc04bb43f91b",
+        "model": "Silan-Qwen-Flash"
+      },
+      "human_author": "phil_will <937467769@qq.com>",
+      "custom_attributes": {
+        "tool_use_id": "6a9f59e63360cc04bb441f16",
+        "tool_name": "RunCommand",
+        "display_model_name": "Silan-Qwen-Flash",
+        "external_session_id": "6a9e147f3360cc04bb43f91b",
+        "edit_kind": "bash",
+        "source_scene": "agent",
+        "runtime_client": "trae-tob-git-ai",
+        "operation_id": "6a9f59e63360cc04bb441f16",
+        "session_id": "6a9e147f3360cc04bb43f91b",
+        "client_type": "ide"
+      }
+    }
+  }
+}
