@@ -1,0 +1,85 @@
+backend/token-service/src/index.js
+  s_165033091e1dcc::t_9921520332032c 22-33,67-80,82,84,88,90,96-174,178-188,242-298,326-361,402,407,410,479-494,524-528,539-613,665-667,712-740,745-750,761,909,1039-1042,1048-1049,1055,1059-1060,1126-1273,1341-1350,1357-1367,1378-1380,1386-1426,1429,1435-1436,1442-1474,1481-1522,1525,1604-1664,1668-1706,1709-1866,1869,1881-1882,1896-1900,1904-1911,1915-1921,1926,1930-1936
+backend/audio-gateway/sql/init.sql
+  s_165033091e1dcc::t_9921520332032c 200-246
+frontend/src/core/api/recording.js
+  s_165033091e1dcc::t_9921520332032c 3-6,142-145,147-148,151-152,154-171,173-193
+  s_34ae40f44d579c::t_6af68fc221af57 149-150,153,172
+backend/token-service/src/aiExtract.js
+  s_165033091e1dcc::t_9921520332032c 1-292
+backend/audio-gateway/tests/test_rolling_summary.mjs
+  s_165033091e1dcc::t_9921520332032c 1-189
+backend/token-service/tests/test_ai_extract.mjs
+  s_165033091e1dcc::t_9921520332032c 1-118
+backend/audio-gateway/src/rollingSummary.js
+  s_165033091e1dcc::t_9921520332032c 1-140
+frontend/src/meeting/MeetingRoom.jsx
+  s_165033091e1dcc::t_9921520332032c 24,26,41-43,48-55,187-191,402-404,513-520,777,855-866,968-975,1123-1127,1220-1222,1226,1240-1243,1266,1268,1298-1301,1306,1310-1313,1319-1321,1326-1330,1336,1375-1377,1383-1384,1390,1688,1696-1697,1701,1735,1817,1845,1850-1853,1855-1863,1873-1877,1993-1999,2051-2056,2415,2444-2583
+backend/audio-gateway/tests/test_meeting_ai.mjs
+  s_165033091e1dcc::t_9921520332032c 24,102-116,128,161-179,183,249-264
+  s_165033091e1dcc::t_3023dc78b74791 265
+backend/audio-gateway/src/persistence/sqlServerStore.js
+  s_165033091e1dcc::t_9921520332032c 13-16,171-259,335-340,357,367,490-494,608-611,642,803-804,808-814,882-883,986-1276,1321-1489
+backend/audio-gateway/src/persistence/transcriptStore.js
+  s_165033091e1dcc::t_9921520332032c 48-66,75-77,109,118-121,249-250,285-286,338-380,395-656
+docs/技术方案.md
+  s_165033091e1dcc::t_9921520332032c 133,185,215,217,225-226,230,233-234,246-257,327,332,337-347,361-377,382,396-399,402-405,407-409,431,464-465,468,486,496,529-530,600,603-604,607-619,631,637,639-645,648-672,683,690-699,704,707,712-713,719,730,732
+frontend/src/index.css
+  s_34ae40f44d579c::t_acaa7ae61cf8c2 1945
+  s_165033091e1dcc::t_9921520332032c 989-996,1194-1253,1488-1492,1533-1535,1538,1542-1543,1902-1944,1946-1953
+frontend/src/meeting/Markdown.jsx
+  s_165033091e1dcc::t_9921520332032c 1-64
+frontend/src/meeting/MeetingHistory.jsx
+  s_165033091e1dcc::t_9921520332032c 13,25-28,40-47,54-57,157,184-250,252-264,268-307,309,311-326,329-334,337-343,345-367,374-378,380-422,424-425,427-431,433-459,461-472,474-477,479,481-489,491-492,494-518,994-995,999,1003
+  s_34ae40f44d579c::t_fdb002e7e19e88 327-328,336,344,368-373,379,423,426,432,460
+backend/audio-gateway/src/index.js
+  s_165033091e1dcc::t_9921520332032c 31,50,53,126,153,162-175,378,443-451,569,600-807,1020-1023,1055-1058
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.2",
+  "base_commit_sha": "c21d78318c1c8ac93b3eb4e2fe60cd0eaab0818c",
+  "prompts": {},
+  "sessions": {
+    "s_165033091e1dcc": {
+      "agent_id": {
+        "tool": "trae",
+        "id": "6a9e147f3360cc04bb43f91b",
+        "model": "Silan-Qwen-Flash"
+      },
+      "human_author": "phil_will <937467769@qq.com>",
+      "custom_attributes": {
+        "edit_kind": "bash",
+        "display_model_name": "Silan-Qwen-Flash",
+        "tool_use_id": "6a9f56ba3360cc04bb441e61",
+        "external_session_id": "6a9e147f3360cc04bb43f91b",
+        "client_type": "ide",
+        "session_id": "6a9e147f3360cc04bb43f91b",
+        "source_scene": "agent",
+        "runtime_client": "trae-tob-git-ai",
+        "operation_id": "6a9f56ba3360cc04bb441e61",
+        "tool_name": "RunCommand"
+      }
+    },
+    "s_34ae40f44d579c": {
+      "agent_id": {
+        "tool": "trae",
+        "id": "6a97dfbe3c6b8e5aedd6f129",
+        "model": "Silan-Qwen-Flash"
+      },
+      "human_author": "phil_will <937467769@qq.com>",
+      "custom_attributes": {
+        "session_id": "6a97dfbe3c6b8e5aedd6f129",
+        "operation_id": "6a97ee183c6b8e5aedd6f5f6",
+        "display_model_name": "Silan-Qwen-Flash",
+        "source_scene": "agent",
+        "client_type": "ide",
+        "external_session_id": "6a97dfbe3c6b8e5aedd6f129",
+        "tool_name": "SearchReplace",
+        "tool_use_id": "6a97ee183c6b8e5aedd6f5f6",
+        "runtime_client": "trae-tob-git-ai",
+        "edit_kind": "file_edit"
+      }
+    }
+  }
+}
