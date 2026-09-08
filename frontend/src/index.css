@@ -1309,6 +1309,43 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
 .qa-input::placeholder { color: var(--muted); }
 .qa-composer-inner input:focus,
 .qa-input:focus { outline: none; box-shadow: none; }
+/* 输入行: 发言人胶囊 + 文本框同行排布, 胶囊不缩小(文字超出交给 textarea 换行) */
+.qa-input-row { display: flex; align-items: flex-start; gap: 6px; flex-wrap: wrap; }
+.qa-input-row .qa-input { width: auto; flex: 1 1 120px; min-width: 120px; }
+/* 有胶囊时让输入框整行换到第二行: 侧栏窄时两者同行会把文字挤成一列
+   (每敲一个字都竖着换行), 比"名字与文字分行"难看得多。 */
+.qa-input-row.has-pill .qa-input { flex: 1 1 100%; }
+/* 发言人胶囊: 名字是一个整体(不可逐字编辑), 颜色与该人字幕头像同色 */
+.qa-pill {
+  display: inline-flex; align-items: center; gap: 5px;
+  margin-top: 2px;
+  padding: 3px 6px 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--accent);
+  background: var(--panel-2);
+  color: var(--fg);
+  font-size: 12.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+  user-select: none;
+}
+.qa-pill-x {
+  border: none; background: transparent; cursor: pointer;
+  color: var(--muted); font-size: 14px; line-height: 1;
+  padding: 0 2px;
+}
+.qa-pill-x:hover { color: var(--fg); }
+/* 已发出的提问上标注限定的发言人(胶囊已随发送消失, 靠它回溯本轮问的是谁) */
+.qa-tag {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 6px;
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  font-size: 11.5px;
+  color: inherit;
+  vertical-align: 1px;
+}
 .qa-composer-bar { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
 .qa-chip {
   display: inline-flex; align-items: center; gap: 4px;
@@ -1322,7 +1359,6 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
 }
 .qa-chip:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
 .qa-chip:disabled { opacity: .6; cursor: default; }
-.qa-chip-off { color: var(--muted); cursor: default; }
 .qa-send {
   margin-left: auto;
   width: 30px; height: 30px;
@@ -1338,6 +1374,45 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
 .qa-send:not(:disabled):hover { background: #1b8fc2; }
 .qa-send:not(:disabled) { background: var(--accent); color: #06121a; }
 .qa-send:disabled { opacity: .85; cursor: default; }
+/* 斜杠菜单(输入 / 唤起发言人): 悬浮在输入卡上方, 与面板同套暗色变量 */
+.qa-composer { position: relative; }
+.qa-slash {
+  position: absolute;
+  left: 0; right: 0;
+  bottom: calc(100% + 8px);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, .45);
+  overflow: hidden;
+  z-index: 20;
+}
+.qa-slash-title {
+  padding: 8px 12px;
+  font-size: 11.5px;
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-2);
+}
+.qa-slash-items { max-height: 200px; overflow-y: auto; padding: 4px; }
+.qa-slash-item {
+  display: flex; align-items: center; gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.qa-slash-item.sel { background: rgba(0, 0, 0, .32); }
+.qa-slash-item.sel .qa-slash-name { color: var(--accent); }
+.qa-slash-dot { width: 10px; height: 10px; flex: none; border-radius: 50%; }
+.qa-slash-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qa-slash-enter { font-size: 11px; color: var(--muted); flex: none; }
+.qa-slash-empty { padding: 14px; text-align: center; color: var(--muted); font-size: 12.5px; }
 .qa-md > :first-child { margin-top: 0; }
 .qa-h {
   color: var(--fg);

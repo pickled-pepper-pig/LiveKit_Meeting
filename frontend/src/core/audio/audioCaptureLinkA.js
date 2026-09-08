@@ -54,6 +54,12 @@ export class AudioCaptureLinkA {
     // 会议级"声纹识别"开关: true 时网关以 spk_mode=diarize 建 ASR 会话(单设备多人分离)
     this.spkVoiceprint = opts.spkVoiceprint === true;
     this.onStatus = opts.onStatus || (() => {});
+    // 房间内其他参会者数量(不含自己)的实时取值回调: 随注册帧上报 gateway。
+    // 用途: gateway 的"同名房间多久内重新入会算同一场"只看最后转写落库时间, 会议
+    // 安静超宽限后刷新会被误切成新场次; 有活人是在场证明(见 gateway 的 peersAlive)。
+    // gateway 的链路A 计数覆盖不到"没开转写的参会者", 故这里把 LiveKit 侧人数带过去。
+    // 传回调而非数字: 断线重连时重新求值, 不会把入会那一刻的旧人数用到重连注册帧上。
+    this.getPeers = typeof opts.getPeers === "function" ? opts.getPeers : null;
     // 采集实际生效设置回调(info|null): 供上层打日志/排障用
     this.onTrackSettings = opts.onTrackSettings || (() => {});
     // 输入电平回调(rms 0..1, 每 ~500ms 一次): 供 UI 判断"麦克风基本没信号/输入音过小"
@@ -257,6 +263,8 @@ export class AudioCaptureLinkA {
           channels: 1,
           asrModel: this.asrModel,
           spkVoiceprint: this.spkVoiceprint,
+          // 房内其他参会者数(实时求值, 未知则省略字段): 供 gateway 判"会议正在进行中"
+          ...(this.getPeers ? { peers: this.getPeers() } : null),
         }));
         settled = true;
         this._pendingConnectFail = null;

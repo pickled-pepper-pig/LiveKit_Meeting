@@ -101,6 +101,22 @@ try {
   await a2.roomObj.disconnect(true);
   await sleep(800);
 
+  console.log(`\n[场景3] 单人重开 + seed 被上一场元数据污染(旧版前端缓存)`);
+  // 复现真实污染路径: 前端入会先 applyRoomMeta 读到上一场残留的 aiTranscribe=true,
+  // 再拿"本地当前值"当 seed 上传。服务端若靠 seed 重播种(旧实现)会让 true 原地复活;
+  // 现在 resetSwitches 强制写 false, 必须顶住这个 true。
+  const roomC = `regress-reset-polluted-${stamp}`;
+  const e1 = await join(roomC, "Eve");
+  ok("首次入会默认关", e1.res.aiTranscribe === false);
+  await setSwitch(roomC, e1.token, { aiTranscribe: true });
+  await e1.roomObj.disconnect(true);
+  await sleep(1200);
+  const e2 = await join(roomC, "Eve", { ...SEED_OFF, aiTranscribe: true });
+  ok("★ seed 虽带 true, 新一轮仍强制关", e2.res.aiTranscribe === false, `aiTranscribe=${e2.res.aiTranscribe}`);
+  ok("★ 落库元数据同步为 false", (await readMeta(roomC)).aiTranscribe === false);
+  await e2.roomObj.disconnect(true);
+  await sleep(800);
+
   console.log(`\n[场景2] 多人会议: 他人已开转写, 新成员中途入会不得冲掉`);
   const roomB = `regress-reset-multi-${stamp}`;
   const b1 = await join(roomB, "Bob");

@@ -40,14 +40,17 @@ export const TOUR_STEPS = [
     desc: "这三项是浏览器对你的麦克风做的处理，默认全开：回声消除避免别人从你这里听到外放回音，降噪压掉风扇空调声，自动增益把忽大忽小的音量拉平。右侧徽标是浏览器实际生效值 —— 勾上不代表一定生效。它们直接影响字幕质量，声纹分人也受影响，识别不准时可以回这里调。",
   },
   {
-    id: "rec", icon: "⏺", target: "[data-tour=record]", place: "bottom",
-    panel: "recording", title: "会议录音",
-    desc: "点这里开始录，整场会议的声音会存成一个 MP3；录制中这里会显示红点和已经录了多久。录好的文件可以在线试听、下载或删除。",
-  },
-  {
     id: "qa", icon: "💬", target: "[data-tour=tab-qa]", place: "bottom",
     panel: "qa", title: "纪要问答",
     desc: "这个标签下能就着本场会议的内容问 AI，比如「刚才决定了什么」「某人持什么观点」，也能一键生成整场会议的总结。",
+  },
+  {
+    // 录制 tab 已从最末挪到「问答和聊天之间」(更贴近"问答—回听—互动"的叙事),
+    // 引导里同步换位与改文案: 仍讲同一件事(怎么录、怎么听、怎么下), 但目标元素
+    // 改圈 tab 而非顶栏胶囊, 因为顶栏胶囊会在工具栏说明里再提一次, 不重复圈。
+    id: "rec", icon: "⏺", target: "[data-tour=tab-recording]", place: "bottom",
+    panel: "recording", title: "会议录音",
+    desc: "点这里切到录制标签。主持人点「开始录制」后，整场会议的声音会混音存成 MP3；录制中顶栏会出现红点 + 计时，这里列表里也会多出对应的条目。录完的文件可以在线试听、下载或删除。",
   },
   {
     id: "chat", icon: "📝", target: "[data-tour=tab-chat]", place: "bottom",

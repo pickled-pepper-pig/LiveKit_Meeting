@@ -133,6 +133,12 @@ const participants = new Map();
 
 // Track 1: 房间链路A 活跃连接计数(用于"最后一人离开 -> 会议结束"判定)
 const roomALinks = new Map();
+// room -> 该房间链路A 连接最近一次**归零**的时刻(ms)。宽限期判定的本意是给"断开重连/
+// 刷新页面"这类短暂断开留的, 但 store 只能拿"最后一条转写落库时间"去估 —— 会议安静超
+// 宽限后刷新就会被误开新场次、把一场会拦腰截断。故 REGISTER 时把"距离散不久"作为
+// "会议正在进行中"的直接证据传给 store(见 _meetingForJoin 的 lastEmptyAt)。
+// 只在归零时打点, 不做清理: 条目仅 room 数量级, 重启即清空。
+const roomLastEmptyAt = new Map();
 
 const fakeASR = createFakeASR(ASR_SAMPLE_RATE);
 const vad = new EnergyVAD({ sampleRate: ASR_SAMPLE_RATE });
@@ -252,6 +258,19 @@ function feedParticipant(header, pcmBuffer) {
   let gate = { gated: false };
   if (header.link === "A") {
     gate = gateObserver.update({ room: header.room, participant: header.participant, pcm16kS16le: normalized });
+    // 门控开始/结束(收敛窗口边沿)广播给订阅者: 前端据此提示"你的语音暂时被回声防护拦下"。
+    // 只在边沿发而不是每帧发 —— 这条链路约每 600ms 一帧, 逐帧广播会把订阅 WS 灌满噪音事件。
+    if (gate.transition) {
+      broadcastStatus({
+        type: "asr_status",
+        status: "aec_gating",
+        phase: gate.transition,
+        // 倒计时按"剩余时长"而非固定窗口: 断流重开会重置收敛起点, 固定值会少倒数
+        convMs: gate.remainMs,
+        room: header.room,
+        participant: header.participant,
+      });
+    }
   }
 
   // ---- Phase 1-A: 链路A + 真实ASR -> 直接喂 funasr(服务端自带 VAD/分段), 不再走 Fake 2s 缓冲 ----
@@ -788,7 +807,14 @@ const httpServer = createServer(async (req, res) => {
       } catch (e) {
         return json(e.statusCode ?? 400, { error: e.message });
       }
-      const result = await transcriptStore.appendChat(body);
+      // 会议进行中证据: 该房间此刻有活跃链路A(有人正在转写) -> 聊天不得因"静默超宽限"
+      // 把同一场会议劈成两场(见 _meetingForJoin)。纯聊天不开转写的会议 gateway 没有
+      // 房间存活信号, 只能依赖"上一条聊天在宽限内"—— 聊天本身会刷新最后活动时间,
+      // 只有连续静默超宽限后的第一条聊天会被切场, 这是该场景下可接受的残留边界。
+      const result = await transcriptStore.appendChat(body, {
+        peersAlive: roomALinks.get(String(body?.room ?? "")) ?? 0,
+        lastEmptyAt: roomLastEmptyAt.get(String(body?.room ?? "")) ?? null,
+      });
       if (result.error) return json(400, result);
       if (!result.ok) return json(503, { ...result, error: "store unavailable" });
       return json(200, result);
@@ -803,6 +829,37 @@ const httpServer = createServer(async (req, res) => {
       return json(200, chat);
     }
     return json(405, { error: "method not allowed" });
+  }
+
+  // ---- 新一轮会议: 开轮/续场裁决(供 token-service 在入会时转调) ----
+  // 为什么需要这个端点: 宽限期"是否同一场"的判定只长在写路径(链路A 注册/发聊天)上,
+  // 而问答/摘要/历史等读路径永远取"该房间最近一场"。AI 转写默认关闭后, 新会议入会时
+  // 没有任何写动作触发开轮, 读侧于是整场读到上一场内容(问答报"93 条发言"即此)。
+  // 裁决放在这里(store)而不是 token-service: 只有本进程同时握有"最后落库时间"(store)
+  // 与"房内是否还有活人"(roomALinks)两类证据, 而 token-service 只能看会残留/会丢失的
+  // 房间元数据 —— 由它判要么漏(残留骗过去)要么误(丢失唬过去, 进行中的会议被切场)。
+  // token-service 只负责把"入会 + 房内只剩自己 + 用户点过结束"这些只有它知道的事实送
+  // 进来(见其 /api/room-state), 结论仍由这里下(见 startNewMeeting 的 force/probe)。
+  //   POST /meeting/new-round  body { room, force? }  -> { ok, meetingId, openedNew }
+  if (url.pathname === "/meeting/new-round" && req.method === "POST") {
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (e) {
+      return json(e.statusCode ?? 400, { error: e.message });
+    }
+    const room = String(body?.room ?? "").trim();
+    if (!room) return json(400, { error: "room is required" });
+    const res = await transcriptStore.startNewMeeting(room, {
+      force: body?.force === true,
+      peersAlive: roomALinks.get(room) ?? 0,
+      lastEmptyAt: roomLastEmptyAt.get(room) ?? null,
+    });
+    if (!res) return json(503, { ok: false, error: "store unavailable" });
+    // 声纹注册表与持久层同步换场: 只在真开了新轮时轮换(续场时轮换会让编号中途跳号,
+    // 且把进行中的会话与上一场质心割裂)。判据不等价, 见 AsrSessionManager.rotateEpoch。
+    if (res.openedNew) asrManager?.rotateEpoch(room);
+    return json(200, { ok: true, room, meetingId: res.meetingId, openedNew: res.openedNew });
   }
 
   // ---- Phase 5: 审计日志写入(供 token-service 服务端转调) ----
@@ -945,7 +1002,22 @@ wss.on("connection", (ws, req) => {
               ? null : { spkVoiceprint: identity.spkVoiceprint === true }),
           });
           // Track 1: 记录参会者加入 + 房间链路A 连接计数(用于会议结束判定)
-          transcriptStore.markParticipantJoined(identity.room, identity.participant);
+          // "除自己外的活人"取两个来源的较大值:
+          //   - roomALinks: 此刻尚未含本次连接, 其值即"除自己外的活跃链路A 数" —— 但
+          //     只覆盖开了转写的人;
+          //   - 注册帧 peers: 前端从 LiveKit 房间读的其他参会者数, 覆盖没开转写的人。
+          // lastEmptyAt: 该房间链路A 最近一次归零时刻 —— 单人会议没有 peers 时,
+          // "几秒前才断过"本身就是重连证据。两者都是"会议正在进行中"的直接证据,
+          // 压过宽限期的间接估计(见 _meetingForJoin)。
+          transcriptStore.markParticipantJoined(
+            identity.room,
+            identity.participant,
+            undefined,
+            {
+              peersAlive: Math.max(roomALinks.get(identity.room) ?? 0, Number(identity.peers) || 0),
+              lastEmptyAt: roomLastEmptyAt.get(identity.room) ?? null,
+            }
+          );
           roomALinks.set(identity.room, (roomALinks.get(identity.room) ?? 0) + 1);
         }
       } catch {
@@ -1015,6 +1087,9 @@ wss.on("connection", (ws, req) => {
         const left = (roomALinks.get(identity.room) ?? 1) - 1;
         if (left <= 0) {
           roomALinks.delete(identity.room);
+          // 打点"归零时刻": 宽限期内重连(刷新/网络抖动)时作为"会议正在进行中"的证据,
+          // 防止安静超宽限后的刷新被误开新场次(见 roomLastEmptyAt 定义)
+          roomLastEmptyAt.set(identity.room, Date.now());
           transcriptStore.endMeeting(identity.room);
           console.log(`[persist] meeting ended room=${identity.room}`);
           // 收尾摘要: 把最后不足一个阈值的尾巴也摘掉(会议尾声往往正是敲定决议的段落)。

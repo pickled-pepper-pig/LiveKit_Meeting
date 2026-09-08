@@ -75,6 +75,27 @@ export class AsrSessionManager {
     if (st) st.lastLive = Date.now();
   }
 
+  /**
+   * 强制换场: 该房间的说话人注册表立刻换新 epoch(见 _epochForRoom)。
+   *
+   * 由 gateway 的 POST /meeting/new-round 调用 —— 持久层"新一轮"由 token-service 在
+   * 入会时判定(房间新建/上一场显式结束), 而这里靠"空窗 > 宽限"自行判定, 两个判据不
+   * 等价: 上一场点「结束会议」后房间 5 秒内重建、或 empty_timeout 前后快速重开,
+   * 空窗远小于宽限, 若不同步换场, 新会议第一句话就会命中上一场的质心(编号沿用旧册,
+   * 与持久层的干净新场次割裂)。故持久层开新轮时显式轮换此处。
+   *
+   * 刻意不清 _roomEpoch 里其它房间的值, 也不动进行中的 session(其 epoch 已固化,
+   * 本场内不跳号; 新开的 session 才拿新 epoch)。
+   */
+  rotateEpoch(room) {
+    const st = this._roomEpoch.get(room) ?? { epoch: null, lastLive: Date.now() };
+    st.epoch = randomUUID();
+    st.lastLive = Date.now();
+    this._roomEpoch.set(room, st);
+    this.log(`[asr] ${room} 新一轮会议 -> 说话人注册表换场 (epoch=${st.epoch.slice(0, 8)}…)`);
+    return st.epoch;
+  }
+
   getOrCreate({ room, participant, asrModel, spkVoiceprint }) {
     const key = this.key(room, participant);
     // 两个控制帧各只带自己那一维(set_model 不带开关、set_voiceprint 不带模型),

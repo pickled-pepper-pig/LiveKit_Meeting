@@ -478,8 +478,31 @@ export class SqlServerTranscriptStore {
    * 会被无限"续"下去; 用 EndedAt 判定同样不可靠。
    * (旧实现按房间名永远复用同一行 + RoomName 上有 UNIQUE 约束, 同名房间隔天复用
    *  把历次会议内容并进同一场 -> 问答/总结混入历史内容)
+   *
+   * peersAlive(除自己外的活人)与 lastEmptyAt(该房间链路A 最近一次归零的时刻)是
+   * "会议正在进行中"的**直接证据**, 任一成立即复用当前场次、不看宽限:
+   *   - 有人在房里推流, 但"最后一条转写落库时间"会因长时间无人发言而停在宽限之外 ——
+   *     此时按宽限新开一场, 会把一场开到一半的会议劈成两行(症状: 安静 6 分钟后刷新,
+   *     问答"忘记"前半段)。
+   *   - 单人会议没有 peers, 但"上一条链路几秒前才断"本身就是重连而非重开的证据。
+   * 宽限期只是"会议还活着吗"的间接估计, 有直接证据时一律以直接证据为准。
    */
-  async _meetingForJoin(pool, room) {
+  async _meetingForJoin(pool, room, { peersAlive = 0, lastEmptyAt = null } = {}) {
+    const inProgress =
+      peersAlive > 0 ||
+      (Number.isFinite(Number(lastEmptyAt)) &&
+        Date.now() - Number(lastEmptyAt) <= MEETING_IDLE_GRACE_MS);
+    if (inProgress) {
+      const cur = await this._currentMeetingId(pool, room);
+      if (cur != null) {
+        await pool
+          .request()
+          .input("id", sql.BigInt, cur)
+          .query(`UPDATE dbo.Meeting SET Status = N'active', EndedAt = NULL WHERE Id = @id;`);
+        return cur;
+      }
+      return this._insertMeeting(pool, room);
+    }
     const r = await pool
       .request()
       .input("room", sql.NVarChar, room)
@@ -648,10 +671,14 @@ export class SqlServerTranscriptStore {
     }, fallback);
   }
 
-  /** 参会者加入(链路A REGISTER); 上一场已结束则开启新的一场 */
-  async markParticipantJoined(room, participant, displayName) {
+  /**
+   * 参会者加入(链路A REGISTER); 上一场已结束则开启新的一场
+   * @param {object} [opts] { peersAlive?, lastEmptyAt? } —— "会议正在进行中"的直接证据,
+   *   透传给 _meetingForJoin(理由见那边注释)。
+   */
+  async markParticipantJoined(room, participant, displayName, opts = {}) {
     return this._run(async (pool) => {
-      const meetingId = await this._meetingForJoin(pool, room);
+      const meetingId = await this._meetingForJoin(pool, room, opts);
       await this._ensureParticipant(pool, meetingId, participant, displayName ?? null);
     }, undefined);
   }
@@ -681,6 +708,34 @@ export class SqlServerTranscriptStore {
           UPDATE dbo.Meeting SET Status = N'ended', EndedAt = SYSUTCDATETIME()
           WHERE RoomName = @room AND Status = N'active';`);
     }, undefined);
+  }
+
+  /**
+   * 新一轮会议的开轮/续场裁决(供 gateway POST /meeting/new-round 调用) ——
+   * 与内存版 startNewMeeting 同构, 语义、理由与返回值契约完全一致(见那边的注释)。
+   *
+   * probe 分支直接复用 _meetingForJoin: 判据只有一份实现, 不存在"两处判定不一致"的
+   * 可能 —— 这正是把裁决权收进 store 的全部意义(token-service 元数据会残留也会丢失,
+   * 它单独判新轮要么漏要么误)。
+   *
+   * @param {object} [opts] { force?, peersAlive?, lastEmptyAt? }
+   * @returns {Promise<{meetingId:number, openedNew:boolean}|null>} 库不可用时 null
+   */
+  async startNewMeeting(room, { force = false, peersAlive = 0, lastEmptyAt = null } = {}) {
+    return this._run(async (pool) => {
+      if (!force) {
+        const before = await this._currentMeetingId(pool, room);
+        const meetingId = await this._meetingForJoin(pool, room, { peersAlive, lastEmptyAt });
+        return { meetingId, openedNew: before == null || meetingId !== before };
+      }
+      await pool
+        .request()
+        .input("room", sql.NVarChar, room)
+        .query(`
+          UPDATE dbo.Meeting SET Status = N'ended', EndedAt = SYSUTCDATETIME()
+          WHERE RoomName = @room AND Status = N'active';`);
+      return { meetingId: await this._insertMeeting(pool, room), openedNew: true };
+    }, null);
   }
 
   /**
@@ -1429,15 +1484,17 @@ export class SqlServerTranscriptStore {
    * 加入同一口径 —— 宽限内复用最近一场, 否则新开一场)。理由: AI 转写默认关闭,
    * 若沿用"没有场次就报错", 绝大多数会议将永远存不下聊天; 而"有人在房间里发消息"
    * 本身就足以证明一场会议正在进行。
+   * @param {object} [joinOpts] { peersAlive?, lastEmptyAt? } 透传给 _meetingForJoin
+   *   (理由见内存版同名方法)。
    */
-  async appendChat(e = {}) {
+  async appendChat(e = {}, joinOpts = {}) {
     const room = e.room ? String(e.room).slice(0, 128) : null;
     const text = typeof e.text === "string" ? e.text.trim() : "";
     const bad = { ok: false, id: -1 };
     if (!room || !text) return { ...bad, error: "room and text are required" };
 
     return this._run(async (pool) => {
-      const meetingId = await this._meetingForJoin(pool, room);
+      const meetingId = await this._meetingForJoin(pool, room, joinOpts);
       const r = await pool
         .request()
         .input("meetingId", sql.BigInt, meetingId)

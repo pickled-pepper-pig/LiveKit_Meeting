@@ -79,6 +79,7 @@ export class GateObserver {
         lastSpeechAt: 0,
         lastUpdateAt: 0,
         firstSeenAt: 0,
+        gatedNotified: false, // 本轮收敛是否已发过 aec_gating(决定 start/end 边沿)
       };
       roomMap.set(participant, st);
     }
@@ -121,6 +122,18 @@ export class GateObserver {
     }
     const gated = inConvWindow && remoteRecent.length > 0;
 
+    // 前端提示用的边沿事件: 只在「开始门控」与「收敛窗口结束且不再门控」两个时刻产生。
+    // 窗口内 gated 的抖动(取决于远端最近是否说过话)刻意不发 —— 否则提示会一闪一闪;
+    // 用户视角里整个收敛窗口都是"语音可能被暂停"的状态, 提示就该常驻到窗口结束。
+    let transition = null;
+    if (gated && !st.gatedNotified) {
+      st.gatedNotified = true;
+      transition = "start";
+    } else if (!gated && st.gatedNotified && !inConvWindow) {
+      st.gatedNotified = false;
+      transition = "end";
+    }
+
     const key = `${room}:${participant}`;
     if (now - (this.lastLogAt.get(key) || 0) >= LOG_INTERVAL_MS) {
       this.lastLogAt.set(key, now);
@@ -132,6 +145,13 @@ export class GateObserver {
       );
     }
 
-    return { gated, reason: gated ? `convWin+remote(${remoteRecent.join(",")})` : "" };
+    return {
+      gated,
+      transition,
+      convWindowMs: CONVERGENCE_WINDOW_MS,
+      // 收敛窗口还剩多久(断流重开会重置 firstSeenAt, 前端倒计时须按剩余值而非固定窗口)
+      remainMs: Math.max(0, CONVERGENCE_WINDOW_MS - (now - st.firstSeenAt)),
+      reason: gated ? `convWin+remote(${remoteRecent.join(",")})` : "",
+    };
   }
 }

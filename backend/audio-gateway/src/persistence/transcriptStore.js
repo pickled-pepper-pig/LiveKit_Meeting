@@ -125,10 +125,24 @@ class MemoryTranscriptStore {
   /**
    * 参会者加入用: 最近一场最后活动在宽限内 -> 复用(同一场会议的延续, 含断开重连/
    * 刷新页面/关掉再开 AI 转写, 必要时把 ended 续回 active); 超过宽限 -> 新建一场。
+   *
+   * opts 携带两个"会议此刻正在进行中"的**直接证据**, 任一成立即复用(不看宽限):
+   *   peersAlive  —— 该房间除自己外的活人(链路A 计数 / 前端注册帧带的 LiveKit 人数)。
+   *                  有人在, 而"最后一条转写落库时间"可能因长时间无人发言停在宽限外 ——
+   *                  此时按宽限新开一场会把开了一半的会劈成两行(症状: 安静 6 分钟后
+   *                  刷新, 问答"忘记"了前半段)。
+   *   lastEmptyAt —— 该房间链路A 连接最近一次归零的时刻。单人会议没有 peers, 但"上一
+   *                  条链路几秒前才断"本身就是重连而非重开的证据(宽限的语义正是给这种
+   *                  短暂断开留的; 用断开间隔而不是最后转写时间来量它, 才量得准)。
+   * 宽限期只是"会议还活着吗"的间接估计, 有直接证据时一律以直接证据为准。
    */
-  _meetingForJoin(room) {
+  _meetingForJoin(room, { peersAlive = 0, lastEmptyAt = null } = {}) {
+    const inProgress =
+      peersAlive > 0 ||
+      (Number.isFinite(Number(lastEmptyAt)) &&
+        Date.now() - Number(lastEmptyAt) <= MEETING_IDLE_GRACE_MS);
     const m = this.current.get(room);
-    if (m && Date.now() - this._lastActivity(m) < MEETING_IDLE_GRACE_MS) {
+    if (m && (inProgress || Date.now() - this._lastActivity(m) < MEETING_IDLE_GRACE_MS)) {
       if (m.status !== "active") {
         m.status = "active";
         m.endedAt = null;
@@ -191,10 +205,48 @@ class MemoryTranscriptStore {
     return row;
   }
 
-  /** 参会者加入(链路A REGISTER); 上一场已结束则开启新的一场 */
-  async markParticipantJoined(room, participant, displayName) {
-    const meeting = this._meetingForJoin(room);
+  /**
+   * 参会者加入(链路A REGISTER); 上一场已结束则开启新的一场
+   * @param {object} [opts] { peersAlive?, lastEmptyAt? } —— "会议正在进行中"的直接证据,
+   *   透传给 _meetingForJoin(理由见那边注释)。
+   */
+  async markParticipantJoined(room, participant, displayName, opts = {}) {
+    const meeting = this._meetingForJoin(room, opts);
     return this._upsertParticipant(meeting.id, participant, displayName);
+  }
+
+  /**
+   * 新一轮会议的开轮/续场裁决(供 gateway POST /meeting/new-round 调用)。
+   *
+   * 为什么把裁决放在 store: "是否同一场"的判据(最后活动 + 宽限 + 进行中的直接证据)
+   * 只有这里全部拿得到。token-service 只能看房间元数据, 而元数据有两种失真 —— 残留
+   * ("没点结束直接离开"时 meta.host 永远留在房里)与丢失(LiveKit 重启/并发写竞态抹掉)。
+   * 在它那边判新轮, 要么漏判(残留骗过去 => 问答继续读上一场), 要么误判(丢失唬过去
+   * => 进行中的会议被拦腰切场)。
+   *
+   * force=true (meta.ended, 用户明确点过「结束会议」): 无条件结束旧场次并开新轮。
+   *   刻意不做幂等复用: 任何"有内容可言"的场次都不该被复用(用户要结束的正是它)。
+   *   代价是结束房间 5s 删除延迟窗口内的并发入会可能多开出几行空场次 —— 空行无内容、
+   *   读路径只看最近一场, 无正确性影响, 不值得为它引入"空场次指纹"之类的复杂判据。
+   * force=false (probe, "房内只剩自己的入会"): 委托 _meetingForJoin 用**同一套判据**
+   *   决定续场还是开轮, 于是:
+   *     - 单人会议安静超宽限后重开(元数据残留骗人) -> 按时间戳开新轮, 修掉问答残留;
+   *     - 单人会议安静宽限内刷新(重连) -> 复用同一场, 不劈场。
+   *
+   * @param {object} [opts] { force?, peersAlive?, lastEmptyAt? } —— 后两个是 gateway
+   *   的本地"会议进行中"证据, 只在 probe 下参与判断(见 _meetingForJoin)。
+   * @returns {Promise<{meetingId:number, openedNew:boolean}>} openedNew 告诉调用方
+   *   "确实开了新轮" —— token-service 据此决定要不要清 meta.ended/host 并重置
+   *   sessionStart; 判成续场时元数据原样保留, 免得把重连当重开。
+   */
+  async startNewMeeting(room, { force = false, peersAlive = 0, lastEmptyAt = null } = {}) {
+    if (!force) {
+      const before = this.current.get(room)?.id;
+      const m = this._meetingForJoin(room, { peersAlive, lastEmptyAt });
+      return { meetingId: m.id, openedNew: m.id !== before };
+    }
+    await this.endMeeting(room);
+    return { meetingId: this._insertMeeting(room).id, openedNew: true };
   }
 
   /** 参会者离开(链路A 断开); 只影响当前这一场 */
@@ -456,14 +508,17 @@ class MemoryTranscriptStore {
    * 落一条聊天消息 —— 与 SqlServerTranscriptStore.appendChat 同构。
    * 场次定位与 appendQa 相反: 走 _meetingForJoin **自动建场次**(宽限内复用最近一场,
    * 否则新开一场)。聊天留存的理由与 SQL 侧注释一致。
+   * @param {object} [joinOpts] { peersAlive?, lastEmptyAt? } 透传给 _meetingForJoin ——
+   *   只开聊天不开转写的会议里, "聊天静默超宽限后再聊一句"同样会被劈成两场, 需要
+   *   同款"会议进行中"证据(gateway 从自己的链路计数取, 见 index.js 的 POST /chat)。
    */
-  async appendChat(e = {}) {
+  async appendChat(e = {}, joinOpts = {}) {
     const room = e.room ? String(e.room).slice(0, 128) : null;
     const text = typeof e.text === "string" ? e.text.trim() : "";
     const bad = { ok: false, id: -1 };
     if (!room || !text) return { ...bad, error: "room and text are required" };
 
-    const meeting = this._meetingForJoin(room);
+    const meeting = this._meetingForJoin(room, joinOpts);
     const row = {
       id: this._nextId(),
       meetingId: meeting.id,

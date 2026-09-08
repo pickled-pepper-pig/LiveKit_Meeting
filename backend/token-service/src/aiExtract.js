@@ -219,15 +219,27 @@ export const hhmmss = (ms) =>
  *
  * @param {object} p
  * @param {string} p.question
+ * @param {string} [p.speaker] 本轮提问限定的发言人(经 SQL 侧过滤); 空 = 全场
  * @param {string[]} [p.summaryBlocks] 各轮摘要(已含标注行), 时间升序
  * @param {string[]} [p.compiled] map 步压缩出的片段笔记, 时间升序(与 summaryBlocks 二选一)
  * @param {string[]} [p.tail] 最近原文行, 时间升序
  * @param {object} [p.coverage] 覆盖范围说明用的数字
  */
-export function buildQaUserPrompt({ question, summaryBlocks = [], compiled = [], tail = [], coverage = {} }) {
+export function buildQaUserPrompt({ question, speaker = "", summaryBlocks = [], compiled = [], tail = [], coverage = {} }) {
   const parts = [];
   const total = Number(coverage.totalSegs) || 0;
   parts.push(`【本场会议转写规模】共 ${total || "若干"} 条发言。`);
+  // 限定发言人时必须显式说出来: 下面的原文已按人过滤，但摘要摘的是全场讨论
+  // (抽掉某人会让摘要读不通，刻意不过滤) —— 两个口径混在一起，若不标注，
+  // 模型会把全场摘要当成"这个人的全部"来答；而用户的问题几乎总用代词
+  // ("她刚才提的方案可行吗")，指代没有落点就只能靠猜。
+  if (speaker) {
+    parts.push(
+      `\n【本次提问限定发言人】${speaker}。用户的问题只关于这个人的发言` +
+        `（"他/她/这位"等指代都指 ${speaker}）。注意：「最近的转写原文」已过滤为只含本人发言，` +
+        `而「压缩记录」是全场的讨论，引用其中内容时要区分是谁说的，不要把别人的观点算到 ${speaker} 头上。`
+    );
+  }
 
   const blocks = [...summaryBlocks, ...compiled];
   if (blocks.length) {

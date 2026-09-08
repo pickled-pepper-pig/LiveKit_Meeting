@@ -13,8 +13,9 @@
 //     (第一轮 claimHost 成功者)。签发竞态下即便多人拿到 admin, 能实际操作的仍只有
 //     一人, 无需 LiveKit 不支持的 metadata CAS。
 import { AccessToken, RoomServiceClient, DataPacket_Kind, TokenVerifier } from "livekit-server-sdk";
+import { ProxyAgent } from "undici";
 import { createServer } from "node:http";
-import { timingSafeEqual } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
@@ -63,6 +64,17 @@ const QA_MIN_SEGMENTS = Number(process.env.QA_MIN_SEGMENTS ?? 10);
 // LLM 网关偶发 5xx/网络抖动, 失败后重试次数(含首次)与退避
 const LLM_RETRIES = Number(process.env.LLM_RETRIES ?? 2);
 const LLM_RETRY_DELAY_MS = Number(process.env.LLM_RETRY_DELAY_MS ?? 800);
+
+// ---- LLM 出网代理(可选) ----
+// 背景: 某些内网 LLM 网关对"非宿主机来源"的 TLS 连接做 SNI 级重置 —— 本机实测容器到
+// slapi.silan.com.cn 的 TCP 能建立、TLS 握手被断, 而宿主机直连正常。配 LLM_PROXY_URL
+// (如 http://host.docker.internal:18899, 宿主机上跑一个 CONNECT 代理)后, 所有 LLM 出站
+// 改经该代理由宿主机代为拨号, 握手即为宿主机路径。生产能直连时**不配**, 零影响。
+const LLM_PROXY_URL = (process.env.LLM_PROXY_URL ?? "").trim();
+const llmDispatcher = LLM_PROXY_URL ? new ProxyAgent(LLM_PROXY_URL) : undefined;
+/** LLM 出站统一入口: 配了代理走代理, 否则直连 */
+const llmFetch = (url, init) =>
+  llmDispatcher ? fetch(url, { ...init, dispatcher: llmDispatcher }) : fetch(url, init);
 
 // ---- 长会议上下文(见 docs/技术方案.md §11 4.4) ----
 // 单次 LLM 调用的**正文**字符预算(不含提示词与标注)。刻意远小于 LLM_MAX_INPUT_CHARS:
@@ -723,10 +735,11 @@ async function handleRequest(req, res) {
       // 恒为 0(连接 800ms 后仍为 0), 拿它判空会让每次入会都误判成新一轮, 把别人刚设的
       // 会议级开关冲掉。listParticipants 则准确, 且本端已计入(故比对 identity 排除自己)。
       //
-      // 两个判据分开是因为代价不同:
-      //   isFreshRound   —— 只认「房间新建」与「上一场显式结束」。据此重置 sessionStart
-      //                     (录音列表的本轮分界); 若也算上「房内只剩自己」, 单人会议中途
-      //                     刷新会把分界推到刷新时刻, 反而过滤掉本场更早的录音。
+      // 两个判据分开是因为代价不同(都源自下面向 gateway 的"开轮裁决"探询):
+      //   openedNew      —— store 判定"确实开了新轮"。据此清 meta.ended/host 并重置
+      //                     sessionStart(录音列表的本轮分界); 绝不能只看「房内只剩自己」
+      //                     就当新轮 —— 单人会议中途刷新会把分界推到刷新时刻, 反而过滤
+      //                     掉本场更早的录音。
       //   resetSwitches  —— 额外接受「房内只剩自己」。会议级开关属易失的会中偏好, 代价只是
       //                     单人刷新后需重新点一次开, 换来不再泄漏上一场状态。
       const isJoin = Boolean(payload.seed || payload.claimHost);
@@ -735,18 +748,65 @@ async function handleRequest(req, res) {
         const peers = await rsc.listParticipants(room);
         aloneInRoom = peers.filter((p) => p.identity !== auth.identity).length === 0;
       }
-      const isFreshRound = isJoin && (Boolean(meta.ended) || !meta.host);
-      const resetSwitches = isJoin && (isFreshRound || aloneInRoom);
-      if (isFreshRound) {
+      // 房间创建时刻(毫秒): LiveKit 侧的权威值, 元数据被抹/写竞态都影响不到它。
+      // 进响应给前端做本轮录音分界。
+      const createdAtMs = Number(rooms[0].creationTimeMs ?? 0);
+      // ---- 是否新一轮: 问持久层, 不在这里判 ----
+      // 宽限期"是否同一场"的判定只长在 gateway 的写路径(链路A 注册/发聊天)上, 读路径
+      // (问答/摘要/历史)永远取"该房间最近一场"。AI 转写默认关闭后, 新会议入会不触发任何
+      // 写动作, 问答于是整场读到上一场内容(症状: 报告上一场的"93 条发言")。
+      // 本服务没有判据: 只能看房间元数据 —— 它会**残留**("没点结束直接离开"时 host
+      // 永远留在房里 => 漏判, 残留继续)也会**丢失**(LiveKit 重启 / room-state 并发写
+      // 竞态抹掉 host => 误判, 进行中的会议被拦腰切场)。gateway 的 store 同时握有最后
+      // 落库时间与房内链路计数, 裁决只能在那里(见其 POST /meeting/new-round 与
+      // startNewMeeting)。这里只出两个只有本服务知道的事实:
+      //   force —— meta.ended 是用户点过「结束会议」的明确标记, 让 store 无条件开新轮;
+      //   否则 —— probe: "房里有我(可能还有别人)入会, 这是续场还是开轮?" 由 store 判。
+      // store 回答 openedNew, 下面的元数据变更(清 ended/host、重置 sessionStart、强制
+      // 关开关)都只在"真开了新轮"时发生 —— 判成续场(断线重连/刷新)就原样保留, 免得
+      // 把重连当重开、把主持人和本轮录音分界弄丢。
+      let openedNew = false;
+      let newMeetingId = null;
+      if (isJoin) {
+        try {
+          const r = await gwFetch(`${GATEWAY_HTTP}/meeting/new-round`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ room, force: Boolean(meta.ended) }),
+            signal: AbortSignal.timeout(5000),
+          });
+          const j = await r.json().catch(() => ({}));
+          if (r.ok) {
+            openedNew = j.openedNew === true;
+            if (Number.isFinite(Number(j.meetingId))) newMeetingId = Number(j.meetingId);
+          } else {
+            console.error(`[room-state] 开轮探询失败 room=${room}: HTTP ${r.status} ${JSON.stringify(j).slice(0, 120)}`);
+          }
+        } catch (e) {
+          // gateway 不可达 -> 保守判"续场": 宁可让持久层等第一条转写/聊天按宽限期开轮
+          // (症状: 开场几分钟内问答可能读到旧场次), 也绝不在证据缺失时切进行中的会议。
+          // meta.ended 是唯一例外: 用户意图明确且不依赖持久层证据, 照常清掉并强制关开关。
+          console.error(`[room-state] 开轮探询投递失败 room=${room}: ${e.message}`);
+          if (meta.ended) openedNew = true;
+        }
+      }
+      const resetSwitches = isJoin && (openedNew || aloneInRoom);
+      if (openedNew) {
         delete meta.ended;
         delete meta.host;
         delete meta.sessionStart; // 会话起点随新一轮重置(随后 claimHost 分支重新写入)
       }
       if (resetSwitches) {
-        // 会议级开关同属上一场: 清掉后由本次入会的 seed 重新播种
-        delete meta.aiTranscribe;
+        // 新一轮会议: 开关**强制关**, 写成 false 而不是 delete+seed。
+        // 这正是此前"delete 后由 seed 重播种"漏掉的洞: 前端入会时会先 applyRoomMeta 把
+        // 房间元数据(可能是上一场的残留)应用到本地, 再拿"本地当前值"当 seed 发过来 ——
+        // 于是 delete 掉的旧 true 经由被污染的 seed 原地复活, 修复等于没生效。
+        // 服务端无法分辨 seed 里哪个值是"默认"哪个是"污染", 索性不依赖它:
+        // 新轮会议开关必关, 与任何客户端行为无关(旧版前端缓存同样被兜住)。
+        meta.aiTranscribe = false;
+        meta.spkVoiceprint = false;
+        // asrModel 不同: 它是本机偏好(localStorage)而非会议状态, seed 是其正当来源。
         delete meta.asrModel;
-        delete meta.spkVoiceprint;
       }
       if (typeof payload.aiTranscribe === "boolean") meta.aiTranscribe = payload.aiTranscribe;
       if (typeof payload.asrModel === "string" && payload.asrModel) meta.asrModel = payload.asrModel.slice(0, 64);
@@ -758,7 +818,7 @@ async function handleRequest(req, res) {
       // 注意不能每次入会都刷新 —— 中途入会者会把分界推到当前时间, 反而把本场
       // 更早的录音过滤掉。房间在 empty_timeout(300s)内不销毁, 所以还需要
       // 响应里的 roomCreatedAt(房间重建即刷新)一起作为前端分界依据。
-      if (payload.claimHost && isFreshRound) meta.sessionStart = new Date().toISOString();
+      if (payload.claimHost && openedNew) meta.sessionStart = new Date().toISOString();
       // seed: 新入会者的本地默认值, 仅在房间尚未设置时生效(不覆盖已有会议状态)
       if (payload.seed && typeof payload.seed === "object") {
         if (typeof meta.aiTranscribe !== "boolean" && typeof payload.seed.aiTranscribe === "boolean") meta.aiTranscribe = payload.seed.aiTranscribe;
@@ -769,13 +829,15 @@ async function handleRequest(req, res) {
       // roomCreatedAt: 房间创建时刻(ISO)。房间因 empty_timeout 销毁后重建即刷新,
       // 与 meta.host/sessionStart 是否残留无关 —— 是"本轮会议"最权威、全员一致的分界,
       // 前端据此把"本房间录音"限定到本轮(同名房间复用不再携带上一场录音)。
-      const createdAtMs = Number(rooms[0].creationTimeMs ?? 0);
       return send(200, {
         ok: true,
         room,
         roomCreatedAt: Number.isFinite(createdAtMs) && createdAtMs > 0
           ? new Date(createdAtMs).toISOString()
           : null,
+        // freshRound/meetingId: 前端据此在新一轮开始时重拉历史(修正入会并发拉到的旧场次)
+        freshRound: openedNew,
+        ...(newMeetingId != null ? { meetingId: newMeetingId } : {}),
         ...meta,
       });
     } catch (e) {
@@ -1374,17 +1436,32 @@ async function handleRequest(req, res) {
     } catch {
       payload = {};
     }
-    const question = String(payload.question ?? "").trim();
+    // ---- OpenAI 标准输入参数(messages / model / stream) + 项目扩展字段 ----
+    // messages 与 /v1/chat/completions 同构: 取最后一条 user 消息正文作为问题;
+    // 旧字段 question 仍兼容(外部脚本还在用)。
+    const question = String(
+      payload.question ?? lastUserMessage(payload.messages) ?? ""
+    ).trim();
     const speaker = String(payload.speaker ?? "").trim();
     const room = String(payload.room ?? "").trim();
     const meetingId = String(payload.meetingId ?? "").trim();
+    // stream 决定流式(SSE)还是非流式(JSON); 前端恒为 true, 不传时默认流式(保持旧行为)
+    const stream = payload.stream !== false;
+    // model 只在客户端与配置一致时被采纳: 本端点零鉴权, 不能被拿去当"任意模型代理"
+    const requestedModel = String(payload.model ?? "").trim();
+    if (requestedModel && requestedModel !== LLM_MODEL) {
+      console.warn(`[qa] 忽略客户端 model="${requestedModel}", 使用配置 ${LLM_MODEL}`);
+    }
+    const model = LLM_MODEL;
 
-    const send = (code, obj) => {
+    // 错误一律 OpenAI 对象形态 { error: { message, type, code } }(流开始前的失败走 JSON)
+    const sendErr = (code, message, type = "invalid_request_error") => {
       res.writeHead(code, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(obj));
+      res.end(JSON.stringify({ error: { message, type, code } }));
     };
-    if (!room && !meetingId) return send(400, { error: "room or meetingId is required" });
-    if (!LLM_API_KEY) return send(500, { error: "LLM_API_KEY 未配置（backend/token-service/.env）" });
+    if (!room && !meetingId) return sendErr(400, "room or meetingId is required");
+    if (!LLM_API_KEY) return sendErr(500, "LLM_API_KEY 未配置（backend/token-service/.env）", "server_error");
+    if (!question) return sendErr(400, "question is required（messages 最后一条 user 消息或 question 字段）");
 
     // 身份: 问答会把整场转写发给**外部** LLM 网关, 这是会议内容离开系统边界的动作,
     // 值得留痕(与导出同源)。身份在组装上下文之前就读好 —— 组装失败也要知道是谁在问。
@@ -1407,12 +1484,13 @@ async function handleRequest(req, res) {
       const data = await r.json().catch(() => ({}));
       if (!r.ok) {
         // gateway 明确说"没这场次"时不要报 502: 前端据此区分"会还没开始"和"服务挂了"
-        return send(r.status === 404 ? 404 : 502, { error: data?.error ?? `gateway HTTP ${r.status}` });
+        const msg = data?.error ?? `gateway HTTP ${r.status}`;
+        return sendErr(r.status === 404 ? 404 : 502, msg, "upstream_error");
       }
       ctx = data;
     } catch (e) {
       console.error(`[qa] 取上下文失败 room=${room} meeting=${meetingId}: ${e.message}`);
-      return send(502, { error: `转写上下文不可用: ${e.message}` });
+      return sendErr(502, `转写上下文不可用: ${e.message}`, "upstream_error");
     }
 
     // 发言人过滤在 gateway 的 SQL 侧做(见 /qa-context 的 speaker 参数注释): 先按全场取满
@@ -1420,15 +1498,21 @@ async function handleRequest(req, res) {
     // 链路A 的筛选同样在那边完成(两个 store 实现都只查 Link='A'), 这里不再重复一遍口径。
     const tail = Array.isArray(ctx.tail) ? ctx.tail : [];
     const totalSegs = Number(ctx.totalSegs) || 0;
+    const coverageIn = {
+      // 必须带上: map 步要靠它回 gateway 取被丢掉的原文。漏了不会报错, 只会让
+      // fetchDroppedSegments 静默返回空数组 —— 于是"该压缩的没压缩"而无人察觉。
+      meetingId: ctx.meetingId,
+      totalSegs,
+      coveredToSegId: Number(ctx.coveredToSegId) || 0,
+      tailTotal: Number(ctx.tailTotal) || 0,
+      tailDropped: Number(ctx.tailDropped) || 0,
+      firstSegMs: Number(ctx.firstSegMs) || 0,
+    };
 
-    if (!totalSegs && !tail.length) {
-      return send(200, { answer: "本次会议暂无转写内容，无法回答。" });
-    }
-    // 转写条数为个位数(<QA_MIN_SEGMENTS): 信息量不足以支撑有效总结, 服务端直接兜底
-    // (确定性判断, 不依赖模型自觉; 阈值可经 QA_MIN_SEGMENTS 调整)
-    if (totalSegs && totalSegs < QA_MIN_SEGMENTS) {
-      return send(200, { answer: "本次会议转写内容较少，无法生成有效总结。" });
-    }
+    // 兜底文案(不调 LLM): 无转写 / 条数个位数。当作"完整答案"正常流出, 不记 MeetingQa。
+    let fallback = null;
+    if (!totalSegs && !tail.length) fallback = "本次会议暂无转写内容，无法回答。";
+    else if (totalSegs && totalSegs < QA_MIN_SEGMENTS) fallback = "本次会议转写内容较少，无法生成有效总结。";
 
     audit(req, {
       action: "qa.ask",
@@ -1438,25 +1522,109 @@ async function handleRequest(req, res) {
       actorKnown: Boolean(who),
     });
 
+    // ---- OpenAI 标准输出(流式与 /v1/chat/completions 的 SSE 同构; 非流式为 chat.completion) ----
+    const streamId = `chatcmpl-${randomUUID().replace(/-/g, "").slice(0, 24)}`;
+    const created = Math.floor(Date.now() / 1000);
+    const openStream = () => {
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+        // 防中间层缓冲: plain-frontend 是 pipe 透传, 这行主要防未来引入 nginx 之类的代理
+        "X-Accel-Buffering": "no",
+      });
+    };
+    // 一个 chunk 事件: { id, object:"chat.completion.chunk", created, model,
+    //   choices:[{ index:0, delta, finish_reason }] }。首个 chunk 的 delta 带 role:"assistant";
+    // 内容增量在 delta.content; 收尾 chunk 的 delta 为空对象、finish_reason:"stop",
+    // 项目扩展字段 coverage 挂在同层(标准客户端忽略未知字段, 解析不受影响)。
+    const sseChunk = (delta, extra = {}) =>
+      res.write(`data: ${JSON.stringify({
+        id: streamId,
+        object: "chat.completion.chunk",
+        created,
+        model,
+        choices: [{ index: 0, delta, finish_reason: null }],
+        ...extra,
+      })}\n\n`);
+    // 流正常收尾: 空 delta + finish_reason:stop, 然后 [DONE]
+    const sseFinish = (coverage) => {
+      sseChunk({}, {
+        choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+        ...(coverage ? { coverage } : {}),
+      });
+      res.write("data: [DONE]\n\n");
+    };
+    // 流开始后的失败无法回滚成 JSON(响应头已是 text/event-stream), 只能发 error 事件就地
+    // 终止; OpenAI 兼容网关(vLLM 等)同样用 { error: {...} } 表达流中错误, 前端按此识别。
+    const sseAbort = (message) => {
+      res.write(`data: ${JSON.stringify({
+        error: { message, type: "llm_stream_error", code: "llm_failed" },
+      })}\n\n`);
+      res.write("data: [DONE]\n\n");
+    };
+
+    // ---- 兜底答案(无转写/条数不足): 不做 LLM 调用, 直接把结论当完整答案 ----
+    if (fallback) {
+      if (!stream) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(completionObject({ id: streamId, created, model, text: fallback, coverage: null })));
+      } else {
+        openStream();
+        sseChunk({ role: "assistant", content: "" });
+        sseChunk({ content: fallback });
+        sseFinish(null);
+        res.end();
+      }
+      return;
+    }
+
+    if (!stream) {
+      // 非流式: 一次性返回 chat.completion 对象(内部仍走流式生成, 只是不外发增量)
+      try {
+        const answer = await answerQuestion({
+          question,
+          speaker,
+          tail,
+          summaries: Array.isArray(ctx.summaries) ? ctx.summaries : [],
+          coverage: coverageIn,
+          onDelta: () => {},
+        });
+        saveQa({
+          room: ctx.room || room || who?.room || null,
+          meetingId: ctx.meetingId ?? (meetingId || null),
+          question,
+          answer: answer.text,
+          actor: who?.identity ?? null,
+          actorKnown: Boolean(who),
+          speakerFilter: speaker || null,
+          contextSegs: answer.coverage.coveredSegs,
+          totalSegs: answer.coverage.totalSegs,
+          coveredFromMs: answer.coverage.coveredFromMs,
+        });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(completionObject({ id: streamId, created, model, text: answer.text, coverage: answer.coverage })));
+      } catch (e) {
+        console.error(`[qa] LLM 调用失败: ${e.message}`);
+        sendErr(500, e.message, "server_error");
+      }
+      return;
+    }
+
+    // ---- 流式: 标准 OpenAI SSE 输出 ----
+    openStream();
+    sseChunk({ role: "assistant", content: "" });
     try {
       const answer = await answerQuestion({
         question,
         speaker,
         tail,
         summaries: Array.isArray(ctx.summaries) ? ctx.summaries : [],
-        coverage: {
-          // 必须带上: map 步要靠它回 gateway 取被丢掉的原文。漏了不会报错, 只会让
-          // fetchDroppedSegments 静默返回空数组 —— 于是"该压缩的没压缩"而无人察觉。
-          meetingId: ctx.meetingId,
-          totalSegs,
-          coveredToSegId: Number(ctx.coveredToSegId) || 0,
-          tailTotal: Number(ctx.tailTotal) || 0,
-          tailDropped: Number(ctx.tailDropped) || 0,
-          firstSegMs: Number(ctx.firstSegMs) || 0,
-        },
+        coverage: coverageIn,
+        // 内容增量 -> chunk 的 delta.content
+        onDelta: (t) => sseChunk({ content: t }),
       });
-
-      // 留档放在答案生成之后、返回之前(但不阻塞返回): 只持久化真正产出正文的问答。
+      // 留档在答案生成后、流结束前(不阻塞返回): 只持久化真正产出正文的问答。
       // coverage 一并落库: 翻记录的人必须能看出"这个答案不是全场的" —— 只有已用条数
       // 没有分母, 120 条既可能是"整场就 120 条"也可能是"3 小时会议的最后 120 条"。
       saveQa({
@@ -1471,11 +1639,17 @@ async function handleRequest(req, res) {
         totalSegs: answer.coverage.totalSegs,
         coveredFromMs: answer.coverage.coveredFromMs,
       });
-      return send(200, { answer: answer.text, coverage: answer.coverage });
+      sseFinish(answer.coverage);
     } catch (e) {
+      // 流开始后的失败只能发 error 事件就地终止(见 sseAbort 注释)
       console.error(`[qa] LLM 调用失败: ${e.message}`);
-      return send(502, { error: `LLM 调用失败: ${e.message}` });
+      sseAbort(e.message);
+    } finally {
+      res.end();
     }
+    // 已写 SSE 响应头并 end, 必须显式 return —— 否则 handleRequest 继续走到
+    // 兜底 404 的 send(), 对已结束的响应写头 -> ERR_HTTP_HEADERS_SENT。
+    return;
   }
 
   // ---- 会中滚动摘要的**抽取端点**(仅供 audio-gateway 内网调用) ----
@@ -1602,6 +1776,45 @@ function systemPrompt() {
 }
 
 /**
+ * OpenAI 标准输入: 从 messages 数组取最后一条 user 消息的文本内容。
+ * content 可以是字符串, 也可以是 content part 数组(取各 part 的 text 拼合)。
+ * 没有 user 消息或取不到文本时返回空串。
+ */
+function lastUserMessage(messages) {
+  if (!Array.isArray(messages)) return "";
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m && m.role === "user") {
+      const c = m.content;
+      if (typeof c === "string" && c.trim()) return c;
+      if (Array.isArray(c)) {
+        const text = c
+          .map((p) => (p && typeof p.text === "string" ? p.text : ""))
+          .join("")
+          .trim();
+        if (text) return text;
+      }
+    }
+  }
+  return "";
+}
+
+/** 非流式(stream:false)的 OpenAI 兼容应答体: chat.completion 对象 */
+function completionObject({ id, created, model, text, coverage }) {
+  return {
+    id,
+    object: "chat.completion",
+    created,
+    model,
+    choices: [
+      { index: 0, message: { role: "assistant", content: text }, finish_reason: "stop" },
+    ],
+    // coverage 是项目扩展字段(标准客户端忽略未知字段); 无覆盖信息时不下发
+    ...(coverage ? { coverage } : {}),
+  };
+}
+
+/**
  * 组装上下文并回答一个问题(含超窗口的 map-reduce)。
  *
  * 三级降级, 依次放宽:
@@ -1611,9 +1824,11 @@ function systemPrompt() {
  *   3. 分块数超过 QA_MAX_COMPILES -> 放弃压缩, 只用摘要 + 最近原文, 并在答案里如实写明
  *      覆盖范围。**绝不**假装覆盖了全场。
  *
+ * @param {object} p.coverage 覆盖范围(来自 /qa-context)
+ * @param {(chunk:string)=>void} [p.onDelta] 最终答案的 content 增量回调(流式输出用)
  * @returns {Promise<{text:string, coverage:object}>}
  */
-async function answerQuestion({ question, speaker, tail, summaries, coverage }) {
+async function answerQuestion({ question, speaker, tail, summaries, coverage, onDelta }) {
   const totalSegs = coverage.totalSegs;
   const summaryLens = summaries.map((s) => String(s.summary ?? "").length);
   const tailLines = tail.map(formatLine);
@@ -1667,6 +1882,7 @@ async function answerQuestion({ question, speaker, tail, summaries, coverage }) 
 
   const user = buildQaUserPrompt({
     question,
+    speaker,
     summaryBlocks,
     compiled,
     tail: keptTail,
@@ -1685,7 +1901,8 @@ async function answerQuestion({ question, speaker, tail, summaries, coverage }) 
     console.warn(`[qa] 上下文 ${promptChars} 超出预算 ${LLM_MAX_INPUT_CHARS}(组装逻辑异常, 本次结果可能不完整)`);
   }
 
-  const text = await callLlmRaw({ system: systemPrompt(), user, task: "qa" });
+  // 最终答案走流式(标准 OpenAI stream:true), 增量即时上抛给 /api/qa 转发给浏览器。
+  const text = await callLlmRawStream({ system: systemPrompt(), user, task: "qa", onDelta });
 
   const coveredSegs = coveredSegsOf({ summaries: keptSummaries, tailSegs: tailSegsUsed, speaker });
   const complete = coveredSegs >= totalSegs && totalSegs > 0;
@@ -1868,7 +2085,7 @@ async function callLlmRawOnce({ system, user }) {
   const timer = setTimeout(() => ctrl.abort(), LLM_TIMEOUT_MS);
   const startedAt = process.hrtime.bigint();
   try {
-    const resp = await fetch(`${LLM_BASE_URL}/chat/completions`, {
+    const resp = await llmFetch(`${LLM_BASE_URL}/chat/completions`, {
       method: "POST",
       signal: ctrl.signal,
       headers: {
@@ -1929,6 +2146,140 @@ async function callLlmRaw({ system, user, task = "qa" }) {
   }
   // 按**最终**结果计一次(不是每次尝试): 重试次数已经体现在耗时指标的样本数里,
   // 结果计数若跟着重试走, "ok 很多但 error 也不少"就分不清是网关抖了一下还是真持续坏了。
+  metrics.lastLlmAt = Date.now();
+  counter("livikit_token_llm_results_total", {
+    help: 'LLM calls by final outcome (after retries). Labels: qa|extract|compile.',
+    labels: `outcome="error",task="${task}"`,
+  });
+  throw lastErr;
+}
+
+// ---- OpenAI 标准流式输出(stream: true, SSE) ----
+// 参考 /v1/chat/completions 的流式协议:
+//   请求体加 stream:true(其余参数不变), 响应为 text/event-stream,
+//   每个事件一行 `data: {...}`, 事件间以空行分隔; 内容增量在 choices[0].delta.content;
+//   流结束时收到 `data: [DONE]`。
+// 只用于问答最终答案的**对外**响应; 抽取/压缩(map)仍是内部前置步骤, 继续走非流式。
+// 与标准 /v1/chat/completions 的差异刻意只发生在"我们发给浏览器"的那一侧:
+// 本服务内部调 LLM 的请求体、SSE 事件格式均与 OpenAI 完全一致。
+
+/** 解析 LLM 的 SSE 流式响应, 把每个 content 增量交给 onContent; 返回累计全文 */
+async function consumeLlmSse(resp, onContent) {
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  let full = "";
+  const feed = (data) => {
+    if (!data || data === "[DONE]") return;
+    try {
+      const obj = JSON.parse(data);
+      const delta = obj?.choices?.[0]?.delta?.content;
+      if (typeof delta === "string" && delta) {
+        full += delta;
+        onContent(delta);
+      }
+    } catch {
+      // 非 JSON 的 data 行(如 keep-alive)直接忽略
+    }
+  };
+  const splitEvents = () => {
+    let idx;
+    while ((idx = buf.indexOf("\n\n")) !== -1) {
+      const raw = buf.slice(0, idx);
+      buf = buf.slice(idx + 2);
+      for (const line of raw.split("\n")) {
+        if (line.startsWith("data:")) feed(line.slice(5).trim());
+      }
+    }
+  };
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    splitEvents();
+  }
+  buf += decoder.decode();
+  splitEvents();
+  return full;
+}
+
+/** 单次流式 LLM 调用(标准 OpenAI 请求体, stream:true) */
+async function callLlmRawStreamOnce({ system, user, onDelta }) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), LLM_TIMEOUT_MS);
+  const startedAt = process.hrtime.bigint();
+  try {
+    const resp = await llmFetch(`${LLM_BASE_URL}/chat/completions`, {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: {
+        Authorization: `Bearer ${LLM_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: LLM_MODEL,
+        messages: [
+          { role: "system", content: system },
+          { role: "user", content: user },
+        ],
+        temperature: LLM_TEMPERATURE,
+        max_tokens: LLM_MAX_TOKENS,
+        stream: true,
+      }),
+    });
+    if (!resp.ok) {
+      const text = await resp.text().catch(() => "");
+      throw Object.assign(new Error(`HTTP ${resp.status} ${text.slice(0, 200)}`), { status: resp.status });
+    }
+    const full = await consumeLlmSse(resp, onDelta);
+    return full.trim() || "（模型未返回内容）";
+  } finally {
+    clearTimeout(timer);
+    observe("livikit_token_llm_call_duration_seconds",
+      Number(process.hrtime.bigint() - startedAt) / 1e9,
+      { help: "Duration of one LLM gateway attempt (any outcome)." });
+  }
+}
+
+/**
+ * 带退避重试的流式 LLM 调用(只用于问答最终答案)。
+ * 重试语义与非流式不同: **首个 content 增量发出前**失败仍可整轮重试;
+ * 一旦发过增量, 客户端已收到半段答案, 中途失败只能就地终止(重放会造成内容重复)。
+ * 实现: 增量攒到首个 chunk 到达那一刻才外发 —— 恰好在"可重试窗口"关闭前下单点切换。
+ */
+async function callLlmRawStream({ system, user, task = "qa", onDelta }) {
+  let lastErr;
+  for (let i = 0; i < Math.max(1, LLM_RETRIES); i++) {
+    const held = [];
+    let started = false;
+    const emit = (chunk) => {
+      if (started) { onDelta(chunk); return; }
+      held.push(chunk);
+      if (held.length === 1) {
+        started = true;
+        for (const c of held) onDelta(c);
+        held.length = 0;
+      }
+    };
+    try {
+      const out = await callLlmRawStreamOnce({ system, user, onDelta: emit });
+      metrics.lastLlmAt = Date.now();
+      counter("livikit_token_llm_results_total", {
+        help: 'LLM calls by final outcome (after retries). Labels: qa|extract|compile.',
+        labels: `outcome="ok",task="${task}"`,
+      });
+      return out;
+    } catch (e) {
+      lastErr = e;
+      const retryable = !e.status || e.status >= 500 || e.status === 429;
+      if (started || !retryable || i === LLM_RETRIES - 1) {
+        if (started) console.warn(`[llm:${task}] 流式中途失败(已输出部分内容, 无法重试): ${e.message}`);
+        break;
+      }
+      console.warn(`[llm:${task}] 流式调用失败(第 ${i + 1} 次, 尚未输出内容, 可整轮重试): ${e.message}`);
+      await new Promise((r) => setTimeout(r, LLM_RETRY_DELAY_MS * (i + 1)));
+    }
+  }
   metrics.lastLlmAt = Date.now();
   counter("livikit_token_llm_results_total", {
     help: 'LLM calls by final outcome (after retries). Labels: qa|extract|compile.',

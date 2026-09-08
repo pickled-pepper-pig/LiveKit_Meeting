@@ -104,6 +104,16 @@ console.log("\n== buildQaUserPrompt: 覆盖范围写进 prompt ==");
 
   const p2 = buildQaUserPrompt({ question: "q", coverage: {} });
   ok("无覆盖数字时用'若干'兜底", p2.includes("若干"));
+
+  const p3 = buildQaUserPrompt({
+    question: "她提的方案可行吗", speaker: "Alice",
+    tail: ["[10:00:00] Alice：方案 A"], summaryBlocks: ["[摘要段] 全场讨论"],
+    coverage: { totalSegs: 30, coveredSegs: 30 },
+  });
+  ok("限定发言人时标注发言人与指代落点", p3.includes("限定发言人") && p3.includes("Alice"));
+  // 摘要是全场口径、原文是按人过滤后的 —— 不点破就会把别人的观点算到 Alice 头上
+  ok("点明摘要/原文两种口径不同", p3.includes("全场的讨论") && p3.includes("只含本人发言"));
+  ok("未限定发言人时不出现该标注", !buildQaUserPrompt({ question: "q", coverage: {} }).includes("限定发言人"));
 }
 
 // ---------------- 5. formatLine / msOf ----------------

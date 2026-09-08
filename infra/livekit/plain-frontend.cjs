@@ -103,7 +103,14 @@ const server = http.createServer((req, res) => {
           try {
             const obj = JSON.parse(body);
             const host = req.headers.host || `localhost:${PORT}`;
-            obj.serverUrl = `ws://${host}`; // 同源信令: livekit-client 会把 ws->http 走 /rtc* 代理
+            // 同源信令: livekit-client 会把 ws(s)->http(s) 走 /rtc* 代理。
+            // scheme 跟随客户端请求: 本地 http 部署仍是 ws://(行为不变);
+            // 生产前面挂 Caddy/nginx 反代 https 后, 若仍回明文 ws://, 浏览器会以
+            // 混合内容拦掉信令(https 页面连明文 WS)。反代是 TLS 终结者, 本进程
+            // socket 并不加密, 只能靠 X-Forwarded-Proto 判断 —— 取第一个
+            // (多级代理时那是离客户端最近的一层)。
+            const proto = String(req.headers["x-forwarded-proto"] ?? "").split(",")[0].trim();
+            obj.serverUrl = `${proto === "https" ? "wss" : "ws"}://${host}`;
             body = JSON.stringify(obj);
           } catch {}
           res.writeHead(200, {

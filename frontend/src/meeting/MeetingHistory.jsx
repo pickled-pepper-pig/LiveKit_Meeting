@@ -254,12 +254,18 @@ function TranscriptTab({ meeting, recordings, onDelete }) {
 /**
  * 抽屉主体 = Tab 外壳(转写 / 问答 / 聊天 / 纪要)。
  *
- * 四个页签都恒显示, 不因为"本场计数为 0"就把问答/聊天/纪要页签藏起来: 用户要的是
+ * 页签默认恒显示, 不因为"本场计数为 0"就把问答/聊天/纪要页签藏起来: 用户要的是
  * "问答/聊天/纪要在历史里能被看到", 一个只在有数据时才出现的页签等于让"这个功能到底
  * 存不存在"取决于手头那场会议碰巧问没问过/发没发过 —— 可发现性比少一次空点击更重要。
  * 空态交给页签自己说明。qaCount/chatCount 为 null 是对端还没返回该字段(旧 gateway),
  * 此时不显示数字即可, 页签照在。
+ *
+ * SHOW_NOTES_ENTRY=false: 「纪要」页签暂时隐藏(与会内 MeetingRoom 同名开关同一决定)。
+ * 只隐藏入口 —— NotesTab、/api/meeting-ai* 接口、滚动摘要抽取全部照常, 恢复开关后
+ * 历史数据完好。
  */
+const SHOW_NOTES_ENTRY = false;
+
 function MeetingBody({ meeting, recordings, qaCount, chatCount, onDelete }) {
   const [tab, setTab] = useState("transcript");
 
@@ -290,14 +296,16 @@ function MeetingBody({ meeting, recordings, qaCount, chatCount, onDelete }) {
         >
           聊天{chatCount > 0 ? <span className="hist-tab-n">{chatCount}</span> : null}
         </button>
-        <button
-          role="tab"
-          aria-selected={tab === "notes"}
-          className={`hist-tab${tab === "notes" ? " on" : ""}`}
-          onClick={() => setTab("notes")}
-        >
-          纪要
-        </button>
+        {SHOW_NOTES_ENTRY && (
+          <button
+            role="tab"
+            aria-selected={tab === "notes"}
+            className={`hist-tab${tab === "notes" ? " on" : ""}`}
+            onClick={() => setTab("notes")}
+          >
+            纪要
+          </button>
+        )}
       </div>
       {tab === "transcript" ? (
         <TranscriptTab meeting={meeting} recordings={recordings} onDelete={onDelete} />

@@ -46,6 +46,13 @@ const effBadge = (captureInfo, key) => {
 const micGroupLabel = (i, fallback) => fallback || `麦克风 ${i + 1}`;
 const spkGroupLabel = (i, fallback) => fallback || `扬声器 ${i + 1}`;
 
+// 非安全上下文(http://局域网IP)下浏览器根本不暴露 mediaDevices, 此时设备面板无事可做:
+// enumerateDevices/getUserMedia 全部不可用, 与其抛 "Cannot read properties of undefined"
+// 让人以为是设备坏了, 不如直接说明该怎么访问(HTTPS 或 localhost)。
+const SECURE_HINT =
+  "当前页面不是安全上下文（http + 局域网 IP），浏览器已禁用设备枚举与麦克风权限。" +
+  "请改用 https 访问，或用 SSH 隧道后打开 http://localhost:18080。";
+
 export default function DeviceSettings({
   room,
   audioPub,
@@ -83,6 +90,15 @@ export default function DeviceSettings({
   // ---- 枚举设备 + 读取当前选中 ----
   useEffect(() => {
     let alive = true;
+    // 先判可用性: 非安全上下文下 mediaDevices 为 undefined, 直接调用会在 try 内抛
+    // TypeError, 文案被包成"无法枚举设备: Cannot read properties of undefined"——
+    // 看着像 bug, 实则是访问方式问题。故提前 return 并给出可执行的处置。
+    if (!navigator.mediaDevices?.enumerateDevices) {
+      setMicDevices([]);
+      setSpeakerDevices([]);
+      setErr(SECURE_HINT);
+      return undefined;
+    }
     const load = async () => {
       try {
         const list = await navigator.mediaDevices.enumerateDevices();

@@ -1,0 +1,75 @@
+# 后端回归 CI(内部鉴权 + AI 纪要)
+#
+# 为什么补这个 workflow: 声纹那四个测试(voiceprint-regression.yml)只覆盖了会"静默失效"
+# 的声纹链路, 而这两条链路同样属于"改错了没报错"的高危区:
+#   tests/test_internal_auth.mjs        内部服务边界(INTERNAL_TOKEN/CORS/WS DoS) ——
+#                                       一旦放开口子, 任何摸到端口的人能拉走全量转写/强杀录制;
+#                                       畸形 WS 帧曾能打死整个 gateway, 这个回归锁着它。
+#   backend/audio-gateway/tests/test_meeting_ai.mjs  纪要 append vs 覆盖语义 ——
+#                                       两个语义一旦被改混, 症状是"用户刚勾掉的待办被周期性
+#                                       滚动抽取清回 open", 且没有任何报错。
+#
+# 两个测试都用**隔离端口 spawn 子进程**, 不依赖也不干扰任何真实实例, 因此可以并行放
+# 两个 job: test_internal_auth 需要三个服务(它们的 node_modules), test_meeting_ai 只
+# 需要 audio-gateway 一个。CI 里没有 .env, 也没有 SQL Server —— test_meeting_ai 的
+# SQL 段会整段 SKIP(见该文件第 3 节), 内存 store 与 HTTP 路由段照常跑, 两不误。
+#
+# 与 voiceprint-regression.yml 的异同: 同样不引统一 runner(逐个 node 直跑, 文件头
+# 注释即用法), 同样钉死 node 22 与容器基础镜像对齐。不同点是这里不装 numpy/websockets
+# (那两个是 asr-service 的依赖, 与本 workflow 无关)。
+
+name: backend-regression
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  internal-auth:
+    name: 内部鉴权回归 (test_internal_auth.mjs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      # test_internal_auth 会 spawn audio-gateway / egress-ctl / token-service 三个
+      # 进程(隔离端口 18091/18092/18093), 每个进程都要能 import 到它自己的依赖。
+      - name: 安装 token-service 依赖
+        run: npm ci --no-audit --no-fund
+        working-directory: backend/token-service
+      - name: 安装 audio-gateway 依赖
+        run: npm ci --no-audit --no-fund
+        working-directory: backend/audio-gateway
+      - name: 安装 egress-ctl 依赖
+        run: npm ci --no-audit --no-fund
+        working-directory: backend/egress-ctl
+      # 测试用裸 Node 直跑(只用内置模块 child_process/net/path/fetch, 根 tests/ 无
+      # node_modules), 它内部会以 DB_ENABLED=false / ASR_ENABLED=false 拉起三个服务。
+      - name: 内部服务边界 + CORS + WS DoS
+        run: node tests/test_internal_auth.mjs
+
+  meeting-ai:
+    name: AI 纪要回归 (test_meeting_ai.mjs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: backend/audio-gateway
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: 安装依赖
+        run: npm ci --no-audit --no-fund
+      # 覆盖 normAiItems / 内存 store / HTTP 路由(含窄口); 无 SQL Server 时
+      # SqlServerTranscriptStore 段 SKIP。DB_ENABLED=false 由测试内部 spawn 时注入。
+      - name: 纪要 append/覆盖语义 + 窄口回归
+        run: node tests/test_meeting_ai.mjs
