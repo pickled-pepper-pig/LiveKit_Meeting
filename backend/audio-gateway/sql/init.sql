@@ -197,3 +197,50 @@ BEGIN
     CREATE INDEX IX_Audit_Action ON dbo.AuditLog (Action, CreatedAt);
 END
 GO
+
+-- ----------------------------------------------------------------------------
+-- 8. 会议问答 (MeetingQa)
+--    会中「问答」面板每生成一轮答案就落一行, 会后在历史会议页回看。
+--    与 AuditLog 的分工: 审计记"有人发起了问答"(qa.ask, 含被兜底拒绝的), 按保留期清理;
+--    本表只存真正产出答案的正文, 属于会议内容, 不跟随审计的保留期消失。
+--    Answer 用 NVARCHAR(MAX): LLM 的总结常达数千字, 审计的 Detail(1024) 装不下。
+--    列定义与 src/persistence/sqlServerStore.js 的 DDL 保持一致(运行时以那份为准)。
+-- ----------------------------------------------------------------------------
+IF OBJECT_ID(N'dbo.MeetingQa', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.MeetingQa (
+        Id            BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_MeetingQa PRIMARY KEY,
+        MeetingId     BIGINT                NOT NULL CONSTRAINT FK_QA_Meeting REFERENCES dbo.Meeting(Id),
+        Actor         NVARCHAR(128)         NULL,                     -- 提问人(验签通过时为 join token 的 identity)
+        ActorKnown    BIT                   NOT NULL CONSTRAINT DF_QA_ActorKnown DEFAULT 0,
+        Question      NVARCHAR(1024)        NOT NULL,
+        Answer        NVARCHAR(MAX)         NOT NULL,                 -- Markdown 原文
+        SpeakerFilter NVARCHAR(128)         NULL,                     -- 「观点总结」指定的发言人; NULL=全场
+        ContextSegs   INT                   NOT NULL CONSTRAINT DF_QA_ContextSegs DEFAULT 0, -- 当时喂给模型的转写段数
+        CreatedAt     DATETIME2(3)          NOT NULL CONSTRAINT DF_QA_CreatedAt DEFAULT SYSUTCDATETIME()
+    );
+    CREATE INDEX IX_QA_Meeting_Created ON dbo.MeetingQa (MeetingId, CreatedAt);
+END
+GO
+
+-- ----------------------------------------------------------------------------
+-- 9. 会议聊天 (MeetingChat)
+--    会中「聊天」面板每条消息落一行(实时广播仍走 LiveKit DataChannel, 本表只是留档),
+--    会后在历史会议页回看。与 MeetingQa 同理: 聊天正文是会议内容, 不并入 AuditLog。
+--    与问答的差别: 没有场次时由 appendChat 自动建场次(转写默认关闭, 否则多数会议
+--    的聊天无处可存)。
+--    列定义与 src/persistence/sqlServerStore.js 的 DDL 保持一致(运行时以那份为准)。
+-- ----------------------------------------------------------------------------
+IF OBJECT_ID(N'dbo.MeetingChat', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.MeetingChat (
+        Id         BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_MeetingChat PRIMARY KEY,
+        MeetingId  BIGINT                NOT NULL CONSTRAINT FK_MC_Meeting REFERENCES dbo.Meeting(Id),
+        Actor      NVARCHAR(128)         NULL,                     -- 发言人(验签通过时为 join token 的 identity)
+        ActorKnown BIT                   NOT NULL CONSTRAINT DF_MC_ActorKnown DEFAULT 0,
+        Text       NVARCHAR(2000)        NOT NULL,                 -- 前端已截 2000 字符
+        CreatedAt  DATETIME2(3)          NOT NULL CONSTRAINT DF_MC_CreatedAt DEFAULT SYSUTCDATETIME()
+    );
+    CREATE INDEX IX_MC_Meeting_Created ON dbo.MeetingChat (MeetingId, CreatedAt);
+END
+GO

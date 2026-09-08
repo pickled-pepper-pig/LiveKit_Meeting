@@ -28,6 +28,7 @@ import { AsrSessionManager } from "./asr/asrSessionManager.js";
 import { GateObserver } from "./gateObserver.js";
 import { MemoryTranscriptStore } from "./persistence/transcriptStore.js";
 import { SqlServerTranscriptStore } from "./persistence/sqlServerStore.js";
+import { createRollingSummary } from "./rollingSummary.js";
 import { installShutdown, runSteps } from "../../../shared/shutdown.mjs";
 
 // 加载 .env(DB_* 等配置; 与 token-service 一致)
@@ -46,10 +47,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
   }
 })();
 
-const PORT = Number(process.env.AUDIO_GATEWAY_PORT ?? 7882);
+const PORT = Number(process.env.AUDIO_GATEWAY_PORT ?? 18882);
 
 // ---- Phase 5-A: 内部共享密钥鉴权 ----
-// 本服务(:7882)与 egress-ctl(:7889) 一样属于内部服务, 只应由 token-service(代理+权限层)、
+// 本服务(:18882)与 egress-ctl(:18889) 一样属于内部服务, 只应由 token-service(代理+权限层)、
 // plain-frontend / vite 反代与 egress-ctl 访问。历史上它零鉴权 + 全量开放,
 // 任何能摸到该端口的人都能拉走任意会议全文转写(/transcript)。
 // INTERNAL_TOKEN 未设置 => 退回全开放(仅本机开发可用), 启动时高亮告警。
@@ -122,7 +123,7 @@ const normalizer = new AudioNormalizer({ targetSampleRate: ASR_SAMPLE_RATE, chan
 // ASR_ENABLED=false 时完全回退到 Phase 0 的 Fake ASR 行为。
 const ASR_ENABLED = (process.env.ASR_ENABLED ?? "true") !== "false";
 // asr-service 原生 WebSocket 地址(双模型: paraformer-zh-streaming / SenseVoiceSmall)
-const ASR_URL = process.env.ASR_URL ?? "ws://localhost:7891";
+const ASR_URL = process.env.ASR_URL ?? "ws://localhost:18891";
 const ASR_CHUNK_SAMPLES = Number(process.env.ASR_CHUNK_SAMPLES ?? 9600);
 const ASR_MAX_SESSIONS = Number(process.env.ASR_MAX_SESSIONS ?? 4);
 
@@ -149,7 +150,7 @@ const DB_ENABLED = (process.env.DB_ENABLED ?? "false") === "true";
 const transcriptStore = DB_ENABLED
   ? new SqlServerTranscriptStore({
       host: process.env.DB_HOST ?? "localhost",
-      port: Number(process.env.DB_PORT ?? 1433),
+      port: Number(process.env.DB_PORT ?? 18433),
       user: process.env.DB_USER ?? "sa",
       password: process.env.DB_PASSWORD ?? "",
       database: process.env.DB_NAME ?? "livikit",
@@ -157,6 +158,20 @@ const transcriptStore = DB_ENABLED
       trustServerCertificate: (process.env.DB_TRUST_SERVER_CERTIFICATE ?? "true") === "true",
     })
   : new MemoryTranscriptStore();
+
+// ---- 会中滚动摘要的触发器(见 rollingSummary.js) ----
+// 触发在这里、抽取在 token-service: 本服务知道"哪场会议正在本机进行", 那边才持有 LLM。
+// TOKEN_SERVICE_HTTP 留空即整体关闭(单机开发/未部署 token-service 时不必改代码)。
+const TOKEN_SERVICE_HTTP = (process.env.TOKEN_SERVICE_HTTP ?? "").trim().replace(/\/$/, "");
+const ROLLING_SUMMARY_EVERY = Number(process.env.ROLLING_SUMMARY_EVERY_SEGS ?? 150);
+const rollingSummary = createRollingSummary({
+  store: transcriptStore,
+  tokenServiceHttp: TOKEN_SERVICE_HTTP,
+  internalToken: INTERNAL_TOKEN,
+  everySegs: ROLLING_SUMMARY_EVERY,
+  // 粗筛步长取阈值的 1/3: 触发点最多比阈值晚 1/3 个周期, 而问库的次数降到 1/50 条一次
+  checkStride: Math.max(1, Math.round(ROLLING_SUMMARY_EVERY / 3)),
+});
 
 // ---- Phase 1-A: ASR Session Manager (链路A -> backend/asr-service) ----
 const asrManager = ASR_ENABLED
@@ -360,7 +375,7 @@ const httpServer = createServer(async (req, res) => {
   // 为什么放内部鉴权**之后**: 这些指标带会议名/参与人数(store.meetings、participants),
   // 敏感度与 /stats 同级。/health 才是唯一免鉴权的端点(它只有 ok 与计数)。
   // 代价: Prometheus 抓取方必须配 x-internal-token —— 这是有意的, 不该为了省一个
-  // header 把会议规模暴露给任何能摸到 7882 端口的人。
+  // header 把会议规模暴露给任何能摸到 18882 端口的人。
   //
   // 命名遵循 Prometheus 约定(基础名 + _total/_seconds 后缀), 每个指标带 HELP/TYPE。
   // 值必须是裸数字: NaN/Infinity 会让整个抓取失败(Prometheus 拒绝整份文本而非单行),
@@ -424,6 +439,15 @@ const httpServer = createServer(async (req, res) => {
     line("livikit_store_audit_rows", "Rows currently in dbo.AuditLog.", "gauge", "", store.audit ?? -1);
     // 库不可用时 store.stats() 返回 -1: 直接把 -1 交给告警规则比伪装成 0 有用得多。
     line("livikit_store_available", "1 when the transcript store answers.", "gauge", "", store.error ? 0 : 1);
+
+    // 滚动摘要: 只有 enabled / fired / failed 三个值得盯。
+    // enabled=0 说明 TOKEN_SERVICE_HTTP 没配(功能整档关闭), 与"配了但一次都没触发"
+    // 是两件必须能区分的事 —— 后者意味着长会议的问答又退化成只看最近几百条了。
+    line("livikit_rolling_summary_enabled", "1 when rolling summary triggering is configured.", "gauge", "", rollingSummary.enabled ? 1 : 0);
+    line("livikit_rolling_summary_fired_total", "Summary rounds dispatched since boot.", "counter", "", rollingSummary.stats.fired);
+    line("livikit_rolling_summary_failed_total", "Summary rounds that failed (cursor unchanged, retried next round).", "counter", "", rollingSummary.stats.failed);
+    line("livikit_rolling_summary_busy_total", "Checks skipped because a round was already in flight.", "counter", "", rollingSummary.stats.busy);
+    line("livikit_rolling_summary_last_timestamp_seconds", "Unix time of the last dispatched round (0 = never).", "gauge", "", rollingSummary.stats.lastAt ? Math.floor(rollingSummary.stats.lastAt / 1000) : 0);
 
     line(
       "livikit_audit_purge_runs_total",
@@ -542,7 +566,7 @@ const httpServer = createServer(async (req, res) => {
   }
 
   // ---- Phase 4: AI 纪要(决策/待办/标题)读写 ----
-  // 前端只连同源 token-service(:7890), 这里由 token-service 服务端转调, 故无 CORS。
+  // 前端只连同源 token-service(:18890), 这里由 token-service 服务端转调, 故无 CORS。
   //   POST /meeting/:id/ai   body { title?, decisions?:[{text,owner?,sourceStartMs?}],
   //                                todos?:[{text,owner?,status?,sourceStartMs?}] }
   //   GET  /meeting/:id/ai   -> { meetingId, roomName, title, decisions:[], todos:[] }
@@ -569,6 +593,214 @@ const httpServer = createServer(async (req, res) => {
       if (result.error) return json(404, result);
       if (!result.ok) return json(503, { ...result, error: "store unavailable" });
       return json(200, result);
+    }
+    return json(405, { error: "method not allowed" });
+  }
+
+  // ---- 纪要**追加**(供 token-service 的滚动摘要转调) ----
+  // 与上面 POST /meeting/:id/ai 的区别不是"另一个写法", 而是语义对立:
+  //   那个覆盖式重写(先删后插), 服务"用户点重新生成"这种一次性全量动作;
+  //   这个只新增、按 TextKey 去重、绝不改动已有行, 服务每 150 条一轮的周期性抽取。
+  // 两者必须并存: 滚动摘要若走覆盖式, 一场两小时的会议会把用户刚勾掉的待办清回
+  // open 十几次(见 sqlServerStore.appendMeetingAi)。
+  const aiAppendMatch = url.pathname.match(/^\/meeting\/(\d+)\/ai\/append$/);
+  if (aiAppendMatch && req.method === "POST") {
+    const meetingId = Number(aiAppendMatch[1]);
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (e) {
+      return json(e.statusCode ?? 400, { error: e.message });
+    }
+    if (body.decisions == null && body.todos == null) {
+      return json(400, { error: "empty payload: need decisions / todos" });
+    }
+    const result = await transcriptStore.appendMeetingAi(meetingId, body);
+    if (result.error) return json(404, result);
+    if (!result.ok) return json(503, { ...result, error: "store unavailable" });
+    return json(200, result);
+  }
+
+  // ---- 人工维护单条纪要(勾选完成 / 删除) ----
+  // 走窄口而不是放开整表重写: 滚动摘要是周期性写入, 任何整表入口都会与它互相覆盖。
+  //   PUT /meeting/:id/ai/:kind/:itemId   body { op:"status", status:"open"|"done" }
+  //                                     | { op:"delete" }
+  const aiItemMatch = url.pathname.match(/^\/meeting\/(\d+)\/ai\/(todos|decisions)\/(\d+)$/);
+  if (aiItemMatch) {
+    if (req.method !== "PUT") return json(405, { error: "method not allowed" });
+    const [, meetingId, kind, itemId] = aiItemMatch;
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (e) {
+      return json(e.statusCode ?? 400, { error: e.message });
+    }
+    const result = await transcriptStore.updateMeetingAiItem(meetingId, kind, itemId, body.op, body.status);
+    if (result.error) return json(400, result);
+    if (!result.ok) return json(503, { error: "store unavailable" });
+    // affected=0 不是错误(该条本就不属于这场 / 已被删), 但要如实回 404: 前端据此提示
+    // 刷新, 而不是把一次什么都没发生的操作显示成"已保存"。
+    if (result.affected === 0) return json(404, { error: "item not found in this meeting" });
+    return json(200, result);
+  }
+
+  // ---- 会中滚动摘要 ----
+  //   GET  /summary?meetingId=N   -> { coveredToSegId, items:[...] }(问答上下文用)
+  //   POST /summary               body { meetingId, fromSegId, toSegId, segCount, summary }
+  // POST 由 token-service 在抽取完成后回传: 摘要正文只有它生成得出, 但落库统一发生
+  // 在本服务(它是唯一持有数据库连接的进程)。
+  if (url.pathname === "/summary") {
+    if (req.method === "GET") {
+      const meetingId = Number(url.searchParams.get("meetingId"));
+      if (!Number.isFinite(meetingId) || meetingId <= 0) return json(400, { error: "meetingId is required" });
+      const view = await transcriptStore.getRollingSummary(meetingId);
+      if (!view) return json(404, { error: `meeting ${meetingId} not found` });
+      return json(200, view);
+    }
+    if (req.method === "POST") {
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (e) {
+        return json(e.statusCode ?? 400, { error: e.message });
+      }
+      const result = await transcriptStore.appendRollingSummary(body);
+      if (result.error) return json(result.error.includes("not found") ? 404 : 400, result);
+      if (!result.ok) return json(503, { ...result, error: "store unavailable" });
+      return json(200, result);
+    }
+    return json(405, { error: "method not allowed" });
+  }
+
+  // ---- 取"上一轮摘要之后新增的转写"(供 token-service 的抽取端点) ----
+  //   GET /transcript/tail?meetingId=N[&afterSegId=M][&limit=K]
+  // 单独一个端点而不是复用 /transcript: 后者按 EndMs 排序且返回整场, 而摘要要的恰好是
+  // "按 Id 划出的增量区间" —— 语义正交, 塞进同一个端点会让两边各自多一段条件分支。
+  if (url.pathname === "/transcript/tail" && req.method === "GET") {
+    const meetingId = Number(url.searchParams.get("meetingId"));
+    if (!Number.isFinite(meetingId) || meetingId <= 0) return json(400, { error: "meetingId is required" });
+    const afterSegId = Number(url.searchParams.get("afterSegId")) || 0;
+    const limit = Math.min(2000, Number(url.searchParams.get("limit")) || 400);
+    const view = await transcriptStore.getRollingSummary(meetingId);
+    if (!view) return json(404, { error: `meeting ${meetingId} not found` });
+    const segments = await transcriptStore.listSegmentsAfter(meetingId, afterSegId, limit);
+    return json(200, { meetingId, afterSegId, coveredToSegId: view.coveredToSegId, count: segments.length, segments });
+  }
+
+  // ---- 问答上下文(一次取全): 供 token-service 的 /api/qa 服务端组装 ----
+  //   GET /qa-context?meetingId=N[&tail=K][&speaker=X]   或   ?room=X
+  //   -> { meetingId, room, totalSegs, coveredToSegId, summaries[], tailTotal,
+  //        tailDropped, firstSegMs, tail[] }
+  //
+  // 为什么要一个聚合端点，而不是让 token-service 串三次调用:
+  // 那三次是**链式依赖** —— /transcript?room 拿 meetingId → /summary 拿 coveredToSegId
+  // → 再按游标取尾巴。一次问答排队三次往返，且中间任何一次失败都得从头再来。
+  // 本端点只聚合本服务已有的事实(场次、摘要、转写)，不引入任何新判定。
+  //
+  // 不复用 /transcript 的原因: 它返回**整场**原文(导出与历史页要的就是这个)，
+  // 而问答要的是"游标之后的尾巴 + 总数 + 摘要"。长会议下前者每问一次就传一整场。
+  //
+  // speaker 必须由 SQL 侧过滤而不能让调用方自己筛: 「观点总结 · Alice」若先按全场取满
+  // tail 条再筛人, Alice 发言占比低时真正进上下文的只有最后几句她的话, 而返回的
+  // totalSegs/tailTotal 仍是全场口径 —— 覆盖范围就成了假数字(见 docs §11 4.4)。
+  if (url.pathname === "/qa-context" && req.method === "GET") {
+    const room = (url.searchParams.get("room") ?? "").trim();
+    const speaker = (url.searchParams.get("speaker") ?? "").trim();
+    const midParam = Number(url.searchParams.get("meetingId"));
+    const tailWant = Math.min(2000, Number(url.searchParams.get("tail")) || 400);
+    let meeting = null;
+    if (Number.isFinite(midParam) && midParam > 0) meeting = await transcriptStore.getMeetingById(midParam);
+    else if (room) meeting = await transcriptStore.getMeeting(room);
+    else return json(400, { error: "room or meetingId is required" });
+    if (!meeting) return json(404, { error: "meeting not found" });
+
+    const mid = Number(meeting.id ?? meeting.meetingId);
+    const view = (await transcriptStore.getRollingSummary(mid)) ?? { coveredToSegId: 0, items: [] };
+    const tail = await transcriptStore.listRecentSegmentsAfter(mid, view.coveredToSegId, tailWant, speaker);
+    const tailTotal = await transcriptStore.countSegmentsAfter(mid, view.coveredToSegId, speaker);
+    const totalSegs = await transcriptStore.countSegmentsAfter(mid, 0, speaker);
+    return json(200, {
+      meetingId: mid,
+      room: meeting.roomName ?? room,
+      speaker: speaker || null,
+      // 口径与 tail 一致: 带 speaker 时这三个数都是"该发言人"的口径, 不是全场的。
+      // 摘要不受 speaker 影响(摘的是全场讨论, 抽掉某人会让摘要读不通), 故 coveredToSegId
+      // 仍是全场游标 —— 覆盖范围的算法因此必须把"摘要覆盖全场"与"原文覆盖某人"分开算。
+      totalSegs,
+      coveredToSegId: view.coveredToSegId,
+      summaries: view.items,
+      // 全场首条时间(不按 speaker 过滤): 摘要覆盖区间的左端点。
+      firstSegMs: await transcriptStore.firstSegmentMs(mid),
+      tailTotal,
+      // 未覆盖部分被 tail 截掉时如实报告: token-service 据此在答案里写明范围(见 §11 4.4)。
+      // 沉默地少给, 就是这一整套改动要消灭的那个"悄悄失忆"。
+      tailDropped: Math.max(0, tailTotal - tail.length),
+      tail,
+    });
+  }
+
+  // ---- 会议问答留档(供 token-service 服务端转调) ----
+  // 为什么由 token-service 发来: 与 POST /audit 同一条理由 —— 只有它做过 join token
+  // 验签, 才有可信的提问人身份; 本服务看到的请求全部来自 token-service, 无从分辨是谁。
+  //
+  // 与审计分开两张表(见 sqlServerStore 的 MeetingQa 注释): 审计 Detail 只有 1024 且
+  // 按保留期清理, 装不下也不该带走会议内容。
+  //   POST /qa   body { room?, meetingId?, question, answer, actor?, actorKnown?,
+  //                     speakerFilter?, contextSegs? }
+  //   GET  /qa?meetingId=N  -> { meetingId, roomName, items:[...] }
+  if (url.pathname === "/qa") {
+    if (req.method === "POST") {
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (e) {
+        return json(e.statusCode ?? 400, { error: e.message });
+      }
+      const result = await transcriptStore.appendQa(body);
+      // store 永不 reject: 用 error/ok 映射状态码, 让调用方能区分"没这场次"和"库挂了"
+      if (result.error) return json(404, result);
+      if (!result.ok) return json(503, { ...result, error: "store unavailable" });
+      return json(200, result);
+    }
+    if (req.method === "GET") {
+      const meetingId = Number(url.searchParams.get("meetingId"));
+      if (!Number.isFinite(meetingId) || meetingId <= 0) {
+        return json(400, { error: "meetingId is required" });
+      }
+      const qa = await transcriptStore.listQa(meetingId);
+      if (!qa) return json(404, { error: `meeting ${meetingId} not found` });
+      return json(200, qa);
+    }
+    return json(405, { error: "method not allowed" });
+  }
+
+  // ---- 会议聊天留档(供 token-service 服务端转调) ----
+  // 与 /qa 同一条理由: 只有 token-service 做过 join token 验签, 才有可信的发言人身份。
+  // 与问答的区别在场次定位: 聊天没有场次时**自动建场次**(见 store 的 appendChat 注释),
+  // 因为 AI 转写默认关闭, 若要求先有场次, 绝大多数会议的聊天将永远存不下来。
+  //   POST /chat   body { room, text, actor?, actorKnown? }
+  //   GET  /chat?meetingId=N  -> { meetingId, roomName, items:[...] }
+  if (url.pathname === "/chat") {
+    if (req.method === "POST") {
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (e) {
+        return json(e.statusCode ?? 400, { error: e.message });
+      }
+      const result = await transcriptStore.appendChat(body);
+      if (result.error) return json(400, result);
+      if (!result.ok) return json(503, { ...result, error: "store unavailable" });
+      return json(200, result);
+    }
+    if (req.method === "GET") {
+      const meetingId = Number(url.searchParams.get("meetingId"));
+      if (!Number.isFinite(meetingId) || meetingId <= 0) {
+        return json(400, { error: "meetingId is required" });
+      }
+      const chat = await transcriptStore.listChat(meetingId);
+      if (!chat) return json(404, { error: `meeting ${meetingId} not found` });
+      return json(200, chat);
     }
     return json(405, { error: "method not allowed" });
   }
@@ -785,6 +1017,10 @@ wss.on("connection", (ws, req) => {
           roomALinks.delete(identity.room);
           transcriptStore.endMeeting(identity.room);
           console.log(`[persist] meeting ended room=${identity.room}`);
+          // 收尾摘要: 把最后不足一个阈值的尾巴也摘掉(会议尾声往往正是敲定决议的段落)。
+          // 刻意**只**挂在这里, 不挂到启动时的孤儿场次对账循环 —— 那会在进程一起来就为
+          // 一堆陈年会议打 LLM, 既贵又像"没人碰它它自己动了"的诡异行为。
+          rollingSummary.flushMeeting(identity.room);
         } else {
           roomALinks.set(identity.room, left);
         }
@@ -816,6 +1052,10 @@ function broadcastTranscript(seg) {
   if (seg.kind === "final") {
     transcriptStore.appendSegment(seg).then((row) => {
       console.log(`[persist] ${seg.room} #${row.id} speaker=${row.speaker} over=${row.speakerOverridden ? 1 : 0} "${seg.text}"`);
+      // 滚动摘要的判定挂在落库之后: 只有"这条真的进了库"才配拿去做摘要。
+      // 刻意不 await(且 maybeFire 内部吞掉一切异常) —— 摘要慢到超时、token-service
+      // 整个挂了, 都不该让已经识别出来的字幕晚一毫秒出现在用户面前。
+      rollingSummary.maybeFire(row);
     }).catch((err) => {
       console.log(`[persist] ERROR ${err.message}`);
     });

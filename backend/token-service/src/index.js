@@ -19,6 +19,18 @@ import { readFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { installShutdown, runSteps } from "../../../shared/shutdown.mjs";
+import {
+  buildChunks,
+  buildExtractUserPrompt,
+  buildCompileUserPrompt,
+  parseExtraction,
+  planQaBudget,
+  buildQaUserPrompt,
+  formatLine,
+  hhmmss,
+  EXTRACT_SYSTEM_PROMPT,
+  COMPILE_SYSTEM_PROMPT,
+} from "./aiExtract.js";
 
 // 加载 .env（LLM_API_KEY 等，密钥复用 jitsi/silan-asr-service）
 // 先读本服务目录, 再读仓库根: 根 .env 放跨服务共享配置(INTERNAL_TOKEN), 避免三处重复。
@@ -52,25 +64,128 @@ const QA_MIN_SEGMENTS = Number(process.env.QA_MIN_SEGMENTS ?? 10);
 const LLM_RETRIES = Number(process.env.LLM_RETRIES ?? 2);
 const LLM_RETRY_DELAY_MS = Number(process.env.LLM_RETRY_DELAY_MS ?? 800);
 
+// ---- 长会议上下文(见 docs/技术方案.md §11 4.4) ----
+// 单次 LLM 调用的**正文**字符预算(不含提示词与标注)。刻意远小于 LLM_MAX_INPUT_CHARS:
+// 那个值是整个 user prompt 的总预算, 而分块/组装还要往里塞摘要、标注行与系统提示词,
+// 两处共用一个数会让"算好的预算"实际超窗 —— 超窗的表现不是报错, 是模型悄悄少看内容。
+const LLM_CHUNK_CHARS = Number(process.env.LLM_CHUNK_CHARS ?? 30000);
+// 问答上下文里"最近原文"的占比上限, 其余预算给此前各轮的摘要(见 planQaBudget)
+const QA_TAIL_RATIO = Number(process.env.QA_TAIL_RATIO ?? 0.7);
+// 向 gateway 一次最多要多少条尾巴。与预算解耦: 预算决定实际用多少, 这个值只封顶传输量。
+const QA_TAIL_SEGS = Number(process.env.QA_TAIL_SEGS ?? 400);
+// map-reduce 的 map 步最多压多少个片段。超限即放弃压缩、退回"只用摘要 + 最近原文"并如实
+// 标注范围 —— 不设上限的话, 一场五小时的会能排二十几次串行 LLM 调用, 问答会等到用户放弃
+// 且费用随会议时长线性膨胀(那已经不是"问答", 是后台批处理该做的事)。
+const QA_MAX_COMPILES = Number(process.env.QA_MAX_COMPILES ?? 6);
+
 // audio-gateway HTTP(转写持久化查询); 前端跨端口不可直连, 统一经本服务代理
-const GATEWAY_HTTP = (process.env.GATEWAY_HTTP ?? "http://localhost:7882").replace(/\/$/, "");
+const GATEWAY_HTTP = (process.env.GATEWAY_HTTP ?? "http://localhost:18882").replace(/\/$/, "");
 // egress-ctl HTTP(录制控制/录制列表); 同样经本服务代理, 并在启停接口上做主持人校验
-const EGRESS_CTL_HTTP = (process.env.EGRESS_CTL_HTTP ?? "http://localhost:7889").replace(/\/$/, "");
+const EGRESS_CTL_HTTP = (process.env.EGRESS_CTL_HTTP ?? "http://localhost:18889").replace(/\/$/, "");
 // 返回给前端的最大历史条数(与问答上下文窗口一致量级)
 const HISTORY_MAX = Number(process.env.HISTORY_MAX ?? 500);
 
-const PORT = Number(process.env.TOKEN_SERVICE_PORT ?? 7890); // 7881 留给 LiveKit RTC TCP
+const PORT = Number(process.env.TOKEN_SERVICE_PORT ?? 18890); // 18881 留给 LiveKit RTC TCP
 
-// ---- Phase 5-A: 调用内部服务(:7882 / :7889)时附带的共享密钥 ----
+// ---- Phase 5-A: 调用内部服务(:18882 / :18889)时附带的共享密钥 ----
 // 两端服务已改为"除 /health、/webhook 外必须带 x-internal-token"。
 // 本服务是它们的唯一合法调用方(代理 + 权限层), 故所有出站请求统一走 gwFetch。
 // 未配置时不带头, 由服务端(同样未配置)放行 => 本机开发零改动。
 const INTERNAL_TOKEN = (process.env.INTERNAL_TOKEN ?? "").trim();
 const AUTH_HEADER = "x-internal-token";
+
+// ---- Phase 5.4: Prometheus 指标注册表 ----
+//
+// 为什么手写而不是引 prom-client: 本服务只有十几个计数器, 换来的是一个依赖与一套
+// 默认指标(它自带 nodejs_* 一堆, 与 gateway 手写的口径不一致)。gateway 的
+// /metrics 已经是手写的, 两边保持同一套约定, 抓取端只需一份 relabel 规则。
+//
+// 三条刻意的约束(都是 gateway 那边踩过的 Prometheus 语义坑):
+//   1. 值必须是有限数 —— 一个 NaN/Infinity 会让 Prometheus 拒绝**整份**文本而非只丢
+//      一行, 于是"某个指标算崩了"表现为"这个服务全量指标消失"。故统一过 num()。
+//   2. counter 必须单调递增 —— 中途回退会被判定为目标重启过而丢点告警。所以"上一轮
+//      删除数"这类可减小的量必须另立 gauge, 不能塞进 _total。
+//   3. 标签取值必须来自**固定枚举**(代码里的调用点), 绝不能拿房间名/identity/URL 当
+//      标签 —— 那会让时间序列数量随会议数无界增长(Prometheus 的高基数事故)。
+const counters = new Map(); // name -> { help, samples: Map<labelKey, value> }
+
+const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+
+/**
+ * 最近一次事件的时刻(ms)。刻意只记"最后一次"而不是维护计数/集合:
+ * 本服务无状态, 任何"当前有哪些会议"的视图都要么依赖 gateway(那边已有指标)、
+ * 要么得自己维护一个不知道何时清理的 Map。时间戳足够回答唯一值得告警的问题:
+ * "这套系统还有人在用吗 / LLM 最近还调得通吗"。
+ *
+ * join 只认"入会令牌签发成功"这一个信号: 它是本服务唯一必然先于任何会议活动发生、
+ * 且不会误计的事件。room-state 之类的只读轮询不能算活动(每问必拉, 会把"有人挂着页面
+ * 没动"记成"有人在用")。
+ */
+const metrics = { lastJoinAt: 0, lastLlmAt: 0 };
+
+function counter(name, { help = "", labels = "", by = 1 } = {}) {
+  let c = counters.get(name);
+  if (!c) {
+    c = { help, samples: new Map() };
+    counters.set(name, c);
+  }
+  c.samples.set(labels, num((c.samples.get(labels) ?? 0) + by));
+}
+
+/**
+ * 时长类观测: 吐成 _sum + _count 两条 counter(而不是 histogram)。
+ * 单个 CPU 服务不需要分位数, rate(sum)/rate(count) 就能算窗口平均耗时;
+ * 真要 P95 再换 histogram —— 直方图要事先定桶, 而桶宽在没数据前先定都是猜。
+ */
+function observe(name, seconds, { help = "" } = {}) {
+  const s = Math.max(0, num(seconds));
+  counter(`${name}_sum`, { help: `${help} Sum.`, labels: "", by: s });
+  counter(`${name}_count`, { help: `${help} Count of observations.`, labels: "", by: 1 });
+}
+
+function renderCounters(out) {
+  for (const [name, c] of counters) {
+    if (!c.help) continue;
+    out.push(`# HELP ${name} ${c.help}`, `# TYPE ${name} counter`);
+    for (const [labels, v] of c.samples) {
+      out.push(`${name}${labels ? `{${labels}}` : ""} ${v}`);
+    }
+  }
+}
+
+// 端点标签的固定映射。刻意不直接用 pathname: 未匹配的一律归 "other", 保证标签取值
+// 集合恒定(见上面第 3 条)。新增路由时在这里补一行, 漏了也只是并进 other 不会失控。
+const ENDPOINT_OF = {
+  "/api/token": "token",
+  "/api/room-state": "room_state",
+  "/api/moderate": "moderate",
+  "/api/recording/start": "recording_start",
+  "/api/recording/stop": "recording_stop",
+  "/api/recording": "recording_list",
+  "/api/transcript-history": "transcript_history",
+  "/api/meetings": "meetings",
+  "/api/audit-logs": "audit_logs",
+  "/api/capture-report": "capture_report",
+  "/api/qa": "qa",
+  "/api/qa-history": "qa_history",
+  "/api/chat": "chat",
+  "/api/chat-history": "chat_history",
+};
+
 function gwFetch(url, opts = {}) {
   const headers = { ...(opts.headers || {}) };
   if (INTERNAL_TOKEN) headers[AUTH_HEADER] = INTERNAL_TOKEN;
-  return fetch(url, { ...opts, headers });
+  // 只统计**网络级**失败(连不上/超时/TLS), 不含 HTTP 4xx/5xx —— 后者由各接口自己的
+  // outcome 指标与日志承担。这一条专门盯"gateway 进程活着但一次都调不通"这类故障:
+  // 它在 /health 上完全看不出来, 只在用户侧表现为"历史/审计永远转圈"。
+  const target = url.includes(":18889") ? "egress" : "gateway";
+  return fetch(url, { ...opts, headers }).catch((err) => {
+    counter("livikit_token_upstream_errors_total", {
+      help: "Outbound calls to internal services that failed at network level (unreachable/timeout).",
+      labels: `target="${target}"`,
+    });
+    throw err;
+  });
 }
 
 // ---- Phase 5: 审计日志 ----
@@ -124,6 +239,63 @@ function audit(req, e) {
     });
 }
 
+/**
+ * 问答留档(问题 + 答案正文)落库, 经 gateway 的 POST /qa。
+ *
+ * 与 audit() 同为旁路: 刻意不 await, 且**只在答案已经生成之后**调用 —— 留档失败绝不该
+ * 让一个用户已经等了几十秒的答案回不去。区别在于失败后果: 审计丢了只是一条流水缺失,
+ * 问答丢了会后翻不到内容, 因此这里把失败打得比审计更响(带问题摘要, 便于人工补记)。
+ *
+ * 走 POST 而非像审计那样并入: 载荷含几千字的 Markdown, 且需要 gateway 侧的 MeetingId
+ * 解析与 MeetingQa 表(见该端点注释 —— 为何不给本服务装 mssql)。
+ */
+function saveQa(e) {
+  gwFetch(`${GATEWAY_HTTP}/qa`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(e),
+    signal: AbortSignal.timeout(6000),
+  })
+    .then(async (r) => {
+      if (r.ok) return;
+      console.error(
+        `[qa-persist] 落库失败 room=${e.room} HTTP ${r.status} ${(await r.text()).slice(0, 200)}` +
+          `｜问题: ${String(e.question ?? "").slice(0, 60)}`
+      );
+    })
+    .catch((err) => {
+      console.error(`[qa-persist] 投递失败 room=${e.room}: ${err.message}`);
+    });
+}
+
+/**
+ * 聊天消息落库, 经 gateway 的 POST /chat(见该端点注释)。
+ *
+ * 与 saveQa 同为旁路(不 await): 实时的聊天走 LiveKit DataChannel 广播, 本请求只是
+ * 把消息抄一份存档 —— 存档失败绝不能让一条已经发出去的消息在任何人界面上消失,
+ * 因此前端也是 fire-and-forget, 这里失败只打日志。
+ * 刻意不写审计: 正常聊天是高频动作, 记进去会把真正要查的那几条淹没
+ * (与 transcript-history 高频只读不记审计同一取舍)。
+ */
+function saveChat(e) {
+  gwFetch(`${GATEWAY_HTTP}/chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(e),
+    signal: AbortSignal.timeout(6000),
+  })
+    .then(async (r) => {
+      if (r.ok) return;
+      console.error(
+        `[chat-persist] 落库失败 room=${e.room} HTTP ${r.status} ${(await r.text()).slice(0, 200)}` +
+          `｜消息: ${String(e.text ?? "").slice(0, 60)}`
+      );
+    })
+    .catch((err) => {
+      console.error(`[chat-persist] 投递失败 room=${e.room}: ${err.message}`);
+    });
+}
+
 // ---- Phase 5: 审计日志查看口令 ----
 // 为什么不是"验 join token + 身份白名单": 本服务的 /api/token 本身无鉴权(任何人都能
 // 为任意 identity 签一枚合法令牌), 用它当访问凭证等于没有门槛 —— 攻击者自签一枚就绕过。
@@ -150,6 +322,42 @@ const auditTokenOf = (req) => {
   const h = req.headers["x-audit-token"];
   return Array.isArray(h) ? h[0] : typeof h === "string" ? h : "";
 };
+
+/**
+ * UA → 内核族。上报里的 `browser` 字段是**完整 UA**(任意长字符串), 直接当标签会同时
+ * 踩两个坑: ① 高基数(每个小版本/每台设备一条时间序列); ② UA 里含引号与反斜杠, 会破坏
+ * Prometheus 文本格式的 label 值, 导致整份抓取失败。
+ * 归一到固定六类, 顺序有意义: Edge 的 UA 同时含 Chrome 与 Safari, 必须先判 Edge;
+ * Chrome 14+ 的 UA 也含 "Safari", 故 Chrome 要判在 Safari 之前。
+ */
+function uaFamily(ua) {
+  const s = String(ua ?? "");
+  if (/Edg(A|IOS)?\//i.test(s)) return "edge";
+  if (/OPR\/|Opera/i.test(s)) return "opera";
+  if (/Firefox|FxiOS\//i.test(s)) return "firefox";
+  if (/Chrome|CriOS\//i.test(s)) return "chrome";
+  if (/Safari|iPhone|iPad/i.test(s)) return "safari";
+  return "other";
+}
+
+/**
+ * 内部指标端点的闸门: 只认 INTERNAL_TOKEN, 常数时间比较。
+ *
+ * 为什么本服务此前不需要"入站鉴权"这个函数: INTERNAL_TOKEN 在这里只用于**出站**
+ * (gwFetch 调 gateway / egress-ctl)。而 /metrics 是本服务第一个"带运营数据、又不该
+ * 给浏览器读"的入站端点 —— 面向浏览器的 /api/token 等接口全都零鉴权(门槛只是"知道
+ * 房间名")。若 /metrics 也跟着零鉴权, 任何摸到 :18890 的人都能看到问答量、LLM 失败率、
+ * 有多少会议在录。敏感度与 gateway 的 /metrics 同级, 故同样放在鉴权之后。
+ */
+function internalOk(req) {
+  if (!INTERNAL_TOKEN) return true; // 未配置 => 本机开发模式, 与 gateway 行为一致
+  const h = req.headers[AUTH_HEADER];
+  const presented = Array.isArray(h) ? h[0] : typeof h === "string" ? h : "";
+  if (!presented) return false;
+  const a = Buffer.from(presented);
+  const b = Buffer.from(INTERNAL_TOKEN);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
 
 // 「谁查看了审计」要记, 但**不能每查一次记一次**: 一次排查往往是连续翻页 + 反复改筛选,
 // 十几条 audit.view 会把这次排查本身淹掉 —— 正是本文件顶部"不记高频只读调用"那条规矩
@@ -191,15 +399,15 @@ const API_SECRET = process.env.LIVEKIT_API_SECRET ?? "devsecret_please_change_in
 // ⚠ LIVEKIT_URL / LIVEKIT_INSECURE_URL 只给**浏览器**用(是 /api/token 响应里的 serverUrl)，
 // 必须是客户端可达的地址; 本服务自己调 LiveKit API 走 LIVEKIT_API_URL。
 // 容器化之前两者必然同值，所以历史上只有一个变量; 现在混用会定向失败 ——
-// 浏览器拿到 ws://livekit:7880 这种容器内名字根本连不通，而服务端拿宿主机 IP 则可能
+// 浏览器拿到 ws://livekit:18880 这种容器内名字根本连不通，而服务端拿宿主机 IP 则可能
 // 绕一圈出容器。症状是「入会失败」或「房间状态接口超时」，而 /health 一切正常。
 // 三个 URL 都用 `||` 而不是 `??`: 写 `LIVEKIT_URL=`(清空某项的常见写法)在 `??` 下是
 // 合法的非空回退条件，于是 serverUrl 会变成空串 —— 客户端表现为"入会失败"且日志无异常。
 // 容器编排里"变量存在但留空"更是常态(compose 的 ${VAR:-} 就产生空串)。
-const LIVEKIT_URL = process.env.LIVEKIT_URL || "ws://localhost:7880";
+const LIVEKIT_URL = process.env.LIVEKIT_URL || "ws://localhost:18880";
 // 明文 ws serverUrl (免 CA 隧道客户端): 请求带 X-Livekit-Insecure: 1 时返回
 const LIVEKIT_INSECURE_URL =
-  process.env.LIVEKIT_INSECURE_URL || "ws://192.0.36.195:7880";
+  process.env.LIVEKIT_INSECURE_URL || "ws://192.0.36.195:18880";
 // 服务端调用 RoomServiceClient 的地址。未配置时回退 LIVEKIT_URL，
 // 这样宿主机部署(两者本来就相同)无需新增配置。
 const LIVEKIT_API_URL =
@@ -268,7 +476,22 @@ const ROOM_DELETE_DELAY_MS = 5000;
 // 主持人控制帧的 data channel topic(前端按 topic 分流, 与聊天帧隔离)
 const MODERATE_TOPIC = "lk.moderate";
 
-const server = createServer(async (req, res) => {
+const server = createServer((req, res) => {
+  // 错误边界。处理器是 async 函数, 里面任何一处抛错(某个 handler 的 try 没包住、
+  // 某个指标埋点写错、某个 await 之外的分支)都会变成**未捕获的 Promise rejection**,
+  // 而 node 默认直接退出进程。后果不是"这个请求 500", 而是正在开的所有会议一起失去
+  // 签发/主持人/录制控制能力 —— 与"一条畸形 WS 帧打死 gateway"同一类事故。
+  // 2026-09-07 加指标时就是在这里踩实的: /metrics 里一个未定义变量, 一次 curl 打崩进程。
+  handleRequest(req, res).catch((err) => {
+    console.error(`[token] 请求处理异常 ${req.method} ${req.url}: ${err?.stack ?? err}`);
+    if (!res.headersSent) {
+      res.writeHead(500, { "Content-Type": "application/json" });
+    }
+    res.end(JSON.stringify({ error: "internal error" }));
+  });
+});
+
+async function handleRequest(req, res) {
   // CORS: 原先固定 "*"。改为仅对白名单来源回显 Origin(同源部署下浏览器不发跨源请求,
   // 白名单为空时保持开发可用)。注意本服务无凭据类 header, 故不需要 Allow-Credentials。
   const origin = req.headers.origin;
@@ -298,6 +521,11 @@ const server = createServer(async (req, res) => {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({
       ok: true,
+      // 本服务是纯转发方, 没有任何"要加载/要预热"的阶段(不持模型、不持连接池),
+      // 因此进程活着 == 就绪, 无需另开 /readyz —— 另开一个把同一件事再说一遍的端点,
+      // 只会多一个"两者不一致时该信谁"的悬案。依赖(LLM/LiveKit/gateway)不可达**不**
+      // 计入 ready: 那时本服务依旧能签令牌、能转发, 摘掉它只会把局部故障放大成全站不可用。
+      ready: true,
       uptimeSec: Math.round(process.uptime()),
       auth: ALLOWED_ORIGINS.length > 0,
       internalAuth: INTERNAL_TOKEN.length > 0,
@@ -306,6 +534,81 @@ const server = createServer(async (req, res) => {
       auditView: AUDIT_VIEW_TOKEN.length > 0,
     }));
     return;
+  }
+
+  // ---- Phase 5.4: Prometheus 指标 ----
+  // 鉴权自理(不并进主鉴权块): 本服务对浏览器的接口一律零鉴权, 只有这个端点需要内部
+  // token —— 见 internalOk 注释。抓取方必须配 x-internal-token, 这是有意的。
+  //
+  // 只收录**本服务自己**的指标。房间数/参与者/转写条数等属于 gateway 的事实, 那边已经
+  // 有 livikit_rooms / livikit_participants / livikit_store_segments_total; 在这里重复
+  // 导出等于同一事实两个来源, 二者对不上时没人知道该信哪个。
+  if (url.pathname === "/metrics") {
+    if (!internalOk(req)) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "internal token required" }));
+      return;
+    }
+    const mem = process.memoryUsage();
+    const out = [];
+    const gauge = (name, help, value, labels = "") => {
+      out.push(`# HELP ${name} ${help}`, `# TYPE ${name} gauge`);
+      out.push(`${name}${labels ? `{${labels}}` : ""} ${num(value)}`);
+    };
+
+    gauge("livikit_token_service_up", "Always 1 when this service serves metrics.", 1);
+    gauge("livikit_token_service_uptime_seconds", "Process uptime.", process.uptime());
+    gauge("livikit_token_service_process_resident_bytes", "Resident set size.", mem.rss);
+    gauge("livikit_token_service_heap_used_bytes", "V8 heap currently in use.", mem.heapUsed);
+
+    // 配置开关(0/1): 部署后据此确认功能是否启用, 不必去翻日志或猜 .env。
+    // 只报"有没有配", 永不报配了什么 —— 值本身是机密。
+    gauge("livikit_token_llm_configured", "1 when LLM_API_KEY is set (qa can run).", LLM_API_KEY ? 1 : 0);
+    gauge("livikit_token_audit_view_enabled", "1 when AUDIT_VIEW_TOKEN is set (audit query enabled).", AUDIT_VIEW_TOKEN ? 1 : 0);
+    gauge("livikit_token_internal_auth", "1 when INTERNAL_TOKEN is set (/metrics requires it).", INTERNAL_TOKEN ? 1 : 0);
+    gauge("livikit_token_cors_restricted", "1 when ALLOWED_ORIGINS is non-empty.", ALLOWED_ORIGINS.length > 0 ? 1 : 0);
+
+    // "最近一次入会"距今多久, 而不是"现在有几场会"。本服务是无状态的转发方,
+    // 只有经手令牌签发时才看见会议 —— 用时间差表达活跃度, 既不需要维护房间集合
+    // (那会是个无界 Map 且永远不知道什么时候该清), 又能直接写告警规则
+    // (超过 N 小时无人入会 = 这套系统大概没在用)。从未发生过时是 0, 由看板自行判读。
+    gauge(
+      "livikit_token_last_join_timestamp_seconds",
+      "Unix time of the most recent successful join-token issue (0 = never).",
+      metrics.lastJoinAt ? metrics.lastJoinAt / 1000 : 0
+    );
+    gauge(
+      "livikit_token_last_llm_timestamp_seconds",
+      "Unix time of the most recent LLM call (0 = never).",
+      metrics.lastLlmAt ? metrics.lastLlmAt / 1000 : 0
+    );
+
+    renderCounters(out);
+    res.writeHead(200, {
+      "Content-Type": "text/plain; version=0.0.4; charset=utf-8",
+      "Cache-Control": "no-store",
+    });
+    res.end(out.join("\n") + "\n");
+    return;
+  }
+
+  // 端点调用计数: 放在鉴权之前, 这样 401/口令错/兜底 404 也计入"被调用过" ——
+  // 这些恰恰是排查时最想看的量(例如 401 突增意味着有个前端没带上口令)。
+  // 按 status 记 outcome, 标签取值仍是固定枚举(2xx/3xx/4xx/5xx)。
+  {
+    const ep = ENDPOINT_OF[url.pathname];
+    if (ep) {
+      const end = res.end.bind(res);
+      res.end = ((chunk, ...rest) => {
+        const cls = res.statusCode >= 500 ? "5xx" : res.statusCode >= 400 ? "4xx"
+          : res.statusCode >= 300 ? "3xx" : "2xx";
+        counter("livikit_token_requests_total", {
+          help: "Requests per API endpoint, by response class.",
+          labels: `endpoint="${ep}",outcome="${cls}"`,
+        });
+        return end(chunk, ...rest);
+      });
+    }
   }
 
   if (url.pathname === "/api/token" && req.method === "POST") {
@@ -359,6 +662,9 @@ const server = createServer(async (req, res) => {
     });
 
     const token = await at.toJwt();
+    // 入会即一次会议活动。记在签发成功后: 失败(缺参/房间读不到)不该算活动,
+    // 否则"有人拿脚本狂试房间名"会被误记成系统在被人使用。
+    metrics.lastJoinAt = Date.now();
     // 免 CA 隧道(localhost 纯 HTTP)客户端无法用 wss(证书不可信), 由 plain-frontend 转发时
     // 带上 X-Livekit-Insecure: 1, 这里改回明文 ws 直连 LiveKit
     const serverUrl =
@@ -403,17 +709,48 @@ const server = createServer(async (req, res) => {
       if (!rooms.length) return send(409, { error: "房间不存在(可能已无人)" });
       let meta = {};
       try { meta = JSON.parse(rooms[0].metadata || "{}"); } catch { meta = {}; }
-      // 新一轮会议(入会时带 seed/claimHost 的请求)清除上一场结束时遗留的标记,
-      // 否则结束后 5 分钟内(房间未因 empty_timeout 销毁)重开同名会议会被立即踢出
-      if (meta.ended && (payload.seed || payload.claimHost)) {
+      // ---- 新一轮会议判定 ----
+      // 只在「入会请求」(带 seed/claimHost) 上判定: 会中改开关的请求也走这个接口,
+      // 若也参与判定会把刚设的状态当场清掉。
+      //
+      // 判据不能只看 meta.ended —— 那份标记只有主持人点「结束会议」才会写。
+      // 全员直接关页面/离开时, 房间要等 empty_timeout(300s) 才销毁, 期间元数据整份留在
+      // 房里; 重开同名会议就被当成同一场继续, 于是上一场的 aiTranscribe/spkVoiceprint
+      // 直接透进新会议(症状: 新建会议 AI 转写默认就是开的, 与前端 useState(false) 相反)。
+      //
+      // 「房内是否还有别人」用 listParticipants 判定。注意**不能**用
+      // listRooms()[0].numParticipants: 实测 LiveKit v1.9 在按房间名过滤查询时该字段
+      // 恒为 0(连接 800ms 后仍为 0), 拿它判空会让每次入会都误判成新一轮, 把别人刚设的
+      // 会议级开关冲掉。listParticipants 则准确, 且本端已计入(故比对 identity 排除自己)。
+      //
+      // 两个判据分开是因为代价不同:
+      //   isFreshRound   —— 只认「房间新建」与「上一场显式结束」。据此重置 sessionStart
+      //                     (录音列表的本轮分界); 若也算上「房内只剩自己」, 单人会议中途
+      //                     刷新会把分界推到刷新时刻, 反而过滤掉本场更早的录音。
+      //   resetSwitches  —— 额外接受「房内只剩自己」。会议级开关属易失的会中偏好, 代价只是
+      //                     单人刷新后需重新点一次开, 换来不再泄漏上一场状态。
+      const isJoin = Boolean(payload.seed || payload.claimHost);
+      let aloneInRoom = false;
+      if (isJoin) {
+        const peers = await rsc.listParticipants(room);
+        aloneInRoom = peers.filter((p) => p.identity !== auth.identity).length === 0;
+      }
+      const isFreshRound = isJoin && (Boolean(meta.ended) || !meta.host);
+      const resetSwitches = isJoin && (isFreshRound || aloneInRoom);
+      if (isFreshRound) {
         delete meta.ended;
         delete meta.host;
         delete meta.sessionStart; // 会话起点随新一轮重置(随后 claimHost 分支重新写入)
       }
+      if (resetSwitches) {
+        // 会议级开关同属上一场: 清掉后由本次入会的 seed 重新播种
+        delete meta.aiTranscribe;
+        delete meta.asrModel;
+        delete meta.spkVoiceprint;
+      }
       if (typeof payload.aiTranscribe === "boolean") meta.aiTranscribe = payload.aiTranscribe;
       if (typeof payload.asrModel === "string" && payload.asrModel) meta.asrModel = payload.asrModel.slice(0, 64);
       if (typeof payload.spkVoiceprint === "boolean") meta.spkVoiceprint = payload.spkVoiceprint;
-      const isNewRound = Boolean(meta.ended && (payload.seed || payload.claimHost)) || !meta.host;
       if (payload.claimHost && !meta.host) {
         meta.host = String(payload.claimHost).slice(0, 128);
       }
@@ -421,7 +758,7 @@ const server = createServer(async (req, res) => {
       // 注意不能每次入会都刷新 —— 中途入会者会把分界推到当前时间, 反而把本场
       // 更早的录音过滤掉。房间在 empty_timeout(300s)内不销毁, 所以还需要
       // 响应里的 roomCreatedAt(房间重建即刷新)一起作为前端分界依据。
-      if (payload.claimHost && isNewRound) meta.sessionStart = new Date().toISOString();
+      if (payload.claimHost && isFreshRound) meta.sessionStart = new Date().toISOString();
       // seed: 新入会者的本地默认值, 仅在房间尚未设置时生效(不覆盖已有会议状态)
       if (payload.seed && typeof payload.seed === "object") {
         if (typeof meta.aiTranscribe !== "boolean" && typeof payload.seed.aiTranscribe === "boolean") meta.aiTranscribe = payload.seed.aiTranscribe;
@@ -569,7 +906,7 @@ const server = createServer(async (req, res) => {
   }
 
   // ---- 会议录制(代理 egress-ctl, 启停需主持人权限) ----
-  // 浏览器只与 token-service 同源通信, 由本服务转发到 egress-ctl(:7889):
+  // 浏览器只与 token-service 同源通信, 由本服务转发到 egress-ctl(:18889):
   //   POST /api/recording/start|stop  -> 验签 join token + 主持人双条件后转发(主持人专用)
   //   GET  /api/recordings[?room]     -> 全员可看(录制列表)
   //   GET  /api/recordings/:id/url    -> 全员可看(presigned 试听/下载)
@@ -699,24 +1036,28 @@ const server = createServer(async (req, res) => {
   // ---- 会议转写历史(代理 audio-gateway 持久化查询) ----
   // 前端实时字幕只含"本页面打开后"收到的事件, 总结/问答需整场记录时向本接口取。
   // 支持两种定位: ?room=X(该房间最近一场) / ?meetingId=N(指定历史场次, 历史会议页)
-  // ?all=1 关掉 HISTORY_MAX 截断: 该上限是为 LLM 问答上下文设的,
-  //   转写导出需要整场完整数据, 否则长会议导出会被悄悄截掉开头。
+  // ?all=1 关掉 HISTORY_MAX 截断: 该上限是为 LLM 问答上下文设的, 问答/导出都需要整场
+  //   完整数据 —— 否则长会议会被悄悄截掉开头, 而模型把残缺当成全貌(见 §11 的 4.4)。
+  // ?export=1 声明"这是导出"才记 transcript.export 审计。问答上下文每问必拉一次,
+  //   只是读全量(也是 all=1)却不能当导出记 —— 高频只读不该淹没审计(见 §11 5.3)。
   // resp: { room, count, segments: [{ participant, speaker, text, startMs, endMs }] }
   if (url.pathname === "/api/transcript-history" && req.method === "GET") {
     const room = String(url.searchParams.get("room") ?? "").trim();
     const meetingId = String(url.searchParams.get("meetingId") ?? "").trim();
     const all = url.searchParams.get("all") === "1";
+    // 只有显式声明导出才触发导出审计; 与 all 解耦, 让问答上下文也能拉全量数据
+    const isExport = url.searchParams.get("export") === "1";
     const send = (code, obj) => {
       res.writeHead(code, { "Content-Type": "application/json" });
       res.end(JSON.stringify(obj));
     };
     if (!room && !meetingId) return send(400, { error: "room or meetingId is required" });
-    // 导出(=all=1)才记审计: 问答每问一次就会拉一次历史, 那是高频正常调用,
+    // 导出(=export=1)才记审计: 问答每问一次就会拉一次历史, 那是高频正常调用,
     // 记进去只会把真正要查的那几条淹没。导出是"整场内容离开了会议边界"这个动作,
     // 才是要留痕的。身份用 readIdentity 而不是 verifyJoinToken —— 按 meetingId 取数时
     // 令牌房间与被读场次本就可能不同(历史页就是跨房读), 强行房间匹配会把身份丢成 null。
-    const who = all ? await readIdentity(req) : null;
-    if (all) {
+    const who = isExport ? await readIdentity(req) : null;
+    if (isExport) {
       audit(req, {
         action: "transcript.export",
         room: room || (who?.room ?? null) || null,
@@ -780,6 +1121,154 @@ const server = createServer(async (req, res) => {
       res.end(JSON.stringify({ error: `会议列表不可用: ${e.message}` }));
     }
     return;
+  }
+
+  // ---- 会议聊天落库(会中每条消息旁路上报一份; 实时收发仍走 LiveKit DataChannel) ----
+  // body: { room, text }
+  // 为什么由浏览器专门上报一次: gateway 看不到 LiveKit 房间里的 DataChannel 流量,
+  // 而本服务验过 join token —— 这里落库的 Actor 才是可信的发言人身份。
+  // 返回 202 且 fire-and-forget: 存档失败不回传浏览器(消息早已广播出去), 只在服务端
+  // 日志里留下失败痕迹。身份验签失败不拒绝: 与 qa 不同, 聊天是人人高频的动作,
+  // token 过期窗口内的消息照常存档, 只是 ActorKnown=0。
+  if (url.pathname === "/api/chat" && req.method === "POST") {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    let payload = {};
+    try {
+      payload = JSON.parse(body || "{}");
+    } catch {
+      payload = {};
+    }
+    const text = String(payload.text ?? "").trim().slice(0, 2000);
+    if (!text) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "text is required" }));
+      return;
+    }
+    const who = await readIdentity(req);
+    saveChat({
+      room: String(payload.room ?? "") || who?.room || null,
+      text,
+      actor: who?.identity ?? null,
+      actorKnown: Boolean(who),
+    });
+    res.writeHead(202, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
+
+  // ---- 某一场的问答记录(历史会议页回看; 代理 audio-gateway /qa) ----
+  // 与 /api/transcript-history 同一口径: 全员可看、不额外要口令 —— 问答内容是那场会议
+  // 转写的衍生, 能看到转写的人就能看到它, 在这里加一道闸门只会造成"转写看得见、
+  // 总结看不见"这种无法解释的割裂。
+  // 也刻意**不写审计**: 与问答态的 transcript-history 同理(见其注释), 高频只读浏览
+  // 记进去只会把真正要查的那几条淹没; 发起问答本身已经有 qa.ask 一条。
+  if (url.pathname === "/api/qa-history" && req.method === "GET") {
+    const send = (code, obj) => {
+      res.writeHead(code, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(obj));
+    };
+    const meetingId = String(url.searchParams.get("meetingId") ?? "").trim();
+    if (!/^\d+$/.test(meetingId)) return send(400, { error: "meetingId is required" });
+    try {
+      const r = await gwFetch(`${GATEWAY_HTTP}/qa?meetingId=${encodeURIComponent(meetingId)}`, {
+        signal: AbortSignal.timeout(8000),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) return send(r.status === 404 ? 404 : 502, { error: data?.error ?? `gateway HTTP ${r.status}` });
+      return send(200, data);
+    } catch (e) {
+      console.error(`[qa-history] 拉取失败 meeting=${meetingId}: ${e.message}`);
+      return send(502, { error: `问答记录不可用: ${e.message}` });
+    }
+  }
+
+  // ---- 某一场的 AI 纪要(决议/待办)读取与人工维护 ----
+  // 代理 gateway 的同名端点(见其注释: 为什么写入分「覆盖式」与「追加式」两条路)。
+  // 这里只鉴"参数形状"不动语义 —— 语义(去重、状态取值)在 gateway 的 store 里, 两处
+  // 各校验一遍迟早会写成两套口径。
+  //
+  // 刻意不校验"提问人是不是本场参会者": 与 /api/qa-history 同口径(能看到转写的人就能
+  // 看到它的衍生内容), 在这里加闸门只会造成"转写改不了、待办改得了"这类说不清的差异。
+  // 真正的越权控制等 5.1 SSO + 5.2 RBAC, 现在自研只会是假安全(见 5.3 口令那段推论)。
+  if (url.pathname === "/api/meeting-ai" && req.method === "GET") {
+    const send = (code, obj) => {
+      res.writeHead(code, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(obj));
+    };
+    const meetingId = String(url.searchParams.get("meetingId") ?? "").trim();
+    if (!/^\d+$/.test(meetingId)) return send(400, { error: "meetingId is required" });
+    try {
+      const r = await gwFetch(`${GATEWAY_HTTP}/meeting/${meetingId}/ai`, {
+        signal: AbortSignal.timeout(8000),
+      });
+      const data = await r.json().catch(() => ({}));
+      // 503 原样透传: 内存模式"查不到"与"这场确实没有纪要"必须能被界面区分
+      if (!r.ok) return send(r.ok ? 200 : r.status === 404 ? 404 : r.status === 503 ? 503 : 502, data?.error ? data : { error: `gateway HTTP ${r.status}` });
+      return send(200, data);
+    } catch (e) {
+      console.error(`[meeting-ai] 拉取失败 meeting=${meetingId}: ${e.message}`);
+      return send(502, { error: `会议纪要不可用: ${e.message}` });
+    }
+  }
+
+  //   PUT /api/meeting-ai/:meetingId/(todos|decisions)/:itemId
+  //       body { op:"status", status:"open"|"done" } | { op:"delete" }
+  const aiItemMatch = url.pathname.match(/^\/api\/meeting-ai\/(\d+)\/(todos|decisions)\/(\d+)$/);
+  if (aiItemMatch && req.method === "PUT") {
+    const [, meetingId, kind, itemId] = aiItemMatch;
+    const send = (code, obj) => {
+      res.writeHead(code, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(obj));
+    };
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    let payload = {};
+    try {
+      payload = JSON.parse(raw || "{}");
+    } catch {
+      payload = {};
+    }
+    try {
+      const r = await gwFetch(
+        `${GATEWAY_HTTP}/meeting/${meetingId}/ai/${kind}/${itemId}`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ op: payload.op, status: payload.status }),
+          signal: AbortSignal.timeout(8000),
+        }
+      );
+      const data = await r.json().catch(() => ({}));
+      // 404 必须原样透传而不是并成 502: 它的含义是"这条已经不属于这场了"(被人删过或
+      // 场次换过), 界面要据此提示刷新, 而不是报"服务不可用"让用户反复重试同一个操作。
+      return send(r.ok ? 200 : r.status === 400 ? 400 : r.status === 404 ? 404 : 502, data);
+    } catch (e) {
+      console.error(`[meeting-ai] 更新失败 meeting=${meetingId} ${kind}/${itemId}: ${e.message}`);
+      return send(502, { error: `会议纪要更新失败: ${e.message}` });
+    }
+  }
+
+  // ---- 某一场的聊天消息(历史会议页回看; 代理 audio-gateway /chat) ----
+  // 口径与 /api/qa-history 完全一致: 全员可看、不写审计 —— 聊天同样是那场比赛的衍生内容。
+  if (url.pathname === "/api/chat-history" && req.method === "GET") {
+    const send = (code, obj) => {
+      res.writeHead(code, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(obj));
+    };
+    const meetingId = String(url.searchParams.get("meetingId") ?? "").trim();
+    if (!/^\d+$/.test(meetingId)) return send(400, { error: "meetingId is required" });
+    try {
+      const r = await gwFetch(`${GATEWAY_HTTP}/chat?meetingId=${encodeURIComponent(meetingId)}`, {
+        signal: AbortSignal.timeout(8000),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) return send(r.status === 404 ? 404 : 502, { error: data?.error ?? `gateway HTTP ${r.status}` });
+      return send(200, data);
+    } catch (e) {
+      console.error(`[chat-history] 拉取失败 meeting=${meetingId}: ${e.message}`);
+      return send(502, { error: `聊天记录不可用: ${e.message}` });
+    }
   }
 
   // ---- Phase 5: 审计日志查询(面向浏览器, 需查看口令) ----
@@ -849,14 +1338,33 @@ const server = createServer(async (req, res) => {
         `state=${str(p.ctxState, 12)} input=${str(p.deviceLabel, 60)}#${str(p.deviceId, 12)} ` +
         `ua=${str(p.browser, 200)}`
     );
+    // 按浏览器累计"AEC 请求了却没生效"的次数。刻意只记这一件事、且不带 room/identity:
+    // 那些都在上面的单行日志里(人读的), 指标只要回答"这个部署里到底有没有设备 AEC 失效、
+    // 集中在哪个内核" —— 外放假字幕到底是 AEC 没生效还是网关门控在压, 看这条就够。
+    // 标签取 browser(前端探测出的固定几种), 不取 deviceId/label(高基数, 见注册表注释)。
+    if (p.echoCancellationRequested === true && p.echoCancellation === false) {
+      counter("livikit_token_capture_aec_ineffective_total", {
+        help: "Reports where echoCancellation was requested but the browser did not apply it.",
+        labels: `browser="${uaFamily(p.browser)}"`,
+      });
+    }
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ ok: true }));
     return;
   }
 
   // ---- 会议纪要问答/总结 ----
-  // body: { room, question, messages: [{ sender, text, ts }] }
-  // resp: { answer }  (Markdown 文本)
+  // body: { room?, meetingId?, question, speaker? }
+  // resp: { answer, coverage:{ totalSegs, coveredSegs, coveredFromMs, tailSegs,
+  //         tailDropped, compiledChunks, summaryRounds } }
+  //
+  // 上下文**全部由服务端组装**(不再接收前端上传的 messages)。改动前是前端把最近 500 条
+  // 转写打包上传(≈45 KB/问), 而 500 条只约等于 77 分钟 —— 一小时的会就丢前半段, 且
+  // prompt 里写着"仅保留最近 N 条", 模型以为整场就这么多, 于是把两小时的会自信地总结成
+  // 后半段。详见 docs/技术方案.md §11 4.4。
+  //
+  // 组装策略: 已摘好的滚动摘要(覆盖全场) + 游标之后的最近原文。窗口装不下时,
+  // 把未覆盖部分按轮次分块压成笔记(map)再合成(reduce), 而不是默默丢掉开头。
   if (url.pathname === "/api/qa" && req.method === "POST") {
     let body = "";
     for await (const chunk of req) body += chunk;
@@ -867,45 +1375,154 @@ const server = createServer(async (req, res) => {
       payload = {};
     }
     const question = String(payload.question ?? "").trim();
-    const messages = Array.isArray(payload.messages) ? payload.messages : [];
+    const speaker = String(payload.speaker ?? "").trim();
+    const room = String(payload.room ?? "").trim();
+    const meetingId = String(payload.meetingId ?? "").trim();
 
     const send = (code, obj) => {
       res.writeHead(code, { "Content-Type": "application/json" });
       res.end(JSON.stringify(obj));
     };
-    if (!messages.length) return send(200, { answer: "本次会议暂无转写内容，无法回答。" });
-    // 转写条数为个位数(<QA_MIN_SEGMENTS): 信息量不足以支撑有效总结, 服务端直接兜底
-    // (确定性判断, 不依赖模型自觉; 阈值可经 QA_MIN_SEGMENTS 调整)
-    if (messages.length < QA_MIN_SEGMENTS) {
-      return send(200, { answer: "本次会议转写内容较少，无法生成有效总结。" });
-    }
+    if (!room && !meetingId) return send(400, { error: "room or meetingId is required" });
     if (!LLM_API_KEY) return send(500, { error: "LLM_API_KEY 未配置（backend/token-service/.env）" });
 
-    // 问答会把整场转写发给**外部** LLM 网关 —— 这是一次会议内容离开系统边界的动作,
-    // 值得留痕(与导出同源)。放在所有兜底分支之后: 内容较少/无转写/无 key 这几种情况
-    // 压根没调用 LLM, 记一条"某人提交了问答"反而是噪声。
-    // 记的是问题本身而不是答案: 答案可能长达数千字且能从会话复现, 问题才是意图记录。
+    // 身份: 问答会把整场转写发给**外部** LLM 网关, 这是会议内容离开系统边界的动作,
+    // 值得留痕(与导出同源)。身份在组装上下文之前就读好 —— 组装失败也要知道是谁在问。
     const who = await readIdentity(req);
+
+    // ---- 取上下文(经 gateway /qa-context 一次取全) ----
+    // speaker 必须在这里就交给 gateway: 过滤(以及 totalSegs/tailTotal 的分母)在 SQL
+    // 侧做。先按全场取尾巴再自己筛, 会让「观点总结 · Alice」实际只覆盖她最后几句话,
+    // 而返回的覆盖数字仍是全场口径 —— 假覆盖范围(见 gateway 该端点的注释)。
+    let ctx;
+    try {
+      const qs = meetingId
+        ? `meetingId=${encodeURIComponent(meetingId)}`
+        : `room=${encodeURIComponent(room)}`;
+      const r = await gwFetch(
+        `${GATEWAY_HTTP}/qa-context?${qs}&tail=${QA_TAIL_SEGS}` +
+          (speaker ? `&speaker=${encodeURIComponent(speaker)}` : ""),
+        { signal: AbortSignal.timeout(10_000) }
+      );
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        // gateway 明确说"没这场次"时不要报 502: 前端据此区分"会还没开始"和"服务挂了"
+        return send(r.status === 404 ? 404 : 502, { error: data?.error ?? `gateway HTTP ${r.status}` });
+      }
+      ctx = data;
+    } catch (e) {
+      console.error(`[qa] 取上下文失败 room=${room} meeting=${meetingId}: ${e.message}`);
+      return send(502, { error: `转写上下文不可用: ${e.message}` });
+    }
+
+    // 发言人过滤在 gateway 的 SQL 侧做(见 /qa-context 的 speaker 参数注释): 先按全场取满
+    // 尾巴再筛人, 会让"观点总结"实际只覆盖该人最后几句话, 而覆盖范围数字仍是全场口径。
+    // 链路A 的筛选同样在那边完成(两个 store 实现都只查 Link='A'), 这里不再重复一遍口径。
+    const tail = Array.isArray(ctx.tail) ? ctx.tail : [];
+    const totalSegs = Number(ctx.totalSegs) || 0;
+
+    if (!totalSegs && !tail.length) {
+      return send(200, { answer: "本次会议暂无转写内容，无法回答。" });
+    }
+    // 转写条数为个位数(<QA_MIN_SEGMENTS): 信息量不足以支撑有效总结, 服务端直接兜底
+    // (确定性判断, 不依赖模型自觉; 阈值可经 QA_MIN_SEGMENTS 调整)
+    if (totalSegs && totalSegs < QA_MIN_SEGMENTS) {
+      return send(200, { answer: "本次会议转写内容较少，无法生成有效总结。" });
+    }
+
     audit(req, {
       action: "qa.ask",
-      room: String(payload.room ?? "") || who?.room || null,
-      detail: `问题: ${question.slice(0, 300)}｜上下文 ${messages.length} 段`,
+      room: ctx.room || room || who?.room || null,
+      detail: `问题: ${question.slice(0, 300)}｜本场 ${totalSegs} 段｜游标 ${ctx.coveredToSegId}`,
       actor: who?.identity ?? null,
       actorKnown: Boolean(who),
     });
 
     try {
-      const answer = await callLlm(question, messages);
-      return send(200, { answer });
+      const answer = await answerQuestion({
+        question,
+        speaker,
+        tail,
+        summaries: Array.isArray(ctx.summaries) ? ctx.summaries : [],
+        coverage: {
+          // 必须带上: map 步要靠它回 gateway 取被丢掉的原文。漏了不会报错, 只会让
+          // fetchDroppedSegments 静默返回空数组 —— 于是"该压缩的没压缩"而无人察觉。
+          meetingId: ctx.meetingId,
+          totalSegs,
+          coveredToSegId: Number(ctx.coveredToSegId) || 0,
+          tailTotal: Number(ctx.tailTotal) || 0,
+          tailDropped: Number(ctx.tailDropped) || 0,
+          firstSegMs: Number(ctx.firstSegMs) || 0,
+        },
+      });
+
+      // 留档放在答案生成之后、返回之前(但不阻塞返回): 只持久化真正产出正文的问答。
+      // coverage 一并落库: 翻记录的人必须能看出"这个答案不是全场的" —— 只有已用条数
+      // 没有分母, 120 条既可能是"整场就 120 条"也可能是"3 小时会议的最后 120 条"。
+      saveQa({
+        room: ctx.room || room || who?.room || null,
+        meetingId: ctx.meetingId ?? (meetingId || null),
+        question,
+        answer: answer.text,
+        actor: who?.identity ?? null,
+        actorKnown: Boolean(who),
+        speakerFilter: speaker || null,
+        contextSegs: answer.coverage.coveredSegs,
+        totalSegs: answer.coverage.totalSegs,
+        coveredFromMs: answer.coverage.coveredFromMs,
+      });
+      return send(200, { answer: answer.text, coverage: answer.coverage });
     } catch (e) {
       console.error(`[qa] LLM 调用失败: ${e.message}`);
       return send(502, { error: `LLM 调用失败: ${e.message}` });
     }
   }
 
+  // ---- 会中滚动摘要的**抽取端点**(仅供 audio-gateway 内网调用) ----
+  // body: { meetingId, room?, fromSegId }
+  // resp: { coveredToSegId, segCount, decisionsAdded, todosAdded,
+  //         decisionsSkipped, todosSkipped }   (字段名与 rollingSummary.js 的日志对齐)
+  //
+  // 为什么抽取动作在这里而触发在 gateway: 只有本服务持有 LLM 配置, 出网面维持在单一进程
+  // (gateway 因此继续不需要 egress 白名单)。取原文与落库都经 gateway 回传 —— 它是唯一
+  // 持有数据库连接的进程, 本服务不装 mssql(理由同 saveQa 注释)。
+  //
+  // 一次 LLM 调用**同时**产出「摘要 + 决议 + 待办」: 摘要是给问答续读用的, 决议/待办是给
+  // 纪要面板用的, 两者读的是同一段转写。拆成两次调用不会更准, 只会让同一批内容出网两遍。
+  if (url.pathname === "/internal/summarize" && req.method === "POST") {
+    const send = (code, obj) => {
+      res.writeHead(code, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(obj));
+    };
+    if (!internalOk(req)) return send(401, { error: "internal token required" });
+    if (!LLM_API_KEY) return send(500, { error: "LLM_API_KEY not configured" });
+
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    let payload = {};
+    try {
+      payload = JSON.parse(raw || "{}");
+    } catch {
+      payload = {};
+    }
+    const meetingId = Number(payload.meetingId);
+    const fromSegId = Number(payload.fromSegId) || 0;
+    if (!Number.isFinite(meetingId) || meetingId <= 0) return send(400, { error: "meetingId is required" });
+
+    try {
+      const result = await runSummaryRound({ meetingId, fromSegId });
+      return send(200, result);
+    } catch (e) {
+      // 状态码由 runSummaryRound 挂在 err.status 上; 没挂的一律 502(下游/模型问题),
+      // 让 gateway 那边的日志区分得出来"是我们没配好"还是"这一轮该重试"
+      console.error(`[summarize] #${meetingId} 抽取失败: ${e.message}`);
+      return send(e.status ?? 502, { error: e.message });
+    }
+  }
+
   res.writeHead(404, { "Content-Type": "application/json" });
   res.end(JSON.stringify({ error: "not found" }));
-});
+}
 
 // ---- 会议总结系统提示词（复用 jitsi/silan-asr-service/app/llm_service） ----
 const SYSTEM_PROMPT_BASE = `你是一个专业的会议纪要助手。你可以：
@@ -984,36 +1601,272 @@ function systemPrompt() {
   return SYSTEM_PROMPT_BASE + glossarySection();
 }
 
-// 将转写记录格式化为 LLM 输入；超长时从后往前保留最近的消息
-function buildUserPrompt(question, messages) {
-  let total = 0;
-  let truncated = false;
-  const selected = [];
-  for (const msg of [...messages].reverse()) {
-    const ts = Number(msg.ts) || Date.now();
-    const line = `[${new Date(ts).toLocaleTimeString("zh-CN", { hour12: false })}] ${msg.sender || "unknown"}：${msg.text || ""}`;
-    if (total + line.length > LLM_MAX_INPUT_CHARS) {
-      truncated = true;
-      // 一条都塞不下时仍保留最近一条(截断它自身): 否则模型只看到问题、
-      // 看不到任何转写, 在"不要拒答"的系统提示下只能编造内容
-      if (!selected.length) selected.push(line.slice(0, LLM_MAX_INPUT_CHARS));
-      break;
-    }
-    total += line.length;
-    selected.push(line);
-  }
-  selected.reverse();
+/**
+ * 组装上下文并回答一个问题(含超窗口的 map-reduce)。
+ *
+ * 三级降级, 依次放宽:
+ *   1. 滚动摘要 + 最近原文能塞进窗口 -> 一次调用。绝大多数会议走这条。
+ *   2. 塞不下 -> 把"摘要没覆盖、又装不进窗口"的那部分原文按轮次分块, 各压成笔记(map),
+ *      再连同摘要一起合成答案(reduce)。map 步串行而非常见并发, 见下方注释。
+ *   3. 分块数超过 QA_MAX_COMPILES -> 放弃压缩, 只用摘要 + 最近原文, 并在答案里如实写明
+ *      覆盖范围。**绝不**假装覆盖了全场。
+ *
+ * @returns {Promise<{text:string, coverage:object}>}
+ */
+async function answerQuestion({ question, speaker, tail, summaries, coverage }) {
+  const totalSegs = coverage.totalSegs;
+  const summaryLens = summaries.map((s) => String(s.summary ?? "").length);
+  const tailLines = tail.map(formatLine);
 
-  const parts = ["以下是会议的实时转写记录：\n"];
-  if (truncated) parts.push(`（会议记录较长，仅保留最近 ${selected.length} 条发言）\n`);
-  parts.push(selected.join("\n"));
-  parts.push(`\n用户的问题：${question || "请生成本次会议的总结。"}`);
-  return parts.join("\n");
+  const plan = planQaBudget({
+    summaryLens,
+    tailLines,
+    maxChars: LLM_MAX_INPUT_CHARS,
+    tailRatio: QA_TAIL_RATIO,
+  });
+  const keptSummaries = summaries.slice(Math.max(0, summaries.length - plan.keptSummaries));
+  const summaryBlocks = keptSummaries.map((s) => `[摘要段] ${s.summary}`);
+
+  // ---- 判定是否需要 map 步 ----
+  // 需要压缩的不是"摘要没覆盖的部分"，而是"摘要没覆盖、且**也装不进本次窗口**的部分"。
+  // 只看游标会误判: 游标为 0(从未摘过)的会议里, 若全部原文本来就装得进窗口, 那一次调用
+  // 就是完整的, 再跑一遍压缩只会引入失真与信息损失。
+  // 判据: 游标之后的总条数(tailTotal) 减去实际纳入窗口的条数, 差值就是被丢掉的数量。
+  const keptTail = plan.tail;
+  const tailSegsUsed = keptTail.length;
+  const missingSegs = Math.max(0, (coverage.tailTotal || 0) - tailSegsUsed);
+
+  let compiled = [];
+  let compiledChunks = 0;
+  // 「观点总结 · 某人」暂不做压缩: 需要压缩的原文得按发言人过滤后再分块, 而 gateway 的
+  // 区间取数(/transcript/tail)是全人口径 —— 拿全场片段压出来的笔记会混进别人的发言,
+  // 那比"少一段笔记"糟得多。此处如实标注覆盖不全(见 droppedSegs), 而不是给一个混了
+  // 别人观点的"某某的观点总结"。
+  if (missingSegs > 0 && !speaker) {
+    const dropped = await fetchDroppedSegments(coverage.meetingId, coverage.coveredToSegId, missingSegs);
+    const chunks = buildChunks(dropped, { maxChars: LLM_CHUNK_CHARS });
+    if (chunks.length && chunks.length <= QA_MAX_COMPILES) {
+      // 串行而不是并发: LLM 网关的 429 就发生在我们对它并发的时候, 而这一层的失败
+      // 代价不对称 —— 少压一个片段等于答案少一段内容, 而慢几秒只是用户多等一会儿。
+      for (const c of chunks) {
+        const note = await callLlmRaw({
+          system: COMPILE_SYSTEM_PROMPT + glossarySection(),
+          user: buildCompileUserPrompt(c.text, `${hhmmss(c.fromMs)} - ${hhmmss(c.toMs)}`),
+          task: "compile",
+        });
+        compiled.push(`【${hhmmss(c.fromMs)} 前后】${note}`);
+        compiledChunks += 1;
+      }
+    } else if (chunks.length) {
+      console.warn(
+        `[qa] 未覆盖片段 ${chunks.length} 块超过上限 ${QA_MAX_COMPILES}, ` +
+          `跳过压缩(答案将标注为部分覆盖)`
+      );
+    }
+  }
+
+  const user = buildQaUserPrompt({
+    question,
+    summaryBlocks,
+    compiled,
+    tail: keptTail,
+    coverage: {
+      totalSegs,
+      coveredSegs: coveredSegsOf({ summaries: keptSummaries, tailSegs: tailSegsUsed, speaker }),
+      coveredFromMs: coveredFromMsOf({ keptSummaries, tail, coverage }),
+      droppedSummaries: summaries.length - keptSummaries.length,
+    },
+  });
+
+  const promptChars = user.length;
+  if (promptChars > LLM_MAX_INPUT_CHARS) {
+    // 预算函数算出来的东西超了自己的预算 = 算法有 bug, 不是"会议太长"。
+    // 必须打出来: 沉默地发给模型, 表现是"模型悄悄少看了内容", 正是这一整套改动要消灭的东西。
+    console.warn(`[qa] 上下文 ${promptChars} 超出预算 ${LLM_MAX_INPUT_CHARS}(组装逻辑异常, 本次结果可能不完整)`);
+  }
+
+  const text = await callLlmRaw({ system: systemPrompt(), user, task: "qa" });
+
+  const coveredSegs = coveredSegsOf({ summaries: keptSummaries, tailSegs: tailSegsUsed, speaker });
+  const complete = coveredSegs >= totalSegs && totalSegs > 0;
+  return {
+    text,
+    coverage: {
+      totalSegs,
+      coveredSegs,
+      coveredFromMs: coveredFromMsOf({ keptSummaries, tail, coverage }),
+      summaryRounds: keptSummaries.length,
+      tailSegs: tailSegsUsed,
+      tailDropped: coverage.tailDropped || 0,
+      compiledChunks,
+      promptChars,
+      // 前端据此在答案下标注"本回答基于 xx:xx 起的 N 条发言"。complete 时不必标注。
+      complete,
+    },
+  };
 }
 
-async function callLlmOnce(question, messages) {
+/**
+ * 已覆盖条数 = 摘要覆盖条数 + 本次纳入的原文条数。
+ *
+ * 摘要表的 SegCount 是**每轮各自**的条数; 各轮区间无缝衔接且从第 0 条起, 所以求和就是
+ * 覆盖条数 —— 不需要 Id 到序号的映射(那要额外查一次库, 而这个数字只用于展示覆盖范围)。
+ * 传入的必须是**实际进入上下文**的摘要(keptSummaries): 用被丢弃的那些算分母, 等于把
+ * "没给模型看的内容"也算成覆盖 —— 那正是本次改动要消灭的谎报。
+ *
+ * 「观点总结 · 某人」是个例外, 必须单独排除在求和之外: 摘要摘的是**全场**讨论, 而这一支
+ * 的分母(totalSegs)是按该发言人过滤后的条数。两个口径相加会算出"覆盖了 300/80 条"这种
+ * 荒谬数字, 而荒谬的分母比没有分母更糟 —— 它会让人以为覆盖是完整的。
+ * 此时宁可少报(只报纳入的原文条数), 由 complete=false 逼出界面提示。
+ */
+function coveredSegsOf({ summaries, tailSegs, speaker }) {
+  if (speaker) return tailSegs;
+  return summaries.reduce((n, s) => n + (Number(s.segCount) || 0), 0) + tailSegs;
+}
+
+/** 覆盖起点: 用了摘要就是全场首条, 否则是本次纳入的第一条原文 */
+function coveredFromMsOf({ keptSummaries, tail, coverage }) {
+  if (keptSummaries.length) return coverage.firstSegMs || 0;
+  return tail.length ? Number(tail[0].startMs) || 0 : coverage.firstSegMs || 0;
+}
+
+/**
+ * 取"被窗口预算丢掉"的那段原文: 游标之后**最旧**的 count 条。
+ *
+ * 不需要额外的上界: 本次窗口纳入的是游标之后**最新**的 tailSegs 条, 而
+ * count == tailTotal - tailSegs, 所以"最旧的 count 条"与"最新的 tailSegs 条"正好互补 ——
+ * 既不重叠也不留空洞。反过来给它加个 Id 上界, 就是把这个算术关系抄第二遍, 抄错一次
+ * 就是一片内容被压缩两遍或一遍都没压。
+ *
+ * 失败一律退回空数组(而不是抛出): 压缩是"让答案更完整"的增益步骤, 它挂了应当退回到
+ * "只用摘要 + 最近原文并如实标注覆盖不全", 而不是让整个问答失败。
+ */
+async function fetchDroppedSegments(meetingId, afterSegId, count) {
+  if (!meetingId) return [];
+  const lim = Math.min(2000, Math.max(1, Math.trunc(count) || 200));
+  try {
+    const r = await gwFetch(
+      `${GATEWAY_HTTP}/transcript/tail?meetingId=${encodeURIComponent(meetingId)}` +
+        `&afterSegId=${Math.max(0, Number(afterSegId) || 0)}&limit=${lim}`,
+      { signal: AbortSignal.timeout(10_000) }
+    );
+    if (!r.ok) {
+      console.warn(`[qa] 取被丢弃片段失败(#${meetingId}, HTTP ${r.status}): 跳过压缩`);
+      return [];
+    }
+    const data = await r.json().catch(() => ({}));
+    return Array.isArray(data.segments) ? data.segments : [];
+  } catch (e) {
+    console.warn(`[qa] 取被丢弃片段异常(#${meetingId}): ${e.message}, 跳过压缩`);
+    return [];
+  }
+}
+
+/**
+ * 跑一轮会中滚动摘要: 取增量原文 -> 一次 LLM 抽取 -> 回传落库。
+ *
+ * 失败时**不推进游标**(异常抛出, gateway 侧的 inflight 释放后下一轮自然重试) ——
+ * 这是整套设计能自愈的关键: 摘要失败只是"这一轮的摘要还没做", 不是"这段会议记录丢了",
+ * 原文始终在库里, 下一轮会连着这段一起重摘。
+ */
+async function runSummaryRound({ meetingId, fromSegId }) {
+  // 取增量原文。上限与触发阈值(默认 150)同一量级, 收尾 flush 时可能超过一轮,
+  // 由 limit 截断; 被截掉的部分留在下一轮(游标只推进到**实际摘掉**的那条)。
+  const r = await gwFetch(
+    `${GATEWAY_HTTP}/transcript/tail?meetingId=${meetingId}&afterSegId=${fromSegId}&limit=400`,
+    { signal: AbortSignal.timeout(10_000) }
+  );
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(data?.error ?? `gateway HTTP ${r.status}`), { status: r.status });
+  const segments = Array.isArray(data.segments) ? data.segments : [];
+  if (!segments.length) {
+    // 游标之后没有新转写: 说明上一轮已覆盖到位(gateway 的计数与本查询之间的正常竞态)。
+    // 返回成功且不落库, 免得 gateway 把"没有活要干"计成一次失败。
+    return {
+      coveredToSegId: Number(data.coveredToSegId ?? fromSegId),
+      segCount: 0,
+      decisionsAdded: 0, todosAdded: 0, decisionsSkipped: 0, todosSkipped: 0,
+      skipped: "no new segments",
+    };
+  }
+
+  const chunks = buildChunks(segments, { maxChars: LLM_CHUNK_CHARS });
+  let coveredToSegId = fromSegId;
+  let segCount = 0;
+  const totals = { decisionsAdded: 0, todosAdded: 0, decisionsSkipped: 0, todosSkipped: 0 };
+
+  for (const chunk of chunks) {
+    if (!Number.isFinite(chunk.toId) || chunk.toId <= coveredToSegId) continue;
+    const raw = await callLlmRaw({
+      system: EXTRACT_SYSTEM_PROMPT + glossarySection(),
+      user: buildExtractUserPrompt(chunk.text, `${hhmmss(chunk.fromMs)} - ${hhmmss(chunk.toMs)}`),
+      task: "extract",
+    });
+    const parsed = parseExtraction(raw);
+    // 解析失败必须抛出而非跳过这一块: 跳过等于"这段没摘但游标照推", 那部分内容就永久
+    // 进不了摘要了。抛出去 -> 本轮整段不推进 -> 下一轮连这段一起重摘。
+    if (!parsed.ok) throw Object.assign(new Error(`抽取结果不可用: ${parsed.error}`), { status: 502 });
+
+    // 顺序很关键: **先落纪要、再落摘要**。摘要一落库游标就前移, 若这之后纪要写失败,
+    // 这段转写再也不会被重摘 -> 决议/待办永久缺失。反过来最坏是"同一批条目被摘两遍",
+    // 而 appendMeetingAi 按 TextKey 去重, 后果只是多几条可人工删除的重复。
+    const ai = await postGateway("/meeting", meetingId, "/ai/append", {
+      decisions: parsed.decisions,
+      todos: parsed.todos.map((t) => ({ ...t, status: "open" })),
+    });
+    totals.decisionsAdded += ai.decisionsAdded;
+    totals.decisionsSkipped += ai.decisionsSkipped;
+    totals.todosAdded += ai.todosAdded;
+    totals.todosSkipped += ai.todosSkipped;
+
+    const sum = await postGateway("/summary", null, "", {
+      meetingId,
+      fromSegId: chunk.fromId ?? coveredToSegId,
+      toSegId: chunk.toId,
+      segCount: chunk.count,
+      summary: parsed.summary,
+    });
+    if (!sum.ok) throw Object.assign(new Error(sum.error ?? "摘要落库失败"), { status: 503 });
+
+    coveredToSegId = chunk.toId;
+    segCount += chunk.count;
+  }
+
+  return { meetingId, coveredToSegId, segCount, ...totals };
+}
+
+/**
+ * 经 gateway 写库(POST)。base + /:id + suffix 三段拼出路径, 只在这里统一处理
+ * "HTTP 不 ok 时怎么报错", 免得 /summary 与 /ai/append 两处各写一遍状态码判断。
+ */
+async function postGateway(base, id, suffix, payload) {
+  const url = `${GATEWAY_HTTP}${base}${id != null ? `/${id}` : ""}${suffix}`;
+  const r = await gwFetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(10_000),
+  }).catch((err) => {
+    throw Object.assign(new Error(`gateway 不可达: ${err.message}`), { status: 502 });
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(data?.error ?? `gateway HTTP ${r.status}`), { status: r.status });
+  return data;
+}
+
+/**
+ * 一次 LLM 调用(不重试)。提示词由调用方给全, 本函数只负责出网、超时与耗时指标。
+ *
+ * 为什么改成"调用方给完整 prompt"而不是继续传 (question, messages): 现在同一个模型
+ * 要跑三类任务 —— 问答、结构化抽取、片段压缩。它们的系统提示词与输入格式都不同, 若都
+ * 挤进 buildUserPrompt, 就得在里面按 task 分叉; 而这三条路径的**预算算法**也各不相同
+ * (问答要留摘要 + 尾巴, 抽取按块, 压缩按片段)。把"怎么拼"留在各调用点、"怎么调"收在
+ * 这里, 才不会出现问答改一处、抽取照着抄一遍却抄漏重试的处境。
+ */
+async function callLlmRawOnce({ system, user }) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), LLM_TIMEOUT_MS);
+  const startedAt = process.hrtime.bigint();
   try {
     const resp = await fetch(`${LLM_BASE_URL}/chat/completions`, {
       method: "POST",
@@ -1025,8 +1878,8 @@ async function callLlmOnce(question, messages) {
       body: JSON.stringify({
         model: LLM_MODEL,
         messages: [
-          { role: "system", content: systemPrompt() },
-          { role: "user", content: buildUserPrompt(question, messages) },
+          { role: "system", content: system },
+          { role: "user", content: user },
         ],
         temperature: LLM_TEMPERATURE,
         max_tokens: LLM_MAX_TOKENS,
@@ -1040,23 +1893,47 @@ async function callLlmOnce(question, messages) {
     return String(data?.choices?.[0]?.message?.content ?? "").trim() || "（模型未返回内容）";
   } finally {
     clearTimeout(timer);
+    // 单次尝试(含失败/超时)都计入耗时: 网关 5xx 往往也是拖满超时的, 只记成功会把
+    // "每次都卡 60s 然后失败"这种最该告警的形态显示成"平均耗时 0"。
+    observe("livikit_token_llm_call_duration_seconds",
+      Number(process.hrtime.bigint() - startedAt) / 1e9,
+      { help: "Duration of one LLM gateway attempt (any outcome)." });
   }
 }
 
-// SiLAN 网关偶发 5xx / 网络抖动: 5xx、429 与网络类错误做退避重试; 4xx 直接失败
-async function callLlm(question, messages) {
+/**
+ * 带退避重试的 LLM 调用。5xx、429 与网络类错误重试; 4xx 直接失败。
+ * @param {object} p
+ * @param {string} p.system 系统提示词(已含术语表, 由调用方拼好)
+ * @param {string} p.user   用户消息全文
+ * @param {string} p.task   固定枚举: qa | extract | compile —— 只用于指标标签
+ */
+async function callLlmRaw({ system, user, task = "qa" }) {
   let lastErr;
   for (let i = 0; i < Math.max(1, LLM_RETRIES); i++) {
     try {
-      return await callLlmOnce(question, messages);
+      const out = await callLlmRawOnce({ system, user });
+      metrics.lastLlmAt = Date.now();
+      counter("livikit_token_llm_results_total", {
+        help: 'LLM calls by final outcome (after retries). Labels: qa|extract|compile.',
+        labels: `outcome="ok",task="${task}"`,
+      });
+      return out;
     } catch (e) {
       lastErr = e;
       const retryable = !e.status || e.status >= 500 || e.status === 429;
       if (!retryable || i === LLM_RETRIES - 1) break;
-      console.warn(`[qa] LLM 调用失败(第 ${i + 1} 次), 退避后重试: ${e.message}`);
+      console.warn(`[llm:${task}] 调用失败(第 ${i + 1} 次), 退避后重试: ${e.message}`);
       await new Promise((r) => setTimeout(r, LLM_RETRY_DELAY_MS * (i + 1)));
     }
   }
+  // 按**最终**结果计一次(不是每次尝试): 重试次数已经体现在耗时指标的样本数里,
+  // 结果计数若跟着重试走, "ok 很多但 error 也不少"就分不清是网关抖了一下还是真持续坏了。
+  metrics.lastLlmAt = Date.now();
+  counter("livikit_token_llm_results_total", {
+    help: 'LLM calls by final outcome (after retries). Labels: qa|extract|compile.',
+    labels: `outcome="error",task="${task}"`,
+  });
   throw lastErr;
 }
 

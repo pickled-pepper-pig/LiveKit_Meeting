@@ -45,6 +45,25 @@ export function normAiItems(items, { withStatus = false } = {}) {
   return out;
 }
 
+/**
+ * 纪要项的去重键: 规范化正文(去空白/标点、转小写)。
+ *
+ * 为什么要有这么一列: 滚动摘要是**周期性重复抽取**(每 150 条一轮), 同一个待办在
+ * "讨论中"和"结论确认"两轮里都会被抽出来一次, 措辞还略有不同。不去重的话, 一场两小时
+ * 的会议能攒出几十条近似重复的待办, 用户只会把整个面板当噪声忽略 —— 那比不做还糟。
+ *
+ * 刻意只做**完全等价**的规范化(标点/空白/大小写), 不做语义相似判定:
+ * "下周三前给出报表" 与 "报表下周三给" 会被判成两条并都留下。宁可重复, 不可误合并 ——
+ * 多出来的一条人工顺手删掉就行, 被误合并掉的那条是**静默的数据丢失**, 事后无从发现。
+ */
+export function normAiKey(text) {
+  return String(text ?? "")
+    .toLowerCase()
+    .replace(/[\s\u3000]+/g, "")
+    .replace(/[.,;:!?、。，；：！？"'“”‘’()（）\[\]【】《》~·\-—_]/g, "")
+    .slice(0, 200);
+}
+
 class MemoryTranscriptStore {
   constructor() {
     this.current = new Map();         // room -> 当前这一场 meeting row
@@ -53,6 +72,9 @@ class MemoryTranscriptStore {
     this.segments = new Map();        // room -> segment row[]
     this.decisions = new Map();       // meetingId -> decision row[]  (Phase 4 AI 纪要)
     this.todos = new Map();           // meetingId -> todo row[]      (Phase 4 AI 纪要)
+    this.qa = new Map();              // meetingId -> qa row[]        (会议问答留档)
+    this.chat = new Map();            // meetingId -> chat row[]      (会议聊天留档)
+    this.rolling = new Map();         // meetingId -> 滚动摘要轮次 row[] (见 MeetingRollingSummary)
     this._id = 0;                     // 模拟 BIGINT IDENTITY
   }
 
@@ -84,12 +106,16 @@ class MemoryTranscriptStore {
     return this.current.get(room) ?? this._insertMeeting(room);
   }
 
-  /** 场次最后活动时间(最后一条转写落库时间; 无转写则用开始时间) */
+  /** 场次最后活动时间(最后一条转写/聊天落库时间; 都没有则用开始时间) */
   _lastActivity(m) {
     const rows = this.segments.get(m.roomName) ?? [];
     let last = new Date(m.startedAt).getTime();
     for (const r of rows) {
       if (r.meetingId !== m.id) continue;
+      const t = new Date(r.createdAt).getTime();
+      if (t > last) last = t;
+    }
+    for (const r of this.chat.get(m.id) ?? []) {
       const t = new Date(r.createdAt).getTime();
       if (t > last) last = t;
     }
@@ -220,6 +246,8 @@ class MemoryTranscriptStore {
       .map((m) => ({
         ...m,
         segmentCount: (this.segments.get(m.roomName) ?? []).filter((r) => r.meetingId === m.id).length,
+        qaCount: (this.qa.get(m.id) ?? []).length,
+        chatCount: (this.chat.get(m.id) ?? []).length,
       }))
       .sort((a, b) => b.startedAt - a.startedAt);
   }
@@ -254,6 +282,8 @@ class MemoryTranscriptStore {
         startedAt: m.startedAt,
         endedAt: m.endedAt ?? null,
         segmentCount: m.segmentCount,
+        qaCount: m.qaCount ?? 0,
+        chatCount: m.chatCount ?? 0,
         participantCount: m.participantCount ?? null,
         recCount: 0,
         recordings: [],
@@ -305,6 +335,49 @@ class MemoryTranscriptStore {
     return { ok: true, meetingId: mid, titleUpdated, decisions: decisionCount, todos: todoCount };
   }
 
+  /**
+   * 追加纪要项(决议/待办) —— 与 SqlServerTranscriptStore.appendMeetingAi 同构。
+   *
+   * 与 saveMeetingAi 的区别是全部的意义所在: 那个是**覆盖式重写**(先删后插), 服务于
+   * "用户点重新生成"这种一次性、全量的动作; 滚动摘要是**周期性重复抽取**(每 150 条一轮),
+   * 若沿用覆盖式, 一场两小时的会议会把用户刚勾掉的待办 Status 清回 open 十几次 ——
+   * 那等于告诉用户"别在这个界面上做任何操作"。
+   *
+   * 因此本方法只有三个约束: 只新增、按 TextKey 去重、永不改动或删除已有行。
+   * 人工编辑(勾选/删除/改措辞)因此天然安全 —— 不需要"保留人工编辑"的特殊逻辑,
+   * 因为这里根本没有会碰到已有行的代码路径。
+   */
+  async appendMeetingAi(meetingId, payload = {}) {
+    const mid = Number(meetingId);
+    const res = { ok: false, meetingId: mid, decisionsAdded: 0, todosAdded: 0, decisionsSkipped: 0, todosSkipped: 0 };
+    if (!this.meetingLog.some((x) => x.id === mid)) return { ...res, error: `meeting ${mid} not found` };
+
+    const append = (items, bucket, withStatus) => {
+      const rows = this[bucket].get(mid) ?? [];
+      // 已存在的键: 库里的 + 本批内先出现的。本批内也要去重 —— 模型一轮里就可能
+      // 把同一条待办抄两遍, 只跟库比会一次插进两条。
+      const seen = new Set(rows.map((r) => r.textKey).filter(Boolean));
+      let added = 0, skipped = 0;
+      for (const it of normAiItems(items, { withStatus })) {
+        const key = normAiKey(it.text);
+        if (key && seen.has(key)) { skipped++; continue; }
+        rows.push({ id: this._nextId(), meetingId: mid, ...it, textKey: key || null, createdAt: this._now() });
+        if (key) seen.add(key);
+        added++;
+      }
+      this[bucket].set(mid, rows);
+      return { added, skipped };
+    };
+
+    const d = payload.decisions != null ? append(payload.decisions, "decisions", false) : { added: 0, skipped: 0 };
+    const t = payload.todos != null ? append(payload.todos, "todos", true) : { added: 0, skipped: 0 };
+    return {
+      ok: true, meetingId: mid,
+      decisionsAdded: d.added, decisionsSkipped: d.skipped,
+      todosAdded: t.added, todosSkipped: t.skipped,
+    };
+  }
+
   /** 读取某一场的 AI 纪要; 场次不存在返回 null(与 getMeetingById 一致) */
   async getMeetingAi(meetingId) {
     const mid = Number(meetingId);
@@ -316,6 +389,268 @@ class MemoryTranscriptStore {
       title: m.title ?? null,
       decisions: (this.decisions.get(mid) ?? []).map((r) => ({ ...r })),
       todos: (this.todos.get(mid) ?? []).map((r) => ({ ...r })),
+    };
+  }
+
+  /**
+   * 落一轮问答 —— 与 SqlServerTranscriptStore.appendQa 同构。
+   *
+   * 与 saveAudit 的取舍刻意相反(那边内存模式只打日志不留存): 审计是只写不改的无上限
+   * 流水, 存进无上限 Map 只会随长跑吃内存; 问答是**会议内容的一部分**, 与转写同级 ——
+   * 转写在内存模式下落 Map, 问答就该下落点相同。否则 DB_ENABLED=false 的演示环境里
+   * 历史页的问答 Tab 会恒定显示"没有记录", 那不是"没数据", 是实现漏了一半。
+   * 生命周期与其余内存数据一致: 进程重启即清。
+   */
+  async appendQa(e = {}) {
+    const room = e.room ? String(e.room).slice(0, 128) : null;
+    const question = typeof e.question === "string" ? e.question.trim() : "";
+    const answer = typeof e.answer === "string" ? e.answer : "";
+    const bad = { ok: false, id: -1 };
+    if (!question || !answer) return { ...bad, error: "question and answer are required" };
+
+    let mid = Number.isFinite(Number(e.meetingId)) && Number(e.meetingId) > 0
+      ? Number(e.meetingId)
+      : null;
+    if (mid != null) {
+      if (!this.meetingLog.some((x) => x.id === mid)) return { ...bad, error: `meeting ${mid} not found` };
+    } else {
+      if (!room) return { ...bad, error: "room or meetingId is required" };
+      // 该房间最近一场(与 SQL 侧 _currentMeetingId 同口径); 没有场次就报错, 不凭空造
+      const latest = [...this.meetingLog].reverse().find((x) => x.roomName === room);
+      if (!latest) return { ...bad, error: `no meeting row for room ${room}` };
+      mid = latest.id;
+    }
+
+    const row = {
+      id: this._nextId(),
+      meetingId: mid,
+      actor: e.actor ? String(e.actor).slice(0, 128) : null,
+      actorKnown: !!e.actorKnown,
+      question: question.slice(0, 1024),
+      answer,
+      speakerFilter: e.speakerFilter ? String(e.speakerFilter).slice(0, 128) : null,
+      contextSegs: Math.max(0, Math.trunc(Number(e.contextSegs) || 0)),
+      // 覆盖范围(见 SQL 侧同名两列注释): 只有分母才能说明"这个答案覆盖了全场吗"
+      totalSegs: Number.isFinite(Number(e.totalSegs)) ? Math.max(0, Math.trunc(Number(e.totalSegs))) : null,
+      coveredFromMs: Number.isFinite(Number(e.coveredFromMs)) ? Math.trunc(Number(e.coveredFromMs)) : null,
+      createdAt: this._now(),
+    };
+    if (!this.qa.has(mid)) this.qa.set(mid, []);
+    this.qa.get(mid).push(row);
+    return { ok: true, id: row.id, meetingId: mid, createdAt: row.createdAt };
+  }
+
+  /** 某一场的问答记录; 场次不存在返回 null(与 getMeetingAi 一致) */
+  async listQa(meetingId) {
+    const mid = Number(meetingId);
+    const m = this.meetingLog.find((x) => x.id === mid);
+    if (!m) return null;
+    return {
+      meetingId: mid,
+      roomName: m.roomName,
+      items: (this.qa.get(mid) ?? []).map((r) => ({ ...r })),
+    };
+  }
+
+  /**
+   * 落一条聊天消息 —— 与 SqlServerTranscriptStore.appendChat 同构。
+   * 场次定位与 appendQa 相反: 走 _meetingForJoin **自动建场次**(宽限内复用最近一场,
+   * 否则新开一场)。聊天留存的理由与 SQL 侧注释一致。
+   */
+  async appendChat(e = {}) {
+    const room = e.room ? String(e.room).slice(0, 128) : null;
+    const text = typeof e.text === "string" ? e.text.trim() : "";
+    const bad = { ok: false, id: -1 };
+    if (!room || !text) return { ...bad, error: "room and text are required" };
+
+    const meeting = this._meetingForJoin(room);
+    const row = {
+      id: this._nextId(),
+      meetingId: meeting.id,
+      actor: e.actor ? String(e.actor).slice(0, 128) : null,
+      actorKnown: !!e.actorKnown,
+      text: text.slice(0, 2000),
+      createdAt: this._now(),
+    };
+    if (!this.chat.has(meeting.id)) this.chat.set(meeting.id, []);
+    this.chat.get(meeting.id).push(row);
+    return { ok: true, id: row.id, meetingId: meeting.id, createdAt: row.createdAt };
+  }
+
+  /** 某一场的聊天消息; 场次不存在返回 null(与 listQa 一致) */
+  async listChat(meetingId) {
+    const mid = Number(meetingId);
+    const m = this.meetingLog.find((x) => x.id === mid);
+    if (!m) return null;
+    return {
+      meetingId: mid,
+      roomName: m.roomName,
+      items: (this.chat.get(mid) ?? []).map((r) => ({ ...r })),
+    };
+  }
+
+  /**
+   * 与 SqlServerTranscriptStore.listSegmentsAfter 同构: 某场 afterSegId 之后的转写
+   * (链路A, 按 Id 升序)。区间用 Id 而非 EndMs 的理由见 SQL 侧注释。
+   */
+  async listSegmentsAfter(meetingId, afterSegId = 0, limit = 2000) {
+    const mid = Number(meetingId);
+    const after = Number(afterSegId) || 0;
+    const lim = Math.max(1, Math.min(5000, Math.trunc(limit) || 2000));
+    const rows = [];
+    for (const list of this.segments.values()) {
+      for (const r of list) {
+        if (r.meetingId === mid && String(r.link ?? "A") === "A" && r.id > after) {
+          rows.push({
+            id: r.id,
+            speaker: r.speaker ?? r.participant ?? "",
+            text: r.text ?? "",
+            startMs: Number(r.startMs) || 0,
+            endMs: Number(r.endMs) || 0,
+          });
+        }
+      }
+    }
+    rows.sort((a, b) => a.id - b.id);
+    return rows.slice(0, lim);
+  }
+
+  /**
+   * 与 SqlServerTranscriptStore.listRecentSegmentsAfter 同构: 某场 afterSegId 之后的
+   * **最近** limit 条(按 Id 升序返回)。两个取法的分工见 SQL 侧注释。
+   */
+  async listRecentSegmentsAfter(meetingId, afterSegId = 0, limit = 400, speaker = "") {
+    const mid = Number(meetingId);
+    const after = Number(afterSegId) || 0;
+    const lim = Math.max(1, Math.min(2000, Math.trunc(limit) || 400));
+    const sp = typeof speaker === "string" ? speaker.trim() : "";
+    const rows = [];
+    for (const list of this.segments.values()) {
+      for (const r of list) {
+        if (r.meetingId !== mid || String(r.link ?? "A") !== "A" || r.id <= after) continue;
+        if (sp && (r.speaker ?? r.participant) !== sp && r.participant !== sp) continue;
+        rows.push({
+          id: r.id,
+          speaker: r.speaker ?? r.participant ?? "",
+          text: r.text ?? "",
+          startMs: Number(r.startMs) || 0,
+          endMs: Number(r.endMs) || 0,
+        });
+      }
+    }
+    rows.sort((a, b) => a.id - b.id);
+    return rows.slice(-lim);
+  }
+
+  /**
+   * 与 SqlServerTranscriptStore.firstSegmentMs 同构: 某场最早一条转写(链路A)的时间。
+   */
+  async firstSegmentMs(meetingId) {
+    const mid = Number(meetingId);
+    let min = null;
+    for (const list of this.segments.values()) {
+      for (const r of list) {
+        if (r.meetingId !== mid || String(r.link ?? "A") !== "A") continue;
+        const t = Number(r.startMs) || 0;
+        if (min == null || t < min) min = t;
+      }
+    }
+    return min;
+  }
+
+  /**
+   * 与 SqlServerTranscriptStore.countSegmentsAfter 同构: 某场在 afterSegId 之后还有
+   * 多少条转写(链路A)。判定口径必须一致 —— 触发滚动摘要用的是同一个数字, 两边算法
+   * 不同的话 DB_ENABLED 一开一关会得到完全不同的摘要频率。
+   */
+  async countSegmentsAfter(meetingId, afterSegId = 0, speaker = "") {
+    const mid = Number(meetingId);
+    const after = Number(afterSegId) || 0;
+    const sp = typeof speaker === "string" ? speaker.trim() : "";
+    let n = 0;
+    for (const rows of this.segments.values()) {
+      for (const r of rows) {
+        if (r.meetingId !== mid || String(r.link ?? "A") !== "A" || r.id <= after) continue;
+        if (sp && (r.speaker ?? r.participant) !== sp && r.participant !== sp) continue;
+        n++;
+      }
+    }
+    return n;
+  }
+
+  /**
+   * 人工维护单条纪要 —— 与 SqlServerTranscriptStore.updateMeetingAiItem 同构。
+   * 刻意只给"改状态"和"删一条"两个窄口(理由见 SQL 侧注释), 不做整表重写。
+   */
+  async updateMeetingAiItem(meetingId, kind, itemId, op, status) {
+    const mid = Number(meetingId);
+    const bad = { ok: false, affected: 0 };
+    const bucket = kind === "todos" ? "todos" : kind === "decisions" ? "decisions" : null;
+    if (!bucket) return { ...bad, error: "kind must be decisions or todos" };
+    if (op !== "status" && op !== "delete") return { ...bad, error: "op must be status or delete" };
+    if (op === "status") {
+      if (kind !== "todos") return { ...bad, error: "only todos have a status" };
+      if (status !== "open" && status !== "done") return { ...bad, error: "status must be open or done" };
+    }
+    const id = Number(itemId);
+    if (!Number.isFinite(id) || id <= 0) return { ...bad, error: "itemId is required" };
+
+    const rows = this[bucket].get(mid) ?? [];
+    const i = rows.findIndex((r) => r.id === id);
+    if (i < 0) return { ok: true, affected: 0 };
+    if (op === "delete") rows.splice(i, 1);
+    else rows[i] = { ...rows[i], status };
+    return { ok: true, affected: 1 };
+  }
+
+  /**
+   * 落一轮会中滚动摘要 —— 与 SqlServerTranscriptStore.appendRollingSummary 同构。
+   *
+   * 按 SegId 区间存(理由见 SQL 侧建表注释)。内存模式下这个表示法同样成立:
+   * 游标 = 已有轮次的最大 toSegId, 不需要额外状态, 因此"下一轮从哪继续"这个问题
+   * 在两种实现里的答案是一样的。
+   */
+  async appendRollingSummary(e = {}) {
+    const mid = Number(e.meetingId);
+    const bad = { ok: false, id: -1 };
+    if (!Number.isFinite(mid) || mid <= 0) return { ...bad, error: "meetingId is required" };
+    if (!this.meetingLog.some((x) => x.id === mid)) return { ...bad, error: `meeting ${mid} not found` };
+    const summary = typeof e.summary === "string" ? e.summary.trim() : "";
+    if (!summary) return { ...bad, error: "summary is required" };
+    const toSegId = Math.trunc(Number(e.toSegId));
+    if (!Number.isFinite(toSegId)) return { ...bad, error: "toSegId is required" };
+
+    const rows = this.rolling.get(mid) ?? [];
+    const row = {
+      id: this._nextId(),
+      meetingId: mid,
+      fromSegId: Number.isFinite(Number(e.fromSegId)) ? Math.trunc(Number(e.fromSegId)) : 0,
+      toSegId,
+      segCount: Math.max(0, Math.trunc(Number(e.segCount) || 0)),
+      summary,
+      createdAt: this._now(),
+    };
+    rows.push(row);
+    this.rolling.set(mid, rows);
+    return { ok: true, id: row.id, meetingId: mid, createdAt: row.createdAt };
+  }
+
+  /**
+   * 某一场的滚动摘要(按区间升序) + 已摘要进度。
+   * @returns {Promise<{meetingId,roomName,coveredToSegId,items}|null>} 场次不存在返回 null
+   */
+  async getRollingSummary(meetingId) {
+    const mid = Number(meetingId);
+    const m = this.meetingLog.find((x) => x.id === mid);
+    if (!m) return null;
+    const items = (this.rolling.get(mid) ?? []).map((r) => ({ ...r }));
+    return {
+      meetingId: mid,
+      roomName: m.roomName,
+      // 与 SQL 侧同口径: 取最大 toSegId 而不是最后一条的 —— Map 的插入顺序在并发
+      // (两轮抽取同时在飞)下不保证等于区间顺序。
+      coveredToSegId: items.reduce((mx, r) => Math.max(mx, r.toSegId), 0),
+      items,
     };
   }
 

@@ -21,7 +21,7 @@ import { readFileSync, existsSync } from "node:fs";
 import { WebSocket as RawWebSocket } from "ws";
 import { MemoryTranscriptStore, normAiItems } from "../src/persistence/transcriptStore.js";
 import { SqlServerTranscriptStore } from "../src/persistence/sqlServerStore.js";
-// gateway(:7882) 已启用内部鉴权: WS 握手加 header, fetch 自动带 token
+// gateway(:18882) 已启用内部鉴权: WS 握手加 header, fetch 自动带 token
 import { markInternalPort, patchWebSocket } from "../../../tests/lib/internal-auth.mjs";
 const WebSocket = patchWebSocket(RawWebSocket);
 
@@ -99,6 +99,21 @@ console.log("\n== MemoryTranscriptStore (DB_ENABLED=false 同构实现) ==");
   ok("场次不存在 -> error 且 ok=false", (await s.saveMeetingAi(999999, { title: "x" })).error?.includes("not found"));
   ok("场次不存在读取 -> null", (await s.getMeetingAi(999999)) === null);
   ok("stats 暴露 decisions/todos", (await s.stats()).decisions === 1);
+
+  // ---- 窄口: 人工勾选/删除(滚动摘要是周期性写入, 只有窄口能改, 见 appendMeetingAi) ----
+  await s.saveMeetingAi(mid, { decisions: [{ text: "决议A" }], todos: [{ text: "待办1" }, { text: "待办2" }] });
+  ai = await s.getMeetingAi(mid);
+  const t1 = ai.todos.find((t) => t.text === "待办1");
+  ok("窄口: 待办 status->done", (await s.updateMeetingAiItem(mid, "todos", t1.id, "status", "done")).affected === 1);
+  ai = await s.getMeetingAi(mid);
+  ok("窄口: status 回读 done", ai.todos.find((t) => t.id === t1.id).status === "done");
+  ok("窄口: 恢复 open", (await s.updateMeetingAiItem(mid, "todos", t1.id, "status", "open")).affected === 1);
+  ok("窄口: 删除待办", (await s.updateMeetingAiItem(mid, "todos", t1.id, "delete")).affected === 1);
+  ok("窄口: 已删条目回读不存在", !(await s.getMeetingAi(mid)).todos.some((t) => t.id === t1.id));
+  ok("窄口: 不存在的 itemId -> affected=0 不报错", (await s.updateMeetingAiItem(mid, "todos", 999999, "delete")).affected === 0);
+  ok("窄口: decisions 不能改 status", (await s.updateMeetingAiItem(mid, "decisions", ai.decisions[0].id, "status", "done")).error?.includes("only todos"));
+  ok("窄口: 非法 op -> error", (await s.updateMeetingAiItem(mid, "todos", 1, "bogus")).error?.includes("op must be"));
+  ok("窄口: 非法 kind -> error", (await s.updateMeetingAiItem(mid, "xxx", 1, "delete")).error?.includes("kind must be"));
 }
 
 // ---------------- 3. SQL Server store(真实库, 不可达则 SKIP) ----------------
@@ -110,7 +125,7 @@ console.log("\n== SqlServerTranscriptStore (真实 SQL Server) ==");
     : {};
   const cfg = {
     host: env.DB_HOST || "localhost",
-    port: Number(env.DB_PORT || 1433),
+    port: Number(env.DB_PORT || 18433),
     user: env.DB_USER || "sa",
     password: env.DB_PASSWORD || "",
     database: env.DB_NAME || "livikit",
@@ -143,11 +158,29 @@ console.log("\n== SqlServerTranscriptStore (真实 SQL Server) ==");
     ok("SQL title 不被覆盖", ai.title === "硅光项目周会");
     ok("SQL 场次不存在 -> 404 语义", (await store.saveMeetingAi(9999999, { title: "x" })).error?.includes("not found"));
     ok("SQL stats 含 decisions/todos", Number.isFinite((await store.stats()).decisions));
-    // 表结构(索引/外键)必须随幂等 DDL 建出来
+
+    // ---- SQL 窄口: 人工勾选/删除(与内存实现同构) ----
+    await store.saveMeetingAi(mid, { decisions: [{ text: "决议A" }], todos: [{ text: "待办1" }] });
+    ai = await store.getMeetingAi(mid);
+    const t1 = ai.todos[0];
+    ok("SQL 窄口: 待办 status->done", (await store.updateMeetingAiItem(mid, "todos", t1.id, "status", "done")).affected === 1);
+    ai = await store.getMeetingAi(mid);
+    ok("SQL 窄口: status 回读 done", ai.todos[0].status === "done");
+    ok("SQL 窄口: 恢复 open", (await store.updateMeetingAiItem(mid, "todos", t1.id, "status", "open")).affected === 1);
+    ok("SQL 窄口: 删除待办", (await store.updateMeetingAiItem(mid, "todos", t1.id, "delete")).affected === 1);
+    ok("SQL 窄口: 已删回读空", (await store.getMeetingAi(mid)).todos.length === 0);
+    ok("SQL 窄口: 已删再删 -> affected=0", (await store.updateMeetingAiItem(mid, "todos", t1.id, "delete")).affected === 0);
+    ok("SQL 窄口: decisions 不能改 status", (await store.updateMeetingAiItem(mid, "decisions", ai.decisions[0].id, "status", "done")).error?.includes("only todos"));
+    ok("SQL 窄口: 非法 op -> error", (await store.updateMeetingAiItem(mid, "todos", 1, "bogus")).error?.includes("op must be"));
+    ok("SQL 窄口: 非法 kind -> error", (await store.updateMeetingAiItem(mid, "xxx", 1, "delete")).error?.includes("kind must be"));
+    ok("SQL 窄口: 非法 status -> error", (await store.updateMeetingAiItem(mid, "todos", 1, "status", "乱填")).error?.includes("status must be"));
+
+    // 表结构(索引/外键)必须随幂等 DDL 建出来。
+    // 4 个 = 每表两个: MeetingId 索引 + TextKey 去重索引(见 appendMeetingAi 的 NOT EXISTS)。
     const idx = await store.pool.request().query(`
       SELECT i.name FROM sys.indexes i JOIN sys.tables t ON t.object_id = i.object_id
       WHERE t.name IN ('MeetingDecision','MeetingTodo') AND i.name LIKE 'IX_%'`);
-    ok("两表 MeetingId 索引已建", idx.recordset.length === 2, idx.recordset.map((r) => r.name).join(","));
+    ok("两表 MeetingId/TextKey 索引已建", idx.recordset.length === 4, idx.recordset.map((r) => r.name).join(","));
     const fk = await store.pool.request().query(`
       SELECT f.name FROM sys.foreign_keys f JOIN sys.tables t ON t.object_id = f.parent_object_id
       WHERE t.name IN ('MeetingDecision','MeetingTodo')`);
@@ -212,6 +245,23 @@ try {
   ok("GET 场次不存在 -> 404", (await fetch(`${GW_HTTP}/meeting/999999/ai`)).status === 404);
   ok("非 GET/POST -> 405", (await fetch(`${GW_HTTP}/meeting/${mid}/ai`, { method: "DELETE" })).status === 405);
   ok("超长标题截断不报错", (await post(mid, { title: "x".repeat(5000) })).status === 200);
+
+  // ---- gateway 窄口: PUT /meeting/:id/ai/:kind/:itemId(人工勾选/删除) ----
+  await post(mid, { decisions: [{ text: "决议A" }], todos: [{ text: "待办1" }] });
+  j = await (await fetch(`${GW_HTTP}/meeting/${mid}/ai`)).json();
+  const todoId = j.todos[0].id;
+  const decId = j.decisions[0].id;
+  const put = (id, kind, itemId, body) => fetch(`${GW_HTTP}/meeting/${id}/ai/${kind}/${itemId}`, {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  ok("PUT 窄口: 待办 done -> 200", (await put(mid, "todos", todoId, { op: "status", status: "done" })).status === 200);
+  j = await (await fetch(`${GW_HTTP}/meeting/${mid}/ai`)).json();
+  ok("PUT 窄口: 回读 done", j.todos[0].status === "done");
+  ok("PUT 窄口: 删除 -> 200", (await put(mid, "todos", todoId, { op: "delete" })).status === 200);
+  ok("PUT 窄口: 已删再删 -> 404", (await put(mid, "todos", todoId, { op: "delete" })).status === 404);
+  ok("PUT 窄口: decisions 改 status -> 400", (await put(mid, "decisions", decId, { op: "status", status: "done" })).status === 400);
+  ok("PUT 窄口: 非法 op -> 400", (await put(mid, "todos", todoId, { op: "bogus" })).status === 400);
+  ok("PUT 窄口: 非 PUT -> 405", (await fetch(`${GW_HTTP}/meeting/${mid}/ai/todos/${todoId}`, { method: "GET" })).status === 405);
 
   const st = await (await fetch(`${GW_HTTP}/stats`)).json();
   ok("/stats 暴露 decisions/todos", typeof st.store.decisions === "number" && typeof st.store.todos === "number");

@@ -10,6 +10,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import silanLogo from "../assets/silan.png";
 import { DeleteRecordingDialog } from "./RecordingPanel.jsx";
+import Markdown from "./Markdown.jsx";
 import useSignedAudioUrl from "./useSignedAudioUrl.js";
 import { exportTranscript } from "../core/transcript/export.js";
 import { buildTimeline, findActiveIndex, findCoveringRecording, offsetLabel } from "../core/transcript/playback.js";
@@ -21,6 +22,10 @@ import {
   fmtShortTime,
   fmtSize,
   getMeetingTranscript,
+  getMeetingQa,
+  getMeetingChat,
+  getMeetingAi,
+  updateMeetingAiItem,
   isRecordingLive,
   listMeetingHistory,
   removeRecording,
@@ -32,13 +37,24 @@ const toneVar = (tone) =>
       : tone === "ok" ? "#3ddc84"
         : "var(--muted)";
 
+// 抽屉主体是"上固定 + 下滚动"的两段布局(见 .hist-drawer-body), 提示文案必须落在
+// 滚动区里, 否则长错误信息会被外层的 overflow: hidden 裁掉。
+const drawerHint = (text, warn) => (
+  <div className="hist-scroll">
+    <div className="hint" style={warn ? { color: "var(--warn)" } : undefined}>{text}</div>
+  </div>
+);
+
 // 会议场次的详情容器: 录音 + 转写放在一起, 二者才能共享"当前联动到哪段录音"的状态。
 //
 // 联动语义(以墙上时间轴为桥):
 //   点转写句 -> audio.currentTime = (seg.startMs - rec.startedAt)/1000 并播放
 //   播放中   -> 按 audio.currentTime 反推当前句并高亮 + 滚动进可视区
 // 录制是在会议进行中才点的, 所以录音起点通常晚于首条转写: 早于录音的句子标灰且不可点。
-function MeetingBody({ meeting, recordings, onDelete }) {
+//
+// 拆成 TranscriptTab 是为了让外层 MeetingBody 只当 Tab 外壳: 「转写」与「问答」两组
+// 内容不共享任何状态, 各自独立挂载也让转写↔录音联动的十几个 hook 不被问答 Tab 连带执行。
+function TranscriptTab({ meeting, recordings, onDelete }) {
   const meetingId = meeting.id;
   const [state, setState] = useState({ loading: true, error: null, segments: [] });
   const [exporting, setExporting] = useState(false);
@@ -138,7 +154,7 @@ function MeetingBody({ meeting, recordings, onDelete }) {
     setExporting(true);
     setExportError(null);
     try {
-      const d = await getMeetingTranscript(meetingId, true);
+      const d = await getMeetingTranscript(meetingId, true, true);
       exportTranscript({
         segments: d.segments ?? [],
         room: d.room ?? meeting.roomName,
@@ -165,68 +181,341 @@ function MeetingBody({ meeting, recordings, onDelete }) {
   }, []);
 
   // 三个早退分支同样不能裸返回: 交给调用方的内容要有一致的间距与提示样式。
-  const bodyHint = (text, warn) => (
-    <div className="hint" style={warn ? { color: "var(--warn)" } : undefined}>{text}</div>
-  );
-  if (state.loading) return bodyHint("转写加载中…");
-  if (state.error) return bodyHint(`转写加载失败：${state.error}`, true);
-  if (segments.length === 0) return bodyHint("本场会议没有转写记录（可能未开启 AI 转写）。");
+  if (state.loading) return drawerHint("转写加载中…");
+  if (state.error) return drawerHint(`转写加载失败：${state.error}`, true);
+  if (segments.length === 0) return drawerHint("本场会议没有转写记录（可能未开启 AI 转写）。");
 
   return (
     <>
-      <div className="hist-section-title">录音</div>
-      {(recordings ?? []).length === 0 ? (
-        <div className="hint">本场会议没有录音。</div>
-      ) : (
-        recordings.map((r) => (
-          <RecordingItem
-            key={r.id}
-            rec={r}
-            onDelete={onDelete}
-            active={activeRec?.id === r.id}
-            registerAudio={registerAudio}
-            onDuration={onDuration}
-            onTime={onTime}
-            onPlaying={() => setActiveRecId(r.id)}
-          />
-        ))
-      )}
-
-      <div className="hist-section-title">转写</div>
-      <div className="hist-export">
-        <span className="hint">导出整场转写</span>
-        <div className="hist-export-btns">
-          <button
-            className="hist-exp-btn"
-            disabled={exporting}
-            title="纯文本，含说话人与相对时间"
-            onClick={doExport}
-          >
-            {exporting ? "导出中…" : "txt"}
-          </button>
-        </div>
+      {/* 上半部固定: 只有播放器钉在顶部, 转写流(含导出条与提示)自己滚。
+          播放器钉住 —— 播放中跟着高亮往下翻时, 控件要始终在手边;
+          导出条和提示不钉 —— 它们只在滚到转写流时才用得上, 钉住白白吃掉高度。
+          代价是录音多段时会吃掉不少高度, 故 .hist-drawer-fixed 自身设了上限可滚。 */}
+      <div className="hist-drawer-fixed">
+        <div className="hist-section-title">录音</div>
+        {(recordings ?? []).length === 0 ? (
+          <div className="hint">本场会议没有录音。</div>
+        ) : (
+          recordings.map((r) => (
+            <RecordingItem
+              key={r.id}
+              rec={r}
+              onDelete={onDelete}
+              active={activeRec?.id === r.id}
+              registerAudio={registerAudio}
+              onDuration={onDuration}
+              onTime={onTime}
+              onPlaying={() => setActiveRecId(r.id)}
+            />
+          ))
+        )}
       </div>
-      {exportError && <div className="hint" style={{ color: "var(--warn)" }}>导出失败：{exportError}</div>}
 
-      {alignWarn && <div className="hist-hint warn">{alignWarn}</div>}
-      {!alignWarn && playableRecs.length > 0 && (
-        <div className="hist-hint">
-          {verdict === "ok" && playableCount < segments.length
-            ? `本录音覆盖其中 ${playableCount}/${segments.length} 句（录制晚于会议开始，更早的句子不在此音频内）；点句子可跳转播放`
-            : "点句子可从该句开始播放录音"}
+      <div className="hist-scroll">
+        <div className="hist-section-title">转写</div>
+        <div className="hist-export">
+          <span className="hint">导出整场转写</span>
+          <div className="hist-export-btns">
+            <button
+              className="hist-exp-btn"
+              disabled={exporting}
+              title="纯文本，含说话人与相对时间"
+              onClick={doExport}
+            >
+              {exporting ? "导出中…" : "txt"}
+            </button>
+          </div>
         </div>
-      )}
+        {exportError && <div className="hint" style={{ color: "var(--warn)" }}>导出失败：{exportError}</div>}
 
-      <TranscriptList
-        segments={segments}
-        cues={verdict === "ok" ? cues : null}
-        activeRec={activeRec}
-        activeIndex={activeIndex}
-        coveringRecs={coveringRecs}
-        onSeek={seekTo}
-        onSeekOther={seekOther}
-      />
+        {alignWarn && <div className="hist-hint warn">{alignWarn}</div>}
+        {!alignWarn && playableRecs.length > 0 && (
+          <div className="hist-hint">
+            {verdict === "ok" && playableCount < segments.length
+              ? `本录音覆盖其中 ${playableCount}/${segments.length} 句（录制晚于会议开始，更早的句子不在此音频内）；点句子可跳转播放`
+              : "点句子可从该句开始播放录音"}
+          </div>
+        )}
+
+        <TranscriptList
+          segments={segments}
+          cues={verdict === "ok" ? cues : null}
+          activeRec={activeRec}
+          activeIndex={activeIndex}
+          coveringRecs={coveringRecs}
+          onSeek={seekTo}
+          onSeekOther={seekOther}
+        />
+      </div>
     </>
+  );
+}
+
+/**
+ * 抽屉主体 = Tab 外壳(转写 / 问答 / 聊天 / 纪要)。
+ *
+ * 四个页签都恒显示, 不因为"本场计数为 0"就把问答/聊天/纪要页签藏起来: 用户要的是
+ * "问答/聊天/纪要在历史里能被看到", 一个只在有数据时才出现的页签等于让"这个功能到底
+ * 存不存在"取决于手头那场会议碰巧问没问过/发没发过 —— 可发现性比少一次空点击更重要。
+ * 空态交给页签自己说明。qaCount/chatCount 为 null 是对端还没返回该字段(旧 gateway),
+ * 此时不显示数字即可, 页签照在。
+ */
+function MeetingBody({ meeting, recordings, qaCount, chatCount, onDelete }) {
+  const [tab, setTab] = useState("transcript");
+
+  return (
+    <>
+      <div className="hist-tabs" role="tablist">
+        <button
+          role="tab"
+          aria-selected={tab === "transcript"}
+          className={`hist-tab${tab === "transcript" ? " on" : ""}`}
+          onClick={() => setTab("transcript")}
+        >
+          转写
+        </button>
+        <button
+          role="tab"
+          aria-selected={tab === "qa"}
+          className={`hist-tab${tab === "qa" ? " on" : ""}`}
+          onClick={() => setTab("qa")}
+        >
+          问答{qaCount > 0 ? <span className="hist-tab-n">{qaCount}</span> : null}
+        </button>
+        <button
+          role="tab"
+          aria-selected={tab === "chat"}
+          className={`hist-tab${tab === "chat" ? " on" : ""}`}
+          onClick={() => setTab("chat")}
+        >
+          聊天{chatCount > 0 ? <span className="hist-tab-n">{chatCount}</span> : null}
+        </button>
+        <button
+          role="tab"
+          aria-selected={tab === "notes"}
+          className={`hist-tab${tab === "notes" ? " on" : ""}`}
+          onClick={() => setTab("notes")}
+        >
+          纪要
+        </button>
+      </div>
+      {tab === "transcript" ? (
+        <TranscriptTab meeting={meeting} recordings={recordings} onDelete={onDelete} />
+      ) : tab === "qa" ? (
+        <QaTab meetingId={meeting.id} />
+      ) : tab === "chat" ? (
+        <ChatTab meetingId={meeting.id} />
+      ) : (
+        <NotesTab meetingId={meeting.id} />
+      )}
+    </>
+  );
+}
+
+// 某一场的问答记录回看。
+// 打开抽屉时并不拉它(见 MeetingBody 的注释: 只数了条数), 切到本页签才按需加载 ——
+// 绝大多数抽屉只翻转写, 每开一个抽屉就多打一次跨服务查询不值。
+function QaTab({ meetingId }) {
+  const [state, setState] = useState({ loading: true, error: null, items: [] });
+
+  useEffect(() => {
+    let alive = true;
+    setState({ loading: true, error: null, items: [] });
+    getMeetingQa(meetingId)
+      .then((d) => alive && setState({ loading: false, error: null, items: d.items ?? [] }))
+      .catch((e) => alive && setState({ loading: false, error: e.message, items: [] }));
+    return () => { alive = false; };
+  }, [meetingId]);
+
+  if (state.loading) return drawerHint("问答加载中…");
+  if (state.error) return drawerHint(`问答加载失败：${state.error}`, true);
+  if (state.items.length === 0) {
+    return drawerHint("本场会议没有问答记录。");
+  }
+
+  return (
+    <div className="qa-msgs hist-qa hist-scroll">
+      {state.items.map((it) => (
+        <div className="qa-turn" key={it.id}>
+          <div className="hist-qa-meta">
+            {fmtDateTime(it.createdAt)}
+            {it.speakerFilter ? ` · 仅 ${it.speakerFilter}` : ""}
+            {it.contextSegs ? ` · 基于 ${it.contextSegs} 条转写` : ""}
+          </div>
+          <div className="qa-msg qa-msg-user">
+            {/* 提问人贴着问题气泡标在右上方(与气泡同侧对齐): 一轮问答里问题、答案、
+                时间、上下文条数并存, 归属写在整轮开头那行灰字里, 事后翻看起来根本对不上
+                是谁问的 —— 尤其一场会有多人提问时。
+                actorKnown=0 必然同时没有名字(身份只在 join token 验签成功时才有),
+                所以这里不存在"有名但存疑"的中间态, 直接标成"未知"并说明原因。 */}
+            <div className="hist-qa-actor">{it.actor ?? "未知提问人（未验签）"}</div>
+            <div className="qa-bubble qa-bubble-user">{it.question}</div>
+          </div>
+          <div className="qa-msg qa-msg-ai">
+            <div className="qa-bubble qa-bubble-ai">
+              <Markdown md={it.answer} />
+            </div>
+            {/* 覆盖范围如实标注: 只有分母(totalSegs)才能说明"这个答案覆盖了全场吗"
+                —— contextSegs 120 条既可能是整场就 120 条, 也可能是 3 小时会议的后 120 条 */}
+            {it.totalSegs != null && it.contextSegs != null && it.contextSegs < it.totalSegs && (
+              <div className="qa-coverage-note">
+                ⚠ 本回答未覆盖全场：基于 {it.contextSegs}/{it.totalSegs} 条发言
+                {it.coveredFromMs ? `（自 ${new Date(it.coveredFromMs).toLocaleTimeString()} 起）` : ""}
+                ，已按时间分块压缩处理。
+              </div>
+            )}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// 某一场的聊天消息回看。
+// 与 QaTab 同款骨架: 切到本页签才按需加载。会中聊天只走 DataChannel 广播,
+// 每条消息由发送者旁路上报一份落库(服务端验签取 Actor), 这里读的就是那份存档。
+function ChatTab({ meetingId }) {
+  const [state, setState] = useState({ loading: true, error: null, items: [] });
+
+  useEffect(() => {
+    let alive = true;
+    setState({ loading: true, error: null, items: [] });
+    getMeetingChat(meetingId)
+      .then((d) => alive && setState({ loading: false, error: null, items: d.items ?? [] }))
+      .catch((e) => alive && setState({ loading: false, error: e.message, items: [] }));
+    return () => { alive = false; };
+  }, [meetingId]);
+
+  if (state.loading) return drawerHint("聊天加载中…");
+  if (state.error) return drawerHint(`聊天加载失败：${state.error}`, true);
+  if (state.items.length === 0) {
+    return drawerHint("本场会议没有聊天记录。");
+  }
+
+  return (
+    <div className="hist-scroll">
+      <div className="hist-seg-list">
+        {state.items.map((it) => (
+          <div className="seg hist-seg" key={it.id}>
+            <div className="head">
+              {/* 与问答页签同一口径: 署名只在 join token 验签成功时才有,
+                  actorKnown=0 必然没有名字, 直接标"未知"并说明原因 */}
+              <b>{it.actor ?? "未知发言人（未验签）"}</b>
+              <span>{it.createdAt ? fmtShortTime(it.createdAt) : ""}</span>
+            </div>
+            <div className="txt">{it.text}</div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// 某一场的 AI 纪要(决议/待办)回看。
+// 会中由滚动摘要自动抽取落库(见 docs §11 4.1); 历史页照常读, 并可人工勾选待办完成、
+// 删除条目 —— 与会内纪要面板同一个 /api/meeting-ai 窄口(增量追加不会覆盖人工编辑)。
+// 服务端对该操作无主持人校验(仅需内部 token, 经 token-service 代理), 故历史页直接开放。
+function NotesTab({ meetingId }) {
+  const [state, setState] = useState({ loading: true, error: null, ai: null, updating: null });
+
+  const load = useCallback(async (silent = false) => {
+    if (!silent) setState((s) => ({ ...s, loading: true, error: null }));
+    try {
+      const ai = await getMeetingAi(meetingId);
+      setState((s) => ({ ...s, loading: false, ai, error: null }));
+    } catch (e) {
+      setState((s) => ({
+        ...s,
+        loading: false,
+        error: e.status === 503 ? "纪要暂不可用（内存模式无此场次或数据库未就绪）" : e.message,
+      }));
+    }
+  }, [meetingId]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const update = useCallback(
+    async (kind, itemId, op, status) => {
+      setState((s) => ({ ...s, updating: `${kind}:${itemId}`, error: null }));
+      try {
+        await updateMeetingAiItem(meetingId, kind, itemId, op, status);
+        await load(true);
+        setState((s) => ({ ...s, updating: null }));
+      } catch (e) {
+        setState((s) => ({ ...s, updating: null, error: e.message }));
+      }
+    },
+    [meetingId, load]
+  );
+
+  if (state.loading) return drawerHint("纪要加载中…");
+  if (state.error) return drawerHint(`纪要加载失败：${state.error}`, true);
+
+  const ai = state.ai;
+  const decisions = ai?.decisions ?? [];
+  const todos = ai?.todos ?? [];
+  if (decisions.length === 0 && todos.length === 0) {
+    return drawerHint("本场会议没有 AI 纪要（未开启转写，或会议未产生决议/待办）。");
+  }
+
+  const busy = (k, id) => state.updating === `${k}:${id}`;
+  const openTodos = todos.filter((t) => t.status !== "done");
+  const doneTodos = todos.filter((t) => t.status === "done");
+
+  const item = (kind, it, opts = {}) => (
+    <div className={`notes-item${opts.done ? " done" : ""}${busy(kind, it.id) ? " busy" : ""}`} key={it.id}>
+      <div className="notes-txt">
+        {it.text}
+        {it.owner ? <span className="notes-owner">@{it.owner}</span> : null}
+      </div>
+      <div className="notes-ops">
+        {opts.toggle && (
+          <button
+            className="notes-check"
+            title={opts.done ? "标记为未完成" : "标记为已完成"}
+            disabled={busy(kind, it.id)}
+            onClick={() => update(kind, it.id, "status", opts.done ? "open" : "done")}
+          >
+            {opts.done ? "✓" : "○"}
+          </button>
+        )}
+        <button
+          className="notes-del"
+          title="删除这条"
+          disabled={busy(kind, it.id)}
+          onClick={() => update(kind, it.id, "delete")}
+        >
+          ✕
+        </button>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="hist-scroll">
+      {state.error && <div className="hint" style={{ color: "var(--warn)" }}>{state.error}</div>}
+      <div className="notes">
+        {decisions.length > 0 && (
+          <div className="notes-group">
+            <div className="notes-group-h">✅ 已达成决定</div>
+            {decisions.map((d) => item("decisions", d))}
+          </div>
+        )}
+        {todos.length > 0 && (
+          <div className="notes-group">
+            <div className="notes-group-h">📌 待办事项</div>
+            {openTodos.map((t) => item("todos", t, { toggle: true }))}
+            {doneTodos.length > 0 && (
+              <>
+                <div className="notes-done-h">已完成</div>
+                {doneTodos.map((t) => item("todos", t, { toggle: true, done: true }))}
+              </>
+            )}
+          </div>
+        )}
+      </div>
+      <div className="hint" style={{ marginTop: 12 }}>可勾选待办完成或删除条目（改动会同步到会内纪要面板）。</div>
+    </div>
   );
 }
 
@@ -702,14 +991,16 @@ export default function MeetingHistory({ identity, onBack }) {
                 <MeetingBody
                   meeting={detailMeeting}
                   recordings={detailRow.recordings ?? []}
+                  qaCount={detailRow.qaCount ?? null}
+                  chatCount={detailRow.chatCount ?? null}
                   onDelete={setPendingDelete}
                 />
               ) : (
-                <>
+                <div className="hist-scroll">
                   <div className="hint">该会议未开启 AI 转写，因此没有转写场次记录，仅有录音。</div>
                   <div className="hist-section-title">录音</div>
                   {(detailRow.recordings ?? []).map((r) => <RecordingItem key={r.id} rec={r} onDelete={setPendingDelete} />)}
-                </>
+                </div>
               )}
             </div>
           </aside>

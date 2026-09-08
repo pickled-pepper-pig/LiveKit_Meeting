@@ -1,9 +1,9 @@
 // 会议录制 / 历史会议 API 封装
 //
-// 前端只与 token-service(:7890, 与页面同源)通信, 由其转发:
-//   /api/recording/*  -> egress-ctl(:7889)   启停需主持人(token-service 侧校验)
-//   /api/recordings*  -> egress-ctl(:7889)   全员可看
-//   /api/meetings     -> audio-gateway(:7882) 会议场次列表
+// 前端只与 token-service(:18890, 与页面同源)通信, 由其转发:
+//   /api/recording/*  -> egress-ctl(:18889)   启停需主持人(token-service 侧校验)
+//   /api/recordings*  -> egress-ctl(:18889)   全员可看
+//   /api/meetings     -> audio-gateway(:18882) 会议场次列表
 //   /api/transcript-history?meetingId= -> gateway 指定场次转写
 //
 // 录制状态机(egress-ctl): starting -> recording -> stopping -> completed | failed | aborted
@@ -139,11 +139,58 @@ export async function listMeetingHistory(f = {}) {
 
 /**
  * 指定场次的转写 @returns {Promise<{room,meetingId,meeting,count,segments}>}
- * @param {boolean} [all] 取整场不截断(导出用)。默认后端按 HISTORY_MAX 只回最近 500 条,
- *   那是给 LLM 问答上下文设的窗口, 导出长会议会被悄悄截掉开头。
+ * @param {boolean} [all] 取整场不截断(导出与问答上下文都用)。默认后端按 HISTORY_MAX 只回
+ *   最近 500 条, 那是给 LLM 问答上下文设的窗口, 导出长会议会被悄悄截掉开头。
+ * @param {boolean} [isExport] 声明这是导出(才会记 transcript.export 审计)。问答上下文也
+ *   拉全量(all=1), 但它是高频只读, 不能当导出记进审计 —— 二者在服务端已按此解耦。
  */
-export const getMeetingTranscript = (meetingId, all = false) =>
-  req(`/api/transcript-history?meetingId=${encodeURIComponent(meetingId)}${all ? "&all=1" : ""}`);
+export const getMeetingTranscript = (meetingId, all = false, isExport = false) =>
+  req(`/api/transcript-history?meetingId=${encodeURIComponent(meetingId)}${all ? "&all=1" : ""}${isExport ? "&export=1" : ""}`);
+
+/**
+ * 指定场次的问答记录 @returns {Promise<{meetingId,roomName,items}>}
+ * items: [{ id, actor, actorKnown, question, answer, speakerFilter, contextSegs, createdAt }]
+ */
+export const getMeetingQa = (meetingId) =>
+  req(`/api/qa-history?meetingId=${encodeURIComponent(meetingId)}`);
+
+/**
+ * 指定场次的聊天消息 @returns {Promise<{meetingId,roomName,items}>}
+ * items: [{ id, actor, actorKnown, text, createdAt }]
+ */
+export const getMeetingChat = (meetingId) =>
+  req(`/api/chat-history?meetingId=${encodeURIComponent(meetingId)}`);
+
+/**
+ * 会中聊天旁路上报(落库用)。实时收发走 LiveKit DataChannel, 这里只是抄一份存档。
+ * 必须经 authedFetch: 服务端 Actor 只从 join token 验签取得。
+ * 失败刻意不抛: 消息已广播出去, 存档失败不该影响聊天本身(服务端日志留痕)。
+ */
+export function reportChat({ room, text }) {
+  return req("/api/chat", { method: "POST", body: { room, text }, timeout: 8000 })
+    .catch((e) => console.warn("[chat] 存档上报失败:", e.message));
+}
+
+/**
+ * 某场会议的 AI 纪要(决议/待办) @returns {Promise<{meetingId, roomName, title, decisions, todos}>}
+ * decisions: [{ id, text, owner, sourceStartMs, createdAt }]
+ * todos:     [{ id, text, owner, status: "open"|"done", sourceStartMs, createdAt }]
+ * 会中由滚动摘要自动抽取(见 docs §11 4.1); 服务端 503 表示内存模式无此场次/库不可用。
+ */
+export const getMeetingAi = (meetingId) =>
+  req(`/api/meeting-ai?meetingId=${encodeURIComponent(meetingId)}`);
+
+/**
+ * 人工维护单条纪要: 待办勾选完成/恢复(仅 todos), 或删除任意一条。
+ * @param {'todos'|'decisions'} kind
+ * @param {'status'|'delete'} op
+ */
+export const updateMeetingAiItem = (meetingId, kind, itemId, op, status) =>
+  req(`/api/meeting-ai/${encodeURIComponent(meetingId)}/${kind}/${encodeURIComponent(itemId)}`, {
+    method: "PUT",
+    body: { op, ...(status ? { status } : {}) },
+    timeout: 10000,
+  });
 
 // ---------------- 展示格式化 ----------------
 

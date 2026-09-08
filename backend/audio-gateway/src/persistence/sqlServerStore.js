@@ -10,8 +10,10 @@
 //      保证实时字幕链路不受持久化故障影响(调用方 fire-and-forget 安全)。
 //   3) 与 sql/schema.sql / sql/init.sql 的 T-SQL 表结构一一对应。
 import sql from "mssql";
-// 决策/待办条目的入参归一化与 MemoryTranscriptStore 共用同一实现(见 transcriptStore.js)
-import { normAiItems } from "./transcriptStore.js";
+// 决策/待办条目的入参归一化与去重键: 与 MemoryTranscriptStore 共用同一实现
+// (见 transcriptStore.js)。去重键必须共用 —— 两实现的去重口径不一致的话,
+// DB_ENABLED 一开一关就会看到两套不同的去重结果。
+import { normAiItems, normAiKey } from "./transcriptStore.js";
 
 // 会议"空闲宽限": 同名房间在该时间内重新入会视为同一场会议的延续
 // (断开重连、刷新页面、关掉再开 AI 转写都会让链路A 连接短暂断开 -> 会议被标记 ended);
@@ -166,6 +168,95 @@ const DDL = [
      CREATE INDEX IX_Audit_Room ON dbo.AuditLog (RoomName, CreatedAt);
      CREATE INDEX IX_Audit_Action ON dbo.AuditLog (Action, CreatedAt);
    END`,
+  // MeetingQa (会议问答留档)
+  //   为什么问答要单独一张表而不塞进 AuditLog: 审计的 Detail 列是 1024 的"摘要",
+  //   装不下一段几千字的 Markdown 答案; 而且审计按保留期清理(默认 365 天),
+  //   问答是会议内容的一部分, 二者生命周期不同 —— 共用一张表等于让会议内容跟着
+  //   审计的保留期一起消失。
+  //   两张表职责重叠的只有"谁问的": 审计答"这个动作发生了"(含失败/被拒),
+  //   本表只存真正生成了答案的那一轮问答正文。
+  //   ActorKnown 与 AuditLog 同义: 身份来自 join token 验签才置 1, 否则记自报值。
+  //   SpeakerFilter: 点某个发言人做"观点总结"时非空, 否则事后无法区分
+  //   "问了全场"和"只问了 Alice"—— 两者的问题文本可能一模一样。
+  `IF OBJECT_ID(N'dbo.MeetingQa', N'U') IS NULL
+   BEGIN
+     CREATE TABLE dbo.MeetingQa (
+       Id            BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_MeetingQa PRIMARY KEY,
+       MeetingId     BIGINT                NOT NULL CONSTRAINT FK_QA_Meeting REFERENCES dbo.Meeting(Id),
+       Actor         NVARCHAR(128)         NULL,
+       ActorKnown    BIT                   NOT NULL CONSTRAINT DF_QA_ActorKnown DEFAULT 0,
+       Question      NVARCHAR(1024)        NOT NULL,
+       Answer        NVARCHAR(MAX)         NOT NULL,
+       SpeakerFilter NVARCHAR(128)         NULL,
+       ContextSegs   INT                   NOT NULL CONSTRAINT DF_QA_ContextSegs DEFAULT 0,
+       CreatedAt     DATETIME2(3)          NOT NULL CONSTRAINT DF_QA_CreatedAt DEFAULT SYSUTCDATETIME()
+     );
+     CREATE INDEX IX_QA_Meeting_Created ON dbo.MeetingQa (MeetingId, CreatedAt);
+   END`,
+  // 问答覆盖范围(见 docs §11 4.4): 长会议的一轮问答可能只基于最后若干条转写, 事后翻
+  // 记录的人必须能看出"这个答案不是全场的"。ContextSegs 只记"用了多少条", 没有分母就
+  // 等于没记 —— 120 条既可能是"整场就 120 条", 也可能是"3 小时会议的最后 120 条",
+  // 这两种答案的可信度完全不同。
+  //   TotalSegs:    提问时本场转写总条数(分母)
+  //   CoveredFromMs: 被纳入的首条转写时间(墙上时间戳, 口径同 TranscriptSegment.StartMs)
+  // 均可空: 老行没有这两个值, 展示时按"未记录"处理而不是猜一个。
+  `IF COL_LENGTH(N'dbo.MeetingQa', N'TotalSegs') IS NULL
+     ALTER TABLE dbo.MeetingQa ADD TotalSegs INT NULL;`,
+  `IF COL_LENGTH(N'dbo.MeetingQa', N'CoveredFromMs') IS NULL
+     ALTER TABLE dbo.MeetingQa ADD CoveredFromMs BIGINT NULL;`,
+  // MeetingDecision/MeetingTodo 的去重键(见 appendMeetingAi)。
+  // 为什么在库里存一列规范化文本而不是查询时算: 去重条件是每轮追加都要做的
+  // (NOT EXISTS 比对), 而"规范化"含去空白/去标点/转小写 —— 这些在 T-SQL 里写既难写又
+  // 难与 JS 侧逐字符对齐。规范化只在 JS 侧做一次(normAiKey), 库里只存结果并建索引,
+  // 两个实现(内存/SQL)共用同一个函数, 不会出现两种去重口径。
+  // 可空: 人工新增的行没有键(不参与去重), 老行也没有 —— 回填会把历史重复行误合并。
+  `IF COL_LENGTH(N'dbo.MeetingDecision', N'TextKey') IS NULL
+     ALTER TABLE dbo.MeetingDecision ADD TextKey NVARCHAR(200) NULL;`,
+  `IF COL_LENGTH(N'dbo.MeetingTodo', N'TextKey') IS NULL
+     ALTER TABLE dbo.MeetingTodo ADD TextKey NVARCHAR(200) NULL;`,
+  // 同上: 追加式写入要按 (MeetingId, TextKey) 查存在, 没有索引就是每轮全表扫。
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_MD_Meeting_TextKey' AND object_id = OBJECT_ID(N'dbo.MeetingDecision'))
+     CREATE INDEX IX_MD_Meeting_TextKey ON dbo.MeetingDecision (MeetingId, TextKey);`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_MT_Meeting_TextKey' AND object_id = OBJECT_ID(N'dbo.MeetingTodo'))
+     CREATE INDEX IX_MT_Meeting_TextKey ON dbo.MeetingTodo (MeetingId, TextKey);`,
+  // MeetingChat (会议聊天留档)
+  //   会中「聊天」面板的消息此前只走 LiveKit DataChannel 广播, 不落任何存储 ——
+  //   刷新页面/晚入会即缺失, 会后历史页也翻不到。与 MeetingQa 同理, 聊天正文是会议
+  //   内容的一部分, 不并入 AuditLog(Detail 只有 1024 且按保留期清理)。
+  //   Text 用 2000 定长: 前端本就截 2000 字符, 定长列超长会显式截断而非静默丢内容。
+  //   ActorKnown 与 AuditLog/MeetingQa 同义: join token 验签通过才置 1。
+  `IF OBJECT_ID(N'dbo.MeetingChat', N'U') IS NULL
+   BEGIN
+     CREATE TABLE dbo.MeetingChat (
+       Id         BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_MeetingChat PRIMARY KEY,
+       MeetingId  BIGINT                NOT NULL CONSTRAINT FK_MC_Meeting REFERENCES dbo.Meeting(Id),
+       Actor      NVARCHAR(128)         NULL,
+       ActorKnown BIT                   NOT NULL CONSTRAINT DF_MC_ActorKnown DEFAULT 0,
+       Text       NVARCHAR(2000)        NOT NULL,
+       CreatedAt  DATETIME2(3)          NOT NULL CONSTRAINT DF_MC_CreatedAt DEFAULT SYSUTCDATETIME()
+     );
+     CREATE INDEX IX_MC_Meeting_Created ON dbo.MeetingChat (MeetingId, CreatedAt);
+   END`,
+  // MeetingRollingSummary (会中滚动摘要, 见 docs §11 4.4 的 C 档)
+  //   一轮 = 转写游标从 FromSegId 推进到 ToSegId 期间新增的转写, 压缩成一段摘要文本。
+  //   为什么按 SegId 区间而不是时间窗存: 游标必须是**能事后自证**的。按时间窗记录,
+  //   重启后无法回答"这段转写到底被摘过没有"(边界抖动就会重复摘或漏摘); 而 TranscriptSegment
+  //   的 Id 单调递增且唯一, 取 MAX(ToSegId) 就是当前进度, 不需要额外的游标列, 也就不存在
+  //   "游标与摘要内容不一致"这种状态。顺带天然幂等 —— 同一区间不会被摘第二次。
+  //   Summary 用 MAX 而非定长: 摘要是给模型续读用的, 截断会直接损害最终答案。
+  `IF OBJECT_ID(N'dbo.MeetingRollingSummary', N'U') IS NULL
+   BEGIN
+     CREATE TABLE dbo.MeetingRollingSummary (
+       Id        BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_MRS PRIMARY KEY,
+       MeetingId BIGINT                NOT NULL CONSTRAINT FK_MRS_Meeting REFERENCES dbo.Meeting(Id),
+       FromSegId BIGINT                NOT NULL,
+       ToSegId   BIGINT                NOT NULL,
+       SegCount  INT                   NOT NULL CONSTRAINT DF_MRS_SegCount DEFAULT 0,
+       Summary   NVARCHAR(MAX)         NOT NULL,
+       CreatedAt DATETIME2(3)          NOT NULL CONSTRAINT DF_MRS_CreatedAt DEFAULT SYSUTCDATETIME()
+     );
+     CREATE INDEX IX_MRS_Meeting_ToSeg ON dbo.MeetingRollingSummary (MeetingId, ToSegId);
+   END`,
 ];
 
 // ---------------------------------------------------------------------------
@@ -241,6 +332,12 @@ SELECT COUNT(*) AS Total FROM @rows;
 -- 2) 当页行 + 派生计数
 SELECT r.Kind, r.MeetingId, r.RoomName, r.Title, r.Status, r.StartedAt, r.EndedAt, r.RowKey,
        (SELECT COUNT(*) FROM dbo.TranscriptSegment s WHERE s.MeetingId = r.MeetingId)        AS SegmentCount,
+       -- 问答条数只用于抽屉 Tab 上"有没有东西可看"的计数。它同样必须在 SQL 侧算:
+       -- 与 SegmentCount 同一条语句、同一批行, 才不会出现在别的页就把计数漏掉的问题。
+       CASE WHEN r.Kind = N'orphan' THEN NULL
+            ELSE (SELECT COUNT(*) FROM dbo.MeetingQa      q WHERE q.MeetingId  = r.MeetingId) END AS QaCount,
+       CASE WHEN r.Kind = N'orphan' THEN NULL
+            ELSE (SELECT COUNT(*) FROM dbo.MeetingChat    c WHERE c.MeetingId  = r.MeetingId) END AS ChatCount,
        CASE WHEN r.Kind = N'orphan' THEN NULL
             ELSE (SELECT COUNT(*) FROM dbo.MeetingParticipant mp WHERE mp.MeetingId = r.MeetingId) END AS ParticipantCount
 FROM @rows r
@@ -257,7 +354,7 @@ export class SqlServerTranscriptStore {
   /**
    * @param {object} config
    * @param {string} [config.host] SQL Server 主机(默认 localhost)
-   * @param {number} [config.port] 端口(默认 1433)
+   * @param {number} [config.port] 端口(默认 18433)
    * @param {string} [config.user] 登录名(默认 sa)
    * @param {string} [config.password] 密码
    * @param {string} [config.database] 库名(默认 livikit)
@@ -267,7 +364,7 @@ export class SqlServerTranscriptStore {
   constructor(config = {}) {
     this.cfg = {
       host: config.host ?? "localhost",
-      port: Number(config.port ?? 1433),
+      port: Number(config.port ?? 18433),
       user: config.user ?? "sa",
       password: config.password ?? "",
       database: config.database ?? "livikit",
@@ -390,7 +487,11 @@ export class SqlServerTranscriptStore {
       .query(`
         SELECT TOP 1 m.Id, m.Status,
                DATEADD(second, @graceSec, COALESCE(
-                 (SELECT MAX(s.CreatedAt) FROM dbo.TranscriptSegment s WHERE s.MeetingId = m.Id),
+                 (SELECT MAX(t) FROM (
+                    SELECT s.CreatedAt AS t FROM dbo.TranscriptSegment s WHERE s.MeetingId = m.Id
+                    UNION ALL
+                    SELECT c.CreatedAt AS t FROM dbo.MeetingChat c WHERE c.MeetingId = m.Id
+                 ) a),
                  m.StartedAt)) AS LiveUntil
         FROM dbo.Meeting m
         WHERE m.RoomName = @room ORDER BY m.StartedAt DESC, m.Id DESC;`);
@@ -504,7 +605,10 @@ export class SqlServerTranscriptStore {
 
   /** 落一条 final 转写段 (partial 不会走到这里) */
   async appendSegment(seg) {
-    const fallback = { id: -1, room: seg.room, speaker: seg.participantName ?? seg.participant, speakerOverridden: false };
+    // meetingId 一并回传: 会中滚动摘要要在每条转写落库后判断"该不该起新一轮",
+    // 它需要场次身份。让调用方再查一次 getMeeting(room) 反而会拿错 —— 那个查的是
+    // "该房间当前场次", 与本条转写实际落到的场次在换场的一瞬间会不一致。
+    const fallback = { id: -1, meetingId: null, room: seg.room, speaker: seg.participantName ?? seg.participant, speakerOverridden: false };
     return this._run(async (pool) => {
       const meetingId = await this._meetingForAppend(pool, seg.room);
       await this._ensureParticipant(pool, meetingId, seg.participant, seg.participantName);
@@ -535,6 +639,7 @@ export class SqlServerTranscriptStore {
       const row = r.recordset[0];
       return {
         id: Number(row.Id),
+        meetingId,
         createdAt: row.CreatedAt,
         room: seg.room,
         speaker: seg.participantName ?? seg.participant,
@@ -695,10 +800,18 @@ export class SqlServerTranscriptStore {
         .query(`
         SELECT TOP (@limit) m.Id, m.RoomName, m.Title, m.Status, m.StartedAt, m.EndedAt, m.CreatedAt,
                (SELECT COUNT(*) FROM dbo.TranscriptSegment s WHERE s.MeetingId = m.Id) AS SegmentCount,
+               (SELECT COUNT(*) FROM dbo.MeetingQa q WHERE q.MeetingId = m.Id) AS QaCount,
+               (SELECT COUNT(*) FROM dbo.MeetingChat c WHERE c.MeetingId = m.Id) AS ChatCount,
                (SELECT COUNT(*) FROM dbo.MeetingParticipant mp WHERE mp.MeetingId = m.Id) AS ParticipantCount
         FROM dbo.Meeting m
         ORDER BY m.StartedAt DESC;`);
-      return r.recordset.map((row) => ({ ...this._mapMeeting(row), segmentCount: Number(row.SegmentCount) }));
+      return r.recordset.map((row) => ({
+        ...this._mapMeeting(row),
+        segmentCount: Number(row.SegmentCount),
+        // 与内存实现同构都带 qaCount: 两个实现在字段上不一致, 消费方就得按 DB_ENABLED 分情况写
+        qaCount: Number(row.QaCount),
+        chatCount: Number(row.ChatCount),
+      }));
     }, []);
   }
 
@@ -766,6 +879,8 @@ export class SqlServerTranscriptStore {
           startedAt: row.StartedAt,
           endedAt: row.EndedAt,
           segmentCount: Number(row.SegmentCount),
+          qaCount: row.QaCount != null ? Number(row.QaCount) : null,
+          chatCount: row.ChatCount != null ? Number(row.ChatCount) : null,
           participantCount: row.ParticipantCount != null ? Number(row.ParticipantCount) : null,
           recCount: list.length,
           recordings: list,
@@ -869,6 +984,297 @@ export class SqlServerTranscriptStore {
   }
 
   /**
+   * 追加纪要项(决议/待办) —— 与 MemoryTranscriptStore.appendMeetingAi 同构。
+   *
+   * 为什么不能复用上面的 saveMeetingAi: 它是覆盖式重写(先 DELETE 再 INSERT), 服务的是
+   * "用户点重新生成"这种一次性全量动作; 而滚动摘要是每 150 条一轮的**重复抽取**, 两者
+   * 相撞的后果是用户刚勾掉的待办 Status 被清回 open —— 每十分钟清一次。
+   *
+   * 三条约束: 只新增、按 TextKey 去重、绝不 UPDATE/DELETE 已有行。人工编辑因此天然安全,
+   * 不需要任何"保留人工修改"的特殊分支 —— 这里根本没有会碰到已有行的代码路径。
+   *
+   * 去重放在 SQL 侧(NOT EXISTS)而不是先查回内存比对: 并发场景下(会议结束时最后一次
+   * 抽取与用户手动的"重新生成"撞上)先查后写有 TOCTOU, 而 NOT EXISTS 在语句内完成判定。
+   * 本批内部的重复由 JS 侧的 Set 先收敛一遍, 否则同批两行都会通过 NOT EXISTS。
+   *
+   * @returns {Promise<{ok, meetingId, decisionsAdded, decisionsSkipped, todosAdded, todosSkipped}>}
+   */
+  async appendMeetingAi(meetingId, payload = {}) {
+    const mid = Number(meetingId);
+    const empty = {
+      ok: false, meetingId: mid,
+      decisionsAdded: 0, decisionsSkipped: 0, todosAdded: 0, todosSkipped: 0,
+    };
+
+    return this._run(async (pool) => {
+      const exists = await pool.request().input("id", sql.BigInt, mid)
+        .query(`SELECT 1 AS x FROM dbo.Meeting WHERE Id = @id;`);
+      if (!exists.recordset.length) return { ...empty, error: `meeting ${mid} not found` };
+
+      // 一轮追加在一个事务内: 半途失败会留下"决议进了一半"的中间态, 而调用方无从得知
+      const tx = new sql.Transaction(pool);
+      await tx.begin();
+      try {
+        const write = async (items, withStatus) => {
+          if (items == null) return { added: 0, skipped: 0 };
+          const rows = normAiItems(items, { withStatus });
+          const seen = new Set();
+          let added = 0, skipped = 0;
+          for (const it of rows) {
+            const key = normAiKey(it.text) || null;
+            // 键为空(规范化后什么都不剩)的条目不参与去重: 宁可多一条也无法判定重复
+            if (key && seen.has(key)) { skipped++; continue; }
+            const r = await new sql.Request(tx)
+              .input("id", sql.BigInt, mid)
+              .input("text", sql.NVarChar, it.text)
+              .input("owner", sql.NVarChar, it.owner)
+              .input("src", sql.BigInt, it.sourceStartMs)
+              .input("key", sql.NVarChar(200), key)
+              .input("status", sql.NVarChar(16), withStatus ? it.status : "open")
+              .query(withStatus ? `
+                INSERT INTO dbo.MeetingTodo (MeetingId, Text, Owner, Status, SourceStartMs, TextKey)
+                SELECT @id, @text, @owner, @status, @src, @key
+                WHERE @key IS NULL
+                   OR NOT EXISTS (SELECT 1 FROM dbo.MeetingTodo
+                                  WHERE MeetingId = @id AND TextKey = @key);
+                SELECT @@ROWCOUNT AS Affected;` : `
+                INSERT INTO dbo.MeetingDecision (MeetingId, Text, Owner, SourceStartMs, TextKey)
+                SELECT @id, @text, @owner, @src, @key
+                WHERE @key IS NULL
+                   OR NOT EXISTS (SELECT 1 FROM dbo.MeetingDecision
+                                  WHERE MeetingId = @id AND TextKey = @key);
+                SELECT @@ROWCOUNT AS Affected;`);
+            if (Number(r.recordset[0]?.Affected ?? 0) > 0) { added++; if (key) seen.add(key); }
+            else skipped++;
+          }
+          return { added, skipped };
+        };
+        const d = await write(payload.decisions, false);
+        const t = await write(payload.todos, true);
+        await tx.commit();
+        return {
+          ok: true, meetingId: mid,
+          decisionsAdded: d.added, decisionsSkipped: d.skipped,
+          todosAdded: t.added, todosSkipped: t.skipped,
+        };
+      } catch (e) {
+        await tx.rollback().catch(() => {});
+        throw e;
+      }
+    }, empty);
+  }
+
+  /**
+   * 某场在 afterSegId **之后**的转写(链路A, 按 Id 升序), 上限 limit 条。
+   * 滚动摘要用它取"上一轮摘要之后新增的原文"。
+   *
+   * 为什么按 Id 而不是 EndMs 划区间: EndMs 是墙上时间戳, 多人并发说话会重复、乱序,
+   * 用它划界要么漏摘要么重摘同一条; Id 单调且唯一, 划出来的区间正好无缝衔接。
+   */
+  async listSegmentsAfter(meetingId, afterSegId = 0, limit = 2000) {
+    return this._run(async (pool) => {
+      const r = await pool.request()
+        .input("id", sql.BigInt, Number(meetingId))
+        .input("after", sql.BigInt, Number(afterSegId) || 0)
+        .input("lim", sql.Int, Math.max(1, Math.min(5000, Math.trunc(limit) || 2000)))
+        .query(`
+          SELECT TOP (@lim) Id, Speaker, Participant, Text, StartMs, EndMs
+          FROM dbo.TranscriptSegment
+          WHERE MeetingId = @id AND Link = N'A' AND Id > @after
+          ORDER BY Id;`);
+      return r.recordset.map((x) => ({
+        id: Number(x.Id),
+        speaker: x.Speaker ?? x.Participant ?? "",
+        text: x.Text ?? "",
+        startMs: Number(x.StartMs) || 0,
+        endMs: Number(x.EndMs) || 0,
+      }));
+    }, []);
+  }
+
+  /**
+   * 某场在 afterSegId **之后**的**最近** limit 条转写(链路A, 返回时按 Id 升序)。
+   * 问答上下文用它取"摘要还没覆盖到的尾巴": 摘要是 150 条一轮, 尾巴必然不足一轮,
+   * 但一场两小时、摘要失败过几轮的会议, 未覆盖部分可能有上千条 —— 那时不能整段拉回。
+   *
+   * 与 listSegmentsAfter 的区别不是"方向反一下"这种写法差异, 而是**取哪一端**:
+   * 那个要的是区间起点往后(抽取必须从头按序看), 这个要的是末尾(问答只看最近原文)。
+   * 用 listSegmentsAfter 取 limit 条再截尾, 会把中间那段白读回来。
+   *
+   * @param {string} [speaker] 只取该发言人的条目。「观点总结 · Alice」用它把窗口预算
+   *   全花在 Alice 的发言上 —— 否则先按全场取满 400 条再在前端过滤, Alice 说的不到
+   *   一成时, 真正进上下文的只有最后几十句她自己的话, 而覆盖范围仍然按全场算, 数字是假的。
+   */
+  async listRecentSegmentsAfter(meetingId, afterSegId = 0, limit = 400, speaker = "") {
+    const sp = typeof speaker === "string" ? speaker.trim() : "";
+    return this._run(async (pool) => {
+      const r = await pool.request()
+        .input("id", sql.BigInt, Number(meetingId))
+        .input("after", sql.BigInt, Number(afterSegId) || 0)
+        .input("lim", sql.Int, Math.max(1, Math.min(2000, Math.trunc(limit) || 400)))
+        .input("spk", sql.NVarChar, sp || null)
+        .query(`
+          SELECT TOP (@lim) Id, Speaker, Participant, Text, StartMs, EndMs
+          FROM dbo.TranscriptSegment
+          WHERE MeetingId = @id AND Link = N'A' AND Id > @after
+            AND (@spk IS NULL OR Speaker = @spk OR Participant = @spk)
+          ORDER BY Id DESC;`);
+      return r.recordset
+        .map((x) => ({
+          id: Number(x.Id),
+          speaker: x.Speaker ?? x.Participant ?? "",
+          text: x.Text ?? "",
+          startMs: Number(x.StartMs) || 0,
+          endMs: Number(x.EndMs) || 0,
+        }))
+        .reverse();
+    }, []);
+  }
+
+  /**
+   * 某场在 afterSegId **之后**还有多少条转写(链路A), 可按发言人过滤。
+   * 滚动摘要用它判断"距上次摘要又攒了多少条"; 问答用它给「观点总结」算分母。
+   *
+   * 为什么不能拿 TranscriptionSegment.Id 的差值算: Id 是跨会议共享的 IDENTITY,
+   * 一个房间开新场时 Id 会跳过别的会议的号段, 差值会远大于本场真实条数 —— 那样
+   * 会在会议刚开始就误触发摘要。必须实数计数。
+   */
+  async countSegmentsAfter(meetingId, afterSegId = 0, speaker = "") {
+    const sp = typeof speaker === "string" ? speaker.trim() : "";
+    return this._run(async (pool) => {
+      const r = await pool.request()
+        .input("id", sql.BigInt, Number(meetingId))
+        .input("after", sql.BigInt, Number(afterSegId) || 0)
+        .input("spk", sql.NVarChar, sp || null)
+        .query(`
+          SELECT COUNT(*) AS Cnt FROM dbo.TranscriptSegment
+          WHERE MeetingId = @id AND Link = N'A' AND Id > @after
+            AND (@spk IS NULL OR Speaker = @spk OR Participant = @spk);`);
+      return Number(r.recordset[0]?.Cnt ?? 0);
+    }, 0);
+  }
+
+  /**
+   * 某场最早一条转写(链路A)的墙上时间; 无转写返回 null。
+   * 问答的"覆盖范围"要写"本次答案自何时起", 而滚动摘要恒从第 0 条起连续推进,
+   * 所以摘要覆盖区间的左端点 == 全场首条时间。有这个数就不必给摘要表另存时间列。
+   */
+  async firstSegmentMs(meetingId) {
+    return this._run(async (pool) => {
+      const r = await pool.request()
+        .input("id", sql.BigInt, Number(meetingId))
+        .query(`
+          SELECT MIN(StartMs) AS FirstMs FROM dbo.TranscriptSegment
+          WHERE MeetingId = @id AND Link = N'A';`);
+      const v = r.recordset[0]?.FirstMs;
+      return v == null ? null : Number(v);
+    }, null);
+  }
+
+  /**
+   * 落一轮会中滚动摘要 —— 与 MemoryTranscriptStore.appendRollingSummary 同构。
+   * 游标即本表内容(取 MAX(ToSegId)), 因此不需要额外状态列, 也就不会出现
+   * "游标说摘到 500 条、摘要内容却只覆盖到 480 条"这种自相矛盾。
+   */
+  async appendRollingSummary(e = {}) {
+    const mid = Number(e.meetingId);
+    const bad = { ok: false, id: -1 };
+    if (!Number.isFinite(mid) || mid <= 0) return { ...bad, error: "meetingId is required" };
+    const summary = typeof e.summary === "string" ? e.summary.trim() : "";
+    if (!summary) return { ...bad, error: "summary is required" };
+    const toSegId = Number(e.toSegId);
+    if (!Number.isFinite(toSegId)) return { ...bad, error: "toSegId is required" };
+
+    return this._run(async (pool) => {
+      const exists = await pool.request().input("id", sql.BigInt, mid)
+        .query(`SELECT 1 AS x FROM dbo.Meeting WHERE Id = @id;`);
+      if (!exists.recordset.length) return { ...bad, error: `meeting ${mid} not found` };
+
+      const r = await pool.request()
+        .input("id", sql.BigInt, mid)
+        .input("from", sql.BigInt, Number.isFinite(Number(e.fromSegId)) ? Math.trunc(Number(e.fromSegId)) : 0)
+        .input("to", sql.BigInt, Math.trunc(toSegId))
+        .input("cnt", sql.Int, Math.max(0, Math.trunc(Number(e.segCount) || 0)))
+        .input("summary", sql.NVarChar, summary)
+        .query(`
+          INSERT INTO dbo.MeetingRollingSummary (MeetingId, FromSegId, ToSegId, SegCount, Summary)
+          OUTPUT inserted.Id, inserted.CreatedAt
+          VALUES (@id, @from, @to, @cnt, @summary);`);
+      const row = r.recordset[0];
+      return { ok: true, id: Number(row.Id), meetingId: mid, createdAt: row.CreatedAt };
+    }, bad);
+  }
+
+  /**
+   * 某一场的滚动摘要(按 ToSegId 升序) + 已摘要进度。
+   * coveredToSegId 取 MAX 而非"最后一条": 两轮抽取同时在飞时, 插入顺序不等于区间顺序。
+   * @returns {Promise<{meetingId,roomName,coveredToSegId,items}|null>} 场次不存在返回 null
+   */
+  async getRollingSummary(meetingId) {
+    const mid = Number(meetingId);
+    return this._run(async (pool) => {
+      const m = await pool.request().input("id", sql.BigInt, mid)
+        .query(`SELECT Id, RoomName FROM dbo.Meeting WHERE Id = @id;`);
+      if (!m.recordset.length) return null;
+      const r = await pool.request().input("id", sql.BigInt, mid).query(`
+        SELECT Id, FromSegId, ToSegId, SegCount, Summary, CreatedAt
+        FROM dbo.MeetingRollingSummary WHERE MeetingId = @id ORDER BY ToSegId;`);
+      const items = r.recordset.map((x) => ({
+        id: Number(x.Id),
+        fromSegId: Number(x.FromSegId),
+        toSegId: Number(x.ToSegId),
+        segCount: Number(x.SegCount),
+        summary: x.Summary,
+        createdAt: x.CreatedAt,
+      }));
+      return {
+        meetingId: mid,
+        roomName: m.recordset[0].RoomName,
+        coveredToSegId: items.reduce((mx, x) => Math.max(mx, x.toSegId), 0),
+        items,
+      };
+    }, null);
+  }
+
+  /**
+   * 人工维护单条纪要: 勾选完成/恢复(仅 todos)或删除。
+   *
+   * 为什么需要显式的两条窄口而不是放开 saveMeetingAi: 滚动摘要是周期性写入, 任何
+   * "整表重写"的入口都会与它互相覆盖(见 appendMeetingAi 注释)。把人工编辑收窄成
+   * "改一条的状态"和"删一条", 两边就永远不会撞到同一批行上。
+   *
+   * @param {'decisions'|'todos'} kind
+   * @param {'status'|'delete'} op
+   * @returns {Promise<{ok:boolean, affected:number}>} affected=0 表示该条不属于这一场
+   *   (或已被删) —— 前端据此提示刷新, 而不是假装成功。
+   */
+  async updateMeetingAiItem(meetingId, kind, itemId, op, status) {
+    const mid = Number(meetingId);
+    const bad = { ok: false, affected: 0 };
+    const table = kind === "todos" ? "MeetingTodo" : kind === "decisions" ? "MeetingDecision" : null;
+    if (!table) return { ...bad, error: "kind must be decisions or todos" };
+    if (op !== "status" && op !== "delete") return { ...bad, error: "op must be status or delete" };
+    // 待办状态只允许两个值: 库里 Status 是 NVARCHAR(16) 而非 CHECK 约束, 放开写法
+    // 会让界面按 status==='done' 判勾选时出现"既不是 open 也不是 done"的死条目。
+    if (op === "status") {
+      if (kind !== "todos") return { ...bad, error: "only todos have a status" };
+      if (status !== "open" && status !== "done") return { ...bad, error: "status must be open or done" };
+    }
+    const id = Number(itemId);
+    if (!Number.isFinite(id) || id <= 0) return { ...bad, error: "itemId is required" };
+
+    return this._run(async (pool) => {
+      const r = op === "delete"
+        ? await pool.request().input("id", sql.BigInt, id).input("mid", sql.BigInt, mid)
+          .query(`DELETE FROM dbo.${table} WHERE Id = @id AND MeetingId = @mid; SELECT @@ROWCOUNT AS Affected;`)
+        : await pool.request().input("id", sql.BigInt, id).input("mid", sql.BigInt, mid)
+          .input("st", sql.NVarChar(16), status)
+          .query(`UPDATE dbo.MeetingTodo SET Status = @st WHERE Id = @id AND MeetingId = @mid; SELECT @@ROWCOUNT AS Affected;`);
+      return { ok: true, affected: Number(r.recordset[0]?.Affected ?? 0) };
+    }, bad);
+  }
+
+  /**
    * 读取某一场的 AI 纪要(决策/待办 + 标题)。
    * @returns {Promise<{meetingId:number, title:string|null, decisions:Array, todos:Array}|null>}
    *   场次不存在返回 null(与 getMeetingById 一致); DB 不可用返回 null。
@@ -906,6 +1312,175 @@ export class SqlServerTranscriptStore {
           owner: r.Owner ?? null,
           status: r.Status,
           sourceStartMs: r.SourceStartMs != null ? Number(r.SourceStartMs) : null,
+          createdAt: r.CreatedAt,
+        })),
+      };
+    }, null);
+  }
+
+  /**
+   * 落一轮问答(问题 + LLM 答案)。返回契约与 saveMeetingAi 一致: 用 { ok, error }
+   * 表达结果而不是 reject —— 问答留档是旁路, 调用方(token-service)据此打日志,
+   * 绝不能因为留档失败而让一个已经生成的答案回不到用户手上。
+   *
+   * 场次定位: 显式给了 meetingId 就用它(校验存在), 否则取该房间最近一场。
+   * 刻意**不**复用 _meetingForAppend —— 它会在没有场次时新建一行 Meeting,
+   * 而"有人提了个问"不足以证明开过一场会议, 凭空造出的场次会污染历史页;
+   * 况且没有场次也就没处可挂(FK 要求), 直接报错更诚实。
+   */
+  async appendQa(e = {}) {
+    const room = e.room ? String(e.room).slice(0, 128) : null;
+    const question = typeof e.question === "string" ? e.question.trim() : "";
+    const answer = typeof e.answer === "string" ? e.answer : "";
+    const bad = { ok: false, id: -1 };
+    if (!question || !answer) return { ...bad, error: "question and answer are required" };
+
+    return this._run(async (pool) => {
+      let meetingId = Number.isFinite(Number(e.meetingId)) && Number(e.meetingId) > 0
+        ? Number(e.meetingId)
+        : null;
+      if (meetingId != null) {
+        const hit = await pool
+          .request()
+          .input("id", sql.BigInt, meetingId)
+          .query(`SELECT 1 AS x FROM dbo.Meeting WHERE Id = @id;`);
+        if (!hit.recordset.length) return { ...bad, error: `meeting ${meetingId} not found` };
+      } else {
+        if (!room) return { ...bad, error: "room or meetingId is required" };
+        meetingId = await this._currentMeetingId(pool, room);
+        if (meetingId == null) return { ...bad, error: `no meeting row for room ${room}` };
+      }
+
+      const r = await pool
+        .request()
+        .input("meetingId", sql.BigInt, meetingId)
+        .input("actor", sql.NVarChar(128), e.actor ? String(e.actor).slice(0, 128) : null)
+        .input("actorKnown", sql.Bit, e.actorKnown ? 1 : 0)
+        // Question 列宽 1024: 超长交给驱动会抛"字符串将被截断"而让整次写入失败,
+        // 不如自己截 —— 留档少几个字, 胜过这条问答完全没留下。
+        .input("question", sql.NVarChar(1024), question.slice(0, 1024))
+        .input("answer", sql.NVarChar, answer)
+        .input("speakerFilter", sql.NVarChar(128), e.speakerFilter ? String(e.speakerFilter).slice(0, 128) : null)
+        .input("contextSegs", sql.Int, Math.max(0, Math.trunc(Number(e.contextSegs) || 0)))
+        // 覆盖范围两列(见建表注释): 没传就是 NULL(未记录), 展示层按"不知道"处理
+        .input("totalSegs", sql.Int,
+          Number.isFinite(Number(e.totalSegs)) ? Math.max(0, Math.trunc(Number(e.totalSegs))) : null)
+        .input("coveredFromMs", sql.BigInt,
+          Number.isFinite(Number(e.coveredFromMs)) ? Math.trunc(Number(e.coveredFromMs)) : null)
+        .query(`
+          INSERT INTO dbo.MeetingQa
+            (MeetingId, Actor, ActorKnown, Question, Answer, SpeakerFilter, ContextSegs,
+             TotalSegs, CoveredFromMs)
+          OUTPUT inserted.Id, inserted.CreatedAt
+          VALUES
+            (@meetingId, @actor, @actorKnown, @question, @answer, @speakerFilter, @contextSegs,
+             @totalSegs, @coveredFromMs);`);
+      const row = r.recordset[0];
+      return { ok: true, id: Number(row.Id), meetingId, createdAt: row.CreatedAt };
+    }, bad);
+  }
+
+  /**
+   * 某一场的问答记录(历史会议页回看), 按发生顺序返回。
+   * @returns {Promise<{meetingId:number, roomName:string, items:Array}|null>}
+   *   场次不存在返回 null(与 getMeetingAi 一致); DB 不可用返回 null。
+   */
+  async listQa(meetingId) {
+    const mid = Number(meetingId);
+    return this._run(async (pool) => {
+      const m = await pool
+        .request()
+        .input("id", sql.BigInt, mid)
+        .query(`SELECT Id, RoomName FROM dbo.Meeting WHERE Id = @id;`);
+      if (!m.recordset.length) return null;
+      const qs = await pool
+        .request()
+        .input("id", sql.BigInt, mid)
+        .query(`
+          SELECT Id, Actor, ActorKnown, Question, Answer, SpeakerFilter, ContextSegs,
+                 TotalSegs, CoveredFromMs, CreatedAt
+          FROM dbo.MeetingQa WHERE MeetingId = @id ORDER BY Id;`);
+      return {
+        meetingId: mid,
+        roomName: m.recordset[0].RoomName,
+        items: qs.recordset.map((r) => ({
+          id: Number(r.Id),
+          actor: r.Actor ?? null,
+          actorKnown: !!r.ActorKnown,
+          question: r.Question,
+          answer: r.Answer,
+          speakerFilter: r.SpeakerFilter ?? null,
+          contextSegs: Number(r.ContextSegs) || 0,
+          // 覆盖范围: 老行为 NULL, 原样透出(不折算成 0 —— 0 意味着"覆盖 0 条",
+          // 而 NULL 意味着"当时没记", 两者对读记录的人是完全不同的信息)
+          totalSegs: r.TotalSegs != null ? Number(r.TotalSegs) : null,
+          coveredFromMs: r.CoveredFromMs != null ? Number(r.CoveredFromMs) : null,
+          createdAt: r.CreatedAt,
+        })),
+      };
+    }, null);
+  }
+
+  /**
+   * 落一条聊天消息(会议聊天留档)。返回契约与 appendQa 一致: { ok, error } 而不是
+   * reject —— 落库是旁路, 绝不能因为存档失败影响会中聊天本身。
+   *
+   * 场次定位与 appendQa 刻意不同: 聊天**自动建场次**(走 _meetingForJoin, 与参会者
+   * 加入同一口径 —— 宽限内复用最近一场, 否则新开一场)。理由: AI 转写默认关闭,
+   * 若沿用"没有场次就报错", 绝大多数会议将永远存不下聊天; 而"有人在房间里发消息"
+   * 本身就足以证明一场会议正在进行。
+   */
+  async appendChat(e = {}) {
+    const room = e.room ? String(e.room).slice(0, 128) : null;
+    const text = typeof e.text === "string" ? e.text.trim() : "";
+    const bad = { ok: false, id: -1 };
+    if (!room || !text) return { ...bad, error: "room and text are required" };
+
+    return this._run(async (pool) => {
+      const meetingId = await this._meetingForJoin(pool, room);
+      const r = await pool
+        .request()
+        .input("meetingId", sql.BigInt, meetingId)
+        .input("actor", sql.NVarChar(128), e.actor ? String(e.actor).slice(0, 128) : null)
+        .input("actorKnown", sql.Bit, e.actorKnown ? 1 : 0)
+        // 与 Text 列宽一致: 超长交给驱动会抛"字符串将被截断"而让整次写入失败
+        .input("text", sql.NVarChar(2000), text.slice(0, 2000))
+        .query(`
+          INSERT INTO dbo.MeetingChat (MeetingId, Actor, ActorKnown, Text)
+          OUTPUT inserted.Id, inserted.CreatedAt
+          VALUES (@meetingId, @actor, @actorKnown, @text);`);
+      const row = r.recordset[0];
+      return { ok: true, id: Number(row.Id), meetingId, createdAt: row.CreatedAt };
+    }, bad);
+  }
+
+  /**
+   * 某一场的聊天消息(历史会议页回看), 按发生顺序返回。
+   * @returns {Promise<{meetingId:number, roomName:string, items:Array}|null>}
+   *   场次不存在返回 null(与 listQa 一致); DB 不可用返回 null。
+   */
+  async listChat(meetingId) {
+    const mid = Number(meetingId);
+    return this._run(async (pool) => {
+      const m = await pool
+        .request()
+        .input("id", sql.BigInt, mid)
+        .query(`SELECT Id, RoomName FROM dbo.Meeting WHERE Id = @id;`);
+      if (!m.recordset.length) return null;
+      const cs = await pool
+        .request()
+        .input("id", sql.BigInt, mid)
+        .query(`
+          SELECT Id, Actor, ActorKnown, Text, CreatedAt
+          FROM dbo.MeetingChat WHERE MeetingId = @id ORDER BY Id;`);
+      return {
+        meetingId: mid,
+        roomName: m.recordset[0].RoomName,
+        items: cs.recordset.map((r) => ({
+          id: Number(r.Id),
+          actor: r.Actor ?? null,
+          actorKnown: !!r.ActorKnown,
+          text: r.Text,
           createdAt: r.CreatedAt,
         })),
       };

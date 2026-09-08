@@ -986,6 +986,14 @@ kbd {
   flex: none;
 }
 .dev-cb.on { background: var(--accent); border-color: var(--accent); color: #0a0c0d; }
+.dev-toggle-row:disabled { opacity: .55; cursor: not-allowed; }
+/* 浏览器实际生效徽标(1.2/1.1 的可见化): 勾是"请求值", 徽标才是"生效值"。
+   ok/bad 用与字幕面板黄条一致的警示黄 —— 请求了 AEC 却没生效, 后果(别人听到回声)
+   恰好是那条黄条讲的事, 颜色语义必须对齐。"未回报"是浏览器的信息缺失而非故障, 用中性灰。 */
+.dev-eff { margin-left: auto; font-size: 11px; padding: 1px 6px; border-radius: 8px; flex: none; }
+.dev-eff.ok { color: #3ddc84; background: rgba(61, 220, 132, .12); }
+.dev-eff.bad { color: #e5b03d; background: rgba(229, 176, 61, .14); }
+.dev-eff.na { color: #9aa0a6; background: rgba(255, 255, 255, .07); }
 
 .dev-err {
   background: rgba(203, 39, 45, .15);
@@ -1183,7 +1191,66 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
 .qa-turn { margin-bottom: 14px; }
 .qa-msg { display: flex; }
 .qa-msg-user { justify-content: flex-end; }
-.qa-msg-ai { margin-top: 8px; }
+.qa-msg-ai { margin-top: 8px; flex-direction: column; align-items: flex-start; }
+/* 答案覆盖范围提示: 长会议被分块压缩时(完整度<100%)如实告知, 否则"残缺答案"与"模型答错"无从区分 */
+.qa-coverage-note {
+  margin-top: 6px; font-size: 11.5px; color: var(--warn);
+  line-height: 1.5; max-width: 92%;
+}
+
+/* ---------- 会中 AI 纪要面板(决议/待办) ---------- */
+.notes-group { margin-bottom: 16px; }
+.notes-group-h {
+  font-size: 12px; font-weight: 700; color: var(--muted);
+  letter-spacing: .4px; text-transform: uppercase;
+  margin-bottom: 8px; padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+.notes-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, .03);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.notes-item.busy { opacity: .6; pointer-events: none; }
+.notes-item.done .notes-txt { color: var(--muted); text-decoration: line-through; }
+.notes-txt { flex: 1; min-width: 0; word-break: break-word; }
+.notes-owner {
+  margin-left: 6px;
+  font-size: 11.5px;
+  color: var(--accent);
+  white-space: nowrap;
+}
+.notes-ops { display: flex; align-items: center; gap: 4px; flex: none; }
+.notes-check {
+  width: 24px; height: 24px; padding: 0;
+  display: grid; place-items: center;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+}
+.notes-check:hover { background: var(--panel-2); color: var(--accent); }
+.notes-del {
+  width: 24px; height: 24px; padding: 0;
+  display: grid; place-items: center;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+}
+.notes-del:hover { background: rgba(203, 39, 45, .15); color: var(--danger); }
+.notes-done-h {
+  margin: 10px 0 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
 .qa-bubble {
   max-width: 92%;
   padding: 9px 12px;
@@ -1418,7 +1485,11 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
 
 .tour-card {
   position: fixed; z-index: 112;
-  width: 336px;
+  /* 372 不是随手挑的: 底部一行要放下「N 个圆点 + 跳过引导/上一步/下一步」且不换行。
+     圆点 6px×N(当前 9 个含高亮长点 ≈93px)、按钮组 ≈200px、两侧 padding 36px,
+     336 时正好差 1px 溢出 —— flex 于是把按钮压到 CJK 最小宽度(一个字),
+     「下一步」被折成竖排。步骤增减时请重新核算这一行。 */
+  width: 372px;
   background: var(--panel, rgba(26, 30, 36, .98));
   border: 1px solid var(--border);
   border-radius: 14px;
@@ -1459,15 +1530,17 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
   gap: 8px; margin-top: 14px; padding-top: 10px;
   border-top: 1px solid var(--border);
 }
-.tour-dots { display: flex; align-items: center; gap: 5px; }
+/* 空间不足时由圆点让位(可收缩+裁切), 按钮永不换行:
+   按钮是 CJK 文案, 一旦被 flex 压窄就会折成竖排(一个字一行)。 */
+.tour-dots { display: flex; align-items: center; gap: 5px; flex: 0 1 auto; min-width: 0; overflow: hidden; }
 .tour-dot {
   width: 6px; height: 6px; padding: 0; border-radius: 50%;
-  background: var(--border); border: none;
+  background: var(--border); border: none; flex: none;
   transition: background .15s, width .15s;
 }
 .tour-dot.on { background: var(--accent); width: 16px; border-radius: 4px; }
-.tour-btns { display: flex; align-items: center; gap: 7px; }
-.tour-btns button { font-size: 12px; padding: 5px 11px; }
+.tour-btns { display: flex; align-items: center; gap: 7px; flex: none; }
+.tour-btns button { font-size: 12px; padding: 5px 11px; white-space: nowrap; }
 .tour-skip { background: transparent; color: var(--muted); }
 .tour-skip:hover { color: var(--fg); }
 /* 顶栏「?」重开入口: 与相邻 icon-btn 同尺寸, 只调字形 */
@@ -1826,9 +1899,58 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
   background: transparent; color: var(--muted); border-radius: 6px; font-size: 13px;
 }
 .hist-drawer-close:hover { background: var(--hover); color: var(--fg); }
-/* 抽屉自己滚动: 转写列表不再有 max-height, "当前句滚进可视区"由 TranscriptList
-   向上查找滚动容器实现。 */
-.hist-drawer-body { flex: 1; overflow: auto; padding: 4px 20px 24px; }
+/* 抽屉主体分两段: 上半部(播放器)固定不滚, 下半部(导出条 + 提示 + 转写流/问答流)自己滚。
+   所以这里必须 overflow: hidden —— 让滚动只发生在 .hist-scroll 里; 留 auto 会变成
+   两层滚动容器, 滚轮在固定区上会带动整个抽屉, "置顶"就白做了。
+   "当前句滚进可视区"由 TranscriptList 向上查找滚动容器实现, 它找到的就是 .hist-scroll。 */
+.hist-drawer-body {
+  flex: 1; min-height: 0; display: flex; flex-direction: column;
+  overflow: hidden; padding: 4px 20px 0;
+}
+/* 固定段: 录音多段时会很长, 自身设上限可滚, 免得把下面的转写流挤没。 */
+.hist-drawer-fixed { flex: none; max-height: 55%; overflow: auto; }
+/* 滚动段: min-height: 0 不能省 —— flex 子项默认 min-height: auto, 不写它长列表会把
+   容器撑破而不是产生滚动条。 */
+.hist-scroll { flex: 1; min-height: 0; overflow: auto; padding-bottom: 24px; }
+
+/* 抽屉内的页签(转写 / 问答)。刻意做成"下划线式"而非胶囊式: 抽屉本身已经在深色
+   面板里, 再叠一层带背景的容器会让页签看起来像另一个独立模块。 */
+.hist-tabs {
+  flex: none;
+  display: flex; align-items: center; gap: 4px;
+  margin: 2px 0 14px; border-bottom: 1px solid var(--border);
+}
+.hist-tab {
+  padding: 8px 12px; background: transparent; border: none; border-radius: 0;
+  color: var(--muted); font-size: 13px;
+  box-shadow: none;
+  border-bottom: 2px solid transparent; margin-bottom: -1px;
+}
+.hist-tab:hover { color: var(--fg); background: transparent; }
+.hist-tab.on { color: var(--accent); border-bottom-color: var(--accent); }
+.hist-tab-n {
+  margin-left: 5px; padding: 0 5px; border-radius: 8px;
+  background: rgba(255, 255, 255, .08); color: var(--muted);
+  font-size: 11px; line-height: 16px; display: inline-block;
+}
+.hist-tab.on .hist-tab-n { color: var(--accent); }
+
+/* 历史页的问答流: 复用会中的 .qa-* 气泡样式, 只补一行元信息(时间/上下文范围)。
+   元信息标灰且不抢视觉 —— 它回答"这一轮是什么时候基于多少转写问的", 属于
+   溯源线索, 不该比答案本身更显眼。 */
+.hist-qa { padding-top: 2px; }
+.hist-qa-meta {
+  margin-bottom: 6px; font-size: 11.5px; color: var(--muted);
+  word-break: break-word;
+}
+/* 提问人挂在问题气泡上方。会中的 .qa-msg-user 是 flex-end 横排(只有气泡一个子元素),
+   这里多了一行署名, 要改成纵向同侧右对齐 —— 只作用于 .hist-qa, 不动会中面板。
+   署名用强调色而非 --muted: 它是这一轮的归属, 不是又一条环境信息。 */
+.hist-qa .qa-msg-user { flex-direction: column; align-items: flex-end; }
+.hist-qa-actor {
+  margin-bottom: 4px; font-size: 11.5px; color: var(--accent);
+  word-break: break-word; text-align: right;
+}
 
 .hist-rec {
   border: 1px solid var(--border); border-radius: 10px;

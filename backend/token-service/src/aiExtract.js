@@ -1,0 +1,292 @@
+// AI 抽取(会中滚动摘要 + 决议/待办)与长会议上下文**纯逻辑**: 分块、提示词、结果解析。
+//
+// 取数与落库在 index.js: 只有它持有 LLM 配置, 也只有它封装了带内部令牌的 gateway 调用。
+//
+// 为什么单独一个文件: 这几段逻辑是整套"长会议失忆"改动里唯一**错了也看不出来**的部分 ——
+// 分块切在一句话中间、JSON 解析漏掉一条待办, 界面上一切正常, 只是答案悄悄少了内容
+// (见 docs/技术方案.md §11 4.4 的"静默失忆")。纯函数(数组进、数组出)才能直接喂样本断言,
+// 而这些函数比任何接口都更值得有测试。
+
+/** 规范化时间戳: 问答路径给 ts, 转写路径给 startMs; 缺失时按 0(而非猜测) */
+export const msOf = (it) => Number(it?.ts ?? it?.startMs) || 0;
+/** 结束时间: 缺 endMs 时退回起始时间(单条转写本来就极短) */
+export const endMsOf = (it) => Number(it?.endMs) || msOf(it);
+
+/** 一条转写渲染成模型看到的一行。问答与抽取共用, 保证两处时间格式的口径一致 */
+export function formatLine(item) {
+  const t = new Date(msOf(item)).toLocaleTimeString("zh-CN", { hour12: false });
+  return `[${t}] ${item?.speaker || item?.sender || "unknown"}：${String(item?.text ?? "")}`;
+}
+
+/** 时间间隙超过这个值就断开轮次(两个人隔十分钟各说一句, 不是一轮发言) */
+const TURN_GAP_MS = Number(process.env.LLM_TURN_GAP_MS ?? 120_000);
+
+/**
+ * 把转写切成若干块, 每块字符数不超过 maxChars, **且切点只落在"说话人轮次"之间**。
+ *
+ * 为什么不按字符数硬切: 长会议做 map-reduce 时, 一个块 = 一次独立的 LLM 调用。若切点
+ * 落在半句话中间(通常是长句被 ASR 断成的两条), 两边的摘要会各自脑补出一段完整语义,
+ * 合并后就是自相矛盾的纪要。按轮次切则每块都是"若干段完整的发言"。
+ *
+ * 轮次 = 同一说话人连续若干条、且相邻两条间隔小于 TURN_GAP_MS。
+ * 极端情况(一个人连说超过 maxChars)才退化为按条切, 单条仍超长则硬切 —— 切不动总比丢内容好。
+ *
+ * @param {Array<{text:string, speaker?:string, ts?:number, startMs?:number, endMs?:number}>} items
+ * @returns {Array<{text:string, count:number, fromMs:number, toMs:number}>} 保持原顺序
+ */
+export function buildChunks(items, { maxChars = 40_000, gapMs = TURN_GAP_MS } = {}) {
+  const list = (Array.isArray(items) ? items : []).filter((it) => String(it?.text ?? "").trim());
+  if (!list.length) return [];
+
+  // 1) 归并轮次
+  const turns = [];
+  for (const it of list) {
+    const who = it?.speaker ?? it?.sender ?? "unknown";
+    const prev = turns[turns.length - 1];
+    if (prev && prev.who === who && msOf(it) - prev.lastEnd < gapMs) {
+      prev.items.push(it);
+      prev.lastEnd = endMsOf(it);
+      continue;
+    }
+    turns.push({ who, items: [it], lastEnd: endMsOf(it) });
+  }
+
+  // 2) 轮次装进块。push 一个"条目数组"即封一块, 保证起止时间/Id 区间与正文永远同源
+  const chunks = [];
+  const emit = (its) => {
+    if (!its.length) return;
+    chunks.push({
+      text: its.map(formatLine).join("\n"),
+      count: its.length,
+      fromMs: msOf(its[0]),
+      toMs: endMsOf(its[its.length - 1]),
+      // Id 区间: 抽取成功后要把转写游标推进到 toId(见 index.js 的 /internal/summarize)。
+      // 必须与正文同源 —— 若另算一次, "摘了 120 条却把游标推到 130"就会静默漏掉 10 条。
+      fromId: Number(its[0].id) || null,
+      toId: Number(its[its.length - 1].id) || null,
+    });
+  };
+  const cost = (it) => formatLine(it).length + 1;
+
+  let buf = [];
+  let size = 0;
+  const seal = () => {
+    emit(buf);
+    buf = [];
+    size = 0;
+  };
+  for (const turn of turns) {
+    const turnSize = turn.items.reduce((n, it) => n + cost(it), 0);
+    // 单个轮次就超预算: 这一轮逐条装满即封块, 不再讲轮次完整性 —— 此时已没有
+    // "更好的切点"可选, 而把块撑大或丢内容是二选一, 丢内容更糟。
+    if (turnSize > maxChars) {
+      seal();
+      for (const it of turn.items) {
+        if (size + cost(it) > maxChars) seal();
+        buf.push(it);
+        size += cost(it);
+      }
+      seal();
+      continue;
+    }
+    if (size + turnSize > maxChars) seal();
+    buf.push(...turn.items);
+    size += turnSize;
+  }
+  seal();
+  return chunks;
+}
+
+/** 抽取任务系统提示词; index.js 会在其后拼接术语表(与问答同一份词表) */
+export const EXTRACT_SYSTEM_PROMPT = `你是会议纪要抽取器。输入是一场会议的转写片段，只输出一个 JSON 对象，不要输出其它文字，也不要用 Markdown 代码块包裹。
+
+JSON 结构：
+{
+  "summary": "这一段讨论的摘要，150-300 字，纯文本",
+  "decisions": [ { "text": "已达成的决定", "owner": "负责人，没有就省略该字段" } ],
+  "todos": [ { "text": "需要跟进的任务", "owner": "负责人，没有就省略该字段" } ]
+}
+
+要求：
+1. summary 只写这段转写里实际讨论的内容：议题、关键分歧、结论。不复述原话，不写"讨论热烈"这类无信息量的话。
+2. decisions 只收**已经达成**的决定（有明确结论、选型、时间点或分工）。正在讨论、待定、"再看看"一律不算——宁可漏收，也不能把没定的事写成定了。
+3. todos 只收**动作明确**的待办，一条一件事，动词开头，不超过 40 字，能确定负责人就带上。
+4. 转写来自实时语音识别：断句破碎、口语化、有同音错字。请容忍这些噪声从中提炼；但绝不允许编造转写里没有的人名、数字、日期。
+5. 输入可能只是整场会议的一个片段。不要因为"看不到前因后果"就拒绝抽取，也不要替它补写上下文。
+6. 没有可抽取的决议或待办时，对应数组返回 []。`;
+
+/**
+ * 抽取用的 user prompt。
+ * @param {string} chunkText buildChunks 产出一块的正文
+ * @param {string} [timeRange] 该块的时间范围(给人看的标注, 让模型知道自己在处理片段)
+ */
+export function buildExtractUserPrompt(chunkText, timeRange = "") {
+  return [
+    timeRange ? `以下是 ${timeRange} 期间的会议转写：\n` : "以下是会议转写：\n",
+    chunkText,
+    "\n请按要求只输出 JSON 对象。",
+  ].join("\n");
+}
+
+/** 单轮抽取最多采纳多少条决议/待办: 模型偶尔会"热情发作"刷几十条, 上限是止损而非裁剪 */
+const MAX_ITEMS = 30;
+
+function normItems(raw) {
+  const out = [];
+  for (const it of Array.isArray(raw) ? raw : []) {
+    const text = typeof it?.text === "string" ? it.text.trim() : "";
+    if (!text) continue;
+    const owner = typeof it?.owner === "string" && it.owner.trim() ? it.owner.trim() : undefined;
+    out.push(owner ? { text, owner } : { text });
+    if (out.length >= MAX_ITEMS) break;
+  }
+  return out;
+}
+
+/**
+ * 解析模型返回的抽取结果。
+ *
+ * 只做**格式层**容错(去掉模型无视指令加的 ```json 围栏、前后多余的解释文字),
+ * 绝不做"解析失败就把整段文本当成一条待办"这种降级 —— 那等于把散文写进待办表,
+ * 用户看到的是脏数据而非"这轮失败了"。解析失败时返回 ok:false, 调用方**不推进游标**,
+ * 下一轮会连这段一起重摘, 失败自愈。
+ */
+export function parseExtraction(text) {
+  const raw = String(text ?? "").trim();
+  const bad = (msg) => ({ ok: false, error: msg, summary: "", decisions: [], todos: [] });
+  if (!raw) return bad("模型未返回内容");
+
+  const stripped = raw.replace(/^```(?:json)?\s*/i, "").replace(/```$/, "").trim();
+  const start = stripped.indexOf("{");
+  const end = stripped.lastIndexOf("}");
+  if (start < 0 || end <= start) return bad(`返回中未找到 JSON 对象: ${raw.slice(0, 120)}`);
+
+  let obj;
+  try {
+    obj = JSON.parse(stripped.slice(start, end + 1));
+  } catch (e) {
+    return bad(`JSON 解析失败: ${e.message}`);
+  }
+  const summary = typeof obj.summary === "string" ? obj.summary.trim() : "";
+  if (!summary) return bad("缺少 summary 字段");
+  return {
+    ok: true,
+    summary,
+    decisions: normItems(obj.decisions),
+    todos: normItems(obj.todos),
+  };
+}
+
+/** 每轮摘要前的标注行开销(时间范围 + 空行), 见 buildQaContext */
+const SUMMARY_LABEL_COST = 40;
+
+/**
+ * map-reduce 的 map 步: 把一个片段压缩成要点(不做 JSON, 输出纯文本)。
+ *
+ * 为什么与抽取任务分两个提示词: 抽取要的是**可入库的结构化条目**, 而 map 步要的是
+ * **给人/给下一步读的笔记** —— 后者必须保留"谁主张什么、分歧在哪"这类无法结构化成
+ * 决议或待办、却正是「某人观点总结」最需要的信息。共用一个提示词只会让两边都缩水。
+ */
+export const COMPILE_SYSTEM_PROMPT = `你是会议记录压缩器。输入是一场会议的一个片段，请把它压缩成要点笔记，供后续合成整场总结时使用。
+
+要求：
+1. 用中文短句分条列出，不用 Markdown 标题，不写引言和结语。
+2. 必须覆盖：讨论了什么议题、达成了什么结论、有哪些未解决的分歧、各发言人的立场（谁说了什么要写清是谁）。
+3. 待办与负责人如果片段里有，照原意列出。
+4. 保留片段中出现的时间点、数字、指标、人名、术语原词。
+5. 总长度控制在 400 字以内。只基于输入内容，不得推断或补写片段里没有的信息。
+6. 输入可能只是整场会议的一段，不要为它补写前因后果，也不要写"本片段未涉及"这类元描述。`;
+
+export function buildCompileUserPrompt(chunkText, timeRange = "") {
+  return [
+    timeRange ? `以下是 ${timeRange} 期间的会议转写：\n` : "以下是会议转写：\n",
+    chunkText,
+    "\n请输出要点笔记。",
+  ].join("\n");
+}
+
+/** 秒级时间(与 formatLine 同一口径), 用于给模型标注片段的时间范围 */
+export const hhmmss = (ms) =>
+  Number(ms) > 0 ? new Date(Number(ms)).toLocaleTimeString("zh-CN", { hour12: false }) : "??:??";
+
+/**
+ * 问答/总结的 user prompt。
+ *
+ * 关键约束(整套改动的动机): **必须把覆盖范围如实写给模型**。旧写法在截断时只说
+ * "仅保留最近 N 条发言", 模型会以为整场就这么多, 于是把两小时的会自信地总结成后半段。
+ * 这里显式写出"本场共 N 条 / 摘要覆盖到何时 / 最近原文自何时起", 让模型知道自己看到的
+ * 是局部, 从而在结论里带上范围, 而不是假装全知。
+ *
+ * @param {object} p
+ * @param {string} p.question
+ * @param {string[]} [p.summaryBlocks] 各轮摘要(已含标注行), 时间升序
+ * @param {string[]} [p.compiled] map 步压缩出的片段笔记, 时间升序(与 summaryBlocks 二选一)
+ * @param {string[]} [p.tail] 最近原文行, 时间升序
+ * @param {object} [p.coverage] 覆盖范围说明用的数字
+ */
+export function buildQaUserPrompt({ question, summaryBlocks = [], compiled = [], tail = [], coverage = {} }) {
+  const parts = [];
+  const total = Number(coverage.totalSegs) || 0;
+  parts.push(`【本场会议转写规模】共 ${total || "若干"} 条发言。`);
+
+  const blocks = [...summaryBlocks, ...compiled];
+  if (blocks.length) {
+    parts.push(`\n【此前讨论的压缩记录】(按时间顺序，来自更早的转写)：\n${blocks.join("\n\n")}`);
+  }
+  if (tail.length) {
+    parts.push(`\n【最近的转写原文】：\n${tail.join("\n")}`);
+  }
+  if (coverage.droppedSummaries > 0) {
+    parts.push(`\n(注意：更早的 ${coverage.droppedSummaries} 轮讨论因长度限制未纳入。)`);
+  }
+  if (coverage.coveredFromMs && total > 0 && Number(coverage.coveredSegs) < total) {
+    parts.push(
+      `\n(注意：以上内容覆盖自 ${hhmmss(coverage.coveredFromMs)} 起的发言，不含更早的部分。` +
+        `回答涉及全局的问题时，请明确说明结论所依据的范围，不要把上面这些当成整场会议的全部内容。)`
+    );
+  }
+  parts.push(`\n用户的问题：${question || "请生成本次会议的总结。"}`);
+  return parts.join("\n");
+}
+
+/**
+ * 问答上下文预算分配(纯算术, 无 I/O)。
+ *
+ * 长会议问答的上下文有三类料: ① 已经摘好的滚动摘要 ② 最近若干条原文 ③ 提问。
+ * 原文比摘要信息密度高, 所以**先给原文划定上限**(tailRatio), 摘要用剩下的;
+ * 原文没用完的预算自动让给摘要(总预算才是硬约束)。摘要装不下时从**最旧**一轮
+ * 开始丢弃 —— 最近讨论的内容更可能是问题所指。
+ *
+ * @param {object} p
+ * @param {number[]} p.summaryLens 各轮摘要的字符数, 按时间升序
+ * @param {string[]} p.tailLines   最近原文(已格式化), 按时间升序
+ * @param {number} p.maxChars      整个 user prompt 的字符预算
+ * @param {number} [p.tailRatio]   原文的预算占比上限
+ * @returns {{keptSummaries:number, tail:string[], droppedSummaries:number, used:number}}
+ *   keptSummaries = 从**末尾**起保留的摘要轮数; tail = 纳入的最近原文行
+ */
+export function planQaBudget({ summaryLens, tailLines, maxChars, tailRatio = 0.7 }) {
+  const lens = Array.isArray(summaryLens) ? summaryLens.map((n) => Math.max(0, Number(n) || 0)) : [];
+  const tailBudget = Math.max(1000, Math.floor(Math.max(0, Number(maxChars) || 0) * tailRatio));
+
+  // 原文从后往前装(至少要留下一条, 否则模型只看得到问题、看不到任何转写)
+  const tail = [];
+  let used = 0;
+  for (const line of [...(Array.isArray(tailLines) ? tailLines : [])].reverse()) {
+    const text = String(line);
+    if (used + text.length + 1 > tailBudget && tail.length) break;
+    tail.unshift(text);
+    used += text.length + 1;
+  }
+
+  // 摘要从新往旧装, 装不下即停(丢弃的是最旧的几轮)
+  let kept = 0;
+  for (const n of [...lens].reverse()) {
+    const cost = n + SUMMARY_LABEL_COST;
+    if (used + cost > maxChars && kept) break;
+    used += cost;
+    kept += 1;
+  }
+  // 只回条数: 调用方拿 items.slice(-kept) 即可, 不必在这里搬动摘要正文
+  return { keptSummaries: kept, tail, droppedSummaries: lens.length - kept, used };
+}

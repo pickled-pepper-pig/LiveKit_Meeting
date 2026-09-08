@@ -21,8 +21,9 @@ import DeviceSettings from "./DeviceSettings.jsx";
 import RecordingPanel from "./RecordingPanel.jsx";
 import TourModal from "./TourModal.jsx";
 import ConfirmDialog from "./ConfirmDialog.jsx";
+import Markdown from "./Markdown.jsx";
 import useRecording from "./useRecording.js";
-import { fmtClock } from "../core/api/recording.js";
+import { fmtClock, reportChat, getMeetingAi, updateMeetingAiItem } from "../core/api/recording.js";
 import { setJoinToken, clearJoinToken, configureTokenRefresh, authedFetch } from "../core/api/joinToken.js";
 
 async function fetchToken(room, identity) {
@@ -37,12 +38,21 @@ async function fetchToken(room, identity) {
 
 // 采集实际生效设置上报(排障用): 各内核满足 AEC 约束的方式不同, 光看代码无法知道
 // 某台设备本次到底有没有真的做回声消除。上报失败不影响会议, 静默忽略。
-function reportCaptureSettings(room, identity, info) {
+// requested 是**我们请求的值**: 服务端要靠它区分"浏览器没生效"与"用户主动关掉"——
+// 只看实际值的话, 用户自己关了 AEC 会被统计成"这个浏览器 AEC 失效"。
+function reportCaptureSettings(room, identity, info, requested) {
   if (!info) return;
   fetch("/api/capture-report", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ room, identity, ...info }),
+    body: JSON.stringify({
+      room,
+      identity,
+      ...info,
+      echoCancellationRequested: requested?.echoCancellation ?? null,
+      noiseSuppressionRequested: requested?.noiseSuppression ?? null,
+      autoGainControlRequested: requested?.autoGainControl ?? null,
+    }),
     keepalive: true,
   }).catch(() => {});
 }
@@ -174,6 +184,11 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   const [spkVoiceprint, setSpkVoiceprint] = useState(false);
   const spkVpRef = useRef(spkVoiceprint);
   spkVpRef.current = spkVoiceprint;
+  // 本场已识别出的说话人数(asr-service 上报, null=还没收到任何一段声纹)。
+  // 刻意只是"数出来几个人"这个事实, 不是"能不能分开发言人"的结论 —— 实测证明无法从
+  // 声纹分布可靠区分"确实只有一个人在说"与"多人声纹相近分不开", 所以服务端不下结论,
+  // 这里也不下: 停在 1 时把两种可能一起讲清楚, 而不是猜一个给用户。
+  const [spkCount, setSpkCount] = useState(null);
   const [hostIdentity, setHostIdentity] = useState(null);
   const hostRef = useRef(null);
   hostRef.current = hostIdentity;
@@ -384,6 +399,9 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       setTranscripts((prev) => (prev.length === 0
         ? prev
         : [...prev.slice(-299), { kind: "vp", on: next, endMs: Date.now() }]));
+      // 人数跟着场次走: 关闭再开启会重建 ASR 会话(新的说话人注册表),
+      // 旧计数若留着, 会出现"刚开启就显示上一场人数"的假象。
+      setSpkCount(null);
     }
     if (broadcast) {
       try {
@@ -492,6 +510,14 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   // 设备设置弹层 + 当前麦克风设置(设备/降噪开关, 设备切换后同步链路A)
   const [devSettingsOpen, setDevSettingsOpen] = useState(false);
   const [micSettings, setMicSettings] = useState({ ...AUDIO_CONSTRAINTS });
+  // 请求值的 ref 副本, 专给采集上报用: onTrackSettings 挂在建房的 effect 里, 闭包捕获的是
+  // 首次的 micSettings; 用户中途关掉 AEC 后, 上报若读闭包会一直报"请求了 AEC",
+  // 于是"用户主动关掉"会被服务端误记成"浏览器没生效"。ref 保证读到当下值。
+  const micSettingsRef = useRef({ ...AUDIO_CONSTRAINTS });
+  // 链路A 从 getSettings 读回的采集**实际生效值**(onTrackSettings 写入, 内容去重后才会来)。
+  // 与 micSettings(我们请求的值)分开存: 二者背离正是排障要看的信号。
+  // null = 还没采集过 / 采集图未建(未授权麦克风), 面板此时不显示徽标而不是显示"未生效"。
+  const [captureInfo, setCaptureInfo] = useState(null);
   // dominant speaker(自动焦点): 当前主说话人 identity
   const [dominantIdentity, setDominantIdentity] = useState(null);
   // 当前正在说话的所有 identity(描边/头像波纹用)。
@@ -748,7 +774,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
         // getUserMedia 仅在安全上下文(HTTPS 或 localhost)可用; http://IP 访问时 mediaDevices 为 undefined
         if (!navigator.mediaDevices?.getUserMedia) {
           throw new Error(
-            "当前页面不是安全上下文(HTTPS/localhost)，浏览器拒绝麦克风权限。请在 http://localhost:8080 访问，或为本机配置 HTTPS 后用局域网 IP 访问。"
+            "当前页面不是安全上下文(HTTPS/localhost)，浏览器拒绝麦克风权限。请在 http://localhost:18080 访问，或为本机配置 HTTPS 后用局域网 IP 访问。"
           );
         }
         // 创建页选择「不开视频」时不申请摄像头(摄像头灯不亮), 会中开启时再获取
@@ -826,8 +852,18 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
           spkVoiceprint: spkVpRef.current,
           // 上行 WS 断线时让字幕面板可见地提示(不重连成功前用户必须能感知字幕已中断)
           onStatus: (s) => setLinkAStatus(s),
-          // 采集实际生效设置: 控制台日志 + 上报服务端, 排障时能直接看出这台设备的 AEC 状态
-          onTrackSettings: (info) => reportCaptureSettings(roomName, identity, info),
+          // 采集实际生效设置: 控制台日志 + 上报服务端(排障) + 存进 state
+          // (设备面板的"已生效/未生效"徽标就吃这份数据, 见 DeviceSettings)
+          // 连同"请求值"一起报: 服务端要能区分"浏览器没生效"与"用户自己关掉了",
+          // 只有实际值的话, 后者会被算进前者的计数里。
+          onTrackSettings: (info) => {
+            setCaptureInfo(info);
+            reportCaptureSettings(roomName, identity, info, {
+              echoCancellation: micSettingsRef.current.echoCancellation,
+              noiseSuppression: micSettingsRef.current.noiseSuppression,
+              autoGainControl: micSettingsRef.current.autoGainControl,
+            });
+          },
           // 输入电平: 1) 供字幕面板判断"麦克风没信号 / 输入音过小"
           //           2) 记录"够响"时刻 -> 驱动本端"正在说话"描边(见下方 effect)
           onInputLevel: (rms) => {
@@ -927,6 +963,14 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
             },
           ];
         });
+        return;
+      }
+      // 本场已识别出的说话人数: 服务端只在**数量变化**时下发, 所以这里是覆盖式更新。
+      // 关闭声纹开关会重建 session, 服务端不会补发"归零", 必须借开关回调清零
+      // (见 applyVoiceprint 里的 setSpkCount), 否则上一场的人数会常驻。
+      // 服务端刻意只报数不报结论 —— 见下方 vp-desc 为什么停在 1 时不能断言。
+      if (msg.status === "spk_count") {
+        setSpkCount(msg.count);
         return;
       }
       // ASR 服务侧异常(容量已满/会话重连耗尽)只发给当事人才提示, 免得全员误以为字幕坏了
@@ -1076,6 +1120,11 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     if (!pub?.track) return;
     const wasMuted = pub.track.isMuted;
     const constraints = { ...AUDIO_CONSTRAINTS, ...settings };
+    // 必须在 restartTrack **之前**记请求值: 新轨道一拿到就会走一次 settings 上报,
+    // 若等 restart 成功再记, 那次上报读到的还是旧请求值 —— 用户刚关掉 AEC 就被记成
+    // "请求了 AEC 却没生效"。restart 失败时不会有新轨道、也就不会有新上报,
+    // 此时多记的这份请求值不会被读到, 不必回滚。
+    micSettingsRef.current = constraints;
     await pub.track.restartTrack(constraints); // 失败会抛错, 由弹层回退选择
     const newTrack = pub.track.mediaStreamTrack;
     // replaceTrack 会按原模式重建采集图: 转写关着时只恢复 level-only, 不会误开推流
@@ -1168,10 +1217,13 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       setChat((prev) => [...prev.slice(-199), { from: identity, text, ts: Date.now() }]);
       setChatInput("");
       pushDanmaku(identity, text);
+      // 旁路存档: 每条消息只由发送者上报一次(接收方不上报, 天然去重), 服务端验签取 Actor。
+      // 失败不影响聊天本身, reportChat 内部已吞错。
+      reportChat({ room: roomName, text });
     } catch (err) {
       console.warn("[chat] send failed", err);
     }
-  }, [chatInput, identity]);
+  }, [chatInput, identity, roomName]);
 
   // ---- 会议纪要问答/总结 ----
   // 已确认字幕(final)口径: subInfo.received 是原始事件数(流式 partial 一句话几十条),
@@ -1185,7 +1237,10 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   const [history, setHistory] = useState([]);
   const loadHistory = useCallback(async () => {
     try {
-      const res = await fetch(`/api/transcript-history?room=${encodeURIComponent(roomName)}`);
+      // all=1 拿整场: 长会议若被 HISTORY_MAX(500 条)截掉开头, 问答会"悄悄失忆"且
+      // 模型把残缺当全貌(见 docs §11 的 4.4)。all=1 只是读全量, 不触发导出审计
+      // (服务端已把"读全量"与"导出"解耦, 见 fetch 的 export 参数)。
+      const res = await fetch(`/api/transcript-history?room=${encodeURIComponent(roomName)}&all=1`);
       if (!res.ok) return null;
       const data = await res.json();
       const segs = Array.isArray(data?.segments) ? data.segments : [];
@@ -1208,8 +1263,9 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
 
   // 打开问答/录制面板时刷新一次: 问答补转写上下文; 录制面板补当前场次信息
   // (场次要等链路A注册后才存在, 入会晚于转写开启时 mount 那次拿到的是 null)
+  // 纪要面板同样需要场次 id, 打开时补一次 history 避免拿到旧场次或 null
   useEffect(() => {
-    if (panel === "qa" || panel === "recording") loadHistory();
+    if (panel === "qa" || panel === "recording" || panel === "notes") loadHistory();
   }, [panel, loadHistory]);
 
   // 问答上下文: 历史 + 实时 去重合并, 按时间升序(纯函数, 便于提问时用最新历史)
@@ -1239,42 +1295,45 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     return [...s];
   }, [qaContext]);
 
-  // 把会议转写上下文连同问题发给 /api/qa(token-service 代理 LLM)
-  // speaker 非空时只把该发言人的字幕作为上下文 -> "观点总结"
+  // 把问题发给 /api/qa(token-service 代理 LLM)。上下文**由服务端组装**(走 gateway
+  // /qa-context: 滚动摘要覆盖全场 + 游标后最近原文 + 分块压缩), 前端不再上传 messages
+  // —— 那曾是每问一次打包 45KB 转写上传、且 500 条只约等于 77 分钟而"悄悄失忆"的根源
+  // (见 docs §11 的 4.4)。speaker 非空时服务端过滤 -> "观点总结"。
   const askQA = useCallback(async (question, speaker = null) => {
     const q = String(question ?? "").trim();
     if (!q || qaLoading) return;
-    // 提问前先补一次历史(用返回值而非 state, 避免闭包里拿到旧值)
-    const fresh = (await loadHistory()) ?? history;
-    let msgs = mergeContext(fresh, finalTranscripts);
-    if (speaker) msgs = msgs.filter((it) => it.sender === speaker);
     const tsIdx = qaList.length;
-    setQaList((prev) => [...prev, { q, a: "", ts: Date.now(), pending: true }]);
+    setQaList((prev) => [...prev, { q, a: "", ts: Date.now(), pending: true, coverage: null }]);
     setQaInput("");
     setQaLoading(true);
     try {
-      const res = await fetch("/api/qa", {
+      // 必须走 authedFetch: 服务端把 qa.ask 记进审计时, 操作者身份只从
+      // Authorization: Bearer <join token> 验签取得, 裸 fetch 会让 Actor 恒为 NULL。
+      // 而问答是"把整场会议内容送出系统边界"的动作, 审计唯一要回答的就是谁干的。
+      const res = await authedFetch("/api/qa", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           room: roomName,
           question: q,
-          messages: msgs.slice(-500).map((it) => ({
-            sender: it.sender,
-            text: it.text,
-            ts: it.ts || Date.now(),
-          })),
+          // 「观点总结」时把发言人一并上报: 服务端据此落库, 否则事后在历史页
+          // 分不清"问了全场"和"只问了 Alice"—— 两者的问题文本可能一模一样
+          speaker,
         }),
       });
       const data = await res.json().catch(() => ({}));
       const answer = res.ok ? data.answer : (data.error || `请求失败(HTTP ${res.status})`);
-      setQaList((prev) => prev.map((it, i) => (i === tsIdx ? { ...it, a: answer, pending: false } : it)));
+      // coverage 由服务端如实给出(见 §11 的 4.4): complete=false 说明摘要/压缩丢过原文,
+      // 必须在答案下如实告知 —— 否则"残缺答案"和"模型答错"在界面上无法区分。
+      setQaList((prev) =>
+        prev.map((it, i) => (i === tsIdx ? { ...it, a: answer, pending: false, coverage: res.ok ? data.coverage : null } : it))
+      );
     } catch (e) {
       setQaList((prev) => prev.map((it, i) => (i === tsIdx ? { ...it, a: `网络错误: ${e.message}`, pending: false } : it)));
     } finally {
       setQaLoading(false);
     }
-  }, [history, finalTranscripts, qaList.length, qaLoading, roomName, loadHistory, mergeContext]);
+  }, [qaList.length, qaLoading, roomName]);
 
   const togglePanel = useCallback((p) => {
     setPanel((cur) => (cur === p ? null : p));
@@ -1313,16 +1372,22 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   const openTour = useCallback(() => setTourOpen(true), []);
   const closeTour = useCallback(() => {
     setTourOpen(false);
+    // 引导里为「回声消除/降噪/自动增益」那一步展开的设备浮层, 退出时必须收掉:
+    // 引导结束后再没人负责关它, 会一直杵在左下角挡住工具栏。
+    setDevSettingsOpen(false);
     try { localStorage.setItem("lm_tour_seen", "1"); } catch {}
   }, []);
   // 引导切到该步对应面板并停靠(视频与面板并排, 左侧留给引导卡片);
   // 无面板的步骤(welcome/done)不动已有面板 —— 从顶栏重开引导时不该关掉用户
   // 正开着的面板。
+  // 设备设置浮层是条件渲染, 只有 audio 步需要它; 其余步骤显式关掉, 否则从该步
+  // 往后走时浮层会一直挂着(它自身的「点外部关闭」在引导期间被 pinned 抑制了)。
   const tourOnStep = useCallback((step) => {
     if (step?.panel) {
       setPanel(step.panel);
       setDocked(true);
     }
+    setDevSettingsOpen(Boolean(step?.dev));
   }, []);
   const tourOnAction = useCallback((key) => {
     if (key === "ai") {
@@ -1620,7 +1685,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
           <Tb title={`静音 (M)`} label={muted ? "已静音" : "静音"} onClick={toggleMute} off={muted} alert={muted}>
             {muted ? <MicOffIcon /> : <MicIcon />}
           </Tb>
-          <button className="dev-gear" title="设备设置(麦克风/扬声器/降噪)" onClick={() => setDevSettingsOpen((v) => !v)}>
+          <button className="dev-gear" title="设备设置(麦克风/扬声器/回声消除/降噪/自动增益)" onClick={() => setDevSettingsOpen((v) => !v)}>
             <CaretUpIcon size={12} />
           </button>
           {devSettingsOpen && (
@@ -1628,9 +1693,12 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
               room={roomRef.current}
               audioPub={audioPubRef.current}
               micSettings={micSettings}
+              captureInfo={captureInfo}
+              aecSupported={capProbe.aecSupported}
               onMicChange={applyMicChange}
               onSpeakerChange={applySpeakerChange}
               onClose={() => setDevSettingsOpen(false)}
+              pinned={tourOpen}
             />
           )}
         </div>
@@ -1664,12 +1732,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
           {moreOpen && (
             <div className="more-menu">
               <button className="menu-row" onClick={invite}><InviteIcon size={17} /> 邀请他人</button>
-              <button className="menu-row" onClick={() => { setDevSettingsOpen((v) => !v); setMoreOpen(false); }}>
-                <GearIcon size={17} /> 设备设置
-              </button>
-              <button className="menu-row" onClick={() => { setLayout((l) => (l === "speaker" ? "gallery" : "speaker")); setMoreOpen(false); }}>
-                <LayoutIcon size={17} /> 切换为{layout === "speaker" ? "画廊" : "演讲者"}视图
-              </button>
+              {/* 设备设置走麦克风旁的齿轮、视图切换走工具栏「布局」，这里不再重复入口 */}
               <button className="menu-row" onClick={toggleFullscreen}><FullIcon size={17} /> {isFull ? "退出全屏" : "进入全屏"}</button>
               {/* 「结束全员会议」只在真的有其他人时出现: 独自开会时"全员"就是自己,
                   点「结束会议」离会后房间随即因 empty_timeout 销毁, 效果完全相同 ——
@@ -1751,6 +1814,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
             <div className="tabs">
               <button className={`tab ${panel === "caption" ? "active" : ""}`} onClick={() => togglePanel("caption")}>字幕</button>
               <button className={`tab ${panel === "qa" ? "active" : ""}`} data-tour="tab-qa" onClick={() => togglePanel("qa")}>问答</button>
+              <button className={`tab ${panel === "notes" ? "active" : ""}`} onClick={() => togglePanel("notes")}>纪要</button>
               <button className={`tab ${panel === "chat" ? "active" : ""}`} data-tour="tab-chat" onClick={() => togglePanel("chat")}>
                 聊天{unread > 0 && panel !== "chat" ? <span className="tab-badge">{unread}</span> : null}
               </button>
@@ -1778,14 +1842,25 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
                   结构上刻意做成 side-body 的**兄弟节点**而非其子节点: .side 是 flex 列,
                   本条 flex:none 天然常驻滚动区外。放进 side-body 就得靠 sticky+负边距+阴影
                   三件套模拟置顶, 实测在滚动中间态会把下方内容切出半行残影。 */}
-              <div className={`vp-bar${spkVoiceprint ? " vp-on" : ""}`}>
+              <div className={`vp-bar${spkVoiceprint ? " vp-on" : ""}`} data-tour="voiceprint">
                 <span className="vp-icon">🔉</span>
                 <span className="vp-name">声纹识别</span>
                 {/* 这里只放"状态", 完整解释交给 title: 侧栏宽度有限, 说明文字一长就被
                     截断成「说…」—— 截断的文案比没有文案更糟, 用户会以为功能坏了。
-                    "说话人编号仅本场有效"这类必须告知但不用常驻的细节, 放 hover 里。 */}
+                    "说话人编号仅本场有效"这类必须告知但不用常驻的细节, 放 hover 里。
+                    人数只报事实: 停在 1 时到底是"只有一个人在说"还是"多人声纹相近分不开",
+                    服务端无法判定(见 asr-service spk_count 注释里的三份录音实测), 所以这里
+                    不替用户下结论, 只在 hover 里把两种可能都讲出来。 */}
                 <span className="vp-desc">
-                  {!aiTranscribe ? "需先开启 AI 转写" : spkVoiceprint ? "已开启 · 标注说话人N" : "未开启"}
+                  {!aiTranscribe
+                    ? "需先开启 AI 转写"
+                    : !spkVoiceprint
+                      ? "未开启"
+                      : spkCount >= 2
+                        ? `已开启 · 已识别 ${spkCount} 位发言人`
+                        : spkCount === 1
+                          ? "已开启 · 目前 1 位发言人"
+                          : "已开启 · 标注说话人N"}
                 </span>
                 <button
                   className="vp-toggle"
@@ -1795,9 +1870,11 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
                   title={
                     !aiTranscribe
                       ? "请先开启 AI 转写"
-                      : spkVoiceprint
-                        ? "声纹识别进行中：同一台设备的不同发言人会标注「说话人N」（全员同步），编号仅本场有效，点击关闭"
-                        : "开启声纹识别：区分同一台设备前的不同发言人（全员同步）"
+                      : spkVoiceprint && spkCount === 1
+                        ? "目前只识别出 1 位发言人：可能确实只有一个人在发言；也可能是多人声纹特征过于接近而分不开（离麦克风更近、发言距离保持一致后重新开启会更准）。编号仍会照常标注，仅本场有效"
+                        : spkVoiceprint
+                          ? "声纹识别进行中：同一台设备的不同发言人会标注「说话人N」（全员同步），编号仅本场有效，点击关闭"
+                          : "开启声纹识别：区分同一台设备前的不同发言人（全员同步）"
                   }
                   onClick={() => applyVpRef.current(!spkVpRef.current, true)}
                 >
@@ -1913,6 +1990,13 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
                           <div className="qa-bubble qa-bubble-ai">
                             {it.pending ? <span className="qa-thinking">思考中…</span> : <Markdown md={it.a} />}
                           </div>
+                          {it.coverage && it.coverage.complete === false && (
+                            <div className="qa-coverage-note">
+                              ⚠ 本回答未覆盖全场：基于 {it.coverage.coveredSegs}/{it.coverage.totalSegs} 条发言
+                              {it.coverage.coveredFromMs ? `（自 ${new Date(it.coverage.coveredFromMs).toLocaleTimeString()} 起）` : ""}
+                              ，已按时间分块压缩处理。
+                            </div>
+                          )}
                         </div>
                       </div>
                     ))}
@@ -1962,6 +2046,12 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
                 </div>
               </form>
             </>
+          )}
+
+          {panel === "notes" && (
+            <div className="side-body">
+              <NotesPanel meetingId={currentMeeting?.id ?? null} isHost={isHost} />
+            </div>
           )}
 
           {panel === "people" && (
@@ -2322,58 +2412,7 @@ function TranscriptPanel({ items, aiOn }) {
   );
 }
 
-/* ---------------- 会议总结 Markdown 渲染(轻量, 移植自 jitsi MessageList) ---------------- */
-// 支持: ### 标题 / - 列表 / - [ ] 待办 / **加粗**。先转义 HTML 再注入, 避免 XSS。
-function mdInline(s) {
-  const esc = s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-  return esc.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
-}
-function Markdown({ md }) {
-  const lines = (md || "").split("\n");
-  const blocks = [];
-  let list = [];
-  let key = 0;
-  const flush = () => {
-    if (!list.length) return;
-    blocks.push(
-      <ul className="qa-ul" key={key++}>
-        {list.map((item, i) => (
-          <li
-            key={i}
-            className={
-              /^\[[xX]\]/.test(item)
-                ? "qa-li checked"
-                : /^\[[ ]\]/.test(item)
-                  ? "qa-li todo"
-                  : "qa-li"
-            }
-            dangerouslySetInnerHTML={{ __html: mdInline(item.replace(/^\[[xX ]\]\s*/, "")) }}
-          />
-        ))}
-      </ul>
-    );
-    list = [];
-  };
-  for (const raw of lines) {
-    const line = raw.trimEnd();
-    if (line.startsWith("### ")) {
-      flush();
-      blocks.push(<h4 className="qa-h" key={key++}>{line.slice(4)}</h4>);
-    } else if (/^- (\[[xX ]\]\s*)?/.test(line)) {
-      list.push(line.slice(2));
-    } else if (line === "") {
-      flush();
-    } else {
-      flush();
-      blocks.push(<p className="qa-p" key={key++} dangerouslySetInnerHTML={{ __html: mdInline(line) }} />);
-    }
-  }
-  flush();
-  return <div className="qa-md">{blocks}</div>;
-}
+/* ---------------- 会议总结 Markdown 渲染: 见 ./Markdown.jsx(与历史页共用) ---------------- */
 
 /* ---------------- 内联 SVG 图标(继承 currentColor) ---------------- */
 const svg = (size, d, extra) => (
@@ -2400,6 +2439,145 @@ const PinIcon = ({ size = 16 }) => svg(size, <><path d="M12 16v6" /><path d="M8 
 const FullIcon = ({ size = 17 }) => svg(size, <><path d="M4 9V4h5" /><path d="M20 9V4h-5" /><path d="M4 15v5h5" /><path d="M20 15v5h-5" /></>);
 const KbdIcon = ({ size = 17 }) => svg(size, <><rect x="2" y="6" width="20" height="12" rx="2" /><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8" /></>);
 const PowerIcon = ({ size = 17 }) => svg(size, <><path d="M12 3v9" /><path d="M18.4 6.6a9 9 0 1 1-12.8 0" /></>);
-const GearIcon = ({ size = 17 }) => svg(size, <><circle cx="12" cy="12" r="3.2" /><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.01a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.01a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.55 1z" /></>);
 const CaretUpIcon = ({ size = 14 }) => svg(size, <polyline points="5 14 12 8 19 14" />);
 const DockIcon = ({ size = 18 }) => svg(size, <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M14 4v16" /><rect x="14" y="4" width="7" height="16" rx="1" fill="currentColor" fillOpacity=".45" stroke="none" /></>);
+
+/* ---------------- 会中 AI 纪要面板(决议/待办, 见 docs §11 4.1) ----------------
+   数据来源: gateway 滚动摘要触发器定期调 token-service /internal/summarize 抽取落库。
+   本组件只做「读取 + 主持人维护」: 打开时拉一次, 之后每 25s 静默刷新(摘要按转写量
+   分批产出, 新决议/待办会陆续出现); 面板关闭即卸载, 定时器随之停止。 */
+function NotesPanel({ meetingId, isHost }) {
+  const [state, setState] = useState({ loading: true, error: null, ai: null, updating: null });
+
+  const load = useCallback(
+    async (silent = false) => {
+      if (!meetingId) {
+        setState((s) => ({ ...s, loading: false, ai: null, error: null }));
+        return;
+      }
+      if (!silent) setState((s) => ({ ...s, loading: true, error: null }));
+      try {
+        const ai = await getMeetingAi(meetingId);
+        setState((s) => ({ ...s, loading: false, ai, error: null }));
+      } catch (e) {
+        setState((s) => ({
+          ...s,
+          loading: false,
+          error: e.status === 503 ? "纪要暂不可用（内存模式无此场次或数据库未就绪）" : e.message,
+        }));
+      }
+    },
+    [meetingId]
+  );
+
+  useEffect(() => {
+    load();
+    const t = setInterval(() => load(true), 25000);
+    return () => clearInterval(t);
+  }, [load]);
+
+  const update = useCallback(
+    async (kind, itemId, op, status) => {
+      setState((s) => ({ ...s, updating: `${kind}:${itemId}`, error: null }));
+      try {
+        await updateMeetingAiItem(meetingId, kind, itemId, op, status);
+        await load(true);
+        setState((s) => ({ ...s, updating: null }));
+      } catch (e) {
+        setState((s) => ({ ...s, updating: null, error: e.message }));
+      }
+    },
+    [meetingId, load]
+  );
+
+  if (!meetingId) {
+    return (
+      <div className="hint">
+        还没有本场会议纪要。
+        <div>开启顶栏「AI转写」后，AI 会随会议进展自动抽取决议与待办。</div>
+      </div>
+    );
+  }
+  if (state.loading && !state.ai) return <div className="hint">纪要加载中…</div>;
+  if (state.error && !state.ai) {
+    return (
+      <div className="hint" style={{ color: "#ff5d5d" }}>
+        {state.error}
+        <button onClick={() => load()} style={{ display: "block", marginTop: 8 }}>重试</button>
+      </div>
+    );
+  }
+
+  const ai = state.ai;
+  const decisions = ai?.decisions ?? [];
+  const todos = ai?.todos ?? [];
+  const busy = (k, id) => state.updating === `${k}:${id}`;
+  const openTodos = todos.filter((t) => t.status !== "done");
+  const doneTodos = todos.filter((t) => t.status === "done");
+
+  const row = (kind, it, opts = {}) => (
+    <div className={`notes-item${opts.done ? " done" : ""}${busy(kind, it.id) ? " busy" : ""}`} key={it.id}>
+      <div className="notes-txt">
+        {it.text}
+        {it.owner ? <span className="notes-owner">@{it.owner}</span> : null}
+      </div>
+      <div className="notes-ops">
+        {opts.toggle && (
+          <button
+            className="notes-check"
+            title={opts.done ? "标记为未完成" : "标记为已完成"}
+            disabled={busy(kind, it.id)}
+            onClick={() => update(kind, it.id, "status", opts.done ? "open" : "done")}
+          >
+            {opts.done ? "✓" : "○"}
+          </button>
+        )}
+        {isHost && (
+          <button
+            className="notes-del"
+            title="删除这条"
+            disabled={busy(kind, it.id)}
+            onClick={() => update(kind, it.id, "delete")}
+          >
+            ✕
+          </button>
+        )}
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="notes">
+      {state.error && <div className="hint" style={{ color: "#e5b03d" }}>{state.error}</div>}
+      <div className="notes-group">
+        <div className="notes-group-h">✅ 已达成决定</div>
+        {decisions.length === 0 ? (
+          <div className="hint">暂无已抽取的决议。</div>
+        ) : (
+          decisions.map((d) => row("decisions", d))
+        )}
+      </div>
+      <div className="notes-group">
+        <div className="notes-group-h">📌 待办事项</div>
+        {todos.length === 0 ? (
+          <div className="hint">暂无已抽取的待办。</div>
+        ) : (
+          <>
+            {openTodos.map((t) => row("todos", t, { toggle: true }))}
+            {doneTodos.length > 0 && (
+              <>
+                <div className="notes-done-h">已完成</div>
+                {doneTodos.map((t) => row("todos", t, { toggle: true, done: true }))}
+              </>
+            )}
+          </>
+        )}
+      </div>
+      {!isHost && (
+        <div className="hint" style={{ marginTop: 12 }}>
+          主持人可勾选待办完成或删除条目；非主持人仅可查看。
+        </div>
+      )}
+    </div>
+  );
+}
