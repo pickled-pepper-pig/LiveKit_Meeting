@@ -600,7 +600,7 @@ function TranscriptList({ segments, cues, activeRec, activeIndex, coveringRecs, 
             title={playable ? "从这句开始播放" : undefined}
           >
             <div className="head">
-              <b>{s.speaker || s.participant}</b>
+              <b>{s.speakerLabel || s.speaker || s.participant}</b>
               {playable && <span className="hist-seg-off">{offsetLabel(s.startMs, activeRec)}</span>}
               <span>{s.createdAt ? fmtShortTime(s.createdAt) : ""}</span>
             </div>

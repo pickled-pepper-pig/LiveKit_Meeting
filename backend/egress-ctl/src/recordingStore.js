@@ -4,14 +4,14 @@
 //   starting -> recording -> stopping -> completed / failed / aborted
 // 大音频文件存 MinIO, 表里只存对象 key 与元数据(与技术方案 §20 一致)。
 //
-// MeetingId: 录制归属的会议场次(audio-gateway 的 Meeting.Id, 同一个 livikit 库)。
+// MeetingId: 录制归属的会议场次(audio-gateway 的 Meet_Meeting.Id, 同一个 Framework_Silan 库)。
 //   有它才能把"某场会议"与其录音精确关联; 早期行为 NULL, 由前端按 room 兜底匹配。
 import sql from "mssql";
 
 const DDL = [
-  `IF OBJECT_ID(N'dbo.Recording', N'U') IS NULL
+  `IF OBJECT_ID(N'dbo.Meet_Recording', N'U') IS NULL
    BEGIN
-     CREATE TABLE dbo.Recording (
+     CREATE TABLE dbo.Meet_Recording (
        Id          BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_Recording PRIMARY KEY,
        RoomName    NVARCHAR(128)         NOT NULL,
        EgressId    NVARCHAR(64)          NULL,
@@ -24,22 +24,22 @@ const DDL = [
        StartedAt   DATETIME2(3)          NOT NULL CONSTRAINT DF_Recording_StartedAt DEFAULT SYSUTCDATETIME(),
        EndedAt     DATETIME2(3)          NULL
      );
-     CREATE INDEX IX_Recording_Room ON dbo.Recording (RoomName, StartedAt);
-     CREATE INDEX IX_Recording_Egress ON dbo.Recording (EgressId);
+     CREATE INDEX IX_Recording_Room ON dbo.Meet_Recording (RoomName, StartedAt);
+     CREATE INDEX IX_Recording_Egress ON dbo.Meet_Recording (EgressId);
    END`,
   // 幂等迁移: 老库补 MeetingId 列(不加外键 —— Meeting 由 audio-gateway 维护,
   // 两服务同库不同表, 避免跨服务的删除约束)
-  `IF COL_LENGTH(N'dbo.Recording', N'MeetingId') IS NULL
-     ALTER TABLE dbo.Recording ADD MeetingId BIGINT NULL;`,
-  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Recording_Meeting' AND object_id = OBJECT_ID(N'dbo.Recording'))
-     CREATE INDEX IX_Recording_Meeting ON dbo.Recording (MeetingId, StartedAt);`,
+  `IF COL_LENGTH(N'dbo.Meet_Recording', N'MeetingId') IS NULL
+     ALTER TABLE dbo.Meet_Recording ADD MeetingId BIGINT NULL;`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Recording_Meeting' AND object_id = OBJECT_ID(N'dbo.Meet_Recording'))
+     CREATE INDEX IX_Recording_Meeting ON dbo.Meet_Recording (MeetingId, StartedAt);`,
   // 幂等迁移: 状态机对账需要"最后一次状态变更时间"。
   //   只用 StartedAt 判超时, 会把录制 1 小时后的正常 stopping 误判成卡死。
   // 注意 ALTER 与回填必须分两个 batch: 同一 batch 内引用新列会因编译期列不存在而报错。
-  `IF COL_LENGTH(N'dbo.Recording', N'UpdatedAt') IS NULL
-     ALTER TABLE dbo.Recording ADD UpdatedAt DATETIME2(3) NULL;`,
-  `IF COL_LENGTH(N'dbo.Recording', N'UpdatedAt') IS NOT NULL
-     UPDATE dbo.Recording SET UpdatedAt = StartedAt WHERE UpdatedAt IS NULL;`,
+  `IF COL_LENGTH(N'dbo.Meet_Recording', N'UpdatedAt') IS NULL
+     ALTER TABLE dbo.Meet_Recording ADD UpdatedAt DATETIME2(3) NULL;`,
+  `IF COL_LENGTH(N'dbo.Meet_Recording', N'UpdatedAt') IS NOT NULL
+     UPDATE dbo.Meet_Recording SET UpdatedAt = StartedAt WHERE UpdatedAt IS NULL;`,
 ];
 
 
@@ -50,7 +50,7 @@ export class RecordingStore {
       port: Number(config.port ?? 18433),
       user: config.user ?? "sa",
       password: config.password ?? "",
-      database: config.database ?? "livikit",
+      database: config.database ?? "Framework_Silan",
       encrypt: !!config.encrypt,
       trustServerCertificate: config.trustServerCertificate !== false,
     };
@@ -127,7 +127,7 @@ export class RecordingStore {
       .input("egressId", sql.NVarChar, egressId)
       .input("filePath", sql.NVarChar, filePath)
       .input("title", sql.NVarChar, title ?? null)
-      .query(`INSERT INTO dbo.Recording (RoomName, MeetingId, EgressId, FilePath, Title, Status, UpdatedAt)
+      .query(`INSERT INTO dbo.Meet_Recording (RoomName, MeetingId, EgressId, FilePath, Title, Status, UpdatedAt)
               OUTPUT inserted.Id VALUES (@room, @meetingId, @egressId, @filePath, @title, N'recording', SYSUTCDATETIME());`);
     return Number(r.recordset[0].Id);
   }
@@ -138,7 +138,7 @@ export class RecordingStore {
     await pool
       .request()
       .input("egressId", sql.NVarChar, egressId)
-      .query(`UPDATE dbo.Recording SET Status = N'stopping', UpdatedAt = SYSUTCDATETIME() WHERE EgressId = @egressId AND Status = N'recording';`);
+      .query(`UPDATE dbo.Meet_Recording SET Status = N'stopping', UpdatedAt = SYSUTCDATETIME() WHERE EgressId = @egressId AND Status = N'recording';`);
   }
 
   /** egress_ended 收尾: 写文件路径/大小/时长/终态 */
@@ -153,7 +153,7 @@ export class RecordingStore {
       .input("durationMs", sql.BigInt, durationMs ?? null)
       .input("error", sql.NVarChar, error ? String(error).slice(0, 1000) : null)
       .query(`
-        UPDATE dbo.Recording
+        UPDATE dbo.Meet_Recording
         SET Status = @status,
             FilePath = ISNULL(@filePath, FilePath),
             FileSize = @fileSize,
@@ -176,7 +176,7 @@ export class RecordingStore {
       .input("status", sql.NVarChar, status)
       .input("error", sql.NVarChar, error ? String(error).slice(0, 1000) : null)
       .query(`
-        UPDATE dbo.Recording
+        UPDATE dbo.Meet_Recording
         SET Status = @status, Error = @error, EndedAt = SYSUTCDATETIME(), UpdatedAt = SYSUTCDATETIME()
         OUTPUT deleted.Id
         WHERE Id = @id AND Status NOT IN (N'completed', N'failed', N'aborted');`);
@@ -188,7 +188,7 @@ export class RecordingStore {
     const r = await pool
       .request()
       .input("room", sql.NVarChar, room)
-      .query(`SELECT TOP 1 * FROM dbo.Recording WHERE RoomName = @room AND Status IN (N'recording', N'stopping') ORDER BY Id DESC;`);
+      .query(`SELECT TOP 1 * FROM dbo.Meet_Recording WHERE RoomName = @room AND Status IN (N'recording', N'stopping') ORDER BY Id DESC;`);
     return r.recordset.length ? this._map(r.recordset[0]) : null;
   }
 
@@ -199,7 +199,7 @@ export class RecordingStore {
     const r = await pool
       .request()
       .query(`SELECT *, DATEDIFF_BIG(ms, ISNULL(UpdatedAt, StartedAt), SYSUTCDATETIME()) AS AgeMs
-              FROM dbo.Recording WHERE Status IN (N'starting', N'recording', N'stopping') ORDER BY Id;`);
+              FROM dbo.Meet_Recording WHERE Status IN (N'starting', N'recording', N'stopping') ORDER BY Id;`);
     return r.recordset.map((row) => ({ ...this._map(row), ageMs: Number(row.AgeMs) }));
   }
 
@@ -208,13 +208,13 @@ export class RecordingStore {
     const r = await pool
       .request()
       .input("egressId", sql.NVarChar, egressId)
-      .query(`SELECT TOP 1 * FROM dbo.Recording WHERE EgressId = @egressId;`);
+      .query(`SELECT TOP 1 * FROM dbo.Meet_Recording WHERE EgressId = @egressId;`);
     return r.recordset.length ? this._map(r.recordset[0]) : null;
   }
 
   async getById(id) {
     const pool = await this._getPool();
-    const r = await pool.request().input("id", sql.BigInt, id).query(`SELECT * FROM dbo.Recording WHERE Id = @id;`);
+    const r = await pool.request().input("id", sql.BigInt, id).query(`SELECT * FROM dbo.Meet_Recording WHERE Id = @id;`);
     return r.recordset.length ? this._map(r.recordset[0]) : null;
   }
 
@@ -224,7 +224,7 @@ export class RecordingStore {
     const r = await pool
       .request()
       .input("id", sql.BigInt, Number(id))
-      .query(`DELETE FROM dbo.Recording OUTPUT deleted.Id WHERE Id = @id;`);
+      .query(`DELETE FROM dbo.Meet_Recording OUTPUT deleted.Id WHERE Id = @id;`);
     return r.recordset.length > 0;
   }
 
@@ -247,7 +247,7 @@ export class RecordingStore {
       req.input("meetingId", sql.BigInt, Number(meetingId));
     }
     const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
-    const r = await req.query(`SELECT TOP (@limit) * FROM dbo.Recording ${where} ORDER BY StartedAt DESC;`);
+    const r = await req.query(`SELECT TOP (@limit) * FROM dbo.Meet_Recording ${where} ORDER BY StartedAt DESC;`);
     return r.recordset.map((row) => this._map(row));
   }
 }

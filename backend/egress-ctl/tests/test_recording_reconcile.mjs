@@ -81,7 +81,7 @@ const restartCtl = async () => {
 let pool, bot;
 const fakeIds = [];
 async function dbStatus(id) {
-  const row = await pool.request().input("id", sql.BigInt, id).query(`SELECT Status FROM dbo.Recording WHERE Id=@id;`);
+  const row = await pool.request().input("id", sql.BigInt, id).query(`SELECT Status FROM dbo.Meet_Recording WHERE Id=@id;`);
   return row.recordset[0]?.Status ?? null;
 }
 /** 注入一条非终态行(egressId 在 LiveKit 侧不存在); ageMin 控制陈旧度 */
@@ -91,7 +91,7 @@ async function injectStuck({ status, egressId = null, ageMin = 0 }) {
     .input("status", sql.NVarChar, status)
     .input("egress", sql.NVarChar, egressId)
     .input("age", sql.Int, ageMin)
-    .query(`INSERT INTO dbo.Recording (RoomName, EgressId, Status, FilePath, StartedAt, UpdatedAt)
+    .query(`INSERT INTO dbo.Meet_Recording (RoomName, EgressId, Status, FilePath, StartedAt, UpdatedAt)
             OUTPUT inserted.Id
             VALUES (@room, @egress, @status, N'recordings/_reconcile_test/orphan.mp3',
                     dateadd(minute, -@age, SYSUTCDATETIME()), dateadd(minute, -@age, SYSUTCDATETIME()));`);
@@ -106,7 +106,7 @@ try {
   pool = await new sql.ConnectionPool({
     server: process.env.DB_HOST ?? "localhost",
     port: Number(process.env.DB_PORT ?? 18433),
-    database: process.env.DB_NAME ?? "livikit",
+    database: process.env.DB_NAME ?? "Framework_Silan",
     user: process.env.DB_USER ?? "sa",
     password: process.env.DB_PASSWORD ?? "YourStrong@Passw0rd",
     options: { encrypt: false, trustServerCertificate: true, enableArithAbort: true },
@@ -149,14 +149,14 @@ try {
   // 且文件元数据(size/duration/key)不丢失 —— 这是对账的核心承诺, 全链路无 mock。
   if (s1 === "completed") {
     await pool.request().input("id", sql.BigInt, recId)
-      .query(`UPDATE dbo.Recording SET Status=N'recording', FileSize=NULL, DurationMs=NULL, EndedAt=NULL,
+      .query(`UPDATE dbo.Meet_Recording SET Status=N'recording', FileSize=NULL, DurationMs=NULL, EndedAt=NULL,
               UpdatedAt=dateadd(minute,-10,SYSUTCDATETIME()) WHERE Id=@id;`);
     const blocked = await post("/api/recording/start", { room: ROOM });
     ok("卡死期间同房间再开录 -> 409(死锁存在)", blocked.status === 409, `status=${blocked.status} ${blocked.json.error ?? ""}`);
     const rec = await post("/api/recording/reconcile");
     ok("reconcile 从真实 LiveKit 补收尾", rec.status === 200 && rec.json.finalized >= 1, JSON.stringify(rec.json));
     const row = await pool.request().input("id", sql.BigInt, recId)
-      .query(`SELECT Status, FileSize, DurationMs FROM dbo.Recording WHERE Id=@id;`);
+      .query(`SELECT Status, FileSize, DurationMs FROM dbo.Meet_Recording WHERE Id=@id;`);
     const r0 = row.recordset[0];
     ok("补收尾后状态/文件元数据齐全", r0?.Status === "completed" && Number(r0.FileSize) > 0 && Number(r0.DurationMs) > 0,
       `status=${r0?.Status} size=${r0?.FileSize} dur=${r0?.DurationMs}`);
@@ -267,7 +267,7 @@ try {
   await post("/api/recording/reconcile");
   ok("未超时的消失 egress -> 库端不误杀", (await dbStatus(freshId)) === "recording");
 } finally {
-  try { await pool?.request().query(`DELETE FROM dbo.Recording WHERE RoomName = N'${ROOM}';`); } catch {}
+  try { await pool?.request().query(`DELETE FROM dbo.Meet_Recording WHERE RoomName = N'${ROOM}';`); } catch {}
   try { await pool?.close(); } catch {}
   bot?.kill();
   console.log(`\n结果: ${pass} passed, ${fail} failed`);

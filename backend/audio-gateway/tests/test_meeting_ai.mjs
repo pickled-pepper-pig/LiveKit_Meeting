@@ -128,7 +128,7 @@ console.log("\n== SqlServerTranscriptStore (真实 SQL Server) ==");
     port: Number(env.DB_PORT || 18433),
     user: env.DB_USER || "sa",
     password: env.DB_PASSWORD || "",
-    database: env.DB_NAME || "livikit",
+    database: env.DB_NAME || "Framework_Silan",
     encrypt: env.DB_ENCRYPT === "true",
     trustServerCertificate: env.DB_TRUST_SERVER_CERTIFICATE !== "false",
   };

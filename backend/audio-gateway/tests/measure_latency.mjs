@@ -10,7 +10,7 @@ const cfg = {
   port: 18433,
   user: "sa",
   password: process.env.MSSQL_SA_PASSWORD ?? "YourStrong@Passw0rd",
-  database: "livikit",
+  database: "Framework_Silan",
   options: { encrypt: false, trustServerCertificate: true },
 };
 

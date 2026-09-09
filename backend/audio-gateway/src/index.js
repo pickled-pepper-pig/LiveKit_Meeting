@@ -159,7 +159,7 @@ const transcriptStore = DB_ENABLED
       port: Number(process.env.DB_PORT ?? 18433),
       user: process.env.DB_USER ?? "sa",
       password: process.env.DB_PASSWORD ?? "",
-      database: process.env.DB_NAME ?? "livikit",
+      database: process.env.DB_NAME ?? "Framework_Silan",
       encrypt: (process.env.DB_ENCRYPT ?? "false") === "true",
       trustServerCertificate: (process.env.DB_TRUST_SERVER_CERTIFICATE ?? "true") === "true",
     })
@@ -455,7 +455,7 @@ const httpServer = createServer(async (req, res) => {
 
     line("livikit_store_meetings_total", "Meeting rows persisted.", "gauge", "", store.meetings);
     line("livikit_store_segments_total", "Transcript segments persisted.", "gauge", "", store.segments);
-    line("livikit_store_audit_rows", "Rows currently in dbo.AuditLog.", "gauge", "", store.audit ?? -1);
+    line("livikit_store_audit_rows", "Rows currently in dbo.Meet_AuditLog.", "gauge", "", store.audit ?? -1);
     // 库不可用时 store.stats() 返回 -1: 直接把 -1 交给告警规则比伪装成 0 有用得多。
     line("livikit_store_available", "1 when the transcript store answers.", "gauge", "", store.error ? 0 : 1);
 
@@ -1104,11 +1104,14 @@ wss.on("connection", (ws, req) => {
   });
 
   // 若该连接是 transcript 订阅者（query ?subscribe=1）
+  // 订阅时可带 ?room=<name>: 广播按该房间过滤, 避免跨房间串字(见 broadcastTranscript)。
+  // 不带 room 的订阅者(旧客户端/健康检查)收全部房间 —— 向后兼容。
   if (new URL(req.url, `http://${req.headers.host}`).searchParams.get("subscribe") === "1") {
-    transcriptWatchers.add(ws);
+    const subRoom = new URL(req.url, `http://${req.headers.host}`).searchParams.get("room") || "";
+    transcriptWatchers.add({ ws, room: subRoom });
     console.log(`[gateway] subscribe +1 (watchers=${transcriptWatchers.size}) url=${req.url}`);
     ws.on("close", () => {
-      transcriptWatchers.delete(ws);
+      for (const w of transcriptWatchers) if (w.ws === ws) transcriptWatchers.delete(w);
       console.log(`[gateway] subscribe -1 (watchers=${transcriptWatchers.size})`);
     });
   }
@@ -1117,8 +1120,12 @@ wss.on("connection", (ws, req) => {
 function broadcastTranscript(seg) {
   const msg = JSON.stringify({ type: "transcript", ...seg });
   let n = 0;
-  for (const ws of transcriptWatchers) {
-    if (ws.readyState === 1) { ws.send(msg); n++; }
+  for (const w of transcriptWatchers) {
+    // 房间级过滤: 订阅时带 ?room 的只收该房间; 不带(旧客户端)收全部。
+    // 否则 A 房间的字幕会串到 B 房间的订阅者 —— 多人同时开多个会时, 各自面板
+    // 会混进别的会的发言(本次 wangdi 切房后旧房仍出他字幕即此)。
+    if (w.room && w.room !== seg.room) continue;
+    if (w.ws.readyState === 1) { w.ws.send(msg); n++; }
   }
   const lat = seg.latencyMs != null ? ` | latency=${seg.latencyMs}ms` : "";
   console.log(`[transcript] [${seg.link}] ${seg.participant}: ${seg.text}${lat} (sent=${n}/${transcriptWatchers.size})`);
@@ -1141,8 +1148,9 @@ function broadcastTranscript(seg) {
 function broadcastStatus(evt) {
   const msg = JSON.stringify(evt);
   let n = 0;
-  for (const ws of transcriptWatchers) {
-    if (ws.readyState === 1) { ws.send(msg); n++; }
+  for (const w of transcriptWatchers) {
+    if (w.room && w.room !== evt.room) continue;
+    if (w.ws.readyState === 1) { w.ws.send(msg); n++; }
   }
   console.log(`[asr_status] ${evt.status}${evt.participant ? ` ${evt.participant}` : ""} (sent=${n}/${transcriptWatchers.size})`);
 }

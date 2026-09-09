@@ -487,6 +487,76 @@ async function shouldGrantAdmin(rsc, room, identity) {
 const ROOM_DELETE_DELAY_MS = 5000;
 // 主持人控制帧的 data channel topic(前端按 topic 分流, 与聊天帧隔离)
 const MODERATE_TOPIC = "lk.moderate";
+// 结束会议销毁房间前, 给进行中录制留出的收尾宽限(见 stopRecordingBeforeDeleteRoom)。
+// egress stop 后文件落盘通常秒级, 但 MinIO/网络抖动时可能更久 —— 超时则兜底强制销毁
+// (此时大概率已在落盘途中, egress_ended webhook 或对账仍会补 completed)。
+const RECORDING_SETTLE_TIMEOUT_MS = 15000;
+// 录制"进行中"状态集合: 与 egress-ctl 状态机一致(starting/recording/stopping 未完)
+const LIVE_RECORDING_STATUSES = new Set(["starting", "recording", "stopping"]);
+
+/**
+ * 结束会议(deleteRoom)前, 先停掉该房间进行中的录制并等它收尾, 确保录音必保。
+ *
+ * 为什么必须: 录制是 RoomCompositeEgress, 绑在房间上。房间销毁会连带掐断 egress,
+ * 若文件还没落盘就销毁, 这段录音就永久丢了(对账也只会标 failed)。
+ * 这里先调 egress-ctl 的 stop(它内部 findActiveByRoom + stopEgress 正常收尾),
+ * 再轮询直到该房间没有"进行中"录制(全收敛为 completed/failed/aborted)或超时。
+ *
+ * 容错: egress-ctl 不可用(404/网络失败/超时)一律不阻塞结束会议 —— 录制收尾有
+ * webhook 与对账兜底, 结束会议本身不该因录制服务抖动而失败。
+ * @returns {Promise<{hadRecording: boolean, settled: boolean}>}
+ */
+async function stopRecordingBeforeDeleteRoom(room) {
+  const hadRecording = await (async () => {
+    try {
+      const r = await gwFetch(`${EGRESS_CTL_HTTP}/api/recording/stop`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ room }),
+        signal: AbortSignal.timeout(6000),
+      });
+      // 404(无进行中录制)视为无需处理; 其余非 2xx 也仅告警, 不阻塞
+      if (!r.ok && r.status !== 404) {
+        const j = await r.json().catch(() => ({}));
+        console.warn(`[moderate] 停录制失败(忽略, 依赖 webhook/对账) room=${room}: ${j.error || `HTTP ${r.status}`}`);
+        return false;
+      }
+      // 200/404 都说明"尝试停"过; 404 意味着本来就没有进行中录制
+      return r.status === 200;
+    } catch (e) {
+      console.warn(`[moderate] 停录制请求异常(忽略) room=${room}: ${e.message}`);
+      return false;
+    }
+  })();
+  if (!hadRecording) return { hadRecording: false, settled: true };
+
+  // 有录制: 轮询直到收敛为终态或超时。
+  const deadline = Date.now() + RECORDING_SETTLE_TIMEOUT_MS;
+  for (;;) {
+    let live = false;
+    try {
+      const r = await gwFetch(
+        `${EGRESS_CTL_HTTP}/api/recordings?room=${encodeURIComponent(room)}`,
+        { signal: AbortSignal.timeout(5000) }
+      );
+      if (r.ok) {
+        const j = await r.json().catch(() => ({}));
+        live = (j.recordings || []).some((rec) => LIVE_RECORDING_STATUSES.has(rec.status));
+      }
+    } catch (e) {
+      // 列表不可用: 结束会议已尽力, 兜底超时后放行(不因轮询卡死销毁)
+      console.warn(`[moderate] 录制收尾轮询失败(忽略) room=${room}: ${e.message}`);
+      break;
+    }
+    if (!live) return { hadRecording: true, settled: true };
+    if (Date.now() >= deadline) {
+      console.warn(`[moderate] 录制收尾超时(${RECORDING_SETTLE_TIMEOUT_MS}ms), 兜底销毁房间 room=${room}`);
+      return { hadRecording: true, settled: false };
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  return { hadRecording: true, settled: false };
+}
 
 const server = createServer((req, res) => {
   // 错误边界。处理器是 async 函数, 里面任何一处抛错(某个 handler 的 try 没包住、
@@ -890,6 +960,15 @@ async function handleRequest(req, res) {
         // 记在广播之后: 元数据写失败(抛异常)时不该留下一条"某人结束了会议"的假记录
         audit(req, { action: "meeting.end", room, actor: caller, actorKnown: true });
         setTimeout(async () => {
+          // 先停掉进行中的录制并等它落盘收尾, 再销毁房间 —— 录制是 RoomCompositeEgress,
+          // 绑在房间上, 不先停就销毁会把还没落盘的文件掐断, 这段录音就永久丢了。
+          // (内部全容错: 无录制/egress-ctl 不可用都不阻塞结束会议)
+          try {
+            const r = await stopRecordingBeforeDeleteRoom(room);
+            console.log(`[moderate] 结束会议录制收尾: room=${room} hadRecording=${r.hadRecording} settled=${r.settled}`);
+          } catch (e) {
+            console.warn(`[moderate] 结束会议录制收尾异常(忽略) room=${room}: ${e.message}`);
+          }
           try {
             await rsc.deleteRoom(room);
             console.log(`[moderate] ${caller} 结束会议, 已销毁房间 ${room}`);
@@ -1136,6 +1215,7 @@ async function handleRequest(req, res) {
       .map((s) => ({
         participant: s.participant ?? "",
         speaker: s.speaker ?? s.participant ?? "",
+        speakerLabel: s.speakerLabel ?? null,
         text: String(s.text ?? ""),
         startMs: Number(s.startMs) || 0,
         endMs: Number(s.endMs) || 0,

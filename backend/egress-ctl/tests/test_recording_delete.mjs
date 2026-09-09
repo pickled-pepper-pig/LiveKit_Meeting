@@ -92,7 +92,7 @@ try {
   pool = await new sql.ConnectionPool({
     server: process.env.DB_HOST ?? "localhost",
     port: Number(process.env.DB_PORT ?? 18433),
-    database: process.env.DB_NAME ?? "livikit",
+    database: process.env.DB_NAME ?? "Framework_Silan",
     user: process.env.DB_USER ?? "sa",
     password: process.env.DB_PASSWORD ?? "YourStrong@Passw0rd",
     options: { encrypt: false, trustServerCertificate: true, enableArithAbort: true },
@@ -102,7 +102,7 @@ try {
   for (let i = 0; i < 30; i++) {
     await sleep(2000);
     const row = await pool.request().input("id", sql.BigInt, recId)
-      .query(`SELECT Status, FilePath FROM dbo.Recording WHERE Id=@id;`);
+      .query(`SELECT Status, FilePath FROM dbo.Meet_Recording WHERE Id=@id;`);
     status = row.recordset[0]?.Status ?? "";
     filePath = row.recordset[0]?.FilePath ?? null;
     if (["completed", "failed", "aborted"].includes(status)) break;
@@ -119,7 +119,7 @@ try {
   ok("delete 响应回显 id", Number(delDone.json.id) === Number(recId), `id=${delDone.json.id}`);
 
   const row2 = await pool.request().input("id", sql.BigInt, recId)
-    .query(`SELECT COUNT(*) AS c FROM dbo.Recording WHERE Id=@id;`);
+    .query(`SELECT COUNT(*) AS c FROM dbo.Meet_Recording WHERE Id=@id;`);
   ok("DB 行已删除", Number(row2.recordset[0].c) === 0);
 
   // MinIO 对象已删除(HeadObject -> NotFound)

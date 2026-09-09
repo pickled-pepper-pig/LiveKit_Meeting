@@ -1,15 +1,19 @@
 -- ============================================================================
 -- livikit_meeting - Track 1 转写持久化表结构 (SQL Server / T-SQL)
--- 目标库: 公司 SQL Server (生产最终落库); 当前阶段先用本地内存实现同构数据
+-- 目标库: 公司 SQL Server (Framework_Silan, 生产最终落库)
 -- 说明: 本 DDL 与 gateway 侧 MemoryTranscriptStore 字段一一对应,
 --       后续把内存实现替换为 SQL Server 实现时无需改表结构/调用方。
+-- ⚠ 本脚本是**删表重建**: 只 DROP/重建 Meet_ 前缀的表, 绝不触碰该库内其它任何表。
 -- ============================================================================
 
-IF OBJECT_ID(N'dbo.MeetingTodo', N'U') IS NOT NULL DROP TABLE dbo.MeetingTodo;
-IF OBJECT_ID(N'dbo.MeetingDecision', N'U') IS NOT NULL DROP TABLE dbo.MeetingDecision;
-IF OBJECT_ID(N'dbo.TranscriptSegment', N'U') IS NOT NULL DROP TABLE dbo.TranscriptSegment;
-IF OBJECT_ID(N'dbo.MeetingParticipant', N'U') IS NOT NULL DROP TABLE dbo.MeetingParticipant;
-IF OBJECT_ID(N'dbo.Meeting', N'U') IS NOT NULL DROP TABLE dbo.Meeting;
+USE [Framework_Silan];
+GO
+
+IF OBJECT_ID(N'dbo.Meet_MeetingTodo', N'U') IS NOT NULL DROP TABLE dbo.Meet_MeetingTodo;
+IF OBJECT_ID(N'dbo.Meet_MeetingDecision', N'U') IS NOT NULL DROP TABLE dbo.Meet_MeetingDecision;
+IF OBJECT_ID(N'dbo.Meet_TranscriptSegment', N'U') IS NOT NULL DROP TABLE dbo.Meet_TranscriptSegment;
+IF OBJECT_ID(N'dbo.Meet_MeetingParticipant', N'U') IS NOT NULL DROP TABLE dbo.Meet_MeetingParticipant;
+IF OBJECT_ID(N'dbo.Meet_Meeting', N'U') IS NOT NULL DROP TABLE dbo.Meet_Meeting;
 GO
 
 -- ----------------------------------------------------------------------------
@@ -17,7 +21,7 @@ GO
 --    一次入会会话 = 一行; 同名房间可复用 -> 一个 RoomName 允许多行(每场一条),
 --    "当前这一场" = 该 RoomName 下 StartedAt 最新的行
 -- ----------------------------------------------------------------------------
-CREATE TABLE dbo.Meeting (
+CREATE TABLE dbo.Meet_Meeting (
     Id          BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_Meeting PRIMARY KEY,
     RoomName    NVARCHAR(128)         NOT NULL,                    -- LiveKit room 名
     Title       NVARCHAR(256)         NULL,                        -- 会议标题(后续业务层可填)
@@ -28,19 +32,19 @@ CREATE TABLE dbo.Meeting (
 );
 GO
 
-CREATE INDEX IX_Meeting_Room_Started ON dbo.Meeting (RoomName, StartedAt);
+CREATE INDEX IX_Meeting_Room_Started ON dbo.Meet_Meeting (RoomName, StartedAt);
 GO
 
-CREATE INDEX IX_Meeting_Status ON dbo.Meeting (Status, StartedAt);
+CREATE INDEX IX_Meeting_Status ON dbo.Meet_Meeting (Status, StartedAt);
 GO
 
 -- ----------------------------------------------------------------------------
 -- 2. 参会者 (MeetingParticipant)
 --    会议内出现过的采集端参与者; (MeetingId, Participant) 唯一
 -- ----------------------------------------------------------------------------
-CREATE TABLE dbo.MeetingParticipant (
+CREATE TABLE dbo.Meet_MeetingParticipant (
     Id            BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_MeetingParticipant PRIMARY KEY,
-    MeetingId     BIGINT                NOT NULL CONSTRAINT FK_MP_Meeting REFERENCES dbo.Meeting(Id),
+    MeetingId     BIGINT                NOT NULL CONSTRAINT FK_MP_Meeting REFERENCES dbo.Meet_Meeting(Id),
     Participant   NVARCHAR(128)         NOT NULL,                  -- LiveKit identity (采集端)
     DisplayName   NVARCHAR(128)         NULL,                      -- 展示名(可空)
     JoinedAt      DATETIME2(3)          NOT NULL CONSTRAINT DF_MP_JoinedAt DEFAULT SYSUTCDATETIME(),
@@ -49,7 +53,7 @@ CREATE TABLE dbo.MeetingParticipant (
 );
 GO
 
-CREATE INDEX IX_MP_MeetingId ON dbo.MeetingParticipant (MeetingId);
+CREATE INDEX IX_MP_MeetingId ON dbo.Meet_MeetingParticipant (MeetingId);
 GO
 
 -- ----------------------------------------------------------------------------
@@ -57,13 +61,16 @@ GO
 --    每一条 final 转写段 = 一行; partial 不落库(实时预览, 会被 final 覆盖)
 --    字段与 gateway transcript 事件一一对应
 -- ----------------------------------------------------------------------------
-CREATE TABLE dbo.TranscriptSegment (
+CREATE TABLE dbo.Meet_TranscriptSegment (
     Id                BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_TranscriptSegment PRIMARY KEY,
-    MeetingId         BIGINT                NOT NULL CONSTRAINT FK_TS_Meeting REFERENCES dbo.Meeting(Id),
+    MeetingId         BIGINT                NOT NULL CONSTRAINT FK_TS_Meeting REFERENCES dbo.Meet_Meeting(Id),
     -- 归属: Participant=采集端(哪台设备的麦克风), Speaker=真实说话人(P1-C 声纹覆盖后)
     Participant       NVARCHAR(128)         NOT NULL,
     Speaker           NVARCHAR(128)         NOT NULL,
     SpeakerOverridden BIT                   NOT NULL CONSTRAINT DF_TS_SpeakerOverridden DEFAULT 0, -- 1=已被声纹校正覆盖
+    -- 声纹说话人标签(spk_mode=diarize 聚类结果, 如 "Alice·说话人2"); 与 Speaker(采集端)分列:
+    -- 标签是进程内存聚类, 重启/换场次可能重排, 仅供问答/展示按"说话人N"过滤, 可空
+    SpeakerLabel      NVARCHAR(128)         NULL,
     -- 链路与引擎
     Link              NVARCHAR(4)           NOT NULL CONSTRAINT DF_TS_Link DEFAULT N'A',           -- A/B
     EngineSessionId   NVARCHAR(64)          NULL,                                                  -- funasr session_id
@@ -83,9 +90,9 @@ CREATE TABLE dbo.TranscriptSegment (
 GO
 
 -- 按会议+时间查转写(复盘/导出)
-CREATE INDEX IX_TS_Meeting_EndMs ON dbo.TranscriptSegment (MeetingId, EndMs);
+CREATE INDEX IX_TS_Meeting_EndMs ON dbo.Meet_TranscriptSegment (MeetingId, EndMs);
 -- 按说话人查(统计发言)
-CREATE INDEX IX_TS_Speaker ON dbo.TranscriptSegment (Speaker, CreatedAt);
+CREATE INDEX IX_TS_Speaker ON dbo.Meet_TranscriptSegment (Speaker, CreatedAt);
 GO
 
 -- ----------------------------------------------------------------------------
@@ -96,9 +103,9 @@ GO
 --    写入口: 见 persistence/*.js 的 saveMeetingAi —— 覆盖式重写(先删后插),
 --            所以同一场重复生成纪要不会产生重复行。
 -- ----------------------------------------------------------------------------
-CREATE TABLE dbo.MeetingDecision (
+CREATE TABLE dbo.Meet_MeetingDecision (
     Id            BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_MeetingDecision PRIMARY KEY,
-    MeetingId     BIGINT                NOT NULL CONSTRAINT FK_MD_Meeting REFERENCES dbo.Meeting(Id),
+    MeetingId     BIGINT                NOT NULL CONSTRAINT FK_MD_Meeting REFERENCES dbo.Meet_Meeting(Id),
     Text          NVARCHAR(1024)        NOT NULL,
     Owner         NVARCHAR(128)         NULL,                      -- 负责人(转写中未提及则 NULL)
     SourceStartMs BIGINT                NULL,
@@ -106,7 +113,7 @@ CREATE TABLE dbo.MeetingDecision (
 );
 GO
 
-CREATE INDEX IX_MD_MeetingId ON dbo.MeetingDecision (MeetingId);
+CREATE INDEX IX_MD_MeetingId ON dbo.Meet_MeetingDecision (MeetingId);
 GO
 
 -- ----------------------------------------------------------------------------
@@ -115,9 +122,9 @@ GO
 --    覆盖式重写只发生在 saveMeetingAi(整场重生成), 人工改过的状态会被重置 ——
 --    因此前端在已有人工维护状态时应提示确认再重新生成。
 -- ----------------------------------------------------------------------------
-CREATE TABLE dbo.MeetingTodo (
+CREATE TABLE dbo.Meet_MeetingTodo (
     Id            BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_MeetingTodo PRIMARY KEY,
-    MeetingId     BIGINT                NOT NULL CONSTRAINT FK_MT_Meeting REFERENCES dbo.Meeting(Id),
+    MeetingId     BIGINT                NOT NULL CONSTRAINT FK_MT_Meeting REFERENCES dbo.Meet_Meeting(Id),
     Text          NVARCHAR(1024)        NOT NULL,
     Owner         NVARCHAR(128)         NULL,
     Status        NVARCHAR(16)          NOT NULL CONSTRAINT DF_MT_Status DEFAULT N'open', -- open/done
@@ -126,5 +133,5 @@ CREATE TABLE dbo.MeetingTodo (
 );
 GO
 
-CREATE INDEX IX_MT_MeetingId ON dbo.MeetingTodo (MeetingId);
+CREATE INDEX IX_MT_MeetingId ON dbo.Meet_MeetingTodo (MeetingId);
 GO

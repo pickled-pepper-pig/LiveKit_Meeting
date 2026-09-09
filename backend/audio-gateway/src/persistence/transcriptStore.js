@@ -188,6 +188,7 @@ class MemoryTranscriptStore {
       participant: seg.participant,
       speaker: seg.participantName ?? seg.participant,
       speakerOverridden: !!seg.speakerOverride,
+      speakerLabel: seg.speakerLabel ?? null,
       link: seg.link ?? "A",
       engineSessionId: seg.engineSessionId ?? null,
       text: seg.text,
@@ -306,7 +307,7 @@ class MemoryTranscriptStore {
 
   /**
    * 与 SqlServerTranscriptStore.listHistoryRows 同构, 但只能覆盖"会议场次"这一半:
-   * 录音行(dbo.Recording)始终在 SQL 里, 内存模式下拿不到, 因此不产出"仅录音"行、
+   * 录音行(dbo.Meet_Recording)始终在 SQL 里, 内存模式下拿不到, 因此不产出"仅录音"行、
    * rows[].recordings 恒为空。DB_ENABLED=false 只是无 DB 的演示环境, 不做双份实现。
    */
   async listHistoryRows({ page = 1, pageSize = 10, from = null, to = null, q = null } = {}) {
@@ -559,6 +560,7 @@ class MemoryTranscriptStore {
           rows.push({
             id: r.id,
             speaker: r.speaker ?? r.participant ?? "",
+            speakerLabel: r.speakerLabel ?? null,
             text: r.text ?? "",
             startMs: Number(r.startMs) || 0,
             endMs: Number(r.endMs) || 0,
@@ -583,10 +585,11 @@ class MemoryTranscriptStore {
     for (const list of this.segments.values()) {
       for (const r of list) {
         if (r.meetingId !== mid || String(r.link ?? "A") !== "A" || r.id <= after) continue;
-        if (sp && (r.speaker ?? r.participant) !== sp && r.participant !== sp) continue;
+        if (sp && (r.speaker ?? r.participant) !== sp && r.participant !== sp && r.speakerLabel !== sp) continue;
         rows.push({
           id: r.id,
           speaker: r.speaker ?? r.participant ?? "",
+          speakerLabel: r.speakerLabel ?? null,
           text: r.text ?? "",
           startMs: Number(r.startMs) || 0,
           endMs: Number(r.endMs) || 0,
@@ -626,7 +629,7 @@ class MemoryTranscriptStore {
     for (const rows of this.segments.values()) {
       for (const r of rows) {
         if (r.meetingId !== mid || String(r.link ?? "A") !== "A" || r.id <= after) continue;
-        if (sp && (r.speaker ?? r.participant) !== sp && r.participant !== sp) continue;
+        if (sp && (r.speaker ?? r.participant) !== sp && r.participant !== sp && r.speakerLabel !== sp) continue;
         n++;
       }
     }

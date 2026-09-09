@@ -12,10 +12,12 @@ export const msOf = (it) => Number(it?.ts ?? it?.startMs) || 0;
 /** 结束时间: 缺 endMs 时退回起始时间(单条转写本来就极短) */
 export const endMsOf = (it) => Number(it?.endMs) || msOf(it);
 
-/** 一条转写渲染成模型看到的一行。问答与抽取共用, 保证两处时间格式的口径一致 */
+/** 一条转写渲染成模型看到的一行。问答与抽取共用, 保证两处时间格式的口径一致。
+ *  优先用声纹说话人标签(speakerLabel), 没有才回退到采集端(speaker/sender)。
+ *  同一条目在标签与采集端间保持一致, 是问答"按说话人N"与整场总结读到同一归属的关键。 */
 export function formatLine(item) {
   const t = new Date(msOf(item)).toLocaleTimeString("zh-CN", { hour12: false });
-  return `[${t}] ${item?.speaker || item?.sender || "unknown"}：${String(item?.text ?? "")}`;
+  return `[${t}] ${item?.speakerLabel || item?.speaker || item?.sender || "unknown"}：${String(item?.text ?? "")}`;
 }
 
 /** 时间间隙超过这个值就断开轮次(两个人隔十分钟各说一句, 不是一轮发言) */
@@ -41,7 +43,7 @@ export function buildChunks(items, { maxChars = 40_000, gapMs = TURN_GAP_MS } = 
   // 1) 归并轮次
   const turns = [];
   for (const it of list) {
-    const who = it?.speaker ?? it?.sender ?? "unknown";
+    const who = it?.speakerLabel || it?.speaker || it?.sender || "unknown";
     const prev = turns[turns.length - 1];
     if (prev && prev.who === who && msOf(it) - prev.lastEnd < gapMs) {
       prev.items.push(it);

@@ -15,7 +15,7 @@ const cfg = {
   port: Number(process.env.DB_PORT ?? 18433),
   user: process.env.DB_USER ?? "sa",
   password: process.env.DB_PASSWORD ?? "YourStrong@Passw0rd",
-  database: process.env.DB_NAME ?? "livikit",
+  database: process.env.DB_NAME ?? "Framework_Silan",
   encrypt: (process.env.DB_ENCRYPT ?? "false") === "true",
   trustServerCertificate: true,
 };

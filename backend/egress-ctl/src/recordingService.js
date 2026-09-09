@@ -136,8 +136,8 @@ export class RecordingService {
         .request()
         .input("room", sql.NVarChar, room)
         .query(`
-          IF OBJECT_ID(N'dbo.Meeting', N'U') IS NULL SELECT CAST(NULL AS BIGINT) AS Id
-          ELSE SELECT TOP 1 Id FROM dbo.Meeting WHERE RoomName = @room AND Status = N'active' ORDER BY StartedAt DESC, Id DESC;`);
+          IF OBJECT_ID(N'dbo.Meet_Meeting', N'U') IS NULL SELECT CAST(NULL AS BIGINT) AS Id
+          ELSE SELECT TOP 1 Id FROM dbo.Meet_Meeting WHERE RoomName = @room AND Status = N'active' ORDER BY StartedAt DESC, Id DESC;`);
       const id = r.recordset[0]?.Id;
       return id != null ? Number(id) : null;
     } catch (err) {

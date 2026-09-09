@@ -6,10 +6,15 @@ export class TranscriptClient {
    * @param {(state:string, received:number)=>void} onStatus 订阅通道状态
    * @param {(msg:object)=>void} [onOther] 其他类型事件(如 asr_status: capacity_exceeded/session_failed)
    */
-  constructor(onEvent, onStatus, onOther) {
+  /**
+   * @param {object} [opts] { room }: 订阅时携带房间名, 网关据此只广播本房间字幕。
+   *   不带则订阅全部房间(向后兼容), 但会串进别的会的发言 —— 本组件统一由调用方传入。
+   */
+  constructor(onEvent, onStatus, onOther, opts) {
     this.onEvent = onEvent;
     this.onStatus = onStatus;
     this.onOther = onOther || null;
+    this.room = opts?.room || "";
     this._ws = null;
     this._running = false;
     this.received = 0;
@@ -17,15 +22,16 @@ export class TranscriptClient {
     this._attempt = 0;
   }
 
-  static wsUrlFromLocation() {
+  static wsUrlFromLocation(room) {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    return `${proto}//${location.host}/ws/audio?subscribe=1`;
+    const q = room ? `&room=${encodeURIComponent(room)}` : "";
+    return `${proto}//${location.host}/ws/audio?subscribe=1${q}`;
   }
 
   start(url) {
     if (this._running) return;
     this._running = true;
-    this._connect(url || TranscriptClient.wsUrlFromLocation());
+    this._connect(url || TranscriptClient.wsUrlFromLocation(this.room));
   }
 
   _connect(u) {

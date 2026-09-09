@@ -14,6 +14,10 @@
   --muted: #9aa0a6;
   --border: #2f3437;
   --accent: #00a4e0;
+  /* 选中/钉选独立色: 与说话高亮(青 #58d6ff + 青蓝紫辉光)刻意用冷暖对立色拉开。
+     此前钉选外圈直接复用 --accent(青), 黑底视频上和说话描边几乎同色, 两者同时出现
+     时只像"一圈加粗的青边", 用户分不清是"我选了它"还是"它在说话"。 */
+  --pin: #8b5cf6;
   --danger: #cb272d;
   --warn: #f2c94c;
   --tile: #141616;
@@ -585,7 +589,7 @@ button.pj-join-btn.primary:active { transform: translateY(1px); box-shadow: 0 4p
   overflow: hidden;
 }
 .tile video { width: 100%; height: 100%; object-fit: contain; display: block; }
-.tile.pinned { box-shadow: 0 0 0 2px var(--accent); }
+.tile.pinned { box-shadow: 0 0 0 2px var(--pin); }
 /* 说话者高亮 = 一圈稳定的亮青描边 + 一层随呼吸扩散/收敛的双色边缘辉光。
    刻意不让描边自己忽明忽暗或变粗变细: 瓦片只有 168x94, 动描边只会被看成渲染抖动;
    呼吸感全部交给辉光, 描边负责"这个人正在说话"的稳定标识。
@@ -663,7 +667,7 @@ button.pj-join-btn.primary:active { transform: translateY(1px); box-shadow: 0 4p
   transition: opacity .15s;
 }
 .tile:hover .pin-btn { opacity: 1; }
-.pin-btn.pinned-on { opacity: 1; color: var(--accent); background: rgba(0, 0, 0, .7); }
+.pin-btn.pinned-on { opacity: 1; color: var(--pin); background: rgba(0, 0, 0, .7); }
 
 .avatar-box {
   width: 100%; height: 100%;
@@ -804,8 +808,6 @@ button.pj-join-btn.primary:active { transform: translateY(1px); box-shadow: 0 4p
   display: grid; place-items: center;
   padding: 0 3px;
 }
-.tb .dot.green { background: #0b8f4f; }
-
 /* ⋯ 更多菜单(向上弹出) */
 .more-wrap { position: relative; flex: none; }
 .more-menu {
@@ -1078,7 +1080,14 @@ kbd {
 .tab:hover { background: var(--panel-2); color: var(--fg); }
 .tab.active { background: var(--panel-2); color: var(--fg); font-weight: 600; }
 .tab .tab-badge {
-  color: var(--warn); font-weight: 700; margin-left: 3px; font-size: 11px;
+  /* 未读徽标: 红底白字胶囊, 与底栏 .dot 同视觉 —— 纯红色内联文字在深色 tab 上
+     既不够醒目又显得突兀, 胶囊底色让数字与 tab 文字清楚分层。 */
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 15px; height: 15px; padding: 0 4px; margin-left: 5px;
+  border-radius: 8px;
+  background: var(--danger); color: #fff;
+  font-weight: 700; font-size: 10px; line-height: 1;
+  vertical-align: middle;
 }
 .side-body { flex: 1; min-height: 0; overflow: auto; padding: 12px; }
 

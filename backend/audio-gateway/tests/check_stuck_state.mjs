@@ -3,7 +3,7 @@ import sql from "mssql";
 const pool = await new sql.ConnectionPool({
   server: "localhost", port: 18433, user: "sa",
   password: process.env.MSSQL_SA_PASSWORD ?? "YourStrong@Passw0rd",
-  database: "livikit", options: { encrypt: false, trustServerCertificate: true },
+  database: "Framework_Silan", options: { encrypt: false, trustServerCertificate: true },
   pool: { max: 2 },
 }).connect();
 

@@ -444,6 +444,14 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   }, []);
   const [handRaised, setHandRaised] = useState(false);
   const [panel, setPanel] = useState(null);         // null | caption | chat | people | qa
+  // panel 的 ref 镜像: 字幕/问答的未读计数在长生命周期回调里累加(闭包捕获不到最新
+  // panel), 必须经 ref 判"当前面板是否已打开" —— 已打开就不计未读。
+  const panelRef = useRef(null);
+  useEffect(() => { panelRef.current = panel; }, [panel]);
+  // 字幕 / 问答 未读计数: 有新 final 字幕(或新问答答案)且对应面板未打开时累加,
+  // 打开面板(togglePanel)即清零。与聊天 unread 同口径。
+  const [captionUnread, setCaptionUnread] = useState(0);
+  const [qaUnread, setQaUnread] = useState(0);
   // 面板停靠模式: true=视频区收窄与面板并排展示; false=面板悬浮覆盖在视频上。
   // 与 lm_identity / lm_join_mic 同一套"记忆上次选择"逻辑: 只有显式关过("0")才是关,
   // 从没记录过时默认停靠(首次打开聊天/字幕就是并排展示, 与旧行为一致)。
@@ -940,6 +948,9 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     const tc = new TranscriptClient((evt) => {
       // P1-A: 字幕只走链路A(真实ASR), 过滤掉链路B 等非 A 来源, 保证面板干净
       if (evt.link && evt.link !== "A") return;
+      // 房间级兜底: 网关按订阅 room 过滤后本不该再有他房字幕, 但网关若为旧版/订阅
+      // 连接重连瞬间带不上 room, 仍可能串入 —— 这里再按本房间名丢弃一次。
+      if (evt.room && evt.room !== roomName) return;
       setTranscripts((prev) => {
         // partial(识别中/正在处理)是瞬时提示, 每人只保留最新一条:
         //   - 按 participant 清理(不能按 trackId —— ASR session 重建会换 trackId,
@@ -955,6 +966,11 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
         setAsrNotice("");
         lastSelfFinalRef.current = Date.now();
         setCapNotice(null);
+      }
+      // 字幕未读计数: 任何 final 字幕(正式转写)到达且字幕面板未打开时累加;
+      // 打开字幕面板(togglePanel)即清零。partial 不算(瞬时预览, 见下).
+      if (evt.kind === "final" && panelRef.current !== "caption") {
+        setCaptionUnread((u) => u + 1);
       }
     }, (connected, received) => setSubInfo({ connected, received }), (msg) => {
       if (msg?.type !== "asr_status") return;
@@ -1021,7 +1037,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       if (msg.participant !== identity) return;
       if (msg.status === "capacity_exceeded") setAsrNotice("AI 转写并发已满, 你的语音暂未接入识别");
       else if (msg.status === "session_failed") setAsrNotice("识别会话中断, 正在自动恢复");
-    });
+    }, { room: roomName });
     tc.start();
     return () => {
       tc.stop();
@@ -1117,7 +1133,11 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     // 面板已开(无论当前是哪个标签)只切到字幕页, 不关面板。
     // 停靠与否交给 docked(已按上次选择恢复) —— 这里曾强制 setDocked(true),
     // 于是"关过悬浮"的用户每次开转写都被拽回停靠, 记忆等于没生效。
-    if (next) setPanel("caption");
+    if (next) {
+      setPanel("caption");
+      // 经由 AI 转写按钮切到字幕面板: 同视为"看过", 清掉字幕未读
+      setCaptionUnread(0);
+    }
   }, []);
 
   const toggleCam = useCallback(async () => {
@@ -1323,13 +1343,16 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   // 问答上下文: 历史 + 实时 去重合并, 按时间升序(纯函数, 便于提问时用最新历史)
   const mergeContext = useCallback((segs, finals) => {
     const map = new Map();
+    // 身份统一取"声纹说话人标签 > 采集端" —— 历史与实时必须用同一取法,
+    // 否则同一句话会以"说话人N"(历史)与"采集端账号"(实时)两个身份重复进上下文。
+    const whoOf = (it) => it?.speakerLabel || it?.speaker || it?.participantName || it?.participant || "unknown";
     for (const s of segs ?? []) {
       if (!s?.text) continue;
-      const who = s.speaker || s.participant || "unknown";
+      const who = whoOf(s);
       map.set(`${who}|${s.text}|${Math.round(s.endMs || 0)}`, { sender: who, text: s.text, ts: s.endMs || 0 });
     }
     for (const t of finals ?? []) {
-      const who = t.participantName || "unknown";
+      const who = whoOf(t);
       map.set(`${who}|${t.text}|${Math.round(t.endMs || 0)}`, { sender: who, text: t.text, ts: t.endMs || Date.now() });
     }
     return [...map.values()].sort((a, b) => a.ts - b.ts);
@@ -1454,13 +1477,26 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       patch({ a: `网络错误: ${e.message}`, pending: false });
     } finally {
       setQaLoading(false);
+      // 问答未读计数: 本轮问答答案已完成(成功或失败都算, 已写入 qaList)且问答面板
+      // 未打开时累加 —— 用户在面板里发起提问时面板正开着, 不算未读; 若他在别处
+      // 发起(顶栏快捷键/弹窗)或问完关掉面板等答案, 答案落地时提示"问答有结果了"。
+      if (panelRef.current !== "qa") setQaUnread((u) => u + 1);
     }
   }, [qaList.length, qaLoading, roomName]);
 
   const togglePanel = useCallback((p) => {
-    setPanel((cur) => (cur === p ? null : p));
+    setPanel((cur) => {
+      const next = cur === p ? null : p;
+      // 只在**打开**(而非关闭)对应面板时清零未读: 点开即视为看过;
+      // 若该 tab 已是当前面板, 这次点击是关闭, 不清零。
+      if (next === p) {
+        if (p === "chat") setUnread(0);
+        else if (p === "caption") setCaptionUnread(0);
+        else if (p === "qa") setQaUnread(0);
+      }
+      return next;
+    });
     setMoreOpen(false);
-    if (p === "chat") setUnread(0);
   }, []);
 
   // ---- 举手 (participant attributes, 对新加入者也同步) ----
@@ -1841,7 +1877,10 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
         </Tb>
         <Tb title="实时字幕" label="字幕" onClick={() => togglePanel("caption")} on={panel === "caption"}>
           <CaptionIcon />
-          {finalTranscripts.length > 0 && panel !== "caption" && <span className="dot green">{finalTranscripts.length > 9 ? "9+" : finalTranscripts.length}</span>}
+          {/* 未读徽标: 与聊天同口径 —— 有新 final 字幕且字幕面板未打开时显示未读数,
+              红色; 点开字幕面板即清零。原先显示的是"已确认条数"(总数)且为绿色,
+              既不是未读、看过也不消失, 与「看过即清」的语义不符。 */}
+          {captionUnread > 0 && panel !== "caption" && <span className="dot">{captionUnread > 9 ? "9+" : captionUnread}</span>}
         </Tb>
         <Tb title={`切换布局 (L)`} label="布局" onClick={() => setLayout((l) => (l === "speaker" ? "gallery" : "speaker"))}>
           <LayoutIcon />
@@ -1933,13 +1972,17 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
           />
           <div className="side-head">
             <div className="tabs">
-              <button className={`tab ${panel === "caption" ? "active" : ""}`} onClick={() => togglePanel("caption")}>字幕</button>
-              <button className={`tab ${panel === "qa" ? "active" : ""}`} data-tour="tab-qa" onClick={() => togglePanel("qa")}>问答</button>
+              <button className={`tab ${panel === "caption" ? "active" : ""}`} onClick={() => togglePanel("caption")}>
+                字幕{captionUnread > 0 && panel !== "caption" ? <span className="tab-badge">{captionUnread > 9 ? "9+" : captionUnread}</span> : null}
+              </button>
+              <button className={`tab ${panel === "qa" ? "active" : ""}`} data-tour="tab-qa" onClick={() => togglePanel("qa")}>
+                问答{qaUnread > 0 && panel !== "qa" ? <span className="tab-badge">{qaUnread > 9 ? "9+" : qaUnread}</span> : null}
+              </button>
               <button className={`tab ${panel === "recording" ? "active" : ""}`} data-tour="tab-recording" onClick={() => togglePanel("recording")}>
                 录制{recording.active && panel !== "recording" ? <span className="tab-rec-dot" /> : null}
               </button>
               <button className={`tab ${panel === "chat" ? "active" : ""}`} data-tour="tab-chat" onClick={() => togglePanel("chat")}>
-                聊天{unread > 0 && panel !== "chat" ? <span className="tab-badge">{unread}</span> : null}
+                聊天{unread > 0 && panel !== "chat" ? <span className="tab-badge">{unread > 9 ? "9+" : unread}</span> : null}
               </button>
               <button className={`tab ${panel === "people" ? "active" : ""}`} onClick={() => togglePanel("people")}>参会者</button>
               {SHOW_NOTES_ENTRY && (

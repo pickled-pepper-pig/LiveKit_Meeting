@@ -28,16 +28,16 @@ const DDL = [
   // 导致同名房间隔天复用会把历次会议内容全部并入同一场(问答/总结上下文混入历史内容)。
   // 现在一个房间允许多行(每场一条), 需先删除旧的唯一约束(它是约束不是普通索引, 必须走
   // ALTER TABLE DROP CONSTRAINT)。幂等。
-  `IF EXISTS (SELECT 1 FROM sys.key_constraints WHERE name = N'UQ_Meeting_RoomName' AND parent_object_id = OBJECT_ID(N'dbo.Meeting'))
-     ALTER TABLE dbo.Meeting DROP CONSTRAINT UQ_Meeting_RoomName;`,
-  `IF EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'UQ_Meeting_RoomName' AND object_id = OBJECT_ID(N'dbo.Meeting'))
-     DROP INDEX UQ_Meeting_RoomName ON dbo.Meeting;`,
-  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Meeting_Room_Started' AND object_id = OBJECT_ID(N'dbo.Meeting'))
-     CREATE INDEX IX_Meeting_Room_Started ON dbo.Meeting (RoomName, StartedAt);`,
+  `IF EXISTS (SELECT 1 FROM sys.key_constraints WHERE name = N'UQ_Meeting_RoomName' AND parent_object_id = OBJECT_ID(N'dbo.Meet_Meeting'))
+     ALTER TABLE dbo.Meet_Meeting DROP CONSTRAINT UQ_Meeting_RoomName;`,
+  `IF EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'UQ_Meeting_RoomName' AND object_id = OBJECT_ID(N'dbo.Meet_Meeting'))
+     DROP INDEX UQ_Meeting_RoomName ON dbo.Meet_Meeting;`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Meeting_Room_Started' AND object_id = OBJECT_ID(N'dbo.Meet_Meeting'))
+     CREATE INDEX IX_Meeting_Room_Started ON dbo.Meet_Meeting (RoomName, StartedAt);`,
   // Meeting
-  `IF OBJECT_ID(N'dbo.Meeting', N'U') IS NULL
+  `IF OBJECT_ID(N'dbo.Meet_Meeting', N'U') IS NULL
    BEGIN
-     CREATE TABLE dbo.Meeting (
+     CREATE TABLE dbo.Meet_Meeting (
        Id          BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_Meeting PRIMARY KEY,
        RoomName    NVARCHAR(128)         NOT NULL,
        Title       NVARCHAR(256)         NULL,
@@ -46,32 +46,33 @@ const DDL = [
        EndedAt     DATETIME2(3)          NULL,
        CreatedAt   DATETIME2(3)          NOT NULL CONSTRAINT DF_Meeting_CreatedAt DEFAULT SYSUTCDATETIME()
      );
-     CREATE INDEX IX_Meeting_Room_Started ON dbo.Meeting (RoomName, StartedAt);
-     CREATE INDEX IX_Meeting_Status ON dbo.Meeting (Status, StartedAt);
+     CREATE INDEX IX_Meeting_Room_Started ON dbo.Meet_Meeting (RoomName, StartedAt);
+     CREATE INDEX IX_Meeting_Status ON dbo.Meet_Meeting (Status, StartedAt);
    END`,
   // MeetingParticipant
-  `IF OBJECT_ID(N'dbo.MeetingParticipant', N'U') IS NULL
+  `IF OBJECT_ID(N'dbo.Meet_MeetingParticipant', N'U') IS NULL
    BEGIN
-     CREATE TABLE dbo.MeetingParticipant (
+     CREATE TABLE dbo.Meet_MeetingParticipant (
        Id            BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_MeetingParticipant PRIMARY KEY,
-       MeetingId     BIGINT                NOT NULL CONSTRAINT FK_MP_Meeting REFERENCES dbo.Meeting(Id),
+       MeetingId     BIGINT                NOT NULL CONSTRAINT FK_MP_Meeting REFERENCES dbo.Meet_Meeting(Id),
        Participant   NVARCHAR(128)         NOT NULL,
        DisplayName   NVARCHAR(128)         NULL,
        JoinedAt      DATETIME2(3)          NOT NULL CONSTRAINT DF_MP_JoinedAt DEFAULT SYSUTCDATETIME(),
        LeftAt        DATETIME2(3)          NULL,
        CONSTRAINT UQ_MP_Meeting_Participant UNIQUE (MeetingId, Participant)
      );
-     CREATE INDEX IX_MP_MeetingId ON dbo.MeetingParticipant (MeetingId);
+     CREATE INDEX IX_MP_MeetingId ON dbo.Meet_MeetingParticipant (MeetingId);
    END`,
   // TranscriptSegment
-  `IF OBJECT_ID(N'dbo.TranscriptSegment', N'U') IS NULL
+  `IF OBJECT_ID(N'dbo.Meet_TranscriptSegment', N'U') IS NULL
    BEGIN
-     CREATE TABLE dbo.TranscriptSegment (
+     CREATE TABLE dbo.Meet_TranscriptSegment (
        Id                BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_TranscriptSegment PRIMARY KEY,
-       MeetingId         BIGINT                NOT NULL CONSTRAINT FK_TS_Meeting REFERENCES dbo.Meeting(Id),
+       MeetingId         BIGINT                NOT NULL CONSTRAINT FK_TS_Meeting REFERENCES dbo.Meet_Meeting(Id),
        Participant       NVARCHAR(128)         NOT NULL,
        Speaker           NVARCHAR(128)         NOT NULL,
        SpeakerOverridden BIT                   NOT NULL CONSTRAINT DF_TS_SpeakerOverridden DEFAULT 0,
+       SpeakerLabel      NVARCHAR(128)         NULL,
        Link              NVARCHAR(4)           NOT NULL CONSTRAINT DF_TS_Link DEFAULT N'A',
        EngineSessionId   NVARCHAR(64)          NULL,
        Text              NVARCHAR(MAX)         NOT NULL,
@@ -84,43 +85,48 @@ const DDL = [
        SpkSimOtherName   NVARCHAR(128)         NULL,
        CreatedAt         DATETIME2(3)          NOT NULL CONSTRAINT DF_TS_CreatedAt DEFAULT SYSUTCDATETIME()
      );
-     CREATE INDEX IX_TS_Meeting_EndMs ON dbo.TranscriptSegment (MeetingId, EndMs);
-     CREATE INDEX IX_TS_Speaker ON dbo.TranscriptSegment (Speaker, CreatedAt);
+     CREATE INDEX IX_TS_Meeting_EndMs ON dbo.Meet_TranscriptSegment (MeetingId, EndMs);
+     CREATE INDEX IX_TS_Speaker ON dbo.Meet_TranscriptSegment (Speaker, CreatedAt);
    END`,
+  // 声纹说话人标签(spk_mode=diarize 的聚类结果, 如 "Alice·说话人2")。
+  // 与 Speaker(采集端, 审计口径)刻意分列: 标签是进程内存聚类结果, 重启/换场次可能重排,
+  // 落进审计列会造出无法复现的"说话人"记录。本列仅供问答/展示按"说话人N"过滤, 可空。
+  `IF COL_LENGTH(N'dbo.Meet_TranscriptSegment', N'SpeakerLabel') IS NULL
+     ALTER TABLE dbo.Meet_TranscriptSegment ADD SpeakerLabel NVARCHAR(128) NULL;`,
   // MeetingDecision (Phase 4 AI 纪要)
-  `IF OBJECT_ID(N'dbo.MeetingDecision', N'U') IS NULL
+  `IF OBJECT_ID(N'dbo.Meet_MeetingDecision', N'U') IS NULL
    BEGIN
-     CREATE TABLE dbo.MeetingDecision (
+     CREATE TABLE dbo.Meet_MeetingDecision (
        Id            BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_MeetingDecision PRIMARY KEY,
-       MeetingId     BIGINT                NOT NULL CONSTRAINT FK_MD_Meeting REFERENCES dbo.Meeting(Id),
+       MeetingId     BIGINT                NOT NULL CONSTRAINT FK_MD_Meeting REFERENCES dbo.Meet_Meeting(Id),
        Text          NVARCHAR(1024)        NOT NULL,
        Owner         NVARCHAR(128)         NULL,
        SourceStartMs BIGINT                NULL,
        CreatedAt     DATETIME2(3)          NOT NULL CONSTRAINT DF_MD_CreatedAt DEFAULT SYSUTCDATETIME()
      );
-     CREATE INDEX IX_MD_MeetingId ON dbo.MeetingDecision (MeetingId);
+     CREATE INDEX IX_MD_MeetingId ON dbo.Meet_MeetingDecision (MeetingId);
    END`,
   // MeetingTodo (Phase 4 AI 纪要)
-  `IF OBJECT_ID(N'dbo.MeetingTodo', N'U') IS NULL
+  `IF OBJECT_ID(N'dbo.Meet_MeetingTodo', N'U') IS NULL
    BEGIN
-     CREATE TABLE dbo.MeetingTodo (
+     CREATE TABLE dbo.Meet_MeetingTodo (
        Id            BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_MeetingTodo PRIMARY KEY,
-       MeetingId     BIGINT                NOT NULL CONSTRAINT FK_MT_Meeting REFERENCES dbo.Meeting(Id),
+       MeetingId     BIGINT                NOT NULL CONSTRAINT FK_MT_Meeting REFERENCES dbo.Meet_Meeting(Id),
        Text          NVARCHAR(1024)        NOT NULL,
        Owner         NVARCHAR(128)         NULL,
        Status        NVARCHAR(16)          NOT NULL CONSTRAINT DF_MT_Status DEFAULT N'open',
        SourceStartMs BIGINT                NULL,
        CreatedAt     DATETIME2(3)          NOT NULL CONSTRAINT DF_MT_CreatedAt DEFAULT SYSUTCDATETIME()
      );
-     CREATE INDEX IX_MT_MeetingId ON dbo.MeetingTodo (MeetingId);
+     CREATE INDEX IX_MT_MeetingId ON dbo.Meet_MeetingTodo (MeetingId);
    END`,
   // Recording 由 egress-ctl 维护(本服务只读), 只在它启动过之后才存在。历史页统一行集
   // (见 listHistoryRows) 要 JOIN 它, 而 SELECT 里的不存在对象是**编译期**错误 —— 整条语句
   // 直接失败, 不是返回空。故在此幂等补一份空表(与 sql/init.sql、egress-ctl 的 DDL 同结构同
   // 约束名, 谁先建都一样)。
-  `IF OBJECT_ID(N'dbo.Recording', N'U') IS NULL
+  `IF OBJECT_ID(N'dbo.Meet_Recording', N'U') IS NULL
    BEGIN
-     CREATE TABLE dbo.Recording (
+     CREATE TABLE dbo.Meet_Recording (
        Id          BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_Recording PRIMARY KEY,
        RoomName    NVARCHAR(128)         NOT NULL,
        EgressId    NVARCHAR(64)          NULL,
@@ -133,14 +139,14 @@ const DDL = [
        StartedAt   DATETIME2(3)          NOT NULL CONSTRAINT DF_Recording_StartedAt DEFAULT SYSUTCDATETIME(),
        EndedAt     DATETIME2(3)          NULL
      );
-     CREATE INDEX IX_Recording_Room  ON dbo.Recording (RoomName, StartedAt);
-     CREATE INDEX IX_Recording_Egress ON dbo.Recording (EgressId);
+     CREATE INDEX IX_Recording_Room  ON dbo.Meet_Recording (RoomName, StartedAt);
+     CREATE INDEX IX_Recording_Egress ON dbo.Meet_Recording (EgressId);
    END`,
   // 历史页按 (RoomName, StartedAt) 反查录音归属, MeetingId 列由 egress-ctl 补,
   // 这里只补索引(列不存在时跳过, 避免 egress-ctl 尚未初始化时报错)。
-  `IF COL_LENGTH(N'dbo.Recording', N'MeetingId') IS NOT NULL
-     AND NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Recording_Meeting' AND object_id = OBJECT_ID(N'dbo.Recording'))
-     CREATE INDEX IX_Recording_Meeting ON dbo.Recording (MeetingId, StartedAt);`,
+  `IF COL_LENGTH(N'dbo.Meet_Recording', N'MeetingId') IS NOT NULL
+     AND NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Recording_Meeting' AND object_id = OBJECT_ID(N'dbo.Meet_Recording'))
+     CREATE INDEX IX_Recording_Meeting ON dbo.Meet_Recording (MeetingId, StartedAt);`,
   // AuditLog (Phase 5 审计). 写入方是 token-service(它才有可信的操作者身份:
   // join token 验签后的 identity), 但 token-service 刻意不引入 mssql 依赖 ——
   // 经 POST /audit 走本服务落库, 与本服务已有的 gwFetch 出站方向一致。
@@ -149,9 +155,9 @@ const DDL = [
   // 与"无从校验时记下的自报值"(如历史页删录音时房间已消失)。两者都写进 Actor,
   // 但只有前者 ActorKnown=1。没有这一位, 审计日志会把可伪造的字符串和可信身份混在
   // 同一列里, 事后复盘时无法判断某条记录的身份到底能不能信 —— 那等于没有审计。
-  `IF OBJECT_ID(N'dbo.AuditLog', N'U') IS NULL
+  `IF OBJECT_ID(N'dbo.Meet_AuditLog', N'U') IS NULL
    BEGIN
-     CREATE TABLE dbo.AuditLog (
+     CREATE TABLE dbo.Meet_AuditLog (
        Id         BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_AuditLog PRIMARY KEY,
        Actor      NVARCHAR(128)         NULL,
        ActorKnown BIT                   NOT NULL CONSTRAINT DF_Audit_ActorKnown DEFAULT 0,
@@ -164,9 +170,9 @@ const DDL = [
        UserAgent  NVARCHAR(256)         NULL,
        CreatedAt  DATETIME2(3)          NOT NULL CONSTRAINT DF_Audit_CreatedAt DEFAULT SYSUTCDATETIME()
      );
-     CREATE INDEX IX_Audit_Created ON dbo.AuditLog (CreatedAt);
-     CREATE INDEX IX_Audit_Room ON dbo.AuditLog (RoomName, CreatedAt);
-     CREATE INDEX IX_Audit_Action ON dbo.AuditLog (Action, CreatedAt);
+     CREATE INDEX IX_Audit_Created ON dbo.Meet_AuditLog (CreatedAt);
+     CREATE INDEX IX_Audit_Room ON dbo.Meet_AuditLog (RoomName, CreatedAt);
+     CREATE INDEX IX_Audit_Action ON dbo.Meet_AuditLog (Action, CreatedAt);
    END`,
   // MeetingQa (会议问答留档)
   //   为什么问答要单独一张表而不塞进 AuditLog: 审计的 Detail 列是 1024 的"摘要",
@@ -178,11 +184,11 @@ const DDL = [
   //   ActorKnown 与 AuditLog 同义: 身份来自 join token 验签才置 1, 否则记自报值。
   //   SpeakerFilter: 点某个发言人做"观点总结"时非空, 否则事后无法区分
   //   "问了全场"和"只问了 Alice"—— 两者的问题文本可能一模一样。
-  `IF OBJECT_ID(N'dbo.MeetingQa', N'U') IS NULL
+  `IF OBJECT_ID(N'dbo.Meet_MeetingQa', N'U') IS NULL
    BEGIN
-     CREATE TABLE dbo.MeetingQa (
+     CREATE TABLE dbo.Meet_MeetingQa (
        Id            BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_MeetingQa PRIMARY KEY,
-       MeetingId     BIGINT                NOT NULL CONSTRAINT FK_QA_Meeting REFERENCES dbo.Meeting(Id),
+       MeetingId     BIGINT                NOT NULL CONSTRAINT FK_QA_Meeting REFERENCES dbo.Meet_Meeting(Id),
        Actor         NVARCHAR(128)         NULL,
        ActorKnown    BIT                   NOT NULL CONSTRAINT DF_QA_ActorKnown DEFAULT 0,
        Question      NVARCHAR(1024)        NOT NULL,
@@ -191,7 +197,7 @@ const DDL = [
        ContextSegs   INT                   NOT NULL CONSTRAINT DF_QA_ContextSegs DEFAULT 0,
        CreatedAt     DATETIME2(3)          NOT NULL CONSTRAINT DF_QA_CreatedAt DEFAULT SYSUTCDATETIME()
      );
-     CREATE INDEX IX_QA_Meeting_Created ON dbo.MeetingQa (MeetingId, CreatedAt);
+     CREATE INDEX IX_QA_Meeting_Created ON dbo.Meet_MeetingQa (MeetingId, CreatedAt);
    END`,
   // 问答覆盖范围(见 docs §11 4.4): 长会议的一轮问答可能只基于最后若干条转写, 事后翻
   // 记录的人必须能看出"这个答案不是全场的"。ContextSegs 只记"用了多少条", 没有分母就
@@ -200,42 +206,42 @@ const DDL = [
   //   TotalSegs:    提问时本场转写总条数(分母)
   //   CoveredFromMs: 被纳入的首条转写时间(墙上时间戳, 口径同 TranscriptSegment.StartMs)
   // 均可空: 老行没有这两个值, 展示时按"未记录"处理而不是猜一个。
-  `IF COL_LENGTH(N'dbo.MeetingQa', N'TotalSegs') IS NULL
-     ALTER TABLE dbo.MeetingQa ADD TotalSegs INT NULL;`,
-  `IF COL_LENGTH(N'dbo.MeetingQa', N'CoveredFromMs') IS NULL
-     ALTER TABLE dbo.MeetingQa ADD CoveredFromMs BIGINT NULL;`,
+  `IF COL_LENGTH(N'dbo.Meet_MeetingQa', N'TotalSegs') IS NULL
+     ALTER TABLE dbo.Meet_MeetingQa ADD TotalSegs INT NULL;`,
+  `IF COL_LENGTH(N'dbo.Meet_MeetingQa', N'CoveredFromMs') IS NULL
+     ALTER TABLE dbo.Meet_MeetingQa ADD CoveredFromMs BIGINT NULL;`,
   // MeetingDecision/MeetingTodo 的去重键(见 appendMeetingAi)。
   // 为什么在库里存一列规范化文本而不是查询时算: 去重条件是每轮追加都要做的
   // (NOT EXISTS 比对), 而"规范化"含去空白/去标点/转小写 —— 这些在 T-SQL 里写既难写又
   // 难与 JS 侧逐字符对齐。规范化只在 JS 侧做一次(normAiKey), 库里只存结果并建索引,
   // 两个实现(内存/SQL)共用同一个函数, 不会出现两种去重口径。
   // 可空: 人工新增的行没有键(不参与去重), 老行也没有 —— 回填会把历史重复行误合并。
-  `IF COL_LENGTH(N'dbo.MeetingDecision', N'TextKey') IS NULL
-     ALTER TABLE dbo.MeetingDecision ADD TextKey NVARCHAR(200) NULL;`,
-  `IF COL_LENGTH(N'dbo.MeetingTodo', N'TextKey') IS NULL
-     ALTER TABLE dbo.MeetingTodo ADD TextKey NVARCHAR(200) NULL;`,
+  `IF COL_LENGTH(N'dbo.Meet_MeetingDecision', N'TextKey') IS NULL
+     ALTER TABLE dbo.Meet_MeetingDecision ADD TextKey NVARCHAR(200) NULL;`,
+  `IF COL_LENGTH(N'dbo.Meet_MeetingTodo', N'TextKey') IS NULL
+     ALTER TABLE dbo.Meet_MeetingTodo ADD TextKey NVARCHAR(200) NULL;`,
   // 同上: 追加式写入要按 (MeetingId, TextKey) 查存在, 没有索引就是每轮全表扫。
-  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_MD_Meeting_TextKey' AND object_id = OBJECT_ID(N'dbo.MeetingDecision'))
-     CREATE INDEX IX_MD_Meeting_TextKey ON dbo.MeetingDecision (MeetingId, TextKey);`,
-  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_MT_Meeting_TextKey' AND object_id = OBJECT_ID(N'dbo.MeetingTodo'))
-     CREATE INDEX IX_MT_Meeting_TextKey ON dbo.MeetingTodo (MeetingId, TextKey);`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_MD_Meeting_TextKey' AND object_id = OBJECT_ID(N'dbo.Meet_MeetingDecision'))
+     CREATE INDEX IX_MD_Meeting_TextKey ON dbo.Meet_MeetingDecision (MeetingId, TextKey);`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_MT_Meeting_TextKey' AND object_id = OBJECT_ID(N'dbo.Meet_MeetingTodo'))
+     CREATE INDEX IX_MT_Meeting_TextKey ON dbo.Meet_MeetingTodo (MeetingId, TextKey);`,
   // MeetingChat (会议聊天留档)
   //   会中「聊天」面板的消息此前只走 LiveKit DataChannel 广播, 不落任何存储 ——
   //   刷新页面/晚入会即缺失, 会后历史页也翻不到。与 MeetingQa 同理, 聊天正文是会议
   //   内容的一部分, 不并入 AuditLog(Detail 只有 1024 且按保留期清理)。
   //   Text 用 2000 定长: 前端本就截 2000 字符, 定长列超长会显式截断而非静默丢内容。
   //   ActorKnown 与 AuditLog/MeetingQa 同义: join token 验签通过才置 1。
-  `IF OBJECT_ID(N'dbo.MeetingChat', N'U') IS NULL
+  `IF OBJECT_ID(N'dbo.Meet_MeetingChat', N'U') IS NULL
    BEGIN
-     CREATE TABLE dbo.MeetingChat (
+     CREATE TABLE dbo.Meet_MeetingChat (
        Id         BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_MeetingChat PRIMARY KEY,
-       MeetingId  BIGINT                NOT NULL CONSTRAINT FK_MC_Meeting REFERENCES dbo.Meeting(Id),
+       MeetingId  BIGINT                NOT NULL CONSTRAINT FK_MC_Meeting REFERENCES dbo.Meet_Meeting(Id),
        Actor      NVARCHAR(128)         NULL,
        ActorKnown BIT                   NOT NULL CONSTRAINT DF_MC_ActorKnown DEFAULT 0,
        Text       NVARCHAR(2000)        NOT NULL,
        CreatedAt  DATETIME2(3)          NOT NULL CONSTRAINT DF_MC_CreatedAt DEFAULT SYSUTCDATETIME()
      );
-     CREATE INDEX IX_MC_Meeting_Created ON dbo.MeetingChat (MeetingId, CreatedAt);
+     CREATE INDEX IX_MC_Meeting_Created ON dbo.Meet_MeetingChat (MeetingId, CreatedAt);
    END`,
   // MeetingRollingSummary (会中滚动摘要, 见 docs §11 4.4 的 C 档)
   //   一轮 = 转写游标从 FromSegId 推进到 ToSegId 期间新增的转写, 压缩成一段摘要文本。
@@ -244,18 +250,18 @@ const DDL = [
   //   的 Id 单调递增且唯一, 取 MAX(ToSegId) 就是当前进度, 不需要额外的游标列, 也就不存在
   //   "游标与摘要内容不一致"这种状态。顺带天然幂等 —— 同一区间不会被摘第二次。
   //   Summary 用 MAX 而非定长: 摘要是给模型续读用的, 截断会直接损害最终答案。
-  `IF OBJECT_ID(N'dbo.MeetingRollingSummary', N'U') IS NULL
+  `IF OBJECT_ID(N'dbo.Meet_MeetingRollingSummary', N'U') IS NULL
    BEGIN
-     CREATE TABLE dbo.MeetingRollingSummary (
+     CREATE TABLE dbo.Meet_MeetingRollingSummary (
        Id        BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_MRS PRIMARY KEY,
-       MeetingId BIGINT                NOT NULL CONSTRAINT FK_MRS_Meeting REFERENCES dbo.Meeting(Id),
+       MeetingId BIGINT                NOT NULL CONSTRAINT FK_MRS_Meeting REFERENCES dbo.Meet_Meeting(Id),
        FromSegId BIGINT                NOT NULL,
        ToSegId   BIGINT                NOT NULL,
        SegCount  INT                   NOT NULL CONSTRAINT DF_MRS_SegCount DEFAULT 0,
        Summary   NVARCHAR(MAX)         NOT NULL,
        CreatedAt DATETIME2(3)          NOT NULL CONSTRAINT DF_MRS_CreatedAt DEFAULT SYSUTCDATETIME()
      );
-     CREATE INDEX IX_MRS_Meeting_ToSeg ON dbo.MeetingRollingSummary (MeetingId, ToSegId);
+     CREATE INDEX IX_MRS_Meeting_ToSeg ON dbo.Meet_MeetingRollingSummary (MeetingId, ToSegId);
    END`,
 ];
 
@@ -266,9 +272,9 @@ const DDL = [
 // 孤儿: 既没有指向有效场次的 MeetingId, 同房间也没有任何场次的时间窗能罩住它。
 // 与前端旧的 groupRecordingsByMeeting 同口径, 差别只是判定发生在 SQL 侧 —— 前端只持有
 // 当页若干行, 靠它判定会把"会议不在当页"的录音全部误判成孤儿。
-const ORPHAN_SQL = `(r.MeetingId IS NULL OR NOT EXISTS (SELECT 1 FROM dbo.Meeting m2 WHERE m2.Id = r.MeetingId))
+const ORPHAN_SQL = `(r.MeetingId IS NULL OR NOT EXISTS (SELECT 1 FROM dbo.Meet_Meeting m2 WHERE m2.Id = r.MeetingId))
              AND NOT EXISTS (
-                  SELECT 1 FROM dbo.Meeting m
+                  SELECT 1 FROM dbo.Meet_Meeting m
                   WHERE m.RoomName = r.RoomName
                     AND r.StartedAt >= DATEADD(second, -60, m.StartedAt)
                     AND r.StartedAt <= DATEADD(second, 60, ISNULL(m.EndedAt, DATEADD(hour, 24, m.StartedAt))))`;
@@ -312,14 +318,14 @@ DECLARE @rows TABLE (
 INSERT INTO @rows
   SELECT N'meeting', m.Id, m.RoomName, m.Title, m.Status, m.StartedAt, m.EndedAt,
          N'm:' + CONVERT(NVARCHAR(32), m.Id)
-  FROM dbo.Meeting m
+  FROM dbo.Meet_Meeting m
   WHERE (@from IS NULL OR m.StartedAt >= @from)
     AND (@to   IS NULL OR m.StartedAt <= @to)
     AND (@q    IS NULL OR m.RoomName LIKE @q OR m.Title LIKE @q)
   UNION ALL
   SELECT N'orphan', NULL, o.RoomName, NULL, N'orphan', o.FirstAt, NULL, N'room:' + o.RoomName
   FROM (SELECT r.RoomName, MIN(r.StartedAt) AS FirstAt
-          FROM dbo.Recording r
+          FROM dbo.Meet_Recording r
           WHERE ${ORPHAN_SQL}
             AND (@from IS NULL OR r.StartedAt >= @from)
             AND (@to   IS NULL OR r.StartedAt <= @to)
@@ -331,15 +337,15 @@ SELECT COUNT(*) AS Total FROM @rows;
 
 -- 2) 当页行 + 派生计数
 SELECT r.Kind, r.MeetingId, r.RoomName, r.Title, r.Status, r.StartedAt, r.EndedAt, r.RowKey,
-       (SELECT COUNT(*) FROM dbo.TranscriptSegment s WHERE s.MeetingId = r.MeetingId)        AS SegmentCount,
+       (SELECT COUNT(*) FROM dbo.Meet_TranscriptSegment s WHERE s.MeetingId = r.MeetingId)        AS SegmentCount,
        -- 问答条数只用于抽屉 Tab 上"有没有东西可看"的计数。它同样必须在 SQL 侧算:
        -- 与 SegmentCount 同一条语句、同一批行, 才不会出现在别的页就把计数漏掉的问题。
        CASE WHEN r.Kind = N'orphan' THEN NULL
-            ELSE (SELECT COUNT(*) FROM dbo.MeetingQa      q WHERE q.MeetingId  = r.MeetingId) END AS QaCount,
+            ELSE (SELECT COUNT(*) FROM dbo.Meet_MeetingQa      q WHERE q.MeetingId  = r.MeetingId) END AS QaCount,
        CASE WHEN r.Kind = N'orphan' THEN NULL
-            ELSE (SELECT COUNT(*) FROM dbo.MeetingChat    c WHERE c.MeetingId  = r.MeetingId) END AS ChatCount,
+            ELSE (SELECT COUNT(*) FROM dbo.Meet_MeetingChat    c WHERE c.MeetingId  = r.MeetingId) END AS ChatCount,
        CASE WHEN r.Kind = N'orphan' THEN NULL
-            ELSE (SELECT COUNT(*) FROM dbo.MeetingParticipant mp WHERE mp.MeetingId = r.MeetingId) END AS ParticipantCount
+            ELSE (SELECT COUNT(*) FROM dbo.Meet_MeetingParticipant mp WHERE mp.MeetingId = r.MeetingId) END AS ParticipantCount
 FROM @rows r
 ORDER BY r.StartedAt DESC OFFSET @off ROWS FETCH NEXT @size ROWS ONLY;
 
@@ -347,7 +353,7 @@ ORDER BY r.StartedAt DESC OFFSET @off ROWS FETCH NEXT @size ROWS ONLY;
 SELECT p.RowKey, r.Id, r.RoomName, r.MeetingId, r.Status, r.FilePath, r.FileSize,
        r.DurationMs, r.Title, r.Error, r.StartedAt AS RecStartedAt, r.EndedAt AS RecEndedAt
 FROM (SELECT * FROM @rows ORDER BY StartedAt DESC OFFSET @off ROWS FETCH NEXT @size ROWS ONLY) p
-JOIN dbo.Recording r ON ${BELONGS_SQL}
+JOIN dbo.Meet_Recording r ON ${BELONGS_SQL}
 ORDER BY p.StartedAt DESC, r.StartedAt ASC;`;
 
 export class SqlServerTranscriptStore {
@@ -357,7 +363,7 @@ export class SqlServerTranscriptStore {
    * @param {number} [config.port] 端口(默认 18433)
    * @param {string} [config.user] 登录名(默认 sa)
    * @param {string} [config.password] 密码
-   * @param {string} [config.database] 库名(默认 livikit)
+   * @param {string} [config.database] 库名(默认 Framework_Silan)
    * @param {boolean} [config.encrypt] 是否强制 TLS 加密(默认 false, 内网一般不加密)
    * @param {boolean} [config.trustServerCertificate] 是否信任服务器证书(默认 true)
    */
@@ -367,7 +373,7 @@ export class SqlServerTranscriptStore {
       port: Number(config.port ?? 18433),
       user: config.user ?? "sa",
       password: config.password ?? "",
-      database: config.database ?? "livikit",
+      database: config.database ?? "Framework_Silan",
       encrypt: !!config.encrypt,
       trustServerCertificate: config.trustServerCertificate !== false,
     };
@@ -462,7 +468,7 @@ export class SqlServerTranscriptStore {
       .request()
       .input("room", sql.NVarChar, room)
       .query(`
-        SELECT TOP 1 Id FROM dbo.Meeting
+        SELECT TOP 1 Id FROM dbo.Meet_Meeting
         WHERE RoomName = @room ORDER BY StartedAt DESC, Id DESC;`);
     if (r.recordset.length) return Number(r.recordset[0].Id);
     return this._insertMeeting(pool, room);
@@ -498,7 +504,7 @@ export class SqlServerTranscriptStore {
         await pool
           .request()
           .input("id", sql.BigInt, cur)
-          .query(`UPDATE dbo.Meeting SET Status = N'active', EndedAt = NULL WHERE Id = @id;`);
+          .query(`UPDATE dbo.Meet_Meeting SET Status = N'active', EndedAt = NULL WHERE Id = @id;`);
         return cur;
       }
       return this._insertMeeting(pool, room);
@@ -511,12 +517,12 @@ export class SqlServerTranscriptStore {
         SELECT TOP 1 m.Id, m.Status,
                DATEADD(second, @graceSec, COALESCE(
                  (SELECT MAX(t) FROM (
-                    SELECT s.CreatedAt AS t FROM dbo.TranscriptSegment s WHERE s.MeetingId = m.Id
+                    SELECT s.CreatedAt AS t FROM dbo.Meet_TranscriptSegment s WHERE s.MeetingId = m.Id
                     UNION ALL
-                    SELECT c.CreatedAt AS t FROM dbo.MeetingChat c WHERE c.MeetingId = m.Id
+                    SELECT c.CreatedAt AS t FROM dbo.Meet_MeetingChat c WHERE c.MeetingId = m.Id
                  ) a),
                  m.StartedAt)) AS LiveUntil
-        FROM dbo.Meeting m
+        FROM dbo.Meet_Meeting m
         WHERE m.RoomName = @room ORDER BY m.StartedAt DESC, m.Id DESC;`);
     if (r.recordset.length) {
       const m = r.recordset[0];
@@ -525,7 +531,7 @@ export class SqlServerTranscriptStore {
           await pool
             .request()
             .input("id", sql.BigInt, Number(m.Id))
-            .query(`UPDATE dbo.Meeting SET Status = N'active', EndedAt = NULL WHERE Id = @id;`);
+            .query(`UPDATE dbo.Meet_Meeting SET Status = N'active', EndedAt = NULL WHERE Id = @id;`);
         }
         return Number(m.Id);
       }
@@ -539,7 +545,7 @@ export class SqlServerTranscriptStore {
     const ins = await pool
       .request()
       .input("room", sql.NVarChar, room)
-      .query(`INSERT INTO dbo.Meeting (RoomName, Status) OUTPUT inserted.Id VALUES (@room, N'active');`);
+      .query(`INSERT INTO dbo.Meet_Meeting (RoomName, Status) OUTPUT inserted.Id VALUES (@room, N'active');`);
     return Number(ins.recordset[0].Id);
   }
 
@@ -549,7 +555,7 @@ export class SqlServerTranscriptStore {
       .request()
       .input("room", sql.NVarChar, room)
       .query(`
-        SELECT TOP 1 Id FROM dbo.Meeting
+        SELECT TOP 1 Id FROM dbo.Meet_Meeting
         WHERE RoomName = @room ORDER BY StartedAt DESC, Id DESC;`);
     return r.recordset.length ? Number(r.recordset[0].Id) : null;
   }
@@ -562,8 +568,8 @@ export class SqlServerTranscriptStore {
         .input("id", sql.BigInt, Number(meetingId))
         .query(`
           SELECT m.Id, m.RoomName, m.Title, m.Status, m.StartedAt, m.EndedAt, m.CreatedAt,
-                 (SELECT COUNT(*) FROM dbo.MeetingParticipant mp WHERE mp.MeetingId = m.Id) AS ParticipantCount
-          FROM dbo.Meeting m WHERE m.Id = @id;`);
+                 (SELECT COUNT(*) FROM dbo.Meet_MeetingParticipant mp WHERE mp.MeetingId = m.Id) AS ParticipantCount
+          FROM dbo.Meet_Meeting m WHERE m.Id = @id;`);
       return r.recordset.length ? this._mapMeeting(r.recordset[0]) : null;
     }, null);
   }
@@ -573,13 +579,13 @@ export class SqlServerTranscriptStore {
       .request()
       .input("meetingId", sql.BigInt, meetingId)
       .input("participant", sql.NVarChar, participant)
-      .query(`SELECT Id FROM dbo.MeetingParticipant WHERE MeetingId = @meetingId AND Participant = @participant;`);
+      .query(`SELECT Id FROM dbo.Meet_MeetingParticipant WHERE MeetingId = @meetingId AND Participant = @participant;`);
     if (r.recordset.length) {
       await pool
         .request()
         .input("id", sql.BigInt, r.recordset[0].Id)
         .input("displayName", sql.NVarChar, displayName ?? null)
-        .query(`UPDATE dbo.MeetingParticipant SET DisplayName = ISNULL(@displayName, DisplayName), LeftAt = NULL WHERE Id = @id;`);
+        .query(`UPDATE dbo.Meet_MeetingParticipant SET DisplayName = ISNULL(@displayName, DisplayName), LeftAt = NULL WHERE Id = @id;`);
       return;
     }
     await pool
@@ -587,7 +593,7 @@ export class SqlServerTranscriptStore {
       .input("meetingId", sql.BigInt, meetingId)
       .input("participant", sql.NVarChar, participant)
       .input("displayName", sql.NVarChar, displayName ?? null)
-      .query(`INSERT INTO dbo.MeetingParticipant (MeetingId, Participant, DisplayName) VALUES (@meetingId, @participant, @displayName);`);
+      .query(`INSERT INTO dbo.Meet_MeetingParticipant (MeetingId, Participant, DisplayName) VALUES (@meetingId, @participant, @displayName);`);
   }
 
   _mapMeeting(row) {
@@ -610,6 +616,7 @@ export class SqlServerTranscriptStore {
       participant: row.Participant,
       speaker: row.Speaker,
       speakerOverridden: !!row.SpeakerOverridden,
+      speakerLabel: row.SpeakerLabel ?? null,
       link: row.Link,
       engineSessionId: row.EngineSessionId,
       text: row.Text,
@@ -641,6 +648,7 @@ export class SqlServerTranscriptStore {
         .input("participant", sql.NVarChar, seg.participant)
         .input("speaker", sql.NVarChar, seg.participantName ?? seg.participant)
         .input("speakerOverridden", sql.Bit, seg.speakerOverride ? 1 : 0)
+        .input("speakerLabel", sql.NVarChar, seg.speakerLabel ?? null)
         .input("link", sql.NVarChar, seg.link ?? "A")
         .input("engineSessionId", sql.NVarChar, seg.engineSessionId ?? null)
         .input("text", sql.NVarChar, String(seg.text ?? ""))
@@ -652,12 +660,12 @@ export class SqlServerTranscriptStore {
         .input("spkSimOther", sql.Float, seg.spkSim?.other ?? null)
         .input("spkSimOtherName", sql.NVarChar, seg.spkSim?.otherName ?? null)
         .query(`
-          INSERT INTO dbo.TranscriptSegment
-            (MeetingId, Participant, Speaker, SpeakerOverridden, Link, EngineSessionId,
+          INSERT INTO dbo.Meet_TranscriptSegment
+            (MeetingId, Participant, Speaker, SpeakerOverridden, SpeakerLabel, Link, EngineSessionId,
              Text, StartMs, EndMs, AsrModel, LatencyMs, SpkSimSelf, SpkSimOther, SpkSimOtherName)
           OUTPUT inserted.Id, inserted.CreatedAt
           VALUES
-            (@meetingId, @participant, @speaker, @speakerOverridden, @link, @engineSessionId,
+            (@meetingId, @participant, @speaker, @speakerOverridden, @speakerLabel, @link, @engineSessionId,
              @text, @startMs, @endMs, @asrModel, @latencyMs, @spkSimSelf, @spkSimOther, @spkSimOtherName);`);
       const row = r.recordset[0];
       return {
@@ -693,7 +701,7 @@ export class SqlServerTranscriptStore {
         .input("meetingId", sql.BigInt, meetingId)
         .input("participant", sql.NVarChar, participant)
         .query(`
-          UPDATE dbo.MeetingParticipant SET LeftAt = SYSUTCDATETIME()
+          UPDATE dbo.Meet_MeetingParticipant SET LeftAt = SYSUTCDATETIME()
           WHERE MeetingId = @meetingId AND Participant = @participant AND LeftAt IS NULL;`);
     }, undefined);
   }
@@ -705,7 +713,7 @@ export class SqlServerTranscriptStore {
         .request()
         .input("room", sql.NVarChar, room)
         .query(`
-          UPDATE dbo.Meeting SET Status = N'ended', EndedAt = SYSUTCDATETIME()
+          UPDATE dbo.Meet_Meeting SET Status = N'ended', EndedAt = SYSUTCDATETIME()
           WHERE RoomName = @room AND Status = N'active';`);
     }, undefined);
   }
@@ -732,7 +740,7 @@ export class SqlServerTranscriptStore {
         .request()
         .input("room", sql.NVarChar, room)
         .query(`
-          UPDATE dbo.Meeting SET Status = N'ended', EndedAt = SYSUTCDATETIME()
+          UPDATE dbo.Meet_Meeting SET Status = N'ended', EndedAt = SYSUTCDATETIME()
           WHERE RoomName = @room AND Status = N'active';`);
       return { meetingId: await this._insertMeeting(pool, room), openedNew: true };
     }, null);
@@ -751,9 +759,9 @@ export class SqlServerTranscriptStore {
         UPDATE m
           SET m.Status = N'ended',
               m.EndedAt = COALESCE(
-                (SELECT MAX(s.CreatedAt) FROM dbo.TranscriptSegment s WHERE s.MeetingId = m.Id),
+                (SELECT MAX(s.CreatedAt) FROM dbo.Meet_TranscriptSegment s WHERE s.MeetingId = m.Id),
                 m.StartedAt)
-        FROM dbo.Meeting m
+        FROM dbo.Meet_Meeting m
         WHERE m.Status = N'active';
         SELECT @@ROWCOUNT AS Affected;`);
       return Number(r.recordset[0]?.Affected ?? 0);
@@ -772,10 +780,10 @@ export class SqlServerTranscriptStore {
         .request()
         .input("idle", sql.Int, Math.max(60, Math.floor(idleSec)))
         .query(`
-          SELECT m.Id, m.RoomName FROM dbo.Meeting m
+          SELECT m.Id, m.RoomName FROM dbo.Meet_Meeting m
           WHERE m.Status = N'active'
             AND DATEADD(second, @idle, COALESCE(
-                  (SELECT MAX(s.CreatedAt) FROM dbo.TranscriptSegment s WHERE s.MeetingId = m.Id),
+                  (SELECT MAX(s.CreatedAt) FROM dbo.Meet_TranscriptSegment s WHERE s.MeetingId = m.Id),
                   m.StartedAt)) < SYSUTCDATETIME();`);
       return r.recordset.map((row) => ({ id: Number(row.Id), roomName: row.RoomName }));
     }, []);
@@ -790,9 +798,9 @@ export class SqlServerTranscriptStore {
         .query(`
           UPDATE m SET m.Status = N'ended',
                        m.EndedAt = COALESCE(
-                         (SELECT MAX(s.CreatedAt) FROM dbo.TranscriptSegment s WHERE s.MeetingId = m.Id),
+                         (SELECT MAX(s.CreatedAt) FROM dbo.Meet_TranscriptSegment s WHERE s.MeetingId = m.Id),
                          m.StartedAt)
-          FROM dbo.Meeting m
+          FROM dbo.Meet_Meeting m
           WHERE m.Id = @id AND m.Status = N'active';
           SELECT @@ROWCOUNT AS Affected;`);
       return Number(r.recordset[0]?.Affected ?? 0) > 0;
@@ -807,8 +815,8 @@ export class SqlServerTranscriptStore {
         .input("room", sql.NVarChar, room)
         .query(`
           SELECT TOP 1 m.Id, m.RoomName, m.Title, m.Status, m.StartedAt, m.EndedAt, m.CreatedAt,
-                 (SELECT COUNT(*) FROM dbo.MeetingParticipant mp WHERE mp.MeetingId = m.Id) AS ParticipantCount
-          FROM dbo.Meeting m WHERE m.RoomName = @room
+                 (SELECT COUNT(*) FROM dbo.Meet_MeetingParticipant mp WHERE mp.MeetingId = m.Id) AS ParticipantCount
+          FROM dbo.Meet_Meeting m WHERE m.RoomName = @room
           ORDER BY m.StartedAt DESC, m.Id DESC;`);
       return r.recordset.length ? this._mapMeeting(r.recordset[0]) : null;
     }, null);
@@ -833,7 +841,7 @@ export class SqlServerTranscriptStore {
         .request()
         .input("meetingId", sql.BigInt, mid)
         .query(`
-          SELECT s.* FROM dbo.TranscriptSegment s
+          SELECT s.* FROM dbo.Meet_TranscriptSegment s
           WHERE s.MeetingId = @meetingId
           ORDER BY s.EndMs ASC${tail};`);
       return r.recordset.map((row) => this._mapSegment(row));
@@ -854,11 +862,11 @@ export class SqlServerTranscriptStore {
         .input("limit", sql.Int, Math.max(1, Math.floor(limit)))
         .query(`
         SELECT TOP (@limit) m.Id, m.RoomName, m.Title, m.Status, m.StartedAt, m.EndedAt, m.CreatedAt,
-               (SELECT COUNT(*) FROM dbo.TranscriptSegment s WHERE s.MeetingId = m.Id) AS SegmentCount,
-               (SELECT COUNT(*) FROM dbo.MeetingQa q WHERE q.MeetingId = m.Id) AS QaCount,
-               (SELECT COUNT(*) FROM dbo.MeetingChat c WHERE c.MeetingId = m.Id) AS ChatCount,
-               (SELECT COUNT(*) FROM dbo.MeetingParticipant mp WHERE mp.MeetingId = m.Id) AS ParticipantCount
-        FROM dbo.Meeting m
+               (SELECT COUNT(*) FROM dbo.Meet_TranscriptSegment s WHERE s.MeetingId = m.Id) AS SegmentCount,
+               (SELECT COUNT(*) FROM dbo.Meet_MeetingQa q WHERE q.MeetingId = m.Id) AS QaCount,
+               (SELECT COUNT(*) FROM dbo.Meet_MeetingChat c WHERE c.MeetingId = m.Id) AS ChatCount,
+               (SELECT COUNT(*) FROM dbo.Meet_MeetingParticipant mp WHERE mp.MeetingId = m.Id) AS ParticipantCount
+        FROM dbo.Meet_Meeting m
         ORDER BY m.StartedAt DESC;`);
       return r.recordset.map((row) => ({
         ...this._mapMeeting(row),
@@ -974,7 +982,7 @@ export class SqlServerTranscriptStore {
       const exists = await pool
         .request()
         .input("id", sql.BigInt, mid)
-        .query(`SELECT 1 AS x FROM dbo.Meeting WHERE Id = @id;`);
+        .query(`SELECT 1 AS x FROM dbo.Meet_Meeting WHERE Id = @id;`);
       if (!exists.recordset.length) return { ...empty, error: `meeting ${mid} not found` };
 
       let titleUpdated = false;
@@ -984,7 +992,7 @@ export class SqlServerTranscriptStore {
           .input("id", sql.BigInt, mid)
           .input("title", sql.NVarChar, title)
           .query(`
-            UPDATE dbo.Meeting SET Title = @title WHERE Id = @id AND Title IS NULL;
+            UPDATE dbo.Meet_Meeting SET Title = @title WHERE Id = @id AND Title IS NULL;
             SELECT @@ROWCOUNT AS Affected;`);
         titleUpdated = Number(r.recordset[0]?.Affected ?? 0) > 0;
       }
@@ -998,7 +1006,7 @@ export class SqlServerTranscriptStore {
         if (decisions) {
           await new sql.Request(tx)
             .input("id", sql.BigInt, mid)
-            .query(`DELETE FROM dbo.MeetingDecision WHERE MeetingId = @id;`);
+            .query(`DELETE FROM dbo.Meet_MeetingDecision WHERE MeetingId = @id;`);
           for (const d of decisions) {
             await new sql.Request(tx)
               .input("id", sql.BigInt, mid)
@@ -1006,7 +1014,7 @@ export class SqlServerTranscriptStore {
               .input("owner", sql.NVarChar, d.owner)
               .input("src", sql.BigInt, d.sourceStartMs)
               .query(`
-                INSERT INTO dbo.MeetingDecision (MeetingId, Text, Owner, SourceStartMs)
+                INSERT INTO dbo.Meet_MeetingDecision (MeetingId, Text, Owner, SourceStartMs)
                 VALUES (@id, @text, @owner, @src);`);
             decisionCount++;
           }
@@ -1015,7 +1023,7 @@ export class SqlServerTranscriptStore {
         if (todos) {
           await new sql.Request(tx)
             .input("id", sql.BigInt, mid)
-            .query(`DELETE FROM dbo.MeetingTodo WHERE MeetingId = @id;`);
+            .query(`DELETE FROM dbo.Meet_MeetingTodo WHERE MeetingId = @id;`);
           for (const t of todos) {
             await new sql.Request(tx)
               .input("id", sql.BigInt, mid)
@@ -1024,7 +1032,7 @@ export class SqlServerTranscriptStore {
               .input("status", sql.NVarChar, t.status)
               .input("src", sql.BigInt, t.sourceStartMs)
               .query(`
-                INSERT INTO dbo.MeetingTodo (MeetingId, Text, Owner, Status, SourceStartMs)
+                INSERT INTO dbo.Meet_MeetingTodo (MeetingId, Text, Owner, Status, SourceStartMs)
                 VALUES (@id, @text, @owner, @status, @src);`);
             todoCount++;
           }
@@ -1063,7 +1071,7 @@ export class SqlServerTranscriptStore {
 
     return this._run(async (pool) => {
       const exists = await pool.request().input("id", sql.BigInt, mid)
-        .query(`SELECT 1 AS x FROM dbo.Meeting WHERE Id = @id;`);
+        .query(`SELECT 1 AS x FROM dbo.Meet_Meeting WHERE Id = @id;`);
       if (!exists.recordset.length) return { ...empty, error: `meeting ${mid} not found` };
 
       // 一轮追加在一个事务内: 半途失败会留下"决议进了一半"的中间态, 而调用方无从得知
@@ -1087,16 +1095,16 @@ export class SqlServerTranscriptStore {
               .input("key", sql.NVarChar(200), key)
               .input("status", sql.NVarChar(16), withStatus ? it.status : "open")
               .query(withStatus ? `
-                INSERT INTO dbo.MeetingTodo (MeetingId, Text, Owner, Status, SourceStartMs, TextKey)
+                INSERT INTO dbo.Meet_MeetingTodo (MeetingId, Text, Owner, Status, SourceStartMs, TextKey)
                 SELECT @id, @text, @owner, @status, @src, @key
                 WHERE @key IS NULL
-                   OR NOT EXISTS (SELECT 1 FROM dbo.MeetingTodo
+                   OR NOT EXISTS (SELECT 1 FROM dbo.Meet_MeetingTodo
                                   WHERE MeetingId = @id AND TextKey = @key);
                 SELECT @@ROWCOUNT AS Affected;` : `
-                INSERT INTO dbo.MeetingDecision (MeetingId, Text, Owner, SourceStartMs, TextKey)
+                INSERT INTO dbo.Meet_MeetingDecision (MeetingId, Text, Owner, SourceStartMs, TextKey)
                 SELECT @id, @text, @owner, @src, @key
                 WHERE @key IS NULL
-                   OR NOT EXISTS (SELECT 1 FROM dbo.MeetingDecision
+                   OR NOT EXISTS (SELECT 1 FROM dbo.Meet_MeetingDecision
                                   WHERE MeetingId = @id AND TextKey = @key);
                 SELECT @@ROWCOUNT AS Affected;`);
             if (Number(r.recordset[0]?.Affected ?? 0) > 0) { added++; if (key) seen.add(key); }
@@ -1133,13 +1141,14 @@ export class SqlServerTranscriptStore {
         .input("after", sql.BigInt, Number(afterSegId) || 0)
         .input("lim", sql.Int, Math.max(1, Math.min(5000, Math.trunc(limit) || 2000)))
         .query(`
-          SELECT TOP (@lim) Id, Speaker, Participant, Text, StartMs, EndMs
-          FROM dbo.TranscriptSegment
+          SELECT TOP (@lim) Id, Speaker, SpeakerLabel, Participant, Text, StartMs, EndMs
+          FROM dbo.Meet_TranscriptSegment
           WHERE MeetingId = @id AND Link = N'A' AND Id > @after
           ORDER BY Id;`);
       return r.recordset.map((x) => ({
         id: Number(x.Id),
         speaker: x.Speaker ?? x.Participant ?? "",
+        speakerLabel: x.SpeakerLabel ?? null,
         text: x.Text ?? "",
         startMs: Number(x.StartMs) || 0,
         endMs: Number(x.EndMs) || 0,
@@ -1169,15 +1178,16 @@ export class SqlServerTranscriptStore {
         .input("lim", sql.Int, Math.max(1, Math.min(2000, Math.trunc(limit) || 400)))
         .input("spk", sql.NVarChar, sp || null)
         .query(`
-          SELECT TOP (@lim) Id, Speaker, Participant, Text, StartMs, EndMs
-          FROM dbo.TranscriptSegment
+          SELECT TOP (@lim) Id, Speaker, SpeakerLabel, Participant, Text, StartMs, EndMs
+          FROM dbo.Meet_TranscriptSegment
           WHERE MeetingId = @id AND Link = N'A' AND Id > @after
-            AND (@spk IS NULL OR Speaker = @spk OR Participant = @spk)
+            AND (@spk IS NULL OR Speaker = @spk OR Participant = @spk OR SpeakerLabel = @spk)
           ORDER BY Id DESC;`);
       return r.recordset
         .map((x) => ({
           id: Number(x.Id),
           speaker: x.Speaker ?? x.Participant ?? "",
+          speakerLabel: x.SpeakerLabel ?? null,
           text: x.Text ?? "",
           startMs: Number(x.StartMs) || 0,
           endMs: Number(x.EndMs) || 0,
@@ -1202,9 +1212,9 @@ export class SqlServerTranscriptStore {
         .input("after", sql.BigInt, Number(afterSegId) || 0)
         .input("spk", sql.NVarChar, sp || null)
         .query(`
-          SELECT COUNT(*) AS Cnt FROM dbo.TranscriptSegment
+          SELECT COUNT(*) AS Cnt FROM dbo.Meet_TranscriptSegment
           WHERE MeetingId = @id AND Link = N'A' AND Id > @after
-            AND (@spk IS NULL OR Speaker = @spk OR Participant = @spk);`);
+            AND (@spk IS NULL OR Speaker = @spk OR Participant = @spk OR SpeakerLabel = @spk);`);
       return Number(r.recordset[0]?.Cnt ?? 0);
     }, 0);
   }
@@ -1219,7 +1229,7 @@ export class SqlServerTranscriptStore {
       const r = await pool.request()
         .input("id", sql.BigInt, Number(meetingId))
         .query(`
-          SELECT MIN(StartMs) AS FirstMs FROM dbo.TranscriptSegment
+          SELECT MIN(StartMs) AS FirstMs FROM dbo.Meet_TranscriptSegment
           WHERE MeetingId = @id AND Link = N'A';`);
       const v = r.recordset[0]?.FirstMs;
       return v == null ? null : Number(v);
@@ -1242,7 +1252,7 @@ export class SqlServerTranscriptStore {
 
     return this._run(async (pool) => {
       const exists = await pool.request().input("id", sql.BigInt, mid)
-        .query(`SELECT 1 AS x FROM dbo.Meeting WHERE Id = @id;`);
+        .query(`SELECT 1 AS x FROM dbo.Meet_Meeting WHERE Id = @id;`);
       if (!exists.recordset.length) return { ...bad, error: `meeting ${mid} not found` };
 
       const r = await pool.request()
@@ -1252,7 +1262,7 @@ export class SqlServerTranscriptStore {
         .input("cnt", sql.Int, Math.max(0, Math.trunc(Number(e.segCount) || 0)))
         .input("summary", sql.NVarChar, summary)
         .query(`
-          INSERT INTO dbo.MeetingRollingSummary (MeetingId, FromSegId, ToSegId, SegCount, Summary)
+          INSERT INTO dbo.Meet_MeetingRollingSummary (MeetingId, FromSegId, ToSegId, SegCount, Summary)
           OUTPUT inserted.Id, inserted.CreatedAt
           VALUES (@id, @from, @to, @cnt, @summary);`);
       const row = r.recordset[0];
@@ -1269,11 +1279,11 @@ export class SqlServerTranscriptStore {
     const mid = Number(meetingId);
     return this._run(async (pool) => {
       const m = await pool.request().input("id", sql.BigInt, mid)
-        .query(`SELECT Id, RoomName FROM dbo.Meeting WHERE Id = @id;`);
+        .query(`SELECT Id, RoomName FROM dbo.Meet_Meeting WHERE Id = @id;`);
       if (!m.recordset.length) return null;
       const r = await pool.request().input("id", sql.BigInt, mid).query(`
         SELECT Id, FromSegId, ToSegId, SegCount, Summary, CreatedAt
-        FROM dbo.MeetingRollingSummary WHERE MeetingId = @id ORDER BY ToSegId;`);
+        FROM dbo.Meet_MeetingRollingSummary WHERE MeetingId = @id ORDER BY ToSegId;`);
       const items = r.recordset.map((x) => ({
         id: Number(x.Id),
         fromSegId: Number(x.FromSegId),
@@ -1324,7 +1334,7 @@ export class SqlServerTranscriptStore {
           .query(`DELETE FROM dbo.${table} WHERE Id = @id AND MeetingId = @mid; SELECT @@ROWCOUNT AS Affected;`)
         : await pool.request().input("id", sql.BigInt, id).input("mid", sql.BigInt, mid)
           .input("st", sql.NVarChar(16), status)
-          .query(`UPDATE dbo.MeetingTodo SET Status = @st WHERE Id = @id AND MeetingId = @mid; SELECT @@ROWCOUNT AS Affected;`);
+          .query(`UPDATE dbo.Meet_MeetingTodo SET Status = @st WHERE Id = @id AND MeetingId = @mid; SELECT @@ROWCOUNT AS Affected;`);
       return { ok: true, affected: Number(r.recordset[0]?.Affected ?? 0) };
     }, bad);
   }
@@ -1340,15 +1350,15 @@ export class SqlServerTranscriptStore {
       const m = await pool
         .request()
         .input("id", sql.BigInt, mid)
-        .query(`SELECT Id, RoomName, Title FROM dbo.Meeting WHERE Id = @id;`);
+        .query(`SELECT Id, RoomName, Title FROM dbo.Meet_Meeting WHERE Id = @id;`);
       if (!m.recordset.length) return null;
       const [ds, ts] = await Promise.all([
         pool.request().input("id", sql.BigInt, mid).query(`
           SELECT Id, Text, Owner, SourceStartMs, CreatedAt
-          FROM dbo.MeetingDecision WHERE MeetingId = @id ORDER BY Id;`),
+          FROM dbo.Meet_MeetingDecision WHERE MeetingId = @id ORDER BY Id;`),
         pool.request().input("id", sql.BigInt, mid).query(`
           SELECT Id, Text, Owner, Status, SourceStartMs, CreatedAt
-          FROM dbo.MeetingTodo WHERE MeetingId = @id ORDER BY Id;`),
+          FROM dbo.Meet_MeetingTodo WHERE MeetingId = @id ORDER BY Id;`),
       ]);
       return {
         meetingId: mid,
@@ -1398,7 +1408,7 @@ export class SqlServerTranscriptStore {
         const hit = await pool
           .request()
           .input("id", sql.BigInt, meetingId)
-          .query(`SELECT 1 AS x FROM dbo.Meeting WHERE Id = @id;`);
+          .query(`SELECT 1 AS x FROM dbo.Meet_Meeting WHERE Id = @id;`);
         if (!hit.recordset.length) return { ...bad, error: `meeting ${meetingId} not found` };
       } else {
         if (!room) return { ...bad, error: "room or meetingId is required" };
@@ -1423,7 +1433,7 @@ export class SqlServerTranscriptStore {
         .input("coveredFromMs", sql.BigInt,
           Number.isFinite(Number(e.coveredFromMs)) ? Math.trunc(Number(e.coveredFromMs)) : null)
         .query(`
-          INSERT INTO dbo.MeetingQa
+          INSERT INTO dbo.Meet_MeetingQa
             (MeetingId, Actor, ActorKnown, Question, Answer, SpeakerFilter, ContextSegs,
              TotalSegs, CoveredFromMs)
           OUTPUT inserted.Id, inserted.CreatedAt
@@ -1446,7 +1456,7 @@ export class SqlServerTranscriptStore {
       const m = await pool
         .request()
         .input("id", sql.BigInt, mid)
-        .query(`SELECT Id, RoomName FROM dbo.Meeting WHERE Id = @id;`);
+        .query(`SELECT Id, RoomName FROM dbo.Meet_Meeting WHERE Id = @id;`);
       if (!m.recordset.length) return null;
       const qs = await pool
         .request()
@@ -1454,7 +1464,7 @@ export class SqlServerTranscriptStore {
         .query(`
           SELECT Id, Actor, ActorKnown, Question, Answer, SpeakerFilter, ContextSegs,
                  TotalSegs, CoveredFromMs, CreatedAt
-          FROM dbo.MeetingQa WHERE MeetingId = @id ORDER BY Id;`);
+          FROM dbo.Meet_MeetingQa WHERE MeetingId = @id ORDER BY Id;`);
       return {
         meetingId: mid,
         roomName: m.recordset[0].RoomName,
@@ -1503,7 +1513,7 @@ export class SqlServerTranscriptStore {
         // 与 Text 列宽一致: 超长交给驱动会抛"字符串将被截断"而让整次写入失败
         .input("text", sql.NVarChar(2000), text.slice(0, 2000))
         .query(`
-          INSERT INTO dbo.MeetingChat (MeetingId, Actor, ActorKnown, Text)
+          INSERT INTO dbo.Meet_MeetingChat (MeetingId, Actor, ActorKnown, Text)
           OUTPUT inserted.Id, inserted.CreatedAt
           VALUES (@meetingId, @actor, @actorKnown, @text);`);
       const row = r.recordset[0];
@@ -1522,14 +1532,14 @@ export class SqlServerTranscriptStore {
       const m = await pool
         .request()
         .input("id", sql.BigInt, mid)
-        .query(`SELECT Id, RoomName FROM dbo.Meeting WHERE Id = @id;`);
+        .query(`SELECT Id, RoomName FROM dbo.Meet_Meeting WHERE Id = @id;`);
       if (!m.recordset.length) return null;
       const cs = await pool
         .request()
         .input("id", sql.BigInt, mid)
         .query(`
           SELECT Id, Actor, ActorKnown, Text, CreatedAt
-          FROM dbo.MeetingChat WHERE MeetingId = @id ORDER BY Id;`);
+          FROM dbo.Meet_MeetingChat WHERE MeetingId = @id ORDER BY Id;`);
       return {
         meetingId: mid,
         roomName: m.recordset[0].RoomName,
@@ -1562,7 +1572,7 @@ export class SqlServerTranscriptStore {
         .input("result", sql.NVarChar(16), String(e.result ?? "ok").slice(0, 16))
         .input("ip", sql.NVarChar(64), e.ip ? String(e.ip).slice(0, 64) : null)
         .input("ua", sql.NVarChar(256), e.userAgent ? String(e.userAgent).slice(0, 256) : null)
-        .query(`INSERT INTO dbo.AuditLog
+        .query(`INSERT INTO dbo.Meet_AuditLog
                   (Actor, ActorKnown, Action, RoomName, Target, Detail, Result, Ip, UserAgent)
                 VALUES (@actor, @actorKnown, @action, @room, @target, @detail, @result, @ip, @ua);`);
       return true;
@@ -1600,7 +1610,7 @@ export class SqlServerTranscriptStore {
       // 两条 SELECT 同批提交: 共享同一份 WHERE, 不会出现"计数与当页口径不一致"。
       const rs = (await req.query(`
         SELECT COUNT(*) AS Total
-          FROM dbo.AuditLog a
+          FROM dbo.Meet_AuditLog a
           WHERE (@action    IS NULL OR a.Action = @action)
             AND (@room      IS NULL OR a.RoomName = @room)
             AND (@actor     IS NULL OR a.Actor LIKE @actorLike)
@@ -1610,7 +1620,7 @@ export class SqlServerTranscriptStore {
 
         SELECT a.Id, a.Actor, a.ActorKnown, a.Action, a.RoomName, a.Target,
                a.Detail, a.Result, a.Ip, a.UserAgent, a.CreatedAt
-          FROM dbo.AuditLog a
+          FROM dbo.Meet_AuditLog a
           WHERE (@action    IS NULL OR a.Action = @action)
             AND (@room      IS NULL OR a.RoomName = @room)
             AND (@actor     IS NULL OR a.Actor LIKE @actorLike)
@@ -1666,10 +1676,10 @@ export class SqlServerTranscriptStore {
         .input("batch", sql.Int, Math.max(100, Math.floor(batchSize)))
         .query(`
           SET NOCOUNT ON;
-          DECLARE @before bigint = (SELECT COUNT_BIG(*) FROM dbo.AuditLog);
+          DECLARE @before bigint = (SELECT COUNT_BIG(*) FROM dbo.Meet_AuditLog);
           DECLARE @n int = 1, @rounds int = 0;
           WHILE @n > 0 AND @rounds < 200 BEGIN
-            DELETE TOP (@batch) FROM dbo.AuditLog WITH (ROWLOCK)
+            DELETE TOP (@batch) FROM dbo.Meet_AuditLog WITH (ROWLOCK)
               WHERE CreatedAt < @cutoff;
             SET @n = @@ROWCOUNT;
             SET @rounds = @rounds + 1;
@@ -1677,9 +1687,9 @@ export class SqlServerTranscriptStore {
           -- 不用 GREATEST(): 那是 SQL Server 2022+ 才有的函数, 本仓库要跑 Azure SQL Edge
           -- 与更老的 SQL Server; CASE 全版本可用。夹 0 是因为清理期间若有并发写入,
           -- 差分可能为负, 而它会被喂给单调递增的 Prometheus counter。
-          SELECT CASE WHEN @before >= (SELECT COUNT_BIG(*) FROM dbo.AuditLog)
-                      THEN @before - (SELECT COUNT_BIG(*) FROM dbo.AuditLog) ELSE 0 END AS Deleted,
-                 (SELECT COUNT_BIG(*) FROM dbo.AuditLog) AS Remaining;`);
+          SELECT CASE WHEN @before >= (SELECT COUNT_BIG(*) FROM dbo.Meet_AuditLog)
+                      THEN @before - (SELECT COUNT_BIG(*) FROM dbo.Meet_AuditLog) ELSE 0 END AS Deleted,
+                 (SELECT COUNT_BIG(*) FROM dbo.Meet_AuditLog) AS Remaining;`);
       const row = r.recordset?.[0];
       return { deleted: Number(row?.Deleted ?? 0), remaining: Number(row?.Remaining ?? 0) };
     }, null);
@@ -1689,12 +1699,12 @@ export class SqlServerTranscriptStore {
     return this._run(async (pool) => {
       const r = await pool.request().query(`
         SELECT
-          (SELECT COUNT(*) FROM dbo.Meeting) AS meetings,
-          (SELECT COUNT(*) FROM dbo.MeetingParticipant) AS participants,
-          (SELECT COUNT(*) FROM dbo.TranscriptSegment) AS segments,
-          (SELECT COUNT(*) FROM dbo.MeetingDecision) AS decisions,
-          (SELECT COUNT(*) FROM dbo.MeetingTodo) AS todos,
-          (SELECT COUNT(*) FROM dbo.AuditLog) AS audit;`);
+          (SELECT COUNT(*) FROM dbo.Meet_Meeting) AS meetings,
+          (SELECT COUNT(*) FROM dbo.Meet_MeetingParticipant) AS participants,
+          (SELECT COUNT(*) FROM dbo.Meet_TranscriptSegment) AS segments,
+          (SELECT COUNT(*) FROM dbo.Meet_MeetingDecision) AS decisions,
+          (SELECT COUNT(*) FROM dbo.Meet_MeetingTodo) AS todos,
+          (SELECT COUNT(*) FROM dbo.Meet_AuditLog) AS audit;`);
       const row = r.recordset[0];
       return {
         store: "mssql",
