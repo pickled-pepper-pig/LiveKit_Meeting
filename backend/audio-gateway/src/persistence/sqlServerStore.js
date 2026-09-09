@@ -32,7 +32,12 @@ const DDL = [
      ALTER TABLE dbo.Meet_Meeting DROP CONSTRAINT UQ_Meeting_RoomName;`,
   `IF EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'UQ_Meeting_RoomName' AND object_id = OBJECT_ID(N'dbo.Meet_Meeting'))
      DROP INDEX UQ_Meeting_RoomName ON dbo.Meet_Meeting;`,
-  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Meeting_Room_Started' AND object_id = OBJECT_ID(N'dbo.Meet_Meeting'))
+  // 注意: 这条必须在建表(下一元素)之后跑才安全 —— 全新库上 Meet_Meeting 尚不存在时,
+  // IF NOT EXISTS 恒为 true 会执行 CREATE INDEX ON 不存在的表, 报 "Cannot find the object"
+  // 并中断整段 DDL(表名迁移到 Meet_ 前缀后, 新库无旧表, 此路径真实发生过)。
+  // 故补表存在保护: 表没建出来时跳过, 建表语句里已自带 IX_Meeting_Room_Started。
+  `IF OBJECT_ID(N'dbo.Meet_Meeting', N'U') IS NOT NULL
+     AND NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Meeting_Room_Started' AND object_id = OBJECT_ID(N'dbo.Meet_Meeting'))
      CREATE INDEX IX_Meeting_Room_Started ON dbo.Meet_Meeting (RoomName, StartedAt);`,
   // Meeting
   `IF OBJECT_ID(N'dbo.Meet_Meeting', N'U') IS NULL
