@@ -24,3 +24,6 @@ certs/
 # ASR 模型权重的默认挂载点(infra/app/docker-compose.yml 的 ASR_MODEL_CACHE 默认值)。
 # 里面是 GB 级权重, 绝不能入库; 真正复用宿主机缓存时该变量会指向 ~/.cache/modelscope。
 infra/app/asr-models/
+
+# 本地运维/开发文档(服务器连接方式、部署流程等), 只在本机看, 不入库
+docs/
