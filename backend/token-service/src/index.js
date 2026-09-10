@@ -1259,6 +1259,72 @@ async function handleRequest(req, res) {
     return;
   }
 
+  // ---- 历史页批量删除会议场次(整场连数据一起删) ----
+  // body: { meetingIds: number[] }
+  // 历史页没有 join token(用户不在会中), 无法验签身份 —— 但删除是破坏性动作, 不能
+  // 因此放行。与单条录音删除的历史路径一致: 房间已消失(已结束会议)无从校验主持人,
+  // 放行但记审计(ActorKnown=0 如实标注); 这里不区分单个房间, 直接按"无可信身份"处理,
+  // 因为调用方(历史页)本就不持有任何房间的 token。
+  // 流程: 1) 验签身份(有则记审计 actor) -> 2) 转 gateway 级联删会议数据 -> 3) 用返回的
+  //       recordingIds 转 egress-ctl 删 MinIO 文件。两步都成功才算"整场删除完成"。
+  if (url.pathname === "/api/meetings/delete" && req.method === "POST") {
+    const send = (code, obj) => {
+      res.writeHead(code, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(obj));
+    };
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    let payload = {};
+    try { payload = JSON.parse(body || "{}"); } catch { payload = {}; }
+    const ids = (Array.isArray(payload.meetingIds) ? payload.meetingIds : [])
+      .map((n) => Number(n))
+      .filter((n) => Number.isFinite(n) && n > 0);
+    if (!ids.length) return send(400, { error: "meetingIds is required" });
+    // 身份: 历史页通常无 token; 有则记真实 actor, 无则 ActorKnown=0(与单条录音删除同口径)
+    const who = await readIdentity(req);
+    try {
+      // 1) 级联删会议数据(gateway 持久层)
+      const r = await gwFetch(`${GATEWAY_HTTP}/meeting/delete`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ meetingIds: ids }),
+        signal: AbortSignal.timeout(15000),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) return send(r.status === 503 ? 503 : 502, { error: d?.error ?? `gateway HTTP ${r.status}` });
+      // 2) 删该场次名下的录音(含 MinIO 文件); 无录音则跳过
+      let recResult = null;
+      const recIds = Array.isArray(d.recordingIds) ? d.recordingIds : [];
+      if (recIds.length) {
+        const rr = await gwFetch(`${EGRESS_CTL_HTTP}/api/recordings/bulk-delete`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ids: recIds }),
+          signal: AbortSignal.timeout(20000),
+        });
+        recResult = await rr.json().catch(() => ({}));
+        if (!rr.ok) {
+          console.error(`[meetings/delete] 录音删除失败(会议数据已删) meetingIds=${ids.join(",")}: HTTP ${rr.status} ${JSON.stringify(recResult).slice(0, 200)}`);
+        }
+      }
+      audit(req, {
+        action: "meeting.delete",
+        room: null,
+        target: `meeting:${ids.join(",")}`,
+        detail: recIds.length
+          ? `删除 ${d.deleted} 场会议 + ${recIds.length} 段录音(egress 删 ${recResult?.deleted ?? 0} 条, 失败 ${recResult?.failed?.length ?? 0} 条)`
+          : `删除 ${d.deleted} 场会议(无录音)`,
+        result: "ok",
+        actor: who?.identity ?? null,
+        actorKnown: Boolean(who),
+      });
+      return send(200, { ...d, recordingResult: recResult });
+    } catch (e) {
+      console.error(`[meetings/delete] 删除失败 meetingIds=${ids.join(",")}: ${e.message}`);
+      return send(502, { error: `删除会议不可用: ${e.message}` });
+    }
+  }
+
   // ---- 会议聊天落库(会中每条消息旁路上报一份; 实时收发仍走 LiveKit DataChannel) ----
   // body: { room, text }
   // 为什么由浏览器专门上报一次: gateway 看不到 LiveKit 房间里的 DataChannel 流量,

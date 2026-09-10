@@ -115,6 +115,20 @@ export const removeRecording = (id, { room } = {}) => {
   return req(`/api/recordings/${id}${qs ? `?${qs}` : ""}`, { method: "DELETE" });
 };
 
+/**
+ * 批量删除会议场次(历史页多选删除): 整场连转写/问答/聊天/参与人/录音(含 MinIO 文件)一起删。
+ * 走 token-service /api/meetings/delete —— 它会先经 gateway 级联删会议数据, 再经
+ * egress-ctl 删该场次名下的录音文件。
+ * @param {number[]} meetingIds
+ * @returns {Promise<{ok:boolean, deleted:number, recordingIds:number[], notFound:number[], recordingResult?:object}>}
+ */
+export const deleteMeetings = (meetingIds) =>
+  req("/api/meetings/delete", {
+    method: "POST",
+    body: JSON.stringify({ meetingIds }),
+    timeout: 25000,
+  });
+
 // ---------------- 历史会议 ----------------
 
 /**

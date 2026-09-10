@@ -382,6 +382,20 @@ const server = createServer(async (req, res) => {
     }
     return;
   }
+  // POST /api/recordings/bulk-delete body {ids: number[]}
+  //   批量删除(历史页删整场会议时, 该场次名下的录音一起删)。权限由 token-service 校验。
+  if (req.method === "POST" && url.pathname === "/api/recordings/bulk-delete") {
+    try {
+      const { ids } = await readJsonBody(req);
+      if (!Array.isArray(ids) || !ids.length) {
+        throw Object.assign(new Error("missing ids"), { httpStatus: 400 });
+      }
+      json(res, 200, await recording.removeMany(ids));
+    } catch (err) {
+      json(res, err.httpStatus ?? 500, { error: err.message });
+    }
+    return;
+  }
 
   // POST /api/recording/force-fail  body {id, reason?}
   //   逃生口: 对账无法覆盖"LiveKit 仍在跑但业务上要放弃"(如录错房间)的情形

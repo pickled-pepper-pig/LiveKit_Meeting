@@ -476,6 +476,7 @@ docker compose -f infra/app/docker-compose.yml ps  # 除 asr-service 外应几�
 | token-service | `GET /api/recordings/:id/url` | **按需签**单条 presigned 试听/下载 URL(全员可看, TTL 3600s) |
 | token-service | `DELETE /api/recordings/:id?room=` | **删除录音**(房间内仅主持人; 房间已消失则放行+审计) |
 | token-service | `GET /api/meetings[?page=&pageSize=&from=&to=&q=]` | 历史会议列表(仅透传 query 给 gateway `/meetings`, 参数含义见上一行) |
+| token-service | `POST /api/meetings/delete` | **历史会议多选删除** body `{meetingIds:[…]}`: 转 gateway 级联删会议数据 + 转 egress-ctl 删关联录音(整场连数据一起删); 历史页无 join token 时走"房间已消失则放行+审计"分支 |
 | token-service | `GET /api/transcript-history?room=｜?meetingId=[&all=1]` | 转写历史(默认截最近 `HISTORY_MAX=500` 条; `all=1` 取整场, 导出用) |
 | token-service | `GET /api/audit-logs` | **审计日志查询(需 `X-Audit-Token: $AUDIT_VIEW_TOKEN`)**: 参数透传给 gateway `/audit-logs`。未配置口令 → 一律 401(fail-closed); 内存模式/库不可用 → 503(**≠ 没有记录**)。前端入口: 创建页「🧾 查看审计日志」 |
 | egress-ctl | `GET :18889/health` | 存活 |

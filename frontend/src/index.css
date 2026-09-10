@@ -1858,12 +1858,12 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
 /* 全部用百分比: table-layout: fixed 下, 只要有一列是 auto, 它就会吞掉容器的全部剩余
    宽度 —— 之前只有「会议/房间」是 auto, 结果它撑到一千多像素, 右边四个数字列全被顶到
    最右贴边, 中间一大片空白。六列按比例分配才能均摊。 */
-.hist-table .w-time { width: 15%; }
-.hist-table .w-title { width: 43%; }
+.hist-table .w-time { width: 14%; }
+.hist-table .w-title { width: 40%; }
 /* 时长最坏内容是"不足 1 分钟", 配 .dur 的 nowrap 保证不折行(折行会让行高忽高忽低) */
-.hist-table .w-dur { width: 12%; }
+.hist-table .w-dur { width: 11%; }
 .hist-table .dur { white-space: nowrap; }
-.hist-table .w-num { width: 10%; }
+.hist-table .w-num { width: 11%; }
 .hist-table th,
 .hist-table td { padding: 9px 12px; text-align: center; border-bottom: 1px solid var(--border); }
 .hist-table th {
@@ -1883,6 +1883,17 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
 .hist-table .num { text-align: center; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .hist-table td.num { color: var(--muted); }
 .hist-table .cell-ell { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 多选列(固定宽, 不参与百分比分配): 复选框行内居中, "仅录音"行显示占位符 */
+.hist-table .w-select { width: 42px; }
+.hist-table .w-select input[type="checkbox"] { width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; vertical-align: middle; }
+.hist-table .w-select .sel-disabled { color: var(--muted); opacity: .45; cursor: default; }
+.hist-table tbody tr.hist-row-selected { background: rgba(88, 138, 255, .1); }
+.hist-table tbody tr.hist-row-selected:hover { background: rgba(88, 138, 255, .14); }
+/* 批量删除确认弹窗里的会议清单 */
+.bulk-delete-list { margin: 8px 0 0; padding: 0; list-style: none; max-height: 32vh; overflow: auto; font-size: 12.5px; }
+.bulk-delete-list li { padding: 4px 0; border-bottom: 1px dashed var(--border); display: flex; justify-content: space-between; gap: 8px; }
+.bulk-delete-list li:last-child { border-bottom: none; }
+.bulk-delete-list .muted { color: var(--muted); white-space: nowrap; }
 
 .hist-pager { display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; font-size: 12.5px; color: var(--muted); }
 /* auto 外边距只给左侧的"共 N 条": 写成 `> span` 会把省略号也带上, 而 flex 里两个

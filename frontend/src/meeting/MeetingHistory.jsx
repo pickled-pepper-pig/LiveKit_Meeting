@@ -10,6 +10,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import silanLogo from "../assets/silan.png";
 import { DeleteRecordingDialog } from "./RecordingPanel.jsx";
+import ConfirmDialog from "./ConfirmDialog.jsx";
 import Markdown from "./Markdown.jsx";
 import useSignedAudioUrl from "./useSignedAudioUrl.js";
 import { exportTranscript } from "../core/transcript/export.js";
@@ -29,6 +30,7 @@ import {
   isRecordingLive,
   listMeetingHistory,
   removeRecording,
+  deleteMeetings,
 } from "../core/api/recording.js";
 
 const toneVar = (tone) =>
@@ -793,6 +795,11 @@ export default function MeetingHistory({ identity, onBack }) {
   const [pendingDelete, setPendingDelete] = useState(null);
   const [removing, setRemoving] = useState(false);
   const [deleteError, setDeleteError] = useState(null);
+  // 多选删除: selected 为选中的行 key(m:<meetingId> / room:<roomName>); 仅会议场次可删,
+  // "仅录音"行(orphan)由单条录音删除兜底, 不进多选 —— 见下方 canBulkDelete。
+  const [selected, setSelected] = useState(() => new Set());
+  const [bulkRemoving, setBulkRemoving] = useState(false);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
 
   // 关键词输入防抖: 每敲一个字就打一次跨服务查询没意义
   useEffect(() => {
@@ -871,6 +878,53 @@ export default function MeetingHistory({ identity, onBack }) {
     }
   }, [pendingDelete, removing, load]);
 
+  // ---- 多选删除(整场连数据一起删) ----
+  // 只允许选"会议场次"行(kind=meeting, 有 meetingId); "仅录音"行(orphan)无场次可删,
+  // 其录音由抽屉里单条删除兜底。选中集合在翻页/刷新后可能与当页脱节, 但删除用的是
+  // 行本身的 meetingId, 不受分页影响。
+  const bulkRows = useMemo(() => rows.filter((r) => r.kind === "meeting" && r.meetingId != null), [rows]);
+  const bulkSelected = useMemo(
+    () => bulkRows.filter((r) => selected.has(r.key)),
+    [bulkRows, selected]
+  );
+  const allBulkChecked = bulkRows.length > 0 && bulkSelected.length === bulkRows.length;
+  const toggleSelect = useCallback((key) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }, []);
+  const toggleSelectAll = useCallback(() => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (bulkRows.every((r) => next.has(r.key))) {
+        for (const r of bulkRows) next.delete(r.key);
+      } else {
+        for (const r of bulkRows) next.add(r.key);
+      }
+      return next;
+    });
+  }, [bulkRows]);
+  const handleBulkDelete = useCallback(async () => {
+    if (bulkRemoving || !bulkSelected.length) return;
+    setBulkRemoving(true);
+    setDeleteError(null);
+    try {
+      const ids = bulkSelected.map((r) => r.meetingId);
+      await deleteMeetings(ids);
+      setSelected(new Set());
+      setBulkDeleteOpen(false);
+      await load();
+    } catch (e) {
+      setDeleteError(e.message);
+      setBulkDeleteOpen(false);
+    } finally {
+      setBulkRemoving(false);
+    }
+  }, [bulkRemoving, bulkSelected, load]);
+
   return (
     <div className="hist-wrap">
       <div className="hist-card wide">
@@ -907,6 +961,11 @@ export default function MeetingHistory({ identity, onBack }) {
               onChange={(e) => setFilter(e.target.value)}
               placeholder="按会议名/房间名筛选…"
             />
+            {bulkSelected.length > 0 && (
+              <button className="danger" onClick={() => setBulkDeleteOpen(true)} disabled={bulkRemoving}>
+                {bulkRemoving ? "删除中…" : `删除所选 ${bulkSelected.length} 场`}
+              </button>
+            )}
             <button onClick={load}>刷新</button>
             <button className="primary" onClick={onBack}>返回创建会议</button>
           </div>
@@ -928,6 +987,7 @@ export default function MeetingHistory({ identity, onBack }) {
             <div className="hist-table-wrap">
               <table className="hist-table">
                 <colgroup>
+                  <col className="w-select" />
                   <col className="w-time" />
                   <col className="w-title" />
                   <col className="w-dur" />
@@ -937,6 +997,15 @@ export default function MeetingHistory({ identity, onBack }) {
                 </colgroup>
                 <thead>
                   <tr>
+                    <th className="w-select">
+                      <input
+                        type="checkbox"
+                        checked={allBulkChecked}
+                        onChange={toggleSelectAll}
+                        aria-label="全选本页会议"
+                        title={bulkRows.length ? "全选/取消本页会议" : "仅会议场次可多选删除"}
+                      />
+                    </th>
                     <th>时间</th>
                     <th title="会议标题（AI 纪要生成后填充，未生成时显示房间名）；括号内为 LiveKit 房间名">会议/房间</th>
                     <th title="会议开始到结束的时长；未结束的会议不显示">时长</th>
@@ -948,21 +1017,40 @@ export default function MeetingHistory({ identity, onBack }) {
                   </tr>
                 </thead>
                 <tbody>
-                  {rows.map((r) => (
-                    <tr key={r.key} onClick={() => setDetailKey(r.key)}>
-                      <td className="num">{fmtDateTime(r.startedAt)}</td>
-                      <td>
-                        <span className="cell-ell" title={rowHasTitle(r) ? `${r.title} (${r.roomName})` : r.roomName}>
-                          {rowTitle(r)}
-                          {rowHasTitle(r) && <span className="hist-room"> ({r.roomName})</span>}
-                        </span>
-                      </td>
-                      <td className="dur">{rowDur(r) ?? "—"}</td>
-                      <td className="num">{r.participantCount ?? "—"}</td>
-                      <td className="num">{r.segmentCount}</td>
-                      <td className="num">{r.recCount}</td>
-                    </tr>
-                  ))}
+                  {rows.map((r) => {
+                    const selectable = r.kind === "meeting" && r.meetingId != null;
+                    return (
+                      <tr
+                        key={r.key}
+                        onClick={() => setDetailKey(r.key)}
+                        className={selected.has(r.key) ? "hist-row-selected" : undefined}
+                      >
+                        <td className="w-select" onClick={(e) => e.stopPropagation()}>
+                          {selectable ? (
+                            <input
+                              type="checkbox"
+                              checked={selected.has(r.key)}
+                              onChange={() => toggleSelect(r.key)}
+                              aria-label={`选择 ${rowTitle(r)}`}
+                            />
+                          ) : (
+                            <span className="sel-disabled" title="仅录音房间无场次可删，录音请在抽屉内删除">–</span>
+                          )}
+                        </td>
+                        <td className="num">{fmtDateTime(r.startedAt)}</td>
+                        <td>
+                          <span className="cell-ell" title={rowHasTitle(r) ? `${r.title} (${r.roomName})` : r.roomName}>
+                            {rowTitle(r)}
+                            {rowHasTitle(r) && <span className="hist-room"> ({r.roomName})</span>}
+                          </span>
+                        </td>
+                        <td className="dur">{rowDur(r) ?? "—"}</td>
+                        <td className="num">{r.participantCount ?? "—"}</td>
+                        <td className="num">{r.segmentCount}</td>
+                        <td className="num">{r.recCount}</td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -1023,6 +1111,27 @@ export default function MeetingHistory({ identity, onBack }) {
         onConfirm={handleDelete}
         onCancel={() => setPendingDelete(null)}
       />
+
+      {bulkDeleteOpen && (
+        <ConfirmDialog
+          title="批量删除会议"
+          confirmText="确认删除"
+          danger
+          busy={bulkRemoving}
+          onConfirm={handleBulkDelete}
+          onCancel={() => setBulkDeleteOpen(false)}
+        >
+          <p>确定要删除这 <b>{bulkSelected.length}</b> 场会议吗？每场的转写、问答、聊天、参与人与录音（含录音文件）都会一并删除，<b>不可恢复</b>。</p>
+          <ul className="bulk-delete-list">
+            {bulkSelected.map((r) => (
+              <li key={r.key}>
+                {rowTitle(r)}
+                <span className="muted">· {fmtDateTime(r.startedAt)} · {r.segmentCount} 条转写 · {r.recCount} 段录音</span>
+              </li>
+            ))}
+          </ul>
+        </ConfirmDialog>
+      )}
     </div>
   );
 }

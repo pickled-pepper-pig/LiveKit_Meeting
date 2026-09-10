@@ -865,6 +865,27 @@ const httpServer = createServer(async (req, res) => {
     return json(200, { ok: true, room, meetingId: res.meetingId, openedNew: res.openedNew });
   }
 
+  // ---- 历史页批量删除会议场次 ----
+  // 由 token-service 转发(鉴权+审计在那边)。本端点只做持久层的级联删除:
+  //   body { meetingIds: number[] }
+  // 返回 { ok, deleted, recordingIds, notFound } —— recordingIds 是受影响录音的 id,
+  // 调用方(token-service)需再转 egress-ctl 删 MinIO 文件, 否则录音文件残留。
+  if (url.pathname === "/meeting/delete" && req.method === "POST") {
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (e) {
+      return json(e.statusCode ?? 400, { error: e.message });
+    }
+    const ids = (Array.isArray(body?.meetingIds) ? body.meetingIds : [])
+      .map((n) => Number(n))
+      .filter((n) => Number.isFinite(n) && n > 0);
+    if (!ids.length) return json(400, { error: "meetingIds is required" });
+    const res = await transcriptStore.deleteMeetings(ids);
+    if (!res) return json(503, { ok: false, error: "store unavailable" });
+    return json(200, res);
+  }
+
   // ---- Phase 5: 审计日志写入(供 token-service 服务端转调) ----
   // 为什么审计由 token-service 发过来、而不是本服务自己记: 只有它做过 join token 验签,
   // 才有可信的操作者身份; 本服务看到的每个请求都是 token-service 转发的, 无从分辨是谁。

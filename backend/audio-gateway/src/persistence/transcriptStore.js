@@ -309,6 +309,42 @@ class MemoryTranscriptStore {
   }
 
   /**
+   * 删除一场或多场会议 —— 与 SqlServerTranscriptStore.deleteMeetings 同构。
+   * 内存模式录音始终在 SQL(本实现拿不到 Recording 表), 故 recordingIds 恒空,
+   * 由调用方按 DB 模式走 egress-ctl 删 MinIO 文件; 其余场次名下数据本级联清空。
+   * @param {number[]} meetingIds
+   * @returns {Promise<{ok:boolean, deleted:number, recordingIds:number[], notFound:number[]}>}
+   */
+  async deleteMeetings(meetingIds) {
+    const ids = (Array.isArray(meetingIds) ? meetingIds : [])
+      .map((n) => Number(n))
+      .filter((n) => Number.isFinite(n) && n > 0);
+    const notFound = [];
+    let deleted = 0;
+    for (const id of ids) {
+      const m = this.meetingLog.find((x) => x.id === id);
+      if (!m) { notFound.push(id); continue; }
+      // 子数据桶按 meetingId 键存, 逐个清(segments 按 room 存, 需按 meetingId 过滤删)
+      this.decisions.delete(id);
+      this.todos.delete(id);
+      this.qa.delete(id);
+      this.chat.delete(id);
+      this.rolling.delete(id);
+      for (const [room, rows] of this.segments) {
+        this.segments.set(room, rows.filter((r) => r.meetingId !== id));
+      }
+      for (const [key, p] of this.participants) {
+        if (key.startsWith(`${id}:`)) this.participants.delete(key);
+      }
+      this.current.delete(m.roomName); // 若删的是当前场次, 让下一个 append/join 重开
+      const idx = this.meetingLog.findIndex((x) => x.id === id);
+      if (idx >= 0) this.meetingLog.splice(idx, 1);
+      deleted++;
+    }
+    return { ok: true, deleted, recordingIds: [], notFound };
+  }
+
+  /**
    * 与 SqlServerTranscriptStore.listHistoryRows 同构, 但只能覆盖"会议场次"这一半:
    * 录音行(dbo.Meet_Recording)始终在 SQL 里, 内存模式下拿不到, 因此不产出"仅录音"行、
    * rows[].recordings 恒为空。DB_ENABLED=false 只是无 DB 的演示环境, 不做双份实现。

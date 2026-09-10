@@ -983,6 +983,67 @@ export class SqlServerTranscriptStore {
   }
 
   /**
+   * 删除一场或多场会议(历史页批量删除) —— 级联清掉该场次名下全部数据。
+   *
+   * 删除顺序有讲究: 各子表都有 FK REFERENCES Meeting(Id), 必须先删子表再删主表,
+   * 否则 FK 冲突直接报错。Recording 由 egress-ctl 维护(无 FK 到 Meeting, 只有 MeetingId
+   * 列做归属), 本服务只删自己名下的表; 录音行 + MinIO 文件由调用方(token-service)转
+   * egress-ctl 处理 —— 故这里先把受影响录音的 id 原样返回, 供调用方接力。
+   *
+   * 级联清单(按 FK 依赖): MeetingParticipant / TranscriptSegment / MeetingDecision /
+   * MeetingTodo / MeetingQa / MeetingChat / MeetingRollingSummary, 最后删 Meeting 行。
+   *
+   * @param {number[]} meetingIds
+   * @returns {Promise<{ok:boolean, deleted:number, recordingIds:number[], notFound:number[]}|null>}
+   *   recordingIds: 这些场次名下的录音 id(供 egress-ctl 删 MinIO 文件);
+   *   notFound: 库里不存在的场次 id(调用方据此报"部分失败")。库不可用时返回 null。
+   */
+  async deleteMeetings(meetingIds) {
+    const ids = (Array.isArray(meetingIds) ? meetingIds : [])
+      .map((n) => Number(n))
+      .filter((n) => Number.isFinite(n) && n > 0);
+    if (!ids.length) return { ok: true, deleted: 0, recordingIds: [], notFound: [] };
+    return this._run(async (pool) => {
+      // 1) 受影响录音 id(供 egress-ctl 删 MinIO 文件)。表可能不存在(egress-ctl 未初始化),
+      //    此时 Recording 查询编译期会失败 —— 用 OBJECT_ID 保护, 没有录音表就当 0 条。
+      const recIds = [];
+      const recTableExists = await pool
+        .request()
+        .query(`SELECT CASE WHEN OBJECT_ID(N'dbo.${this._tbl('Recording')}', N'U') IS NULL THEN 0 ELSE 1 END AS X;`);
+      if (recTableExists.recordset[0]?.X === 1) {
+        const qr = await pool
+          .request()
+          .query(`
+            SELECT Id FROM dbo.${this._tbl('Recording')}
+            WHERE MeetingId IN (${ids.join(",")}) AND MeetingId IS NOT NULL;`);
+        for (const r of qr.recordset) recIds.push(Number(r.Id));
+      }
+      // 2) 确认存在哪些场次(用于 notFound 报告; 不存在的场次不报错)
+      const exists = new Set();
+      const er = await pool
+        .request()
+        .query(`SELECT Id FROM dbo.${this._tbl('Meeting')} WHERE Id IN (${ids.join(",")});`);
+      for (const r of er.recordset) exists.add(Number(r.Id));
+      // 3) 级联删除: 先子表后主表(依赖 FK 顺序)。IN 列表已由 ids 过滤成纯数字, 无注入面。
+      for (const tbl of ["MeetingParticipant", "TranscriptSegment", "MeetingDecision", "MeetingTodo", "MeetingQa", "MeetingChat", "MeetingRollingSummary"]) {
+        await pool
+          .request()
+          .query(`DELETE FROM dbo.${this._tbl(tbl)} WHERE MeetingId IN (${ids.join(",")});`);
+      }
+      const dr = await pool
+        .request()
+        .query(`DELETE FROM dbo.${this._tbl('Meeting')} OUTPUT deleted.Id WHERE Id IN (${ids.join(",")});`);
+      const deleted = dr.recordset.length;
+      return {
+        ok: true,
+        deleted,
+        recordingIds: recIds,
+        notFound: ids.filter((n) => !exists.has(n)),
+      };
+    }, null);
+  }
+
+  /**
    * 写入某一场的 AI 纪要(决策/待办/标题) —— Phase 4。
    *
    * 覆盖式重写: 先按 MeetingId 删旧再插新, 同一场重复生成不会产生重复行。

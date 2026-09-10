@@ -265,6 +265,44 @@ export class RecordingService {
   }
 
   /**
+   * 批量删除多条录音(历史页删整场会议时, 该场次名下的录音一起删)。
+   *
+   * 与 remove 共用同一条"先删 MinIO 对象再删库行"的顺序与幂等语义; 单条失败不中断
+   * 整体(逐条 try/catch, 把失败记进 failed 列表返回, 由调用方决定是否告警)。
+   * 进行中的录音(starting/recording/stopping)跳过并记进 skipped —— 批量删除会议场次
+   * 时该类录音应由"结束会议"路径先收尾, 这里兜底不删, 避免删了 egress 还在写的文件。
+   *
+   * @param {number[]} ids
+   * @returns {Promise<{deleted:number, skipped:number[], failed:Array<{id:number, error:string}>}>}
+   */
+  async removeMany(ids) {
+    const list = (Array.isArray(ids) ? ids : []).map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0);
+    const out = { deleted: 0, skipped: [], failed: [] };
+    for (const id of list) {
+      try {
+        const rec = await this.store.getById(id);
+        if (!rec) { out.skipped.push(id); continue; } // 库行已不存在, 视为已删
+        if (isRecordingLive(rec.status)) { out.skipped.push(id); continue; } // 进行中, 交由结束会议收尾
+        if (rec.filePath) {
+          try {
+            await this.s3.send(new DeleteObjectCommand({ Bucket: this.s3cfg.bucket, Key: rec.filePath }));
+          } catch (err) {
+            if (err?.name !== "NoSuchKey" && err?.$metadata?.httpStatusCode !== 404) throw err;
+          }
+        }
+        if (await this.store.deleteById(rec.id)) {
+          out.deleted++;
+          if (rec.egressId) this._expectedKey.delete(rec.egressId);
+          this.log(`[recording] BULK-DELETE #${rec.id} room=${rec.roomName} key=${rec.filePath ?? "-"}`);
+        }
+      } catch (err) {
+        out.failed.push({ id, error: err?.message || String(err) });
+      }
+    }
+    return out;
+  }
+
+  /**
    * 从 EgressInfo 推导终态并写库(webhook 与对账共用同一条收尾路径)。
    * @returns {Promise<string|null>} 写入的终态; 未变更(已被别处收尾)时 null
    */
