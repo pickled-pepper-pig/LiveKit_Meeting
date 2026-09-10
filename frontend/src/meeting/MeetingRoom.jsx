@@ -175,6 +175,10 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   // 本端说话状态的电平驱动源(见 SPEAK_LEVEL_ON 注释): 最近一次"够响"的时刻 + 映射出的布尔
   const lastLoudAtRef = useRef(0);
   const [selfSpeakingByLevel, setSelfSpeakingByLevel] = useState(false);
+  // 电平诊断(字幕面板常驻行): worklet 电平回调的窗口计数按评估窗(2s)汇总展示。
+  // 排障价值: "说话动画不亮"时能当场区分「worklet 没上报 / 上报了但过不了门限 / 过得了门限是别处的问题」。
+  const levelCountersRef = useRef({ win: 0, loud: 0, max: 0 });
+  const [levelDiag, setLevelDiag] = useState(null);
   // 自己上一次产出 final 的时刻: 判定"长时间没出字幕"的起点
   const lastSelfFinalRef = useRef(Date.now());
   // ---- 会议级共享状态(LiveKit 房间元数据为唯一事实源, 全员实时同步) ----
@@ -927,7 +931,11 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
             const w = inputLevelRef.current;
             if (rms > w.peak) w.peak = rms;
             w.lastAt = now;
-            if (rms >= SPEAK_LEVEL_ON) lastLoudAtRef.current = now;
+            // 诊断计数: 总窗口数 + 过门限(>=SPEAK_LEVEL_ON)窗口数 + 窗口峰值
+            const c = levelCountersRef.current;
+            c.win++;
+            if (rms > c.max) c.max = rms;
+            if (rms >= SPEAK_LEVEL_ON) { c.loud++; lastLoudAtRef.current = now; }
           },
         });
         // 采集图常驻: 只要拿到了麦克风就建 AudioContext + worklet(先以 level-only 跑)。
@@ -1080,6 +1088,21 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     const timer = setInterval(() => {
       setSelfSpeakingByLevel(Date.now() - lastLoudAtRef.current < SPEAK_HOLD_MS);
     }, 250);
+    return () => clearInterval(timer);
+  }, []);
+
+  // 电平诊断行(字幕面板): 每 2s 汇总 worklet 电平上报情况并清零计数。
+  // 判据用「最近是否收到过 level 上报」—— 采集图常驻(不依赖转写开关), 收不到只可能是
+  // worklet 没跑(采集图启动失败/context 未拉起), 与网络无关(level 不经网络)。
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const w = inputLevelRef.current;
+      const c = levelCountersRef.current;
+      const active = Date.now() - w.lastAt < 3000;
+      setLevelDiag({ active, peak: w.peak, win: c.win, loud: c.loud });
+      w.peak = 0;
+      c.win = 0; c.loud = 0; c.max = 0;
+    }, 2000);
     return () => clearInterval(timer);
   }, []);
 
@@ -2171,6 +2194,27 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
                 <div className="hint" style={{ marginTop: 0, marginBottom: 12, color: subInfo.connected ? "#3ddc84" : "#e59" }}>
                   {subInfo.connected ? `字幕通道已连接 · 已确认 ${finalTranscripts.length} 条` : "字幕通道未连接/重连中"}
                 </div>
+              {/* 输入电平诊断(常驻): 排障"正在说话动画不亮"的第一现场 —— 三个数字分别对应
+                  采集图是否在跑(win)、设备瞬时电平够不够响(loud)、描边最终是否被点亮(selfSpeaking)。
+                  win≈20 而 loud=0 指向输入设备/音量; win=0 指向采集图未启动;
+                  loud>0 但描边灭才是渲染问题。数据源为本地 worklet, 不经网络, 不受 https/反代影响。 */}
+              {(levelDiag || captureInfo) && (
+                <div
+                  className="hint"
+                  style={{
+                    marginTop: 0,
+                    marginBottom: 12,
+                    color: !levelDiag?.active ? "#ff5d5d" : levelDiag.loud > 0 ? "#3ddc84" : "#e5b03d",
+                  }}
+                >
+                  {!levelDiag?.active ? (
+                    <>输入电平：未收到麦克风采样（采集图未启动，本端说话描边不会亮）。请检查输入设备是否被其他程序占用，或重新入会。</>
+                  ) : (
+                    <>输入电平：{levelDiag.win} 帧/2s · 峰值 {CAP_PCT(levelDiag.peak)} · 达到说话门限 {levelDiag.loud} 帧 · 当前{" "}
+                      {selfSpeaking ? "判定为正在说话" : "未判定说话"}</>
+                  )}
+                </div>
+              )}
               {/* 能力缺失要排在最前, 且常驻不自动消失: 它不是本次会话的偶发故障,
                   换浏览器之前一直成立, 自动消失等于没告知。
                   两档后果不同 —— 缺 AudioWorklet 是"你的字幕必然出不来"(error);
