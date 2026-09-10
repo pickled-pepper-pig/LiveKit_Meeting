@@ -12,11 +12,20 @@ export const msOf = (it) => Number(it?.ts ?? it?.startMs) || 0;
 /** 结束时间: 缺 endMs 时退回起始时间(单条转写本来就极短) */
 export const endMsOf = (it) => Number(it?.endMs) || msOf(it);
 
+// 会议用户在中国, 时间一律按北京时间(UTC+8)展示。
+// ⚠ 容器基础镜像是 node:22-alpine, 未设 TZ 时 Node 的 toLocaleTimeString 按 **UTC** 输出
+//    —— 实测 00:37 的转写会被格式化成 "00:37" 而非 "08:37", 问答总结的时间范围/发言
+//    时间全错 8 小时(用户看到"00:37:XX 开始"却明明是早上 8 点多)。必须显式指定时区,
+//    不能依赖容器/宿主机环境变量。
+const CN_TZ = "Asia/Shanghai";
+const fmtTime = (ms) =>
+  Number(ms) > 0 ? new Date(Number(ms)).toLocaleTimeString("zh-CN", { timeZone: CN_TZ, hour12: false }) : "??:??";
+
 /** 一条转写渲染成模型看到的一行。问答与抽取共用, 保证两处时间格式的口径一致。
  *  优先用声纹说话人标签(speakerLabel), 没有才回退到采集端(speaker/sender)。
  *  同一条目在标签与采集端间保持一致, 是问答"按说话人N"与整场总结读到同一归属的关键。 */
 export function formatLine(item) {
-  const t = new Date(msOf(item)).toLocaleTimeString("zh-CN", { hour12: false });
+  const t = fmtTime(msOf(item));
   return `[${t}] ${item?.speakerLabel || item?.speaker || item?.sender || "unknown"}：${String(item?.text ?? "")}`;
 }
 
@@ -208,8 +217,7 @@ export function buildCompileUserPrompt(chunkText, timeRange = "") {
 }
 
 /** 秒级时间(与 formatLine 同一口径), 用于给模型标注片段的时间范围 */
-export const hhmmss = (ms) =>
-  Number(ms) > 0 ? new Date(Number(ms)).toLocaleTimeString("zh-CN", { hour12: false }) : "??:??";
+export const hhmmss = (ms) => fmtTime(ms);
 
 /**
  * 问答/总结的 user prompt。

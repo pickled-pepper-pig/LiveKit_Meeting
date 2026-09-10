@@ -196,6 +196,16 @@ services:
       EGRESS_GATEWAY_WS: ws://host.docker.internal:${GATEWAY_PUBLISH_PORT:-18882}/ws/egress
       DB_HOST: ${DB_HOST:-host.docker.internal}
       DB_PORT: ${DB_PORT:-18433}
+      # ⚠ 必须与 gateway 的 DB_NAME 一致(都是本栈的 livikit 库)。egress-ctl 没有自己的
+      # .env(历史上靠代码默认值跑), 而代码默认库名是 Framework_Silan —— 库里不存在该库,
+      # 症状是"Login failed for user sa ... database 'Framework_Silan'"、录制列表/启停全报错。
+      # 这里显式补全 DB 变量, 与 gateway 的 backend/audio-gateway/.env 同源。
+      DB_NAME: ${DB_NAME:-livikit}
+      DB_USER: ${DB_USER:-sa}
+      DB_PASSWORD: ${DB_PASSWORD:-YourStrong@Passw0rd}
+      DB_TABLE_PREFIX: ${DB_TABLE_PREFIX:-}
+      DB_ENCRYPT: ${DB_ENCRYPT:-false}
+      DB_TRUST_SERVER_CERTIFICATE: ${DB_TRUST_SERVER_CERTIFICATE:-true}
       S3_ENDPOINT: ${S3_ENDPOINT:-http://host.docker.internal:18900}
       # presigned 下载/试听 URL 的签名地址 —— 与上面那个**必须不同默认值**，别顺手合并:
       # S3_ENDPOINT 是**本容器**去连 MinIO(host.docker.internal 只有容器里有 DNS)，

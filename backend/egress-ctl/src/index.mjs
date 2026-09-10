@@ -89,6 +89,9 @@ const DB = {
   user: process.env.DB_USER ?? "sa",
   password: process.env.DB_PASSWORD ?? "YourStrong@Passw0rd",
   database: process.env.DB_NAME ?? "Framework_Silan",
+  // 表名前缀: 服务器 "Meet_" (表名 dbo.Meet_X), 本地空 (表名 dbo.X)。
+  // 本地与服务器共用同一套代码, 靠 DB_TABLE_PREFIX 区分表名, 增删改查自动适配。
+  tablePrefix: process.env.DB_TABLE_PREFIX ?? "",
   encrypt: (process.env.DB_ENCRYPT ?? "false") === "true",
 };
 const S3 = {
@@ -119,6 +122,7 @@ const recording = new RecordingService({
   s3: S3,
   log: console.log,
   reconcileGraceMs: RECONCILE_GRACE_MS,
+  tablePrefix: process.env.DB_TABLE_PREFIX ?? "",
 });
 
 async function runReconcile(tag) {
@@ -321,11 +325,12 @@ const server = createServer(async (req, res) => {
   }
 
   // ---- Phase 1-E: 录制控制 API ----
-  // POST /api/recording/start   body {room, title?}
+  // POST /api/recording/start   body {room, title?, operator?}
+  //   operator 是录制发起人(token-service 验签 join token 后注入), 落库供标注"谁录的"。
   if (req.method === "POST" && url.pathname === "/api/recording/start") {
     try {
-      const { room, title } = await readJsonBody(req);
-      const result = await recording.start({ room, title });
+      const { room, title, operator } = await readJsonBody(req);
+      const result = await recording.start({ room, title, operator });
       json(res, 200, result);
     } catch (err) {
       json(res, err.httpStatus ?? 500, { error: err.message });

@@ -58,6 +58,8 @@ function RecordingRow({ rec, canDelete, onDelete, deleting }) {
           {rec.durationMs != null ? fmtClock(rec.durationMs) : conf.label}
           {rec.fileSize ? ` · ${fmtSize(rec.fileSize)}` : ""}
         </span>
+        {/* 录制发起人: 旧数据 operator 为 NULL(当时未记录), 标"未知" */}
+        <span className="rec-operator" title="录制发起人">{rec.operator ? `👤 ${rec.operator}` : "未知录制人"}</span>
         <span className="rec-status" style={{ color: toneVar(conf.tone) }}>{conf.label}</span>
         {canDelete && !isRecordingLive(rec.status) && (
           <button
@@ -181,8 +183,8 @@ export default function RecordingPanel({
               </div>
               <button
                 className="danger rec-btn"
-                disabled={!isHost || busy || active.status === "stopping"}
-                title={isHost ? "停止录制" : "仅主持人可停止录制"}
+                disabled={busy || active.status === "stopping"}
+                title="停止录制"
                 onClick={onStop}
               >
                 {active.status === "stopping" ? "处理中…" : "⏹ 停止"}
@@ -196,8 +198,8 @@ export default function RecordingPanel({
               </div>
               <button
                 className="primary rec-btn"
-                disabled={!isHost || busy}
-                title={isHost ? "开始录制本次会议音频" : "仅主持人可开始录制"}
+                disabled={busy}
+                title="开始录制本次会议音频"
                 onClick={onStart}
               >
                 {busy ? "处理中…" : "⏺ 开始录制"}
@@ -205,7 +207,6 @@ export default function RecordingPanel({
             </>
           )}
         </div>
-        {!isHost && <div className="hint rec-hint">录制由主持人控制；你可以试听和下载已完成的录音。</div>}
       </div>
 
       {/* 本房间录制列表 */}

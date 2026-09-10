@@ -4,6 +4,12 @@
 -- 说明: 本 DDL 与 gateway 侧 MemoryTranscriptStore 字段一一对应,
 --       后续把内存实现替换为 SQL Server 实现时无需改表结构/调用方。
 -- ⚠ 本脚本是**删表重建**: 只 DROP/重建 Meet_ 前缀的表, 绝不触碰该库内其它任何表。
+--
+-- 【表名前缀说明】本脚本建的表统一带 `Meet_` 前缀(如 dbo.Meet_Meeting),
+--   面向**公司库 Framework_Silan**(服务器/生产库)使用。本地开发用的是本地库
+--   livikit(表名**无前缀**, 由运行时环境变量 DB_TABLE_PREFIX="" 控制), 该场景下
+--   gateway / egress-ctl 首次连接时会自动幂等建表, **无需**运行本脚本。
+--   表名前缀由代码从环境变量 DB_TABLE_PREFIX 读取: 服务器为 "Meet_", 本地为 ""。
 -- ============================================================================
 
 USE [Framework_Silan];

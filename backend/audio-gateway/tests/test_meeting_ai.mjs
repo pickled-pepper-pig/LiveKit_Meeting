@@ -25,6 +25,9 @@ import { SqlServerTranscriptStore } from "../src/persistence/sqlServerStore.js";
 import { markInternalPort, patchWebSocket } from "../../../tests/lib/internal-auth.mjs";
 const WebSocket = patchWebSocket(RawWebSocket);
 
+// SQL Server 表名前缀: 服务器(公司库)为 "Meet_", 本地库为 ""
+const pfx = process.env.DB_TABLE_PREFIX ?? "";
+
 let pass = 0, fail = 0, skip = 0;
 const ok = (name, cond, extra = "") => {
   if (cond) { pass++; console.log(`  PASS  ${name}${extra ? " — " + extra : ""}`); }
@@ -129,6 +132,7 @@ console.log("\n== SqlServerTranscriptStore (真实 SQL Server) ==");
     user: env.DB_USER || "sa",
     password: env.DB_PASSWORD || "",
     database: env.DB_NAME || "Framework_Silan",
+    tablePrefix: process.env.DB_TABLE_PREFIX ?? "",
     encrypt: env.DB_ENCRYPT === "true",
     trustServerCertificate: env.DB_TRUST_SERVER_CERTIFICATE !== "false",
   };
@@ -179,11 +183,11 @@ console.log("\n== SqlServerTranscriptStore (真实 SQL Server) ==");
     // 4 个 = 每表两个: MeetingId 索引 + TextKey 去重索引(见 appendMeetingAi 的 NOT EXISTS)。
     const idx = await store.pool.request().query(`
       SELECT i.name FROM sys.indexes i JOIN sys.tables t ON t.object_id = i.object_id
-      WHERE t.name IN ('MeetingDecision','MeetingTodo') AND i.name LIKE 'IX_%'`);
+      WHERE t.name IN ('${pfx}MeetingDecision','${pfx}MeetingTodo') AND i.name LIKE 'IX_%'`);
     ok("两表 MeetingId/TextKey 索引已建", idx.recordset.length === 4, idx.recordset.map((r) => r.name).join(","));
     const fk = await store.pool.request().query(`
       SELECT f.name FROM sys.foreign_keys f JOIN sys.tables t ON t.object_id = f.parent_object_id
-      WHERE t.name IN ('MeetingDecision','MeetingTodo')`);
+      WHERE t.name IN ('${pfx}MeetingDecision','${pfx}MeetingTodo')`);
     ok("两表 MeetingId 外键已建", fk.recordset.length === 2, fk.recordset.map((r) => r.name).join(","));
   }
   await store.pool?.close?.().catch(() => {});

@@ -8,10 +8,15 @@
 //   有它才能把"某场会议"与其录音精确关联; 早期行为 NULL, 由前端按 room 兜底匹配。
 import sql from "mssql";
 
-const DDL = [
-  `IF OBJECT_ID(N'dbo.Meet_Recording', N'U') IS NULL
+// 幂等建表 DDL(无 GO; tedious 不支持 GO, 每个元素作为一个 batch 执行)。
+// pfx = 表名前缀(服务器为 "Meet_", 本地为空字符串): 表名 = dbo.<前缀>base。
+// 约束名/索引名(PK_/DF_/IX_...)保持裸名不变 —— 它们是 schema/表级作用域,
+// 本地/服务器两库独立不冲突, 无需随前缀变化。
+function buildDDL(pfx) {
+  return [
+  `IF OBJECT_ID(N'dbo.${pfx}Recording', N'U') IS NULL
    BEGIN
-     CREATE TABLE dbo.Meet_Recording (
+     CREATE TABLE dbo.${pfx}Recording (
        Id          BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_Recording PRIMARY KEY,
        RoomName    NVARCHAR(128)         NOT NULL,
        EgressId    NVARCHAR(64)          NULL,
@@ -24,26 +29,42 @@ const DDL = [
        StartedAt   DATETIME2(3)          NOT NULL CONSTRAINT DF_Recording_StartedAt DEFAULT SYSUTCDATETIME(),
        EndedAt     DATETIME2(3)          NULL
      );
-     CREATE INDEX IX_Recording_Room ON dbo.Meet_Recording (RoomName, StartedAt);
-     CREATE INDEX IX_Recording_Egress ON dbo.Meet_Recording (EgressId);
+     CREATE INDEX IX_Recording_Room ON dbo.${pfx}Recording (RoomName, StartedAt);
+     CREATE INDEX IX_Recording_Egress ON dbo.${pfx}Recording (EgressId);
    END`,
   // 幂等迁移: 老库补 MeetingId 列(不加外键 —— Meeting 由 audio-gateway 维护,
   // 两服务同库不同表, 避免跨服务的删除约束)
-  `IF COL_LENGTH(N'dbo.Meet_Recording', N'MeetingId') IS NULL
-     ALTER TABLE dbo.Meet_Recording ADD MeetingId BIGINT NULL;`,
-  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Recording_Meeting' AND object_id = OBJECT_ID(N'dbo.Meet_Recording'))
-     CREATE INDEX IX_Recording_Meeting ON dbo.Meet_Recording (MeetingId, StartedAt);`,
+  `IF COL_LENGTH(N'dbo.${pfx}Recording', N'MeetingId') IS NULL
+     ALTER TABLE dbo.${pfx}Recording ADD MeetingId BIGINT NULL;`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Recording_Meeting' AND object_id = OBJECT_ID(N'dbo.${pfx}Recording'))
+     CREATE INDEX IX_Recording_Meeting ON dbo.${pfx}Recording (MeetingId, StartedAt);`,
   // 幂等迁移: 状态机对账需要"最后一次状态变更时间"。
   //   只用 StartedAt 判超时, 会把录制 1 小时后的正常 stopping 误判成卡死。
   // 注意 ALTER 与回填必须分两个 batch: 同一 batch 内引用新列会因编译期列不存在而报错。
-  `IF COL_LENGTH(N'dbo.Meet_Recording', N'UpdatedAt') IS NULL
-     ALTER TABLE dbo.Meet_Recording ADD UpdatedAt DATETIME2(3) NULL;`,
-  `IF COL_LENGTH(N'dbo.Meet_Recording', N'UpdatedAt') IS NOT NULL
-     UPDATE dbo.Meet_Recording SET UpdatedAt = StartedAt WHERE UpdatedAt IS NULL;`,
-];
+  `IF COL_LENGTH(N'dbo.${pfx}Recording', N'UpdatedAt') IS NULL
+     ALTER TABLE dbo.${pfx}Recording ADD UpdatedAt DATETIME2(3) NULL;`,
+  `IF COL_LENGTH(N'dbo.${pfx}Recording', N'UpdatedAt') IS NOT NULL
+     UPDATE dbo.${pfx}Recording SET UpdatedAt = StartedAt WHERE UpdatedAt IS NULL;`,
+  // 幂等迁移: 记录"谁发起的录制"(token-service 验签 join token 后的操作者身份)。
+  //   旧数据该列为 NULL, 历史页/面板标注时回退"未知录制人"。
+  `IF COL_LENGTH(N'dbo.${pfx}Recording', N'Operator') IS NULL
+     ALTER TABLE dbo.${pfx}Recording ADD Operator NVARCHAR(128) NULL;`,
+ ];
+}
 
 
 export class RecordingStore {
+  /**
+   * @param {object} config
+   * @param {string} [config.host] SQL Server 主机(默认 localhost)
+   * @param {number} [config.port] 端口(默认 18433)
+   * @param {string} [config.user] 登录名(默认 sa)
+   * @param {string} [config.password] 密码
+   * @param {string} [config.database] 库名(默认 Framework_Silan)
+   * @param {string} [config.tablePrefix] 表名前缀(默认空; 服务器为 Meet_)
+   * @param {boolean} [config.encrypt] 是否强制 TLS 加密(默认 false, 内网一般不加密)
+   * @param {boolean} [config.trustServerCertificate] 是否信任服务器证书(默认 true)
+   */
   constructor(config = {}) {
     this.cfg = {
       host: config.host ?? "localhost",
@@ -54,8 +75,14 @@ export class RecordingStore {
       encrypt: !!config.encrypt,
       trustServerCertificate: config.trustServerCertificate !== false,
     };
+    this.pfx = config.tablePrefix ?? ""; // 表名前缀: 服务器 "Meet_", 本地 ""(表名 = dbo.<前缀>base)
     this.pool = null;
     this._ready = null;
+  }
+
+  /** 表名模板: 带前缀的完整表名(base 名, 如 "Recording" -> "Meet_Recording" / "Recording") */
+  _tbl(name) {
+    return this.pfx + name;
   }
 
   _poolConfig() {
@@ -80,7 +107,7 @@ export class RecordingStore {
     if (!this._ready) {
       this._ready = (async () => {
         this.pool = await new sql.ConnectionPool(this._poolConfig()).connect();
-        for (const stmt of DDL) await this.pool.request().batch(stmt);
+        for (const stmt of buildDDL(this.pfx)) await this.pool.request().batch(stmt);
         console.log(`[db] recording store ready mssql://${this.cfg.host}:${this.cfg.port}/${this.cfg.database}`);
         return this.pool;
       })().catch((err) => {
@@ -111,6 +138,8 @@ export class RecordingStore {
       durationMs: row.DurationMs != null ? Number(row.DurationMs) : null,
       title: row.Title,
       error: row.Error,
+      // 录制发起人(token-service 验签 join token 后的 identity; 旧数据 NULL)
+      operator: row.Operator ?? null,
       startedAt: row.StartedAt,
       endedAt: row.EndedAt,
       updatedAt: row.UpdatedAt ?? null,
@@ -118,7 +147,7 @@ export class RecordingStore {
   }
 
   /** 创建录制记录(发起 egress 成功后调用) */
-  async create({ room, meetingId, egressId, filePath, title }) {
+  async create({ room, meetingId, egressId, filePath, title, operator }) {
     const pool = await this._getPool();
     const r = await pool
       .request()
@@ -127,8 +156,9 @@ export class RecordingStore {
       .input("egressId", sql.NVarChar, egressId)
       .input("filePath", sql.NVarChar, filePath)
       .input("title", sql.NVarChar, title ?? null)
-      .query(`INSERT INTO dbo.Meet_Recording (RoomName, MeetingId, EgressId, FilePath, Title, Status, UpdatedAt)
-              OUTPUT inserted.Id VALUES (@room, @meetingId, @egressId, @filePath, @title, N'recording', SYSUTCDATETIME());`);
+      .input("operator", sql.NVarChar, operator ?? null)
+      .query(`INSERT INTO dbo.${this._tbl('Recording')} (RoomName, MeetingId, EgressId, FilePath, Title, Operator, Status, UpdatedAt)
+              OUTPUT inserted.Id VALUES (@room, @meetingId, @egressId, @filePath, @title, @operator, N'recording', SYSUTCDATETIME());`);
     return Number(r.recordset[0].Id);
   }
 
@@ -138,7 +168,7 @@ export class RecordingStore {
     await pool
       .request()
       .input("egressId", sql.NVarChar, egressId)
-      .query(`UPDATE dbo.Meet_Recording SET Status = N'stopping', UpdatedAt = SYSUTCDATETIME() WHERE EgressId = @egressId AND Status = N'recording';`);
+      .query(`UPDATE dbo.${this._tbl('Recording')} SET Status = N'stopping', UpdatedAt = SYSUTCDATETIME() WHERE EgressId = @egressId AND Status = N'recording';`);
   }
 
   /** egress_ended 收尾: 写文件路径/大小/时长/终态 */
@@ -153,7 +183,7 @@ export class RecordingStore {
       .input("durationMs", sql.BigInt, durationMs ?? null)
       .input("error", sql.NVarChar, error ? String(error).slice(0, 1000) : null)
       .query(`
-        UPDATE dbo.Meet_Recording
+        UPDATE dbo.${this._tbl('Recording')}
         SET Status = @status,
             FilePath = ISNULL(@filePath, FilePath),
             FileSize = @fileSize,
@@ -176,7 +206,7 @@ export class RecordingStore {
       .input("status", sql.NVarChar, status)
       .input("error", sql.NVarChar, error ? String(error).slice(0, 1000) : null)
       .query(`
-        UPDATE dbo.Meet_Recording
+        UPDATE dbo.${this._tbl('Recording')}
         SET Status = @status, Error = @error, EndedAt = SYSUTCDATETIME(), UpdatedAt = SYSUTCDATETIME()
         OUTPUT deleted.Id
         WHERE Id = @id AND Status NOT IN (N'completed', N'failed', N'aborted');`);
@@ -188,7 +218,7 @@ export class RecordingStore {
     const r = await pool
       .request()
       .input("room", sql.NVarChar, room)
-      .query(`SELECT TOP 1 * FROM dbo.Meet_Recording WHERE RoomName = @room AND Status IN (N'recording', N'stopping') ORDER BY Id DESC;`);
+      .query(`SELECT TOP 1 * FROM dbo.${this._tbl('Recording')} WHERE RoomName = @room AND Status IN (N'recording', N'stopping') ORDER BY Id DESC;`);
     return r.recordset.length ? this._map(r.recordset[0]) : null;
   }
 
@@ -199,7 +229,7 @@ export class RecordingStore {
     const r = await pool
       .request()
       .query(`SELECT *, DATEDIFF_BIG(ms, ISNULL(UpdatedAt, StartedAt), SYSUTCDATETIME()) AS AgeMs
-              FROM dbo.Meet_Recording WHERE Status IN (N'starting', N'recording', N'stopping') ORDER BY Id;`);
+              FROM dbo.${this._tbl('Recording')} WHERE Status IN (N'starting', N'recording', N'stopping') ORDER BY Id;`);
     return r.recordset.map((row) => ({ ...this._map(row), ageMs: Number(row.AgeMs) }));
   }
 
@@ -208,13 +238,13 @@ export class RecordingStore {
     const r = await pool
       .request()
       .input("egressId", sql.NVarChar, egressId)
-      .query(`SELECT TOP 1 * FROM dbo.Meet_Recording WHERE EgressId = @egressId;`);
+      .query(`SELECT TOP 1 * FROM dbo.${this._tbl('Recording')} WHERE EgressId = @egressId;`);
     return r.recordset.length ? this._map(r.recordset[0]) : null;
   }
 
   async getById(id) {
     const pool = await this._getPool();
-    const r = await pool.request().input("id", sql.BigInt, id).query(`SELECT * FROM dbo.Meet_Recording WHERE Id = @id;`);
+    const r = await pool.request().input("id", sql.BigInt, id).query(`SELECT * FROM dbo.${this._tbl('Recording')} WHERE Id = @id;`);
     return r.recordset.length ? this._map(r.recordset[0]) : null;
   }
 
@@ -224,7 +254,7 @@ export class RecordingStore {
     const r = await pool
       .request()
       .input("id", sql.BigInt, Number(id))
-      .query(`DELETE FROM dbo.Meet_Recording OUTPUT deleted.Id WHERE Id = @id;`);
+      .query(`DELETE FROM dbo.${this._tbl('Recording')} OUTPUT deleted.Id WHERE Id = @id;`);
     return r.recordset.length > 0;
   }
 
@@ -247,7 +277,7 @@ export class RecordingStore {
       req.input("meetingId", sql.BigInt, Number(meetingId));
     }
     const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
-    const r = await req.query(`SELECT TOP (@limit) * FROM dbo.Meet_Recording ${where} ORDER BY StartedAt DESC;`);
+    const r = await req.query(`SELECT TOP (@limit) * FROM dbo.${this._tbl('Recording')} ${where} ORDER BY StartedAt DESC;`);
     return r.recordset.map((row) => this._map(row));
   }
 }

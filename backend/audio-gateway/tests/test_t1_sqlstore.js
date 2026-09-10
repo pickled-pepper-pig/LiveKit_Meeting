@@ -16,6 +16,7 @@ const cfg = {
   user: process.env.DB_USER ?? "sa",
   password: process.env.DB_PASSWORD ?? "YourStrong@Passw0rd",
   database: process.env.DB_NAME ?? "Framework_Silan",
+  tablePrefix: process.env.DB_TABLE_PREFIX ?? "",
   encrypt: (process.env.DB_ENCRYPT ?? "false") === "true",
   trustServerCertificate: true,
 };

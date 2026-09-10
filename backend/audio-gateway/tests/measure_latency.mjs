@@ -5,13 +5,17 @@
 // 用法: node backend/audio-gateway/tests/measure_latency.mjs   (需在 audio-gateway 目录下跑, 依赖其 mssql)
 import sql from "mssql";
 
+// SQL Server 表名前缀: 服务器(公司库)为 "Meet_", 本地库为 ""
+const pfx = process.env.DB_TABLE_PREFIX ?? "";
+
 const cfg = {
-  server: "localhost",
-  port: 18433,
-  user: "sa",
-  password: process.env.MSSQL_SA_PASSWORD ?? "YourStrong@Passw0rd",
-  database: "Framework_Silan",
-  options: { encrypt: false, trustServerCertificate: true },
+ server: "localhost",
+ port: 18433,
+ user: "sa",
+ password: process.env.MSSQL_SA_PASSWORD ?? "YourStrong@Passw0rd",
+ database: process.env.DB_NAME ?? "Framework_Silan",
+ tablePrefix: process.env.DB_TABLE_PREFIX ?? "",
+ options: { encrypt: false, trustServerCertificate: true },
 };
 
 const pool = await new sql.ConnectionPool({ ...cfg, pool: { max: 2 } }).connect();
@@ -20,7 +24,7 @@ const q = async (s) => (await pool.request().query(s)).recordset;
 // CreatedAt 是 datetime2, 不能与 bigint 直接比较, 时间筛选放到 JS 侧
 const rows = (await q(`
   SELECT Link, Text, StartMs, EndMs, CreatedAt
-  FROM TranscriptSegment
+  FROM ${pfx}TranscriptSegment
   WHERE StartMs > 0
 `)).filter((r) => new Date(r.CreatedAt).getTime() > Number(r.StartMs));
 

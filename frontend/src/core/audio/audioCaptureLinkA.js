@@ -411,8 +411,50 @@ export class AudioCaptureLinkA {
       } else if (d.type === "level") {
         // 直接透传(约 2Hz): 是否节流、如何展示由上层决定
         this.onInputLevel(d.rms);
+        // #region debug-point silent-mic-firstlevel
+        // 首窗电平: 判定「轨道是否静音/AEC 未就绪」(H2/H3)。只上报一次, 不刷屏。
+        if (this._dbgFirstLevel === undefined) {
+          this._dbgFirstLevel = d.rms;
+          try {
+            fetch("http://127.0.0.1:7777/event", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                session: "silent-mic-recording",
+                hypothesis: "H2",
+                event: "linkA_first_level",
+                rms: d.rms,
+                t: Date.now(),
+              }),
+            }).catch(() => {});
+          } catch {}
+        }
+        // #endregion
       }
     };
+    // #region debug-point silent-mic-init
+    try {
+      const s = this.track?.getSettings?.() ?? {};
+      fetch("http://127.0.0.1:7777/event", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session: "silent-mic-recording",
+          hypothesis: "H2",
+          event: "linkA_start_worklet",
+          muted: !!this.track?.muted,
+          readyState: this.track?.readyState,
+          trackLabel: this.track?.label ?? null,
+          deviceId: s.deviceId ?? null,
+          echoCancellation: s.echoCancellation ?? null,
+          ctxState: this._ctx?.state ?? null,
+          ctxSampleRate: this._ctx?.sampleRate ?? null,
+          reqSampleRate: this._sr ?? null,
+          t: Date.now(),
+        }),
+      }).catch(() => {});
+    } catch {}
+    // #endregion
     this._logTrackSettings();
   }
 

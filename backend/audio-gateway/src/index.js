@@ -160,6 +160,9 @@ const transcriptStore = DB_ENABLED
       user: process.env.DB_USER ?? "sa",
       password: process.env.DB_PASSWORD ?? "",
       database: process.env.DB_NAME ?? "Framework_Silan",
+      // 表名前缀: 服务器 "Meet_" (表名 dbo.Meet_X), 本地空 (表名 dbo.X)。
+      // 本地与服务器共用同一套代码, 靠 DB_TABLE_PREFIX 区分表名, 增删改查自动适配。
+      tablePrefix: process.env.DB_TABLE_PREFIX ?? "",
       encrypt: (process.env.DB_ENCRYPT ?? "false") === "true",
       trustServerCertificate: (process.env.DB_TRUST_SERVER_CERTIFICATE ?? "true") === "true",
     })

@@ -23,6 +23,9 @@ const here = path.dirname(fileURLToPath(import.meta.url));
   }
 })();
 
+// SQL Server 表名前缀: 服务器(公司库)为 "Meet_", 本地库为 ""
+const pfx = process.env.DB_TABLE_PREFIX ?? "";
+
 const API = "http://localhost:18890";
 const ROOM = `room-link-${Date.now()}`;
 
@@ -65,13 +68,14 @@ try {
     server: process.env.DB_HOST ?? "localhost",
     port: Number(process.env.DB_PORT ?? 18433),
     database: process.env.DB_NAME ?? "Framework_Silan",
+    tablePrefix: process.env.DB_TABLE_PREFIX ?? "",
     user: process.env.DB_USER ?? "sa",
     password: process.env.DB_PASSWORD ?? "YourStrong@Passw0rd",
     options: { encrypt: false, trustServerCertificate: true, enableArithAbort: true },
   }).connect();
   const ins = await pool.request()
     .input("room", sql.NVarChar, ROOM)
-    .query(`INSERT INTO dbo.Meet_Meeting (RoomName, Status) OUTPUT inserted.Id VALUES (@room, N'active');`);
+    .query(`INSERT INTO dbo.${pfx}Meeting (RoomName, Status) OUTPUT inserted.Id VALUES (@room, N'active');`);
   meetingId = Number(ins.recordset[0].Id);
   ok("准备 Meeting 场次", Number.isFinite(meetingId), `meetingId=${meetingId}`);
 
@@ -82,7 +86,7 @@ try {
 
   const row = await pool.request()
     .input("room", sql.NVarChar, ROOM)
-    .query(`SELECT TOP 1 MeetingId, Status FROM dbo.Meet_Recording WHERE RoomName=@room ORDER BY Id DESC;`);
+    .query(`SELECT TOP 1 MeetingId, Status FROM dbo.${pfx}Recording WHERE RoomName=@room ORDER BY Id DESC;`);
   ok("Recording 表落库带 MeetingId", Number(row.recordset[0]?.MeetingId) === meetingId,
     `落库=${row.recordset[0]?.MeetingId}`);
 
@@ -98,7 +102,7 @@ try {
   // 最近一场, 录制就挂到了已结束的上一场(实测错开 51 分钟)。正确行为是留 NULL。
   await pool.request()
     .input("room", sql.NVarChar, ROOM)
-    .query(`UPDATE dbo.Meet_Meeting SET Status = N'ended' WHERE RoomName = @room;`);
+    .query(`UPDATE dbo.${pfx}Meeting SET Status = N'ended' WHERE RoomName = @room;`);
   // 等上一段录制收敛(否则 409 已有进行中录制)
   for (let i = 0; i < 40; i++) {
     const l = await call("GET", `/api/recordings?room=${ROOM}`);
@@ -116,7 +120,7 @@ try {
   // 清理本脚本造出的场次(Meeting 表无外键引用它; Recording 行保留作为演示数据)
   await pool.request()
     .input("room", sql.NVarChar, ROOM)
-    .query(`DELETE FROM dbo.Meet_Meeting WHERE RoomName = @room;`);
+    .query(`DELETE FROM dbo.${pfx}Meeting WHERE RoomName = @room;`);
 } finally {
   try { await pool?.close(); } catch {}
   bot.kill();

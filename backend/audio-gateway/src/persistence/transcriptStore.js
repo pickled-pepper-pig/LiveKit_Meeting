@@ -11,10 +11,10 @@
 //   MeetingParticipant -> participants Map<`room:participant`, row>
 //   TranscriptSegment  -> segments   Map<room, row[]>
 
-// 会议"空闲宽限": 同名房间在该时间内重新入会视为同一场会议的延续
-// (断开重连、刷新页面、关掉再开 AI 转写都会让链路A 连接短暂断开 -> 会议被标记 ended);
-// 超过宽限再进同名房间 = 开新的一场, 问答/总结上下文不再混入上次会议内容。
-const MEETING_IDLE_GRACE_MS = Number(process.env.MEETING_IDLE_GRACE_MS ?? 5 * 60 * 1000);
+// 会议"刷新窗": 同名房间的链路A 连接在此时间内重新入会视为同一场会议的延续
+// (只兜快速刷新页面 / 网络抖动/断线秒级重连); 超过刷新窗再进同名房间 = 开新的一场,
+// 上一场的录音/转写/问答不再混入本次会议。默认 10s(理由见 sqlServerStore.js 同名常量)。
+const MEETING_IDLE_GRACE_MS = Number(process.env.MEETING_IDLE_GRACE_MS ?? 10 * 1000);
 
 // 决策/待办正文与负责人的入库长度上限(与 SQL Server 列宽一致; 超长截断而不是让整次
 // 写入失败 —— LLM 输出长度不可控, 单条超长不该连带丢掉本场其它纪要项)
@@ -243,6 +243,9 @@ class MemoryTranscriptStore {
   async startNewMeeting(room, { force = false, peersAlive = 0, lastEmptyAt = null } = {}) {
     if (!force) {
       const before = this.current.get(room)?.id;
+      // 返回"该房间最新一场"(_meetingForJoin 复用或新建的场次): 与转写落库
+      // (_meetingForAppend 取最新一场)同口径。入会探询建的空场次可能在链路A REGISTER 时
+      // 被宽限判"空闲过久"另开新场 —— 由前端兜底(MeetingRoom loadHistory)吸收。
       const m = this._meetingForJoin(room, { peersAlive, lastEmptyAt });
       return { meetingId: m.id, openedNew: m.id !== before };
     }

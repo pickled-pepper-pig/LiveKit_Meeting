@@ -40,11 +40,14 @@ export class RecordingService {
    * @param {import('./recordingStore.js').RecordingStore} deps.store
    * @param {object} deps.s3 - {endpoint, accessKey, secretKey, bucket, region, forcePathStyle, signEndpoint}
    * @param {(msg:string)=>void} deps.log
+   * @param {string} [deps.tablePrefix] 表名前缀(默认空; 服务器为 Meet_, 与 store 一致)
    */
-  constructor({ egress, store, s3, log = console.log, reconcileGraceMs = 5 * 60_000 }) {
+  constructor({ egress, store, s3, log = console.log, reconcileGraceMs = 5 * 60_000, tablePrefix }) {
     this.egress = egress;
     this.store = store;
     this.log = log;
+    // 表名前缀: 与 RecordingStore 的 pfx 同口径(服务器 "Meet_", 本地 "")
+    this.pfx = tablePrefix ?? "";
     // 卡死判定阈值: 非终态记录持续超过该时长仍未收尾, 对账时自动判定失败(解开死锁)
     this.reconcileGraceMs = Number(reconcileGraceMs) || 5 * 60_000;
     this.s3cfg = {
@@ -136,8 +139,8 @@ export class RecordingService {
         .request()
         .input("room", sql.NVarChar, room)
         .query(`
-          IF OBJECT_ID(N'dbo.Meet_Meeting', N'U') IS NULL SELECT CAST(NULL AS BIGINT) AS Id
-          ELSE SELECT TOP 1 Id FROM dbo.Meet_Meeting WHERE RoomName = @room AND Status = N'active' ORDER BY StartedAt DESC, Id DESC;`);
+          IF OBJECT_ID(N'dbo.${this.pfx}Meeting', N'U') IS NULL SELECT CAST(NULL AS BIGINT) AS Id
+          ELSE SELECT TOP 1 Id FROM dbo.${this.pfx}Meeting WHERE RoomName = @room AND Status = N'active' ORDER BY StartedAt DESC, Id DESC;`);
       const id = r.recordset[0]?.Id;
       return id != null ? Number(id) : null;
     } catch (err) {
@@ -146,7 +149,7 @@ export class RecordingService {
     }
   }
 
-  async start({ room, title }) {
+  async start({ room, title, operator }) {
     if (!room) throw Object.assign(new Error("missing room"), { httpStatus: 400 });
     await this.ensureBucket();
     const active = await this.store.findActiveByRoom(room);
@@ -162,7 +165,7 @@ export class RecordingService {
     );
     this._expectedKey.set(info.egressId, key);
     const meetingId = await this._currentMeetingId(room);
-    const id = await this.store.create({ room, meetingId, egressId: info.egressId, filePath: key, title });
+    const id = await this.store.create({ room, meetingId, egressId: info.egressId, filePath: key, title, operator });
     this.log(`[recording] START #${id} room=${room} meeting=${meetingId ?? "-"} egress=${info.egressId} -> s3://${this.s3cfg.bucket}/${key}`);
     return { id, room, meetingId, egressId: info.egressId, filePath: key, status: "recording" };
   }

@@ -848,6 +848,8 @@ async function handleRequest(req, res) {
           const j = await r.json().catch(() => ({}));
           if (r.ok) {
             openedNew = j.openedNew === true;
+            // 续场也要带 meetingId: 前端问答/历史需以**当前场次**定位, 而不是让服务端
+            // 按 room 猜"最新一场"(那会命中 StartedAt 最新但可能 0 条的空场次)。
             if (Number.isFinite(Number(j.meetingId))) newMeetingId = Number(j.meetingId);
           } else {
             console.error(`[room-state] 开轮探询失败 room=${room}: HTTP ${r.status} ${JSON.stringify(j).slice(0, 120)}`);
@@ -1063,8 +1065,8 @@ async function handleRequest(req, res) {
     let payload = {};
     try { payload = JSON.parse(body || "{}"); } catch { payload = {}; }
 
-    // 启停: 仅主持人 —— 验签 join token 取操作者身份(自报 caller 已废弃),
-    // 双条件判定与 /api/moderate 完全一致
+    // 启停: 全员可操作(录制是整场混音, 任何成员发起内容都一样) —— 但身份必须验签,
+    // 用于落库标注"谁录的"(operator)与审计。删除仍限主持人(见下方 DELETE 分支)。
     const isControl =
       req.method === "POST" &&
       (url.pathname === "/api/recording/start" || url.pathname === "/api/recording/stop");
@@ -1078,18 +1080,10 @@ async function handleRequest(req, res) {
       const auth = await verifyJoinToken(req, room);
       if (!auth) return send(401, { error: "需要有效的会议令牌" });
       controlActor = auth.identity;
-      try {
-        const meta = await readRoomMeta(new RoomServiceClient(LIVEKIT_API_URL, API_KEY, API_SECRET), room);
-        if (meta === null) return send(409, { error: "房间不存在(可能已无人)" });
-        if (!meta.host) return send(403, { error: "本场会议尚未指定主持人，暂时无法操作录制" });
-        if (!auth.admin || meta.host !== auth.identity) return send(403, { error: "仅主持人可开始或停止录制" });
-      } catch (e) {
-        console.error(`[recording] 主持人校验失败 room=${room}: ${e.message}`);
-        return send(409, { error: `校验失败: ${e.message}` });
-      }
-      // room 之外的控制字段透传; 旧客户端可能仍带 caller, 一并丢弃(不参与鉴权)
-      const { caller: _drop, ...rest } = payload;
-      forwardBody = rest;
+      // room 之外的控制字段透传; 旧客户端可能仍带 caller, 一并丢弃(不参与鉴权)。
+      // operator 由本服务按验签身份注入 —— 前端自报的 operator 不可信, 直接覆盖。
+      const { caller: _drop, operator: _op, ...rest } = payload;
+      forwardBody = { ...rest, operator: auth.identity };
     }
 
     // 删除: DELETE /api/recordings/:id?room=

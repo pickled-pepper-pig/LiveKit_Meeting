@@ -1282,7 +1282,21 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
   color: #d7dade;
   border-bottom-left-radius: 4px;
 }
-.qa-thinking { color: var(--muted); font-style: italic; }
+.qa-thinking { color: var(--muted); font-style: italic; display: inline-flex; align-items: center; gap: 7px; }
+/* 思考中占位的加载转圈: 动态提示"服务端仍在生成", 不显示等待秒数(避免数字制造焦虑) */
+.qa-spinner {
+  width: 12px; height: 12px; flex: none;
+  border: 2px solid var(--muted); border-top-color: transparent; border-radius: 50%;
+  animation: qa-spin .8s linear infinite;
+}
+@keyframes qa-spin { to { transform: rotate(360deg); } }
+/* 流式光标: 逐字渲染期间在文末闪一个竖条, 表示"还在输出"; 流结束(pending=false)时隐藏 */
+.qa-cursor {
+  display: inline-block; width: 2px; height: 1em; margin-left: 2px;
+  vertical-align: text-bottom; background: var(--accent);
+  animation: qa-cursor-blink .9s steps(2, start) infinite;
+}
+@keyframes qa-cursor-blink { 0%, 100% { opacity: 1; } 50% { opacity: 0; } }
 
 /* 底部输入卡: 渐变描边 + 快捷 chips + 圆形发送 */
 .qa-composer { flex: none; padding: 10px 12px 12px; }
@@ -1742,6 +1756,10 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
   flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .rec-row-head .rec-status { flex: none; font-size: 11.5px; }
+.rec-row-head .rec-operator {
+  flex: none; font-size: 11.5px; color: var(--accent);
+  white-space: nowrap; opacity: .85;
+}
 
 .rec-player { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
 .rec-player audio { flex: 1; min-width: 0; height: 32px; width: 100%; }

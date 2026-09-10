@@ -23,7 +23,7 @@ import TourModal from "./TourModal.jsx";
 import ConfirmDialog from "./ConfirmDialog.jsx";
 import Markdown from "./Markdown.jsx";
 import useRecording from "./useRecording.js";
-import { fmtClock, reportChat, getMeetingAi, updateMeetingAiItem } from "../core/api/recording.js";
+import { fmtClock, reportChat, getMeetingAi, updateMeetingAiItem, getMeetingChat } from "../core/api/recording.js";
 import { setJoinToken, clearJoinToken, configureTokenRefresh, authedFetch } from "../core/api/joinToken.js";
 
 async function fetchToken(room, identity) {
@@ -501,11 +501,21 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   // 当前会议场次({id, startedAt}): 房间名会被复用, 录制面板靠它只显示本场录音。
   // 由 loadHistory(拉转写历史)顺带填充 —— gateway 响应里带 meeting 字段。
   const [currentMeeting, setCurrentMeeting] = useState(null);
+  // 入会时 /api/room-state 返回的**当前场次 id**(服务端权威): 同名房间会复用,
+  // 问答若用 room 让服务端猜"最新一场"会命中 StartedAt 最新但可能 0 条的空场次
+  // (症状: 有转写的会问不出内容 / 返回"暂无转写")。问答优先用它定位场次。
+  const [roomMeetingId, setRoomMeetingId] = useState(null);
+  // 供 transcript 实时事件回调读取最新场次/历史长度(闭包捕获的是首渲染旧值, 需 ref):
+  // 实时转写到达且 history 为空时, 说明 roomMeetingId 还停在过时空场次 -> 触发重定位。
+  const roomMeetingIdRef = useRef(null);
+  const historyLenRef = useRef(0);
+  roomMeetingIdRef.current = roomMeetingId;
   // ---- 会议录制(状态/启停/轮询见 useRecording) ----
   const notifyToast = useCallback((msg) => showState(msg, 3500), [showState]);
   const recording = useRecording({
     roomName, isHost, notify: notifyToast,
     meeting: currentMeeting, sessionStartMs, roomCreatedAtMs,
+    identity, // 录制列表仅显示本人发起的(operator === identity)
   });
 
   // ---- 会议纪要问答(经 token-service /api/qa 调 LLM, 复用 jitsi 总结接口逻辑) ----
@@ -713,6 +723,13 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     // 3.5s 会误判为离开把全员踢出; 主持人重连回来(onParticipantBack)即取消倒计时。
     const onParticipantLeft = (p) => {
       refreshRemotes(room);
+      // 离开者不再有任何 partial/final 事件来清掉其"正在处理…"提示, 就地清除,
+      // 否则会变成永久残留的幽灵条目(如 Fan 离开后仍挂着"正在处理…")。
+      if (p?.identity) {
+        setTranscripts((prev) =>
+          prev.filter((t) => !(t.kind === "partial" && t.participantName === p.identity))
+        );
+      }
       if (p?.identity && hostRef.current && p.identity === hostRef.current && !meetingEndedRef.current) {
         clearTimeout(hostLeaveTimer.current);
         // 常驻(ms=0): 这条要一直显示到主持人回来或倒计时结束, 不能自动消失。
@@ -849,9 +866,15 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
             const t = new Date(rj.roomCreatedAt).getTime();
             if (Number.isFinite(t)) setRoomCreatedAtMs(t);
           }
+          // 当前场次 id(服务端权威): 问答/历史定位场次用, 避免按 room 猜"最新一场"
+          // 命中 StartedAt 最新但 0 条的空场次(见 roomMeetingId 声明注释)。
+          if (Number.isFinite(Number(rj?.meetingId)) && Number(rj.meetingId) > 0) {
+            setRoomMeetingId(Number(rj.meetingId));
+          }
           // 新一轮会议(服务端已开新场次): mount 那次 loadHistory 与本请求并发,
-          // 可能早于开轮、拿到的是上一场的场次与转写 -> 重拉一次对齐新场次
-          if (rj?.freshRound) loadHistoryRef.current?.();
+          // 可能早于开轮、拿到的是上一场的场次与转写 -> 用新场次 id 重拉对齐。
+          // 直接传 id 而不依赖刚 set 的 roomMeetingId: state 更新是异步的, 闭包仍持旧值。
+          if (rj?.freshRound) loadHistoryRef.current?.(Number(rj.meetingId));
           if (r.ok && rj && (typeof rj.aiTranscribe === "boolean" || rj.asrModel || rj.host)) {
             applyRoomMetaRef.current?.(rj, identity);
           }
@@ -971,6 +994,12 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       // 打开字幕面板(togglePanel)即清零。partial 不算(瞬时预览, 见下).
       if (evt.kind === "final" && panelRef.current !== "caption") {
         setCaptionUnread((u) => u + 1);
+      }
+      // 实时转写到达但 history 仍为空(roomMeetingId 停在过时空场次) -> 触发 loadHistory
+      // 重定位: 它会用 ?room= 取"该房间最新一场"并纠正 roomMeetingId, 让问答/聊天/历史
+      // 不再锁死在 0 条空场次(症状: 字幕有内容但总结"暂无转写")。history 非空后不再触发。
+      if (evt.kind === "final" && historyLenRef.current === 0 && roomMeetingIdRef.current) {
+        loadHistoryRef.current?.();
       }
     }, (connected, received) => setSubInfo({ connected, received }), (msg) => {
       if (msg?.type !== "asr_status") return;
@@ -1302,28 +1331,86 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   // 服务端转写历史(整场会议的持久化记录). 实时字幕只含"本页面打开后"收到的事件,
   // 刷新/晚入会会缺前半段, 故问答上下文 = 历史 ∪ 实时(按 发言人+文本+时间 去重)。
   const [history, setHistory] = useState([]);
-  const loadHistory = useCallback(async () => {
+  // 拉取转写历史: target(meetingId) 为空则按 room 取"该房间最新一场"。
+  // 独立成函数供 loadHistory 的兜底分支复用(meetingId 命中空场次时回退按 room 取)。
+  const _fetchHistory = useCallback(async (target) => {
+    // all=1 拿整场: 长会议若被 HISTORY_MAX(500 条)截掉开头, 问答会"悄悄失忆"且
+    // 模型把残缺当全貌(见 docs §11 的 4.4)。all=1 只是读全量, 不触发导出审计
+    // (服务端已把"读全量"与"导出"解耦, 见 fetch 的 export 参数)。
+    const qs = target
+      ? `meetingId=${encodeURIComponent(String(target))}`
+      : `room=${encodeURIComponent(roomName)}`;
+    const res = await fetch(`/api/transcript-history?${qs}&all=1`);
+    if (!res.ok) return null;
+    return res.json();
+  }, [roomName]);
+  const loadHistory = useCallback(async (mid) => {
     try {
-      // all=1 拿整场: 长会议若被 HISTORY_MAX(500 条)截掉开头, 问答会"悄悄失忆"且
-      // 模型把残缺当全貌(见 docs §11 的 4.4)。all=1 只是读全量, 不触发导出审计
-      // (服务端已把"读全量"与"导出"解耦, 见 fetch 的 export 参数)。
-      const res = await fetch(`/api/transcript-history?room=${encodeURIComponent(roomName)}&all=1`);
-      if (!res.ok) return null;
-      const data = await res.json();
+      // 用服务端权威的**当前场次 id**定位(roomMeetingId): 同名房间会被复用(每场一行
+      // Meeting), 只传 room 会让服务端按"最近一场"取数, 入会瞬间可能命中上一场
+      // (症状: 概览/纪要/待办混入往期内容)。mid 参数供"开轮后立即重拉"直接带新 id。
+      const target = mid != null && Number(mid) > 0 ? Number(mid) : roomMeetingId;
+      let data = await _fetchHistory(target);
+      const segs0 = Array.isArray(data?.segments) ? data.segments : [];
+      // 兜底: meetingId 命中**空转写**场次(入会时 room-state 返回的过时快照, 或已被
+      // 宽限判"空闲过久"关掉的空场) -> 回退用 ?room= 取"该房间最新一场"并纠正场次 id,
+      // 否则问答/聊天/历史会一直停在空场次(症状: 字幕有内容但总结"暂无转写")。
+      if (target && segs0.length === 0) {
+        data = await _fetchHistory(null);
+        const segsR = Array.isArray(data?.segments) ? data.segments : [];
+        if (segsR.length > 0) {
+          const rMid = Number(data?.meeting?.id);
+          if (Number.isFinite(rMid) && rMid > 0) setRoomMeetingId(rMid);
+        }
+      }
       const segs = Array.isArray(data?.segments) ? data.segments : [];
       setHistory(segs);
+      historyLenRef.current = segs.length;
       if (data?.meeting?.startedAt) {
         setCurrentMeeting((prev) =>
           prev?.id === data.meeting.id && prev?.startedAt === data.meeting.startedAt
             ? prev
             : { id: data.meeting.id ?? null, status: data.meeting.status ?? null, startedAt: data.meeting.startedAt }
         );
+        // 同步"当前场次 id": roomMeetingId 是入会时 room-state 返回的一次性快照,
+        // 可能因换场/重连而过时(指向 0 条的空场次, 症状: 字幕有内容但总结"暂无转写")。
+        // 历史响应的 meeting.id 是服务端**权威当前场次**, 用它纠正, 让问答/聊天/历史
+        // 始终定位到真正有转写的场次。值不变时不触发重跑(无死循环)。
+        const mid = Number(data.meeting.id);
+        if (Number.isFinite(mid) && mid > 0 && mid !== roomMeetingId) {
+          setRoomMeetingId(mid);
+        }
       }
       return segs;
     } catch {
       return null;
     }
-  }, [roomName]);
+  }, [_fetchHistory, roomName, roomMeetingId]);
+  // 聊天历史加载: 临时加入的用户能看到本场之前所有人的聊天(与已在成员一致)。
+  // 实时聊天经 LiveKit DataChannel 广播(新加入者只收"入会之后"的), 故必须从服务端
+  // 补拉当前场次的历史聊天并合并进 chat(state 按 from/text/ts 去重)。
+  // getMeetingChat 返回 { meetingId, roomName, items: [{id, actor, actorKnown, text, createdAt}] }。
+  const loadChatHistory = useCallback(async () => {
+    if (!roomMeetingId) return;
+    try {
+      const d = await getMeetingChat(roomMeetingId);
+      const items = Array.isArray(d?.items) ? d.items : [];
+      if (!items.length) return;
+      setChat((prev) => {
+        // 去重: 历史已含"入会前"的消息, 实时广播可能与之重复, 按 from+text+ts 合并
+        const map = new Map();
+        for (const m of prev) map.set(`${m.from}|${m.text}|${m.ts}`, m);
+        for (const it of items) {
+          const from = it.actor ?? "?";
+          const ts = it.createdAt ? new Date(it.createdAt).getTime() : Date.now();
+          map.set(`${from}|${it.text}|${ts}`, { from, text: String(it.text ?? ""), ts });
+        }
+        return [...map.values()].sort((a, b) => a.ts - b.ts).slice(-199);
+      });
+    } catch {
+      // 聊天历史不可用(服务未起/库不可达)不打扰: 聊天本身经 DataChannel 实时照常收发
+    }
+  }, [roomMeetingId]);
   // 入会流程(join effect 定义在本函数之前)需要在"新一轮会议"开启后重拉历史 ——
   // mount 那次与 room-state 并发, 可能早于服务端开轮、拿到上一场的场次与转写。
   // 用 ref 做后绑定(与 applyRoomMetaRef 同一模式), 避开 const 先引用后初始化的问题。
@@ -1331,14 +1418,19 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   loadHistoryRef.current = loadHistory;
   useEffect(() => {
     loadHistory();
-  }, [loadHistory]);
+    // 入会即补拉本场聊天历史(roomMeetingId 就绪后): 新加入者/刷新页面都能看到
+    // 之前所有人的聊天, 不必等用户切到聊天面板。
+    loadChatHistory();
+  }, [loadHistory, loadChatHistory]);
 
   // 打开问答/录制面板时刷新一次: 问答补转写上下文; 录制面板补当前场次信息
   // (场次要等链路A注册后才存在, 入会晚于转写开启时 mount 那次拿到的是 null)
   // 纪要面板同样需要场次 id, 打开时补一次 history 避免拿到旧场次或 null
   useEffect(() => {
     if (panel === "qa" || panel === "recording" || panel === "notes") loadHistory();
-  }, [panel, loadHistory]);
+    // 打开聊天面板时补拉本场聊天历史(临时加入者/刷新页面都能看到之前所有人的聊天)
+    if (panel === "chat") loadChatHistory();
+  }, [panel, loadHistory, loadChatHistory]);
 
   // 问答上下文: 历史 + 实时 去重合并, 按时间升序(纯函数, 便于提问时用最新历史)
   const mergeContext = useCallback((segs, finals) => {
@@ -1358,10 +1450,35 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     return [...map.values()].sort((a, b) => a.ts - b.ts);
   }, []);
 
+  // 问答上下文: 只取服务端**权威全量历史**。实时 final(本页面打开后收到)是历史的
+  // 子集, 合并只会让计数既非实时也非全量, 出现"44 条字幕 vs 66 条总结"的困惑。
+  // 实际总结内容由服务端按 meetingId 自组装(不受本数组影响), 这里仅用于
+  // "基于本场会议 X 条转写记录"的条数展示与"观点总结"的发言人列表。
   const qaContext = useMemo(
-    () => mergeContext(history, finalTranscripts),
-    [history, finalTranscripts, mergeContext]
+    () => mergeContext(history, []),
+    [history, mergeContext]
   );
+
+  // 字幕面板展示条目 = 服务端全量历史 ∪ 实时 final(去重)。历史段的发言人是
+  // participant/speaker/speakerLabel, 实时段是 participantName —— 统一归一到 participantName。
+  // 这样临时加入的用户与已在成员看到**一致**的本场字幕(含入会前的内容)。
+  // partial(实时瞬时提示)不参与历史合并, 保留在 transcripts 里的原样由面板单独渲染。
+  const panelItems = useMemo(() => {
+    const map = new Map();
+    const put = (it) => {
+      const name = it.participantName || it.participant || it.speaker || "";
+      const key = `${name}|${it.text || ""}|${Math.round(it.endMs || 0)}`;
+      // 实时条目优先覆盖历史(实时带 latencyMs, 且可能是更晚的修正结果)
+      map.set(key, it);
+    };
+    for (const s of history) {
+      put({ ...s, participantName: s.participantName || s.participant || s.speaker || "" });
+    }
+    for (const t of transcripts) {
+      if (t.kind !== "partial") put(t);
+    }
+    return [...map.values()].sort((a, b) => (a.endMs || 0) - (b.endMs || 0));
+  }, [history, transcripts]);
 
   // 发过言的人(供问答-观点总结选人)
   const speakers = useMemo(() => {
@@ -1401,7 +1518,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     const q = String(question ?? "").trim();
     if (!q || qaLoading) return;
     const tsIdx = qaList.length;
-    setQaList((prev) => [...prev, { q, a: "", ts: Date.now(), pending: true, coverage: null, speaker }]);
+    setQaList((prev) => [...prev, { q, a: "", ts: Date.now(), startAt: Date.now(), pending: true, coverage: null, speaker }]);
     setQaInput("");
     // 发言人是"本轮提问"的范围, 不跨轮沿用 —— 否则下一问悄悄继承上一问的过滤,
     // 而界面上已看不到胶囊, 会变成"我问全场、它只答某人"且无从察觉。
@@ -1417,7 +1534,10 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          room: roomName,
+          // 优先用当前场次 id(服务端权威, 入会 room-state 带回)定位上下文:
+          // 只传 room 会让服务端按"该房间最新一场"取数, 同名房间复用时可能命中
+          // StartedAt 最新但 0 条的空场次, 表现为"有转写却答不出/返回暂无转写"。
+          ...(roomMeetingId ? { meetingId: roomMeetingId } : { room: roomName }),
           // OpenAI 标准输入: 问题放 messages 最后一条 user 消息
           messages: [{ role: "user", content: q }],
           stream: true,
@@ -1482,7 +1602,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       // 发起(顶栏快捷键/弹窗)或问完关掉面板等答案, 答案落地时提示"问答有结果了"。
       if (panelRef.current !== "qa") setQaUnread((u) => u + 1);
     }
-  }, [qaList.length, qaLoading, roomName]);
+  }, [qaList.length, qaLoading, roomName, roomMeetingId]);
 
   const togglePanel = useCallback((p) => {
     setPanel((cur) => {
@@ -2090,7 +2210,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
                   {capNotice.text}
                 </div>
               )}
-              <TranscriptPanel items={transcripts} aiOn={aiTranscribe} />
+              <TranscriptPanel items={panelItems} aiOn={aiTranscribe} />
               </div>
             </>
           )}
@@ -2165,7 +2285,23 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
                         </div>
                         <div className="qa-msg qa-msg-ai">
                           <div className="qa-bubble qa-bubble-ai">
-                            {it.pending ? <span className="qa-thinking">思考中…</span> : <Markdown md={it.a} />}
+                            {/* 流式期间一旦有首个 token 就实时渲染 it.a, 不再用"思考中…"
+                                挡住已在流入的答案。旧写法 it.pending ? 思考中 : Markdown 会让
+                                pending 全程只显示占位, 答案直到 finish_reason 才整段出现 ——
+                                后端/代理/SSE 解析都在逐字流, 唯独渲染层把增量藏起来, 表现成"不流式"。
+                                仅"仍在等待且尚无任何内容"时才显示占位。 */}
+                            {it.pending && !it.a ? (
+                              <span className="qa-thinking">
+                                <span className="qa-spinner" />
+                                <span>思考中…</span>
+                              </span>
+                            ) : (
+                              <>
+                                <Markdown md={it.a} />
+                                {/* 流式光标: 还在输出(pending)时在文末闪竖条, 结束即消失 */}
+                                {it.pending && <span className="qa-cursor" />}
+                              </>
+                            )}
                           </div>
                           {it.coverage && it.coverage.complete === false && (
                             <div className="qa-coverage-note">
@@ -2313,7 +2449,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
 
           {panel === "notes" && (
             <div className="side-body">
-              <NotesPanel meetingId={currentMeeting?.id ?? null} isHost={isHost} />
+              <NotesPanel meetingId={roomMeetingId} isHost={isHost} />
             </div>
           )}
 

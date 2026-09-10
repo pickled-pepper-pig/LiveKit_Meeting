@@ -37,6 +37,9 @@ import { AsrSessionManager } from "../src/asr/asrSessionManager.js";
 import { markInternalPort, patchWebSocket } from "../../../tests/lib/internal-auth.mjs";
 const WebSocket = patchWebSocket(RawWebSocket);
 
+// SQL Server 表名前缀: 服务器(公司库)为 "Meet_", 本地库为 ""
+const pfx = process.env.DB_TABLE_PREFIX ?? "";
+
 let pass = 0, fail = 0, skip = 0;
 const ok = (name, cond, extra = "") => {
   if (cond) { pass++; console.log(`  PASS  ${name}${extra ? " — " + extra : ""}`); }
@@ -144,6 +147,7 @@ console.log("\n== SqlServerTranscriptStore.startNewMeeting (真实 SQL Server) =
     user: env.DB_USER || "sa",
     password: env.DB_PASSWORD || "",
     database: env.DB_NAME || "Framework_Silan",
+    tablePrefix: process.env.DB_TABLE_PREFIX ?? "",
     encrypt: env.DB_ENCRYPT === "true",
     trustServerCertificate: env.DB_TRUST_SERVER_CERTIFICATE !== "false",
   };

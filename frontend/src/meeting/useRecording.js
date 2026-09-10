@@ -25,6 +25,7 @@ const IDLE_POLL_MS = 15000; // 空闲: 用于发现他人(主持人)开启的录
 export default function useRecording({
   roomName, isHost, notify,
   meeting = null, sessionStartMs = null, roomCreatedAtMs = null,
+  identity = null,
 }) {
   const [recordings, setRecordings] = useState([]);
   const [active, setActive] = useState(null);   // 进行中的录制行(starting/recording/stopping)
@@ -40,6 +41,8 @@ export default function useRecording({
   sessionStartRef.current = sessionStartMs;
   const roomCreatedAtRef = useRef(roomCreatedAtMs);
   roomCreatedAtRef.current = roomCreatedAtMs;
+  const identityRef = useRef(identity);
+  identityRef.current = identity;
   const servedDownRef = useRef(false); // 录制服务不可用只提示一次, 避免轮询刷屏
   // stopping 期间定格的时长(见下方 effect 注释)
   const frozenForRef = useRef(null);
@@ -59,7 +62,12 @@ export default function useRecording({
         sessionStartMs: sessionStartRef.current,
         roomCreatedAtMs: roomCreatedAtRef.current,
       });
-      setRecordings(visible);
+      // 录制仅自己可见: 列表只显示本人发起的录制(operator === 我的 identity)。
+      // 历史会议页读全量不受影响(那里走 getMeetingQa/历史接口, 不经本 Hook)。
+      // operator 为 NULL(旧数据)时回退显示, 避免老录制凭空消失。
+      const self = identityRef.current;
+      const mine = self ? visible.filter((r) => !r.operator || r.operator === self) : visible;
+      setRecordings(mine);
       const cur = activeRecording(list);
       setActive((prev) => {
         // 状态未变则复用旧引用, 避免每秒计时被无关数据打断
@@ -67,7 +75,7 @@ export default function useRecording({
         return cur;
       });
       // 返回本轮计数, 供手动刷新给出确切反馈(计数不必等列表重渲染)
-      return { total: list.length, shown: visible.length };
+      return { total: list.length, shown: mine.length };
     } catch (e) {
       // 录制服务未起(egress-ctl 未部署)属可容忍状态: 提示一次即可,
       // 常驻轮询下每次失败都 toast 会变成刷屏
@@ -128,10 +136,7 @@ export default function useRecording({
   }, [active]);
 
   const start = useCallback(async () => {
-    if (!isHost) {
-      notifyRef.current?.("仅主持人可开始录制");
-      return false;
-    }
+    // 全员可录制(整场混音内容相同, 任何成员发起都一样); 服务端验签 join token 记录发起人
     setBusy(true);
     try {
       await apiStart({ room: roomName });
@@ -144,13 +149,10 @@ export default function useRecording({
     } finally {
       setBusy(false);
     }
-  }, [isHost, roomName, refresh]);
+  }, [roomName, refresh]);
 
   const stop = useCallback(async () => {
-    if (!isHost) {
-      notifyRef.current?.("仅主持人可停止录制");
-      return false;
-    }
+    // 全员可停止(与 start 同权); 身份仍验签供审计
     setBusy(true);
     try {
       await apiStop({ room: roomName });
@@ -165,7 +167,7 @@ export default function useRecording({
     } finally {
       setBusy(false);
     }
-  }, [isHost, roomName, refresh]);
+  }, [roomName, refresh]);
 
   /** 删除一条录音(含 MinIO 文件); 二次确认由调用方负责 */
   const remove = useCallback(async (rec) => {

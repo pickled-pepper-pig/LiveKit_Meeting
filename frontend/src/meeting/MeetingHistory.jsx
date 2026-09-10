@@ -650,6 +650,8 @@ function RecordingItem({
           {rec.durationMs != null ? fmtClock(rec.durationMs) : conf.label}
           {rec.fileSize ? ` · ${fmtSize(rec.fileSize)}` : ""}
         </span>
+        {/* 录制发起人: 旧数据 operator 为 NULL(当时未记录), 标"未知" */}
+        <span className="rec-operator" title="录制发起人">{rec.operator ? `👤 ${rec.operator}` : "未知录制人"}</span>
         <span style={{ color: toneVar(conf.tone) }}>{conf.label}</span>
         {onDelete && !isRecordingLive(rec.status) && (
           <button
