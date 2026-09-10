@@ -228,9 +228,12 @@ export class RecordingStore {
     const pool = await this._getPool();
     const r = await pool
       .request()
-      .query(`SELECT *, DATEDIFF_BIG(ms, ISNULL(UpdatedAt, StartedAt), SYSUTCDATETIME()) AS AgeMs
+      // DATEDIFF(millisecond) 返回值是 int, 毫秒差超过 ~24.8 天会溢出(2,147,483,647 ms)。
+      // 公司库 SQL Server 不支持 Azure SQL Edge 的 DATEDIFF_BIG, 故用 DATEDIFF(second)
+      // 在 SQL 端算秒差, 再在 JS 端乘 1000 还原毫秒 —— 对账宽限仅 5 分钟, 秒级精度足够。
+      .query(`SELECT *, DATEDIFF(second, ISNULL(UpdatedAt, StartedAt), SYSUTCDATETIME()) AS AgeSec
               FROM dbo.${this._tbl('Recording')} WHERE Status IN (N'starting', N'recording', N'stopping') ORDER BY Id;`);
-    return r.recordset.map((row) => ({ ...this._map(row), ageMs: Number(row.AgeMs) }));
+    return r.recordset.map((row) => ({ ...this._map(row), ageMs: Number(row.AgeSec) * 1000 }));
   }
 
   async findByEgressId(egressId) {
