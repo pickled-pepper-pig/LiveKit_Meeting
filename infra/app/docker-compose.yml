@@ -104,7 +104,10 @@ services:
       # (node infra/app/llm-proxy.mjs, 监听 127.0.0.1:18899) 后由宿主机代为拨号。
       # ⚠ Linux 上 host.docker.internal 指向网关, 打不到宿主机的 127.0.0.1 服务,
       #   此时改跑在宿主机 0.0.0.0 并填宿主机 IP。生产能直连时留空 = 不配代理。
-      LLM_PROXY_URL: ${LLM_PROXY_URL:-http://host.docker.internal:18899}
+      # 默认留空(直连): 实测公司网内 slapi.silan.com.cn 容器直连返回 200; 之前默认指到
+      # host.docker.internal:18899, 而 Linux 上该地址打不到宿主机且代理常没跑, 反而
+      # 把能走通的直连掐断(症状: 问答报 llm_failed / fetch failed)。需要代理时在 .env 显式填。
+      LLM_PROXY_URL: ${LLM_PROXY_URL:-}
       # 本服务自调 LiveKit API(RoomServiceClient) 的地址。与下面给浏览器的
       # LIVEKIT_URL 刻意分开: 浏览器要宿主机可达，本服务在容器内。
       # 注意这个 compose 变量带 ws:// 前缀，与 egress-ctl 用的 *_HTTP_* 不通用 ——
