@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#00a4e0"/>
+      <stop offset="1" stop-color="#0b6fb0"/>
+    </linearGradient>
+  </defs>
+  <!-- 圆角底: 项目主色(--accent)渐变, 浅/深标签页都醒目 -->
+  <rect width="64" height="64" rx="14" fill="url(#g)"/>
+  <!-- 对话气泡 + 小尾巴: "会议中说的话" -->
+  <rect x="12" y="13" width="40" height="29" rx="8" fill="#ffffff"/>
+  <path d="M21 41v9l10-9z" fill="#ffffff"/>
+  <!-- 气泡内两条纪要文字线: "记下来的纪要", 与字幕条目(名字+正文)同构 -->
+  <rect x="19" y="21" width="26" height="5" rx="2.5" fill="#0b6fb0" opacity=".95"/>
+  <rect x="19" y="30" width="17" height="5" rx="2.5" fill="#0b6fb0" opacity=".55"/>
+</svg>
