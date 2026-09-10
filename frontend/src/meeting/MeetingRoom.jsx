@@ -16,6 +16,7 @@ import {
   createLocalScreenTracks,
 } from "livekit-client";
 import { AudioCaptureLinkA, probeCaptureSupport } from "../core/audio/audioCaptureLinkA.js";
+import { createSpeechGate } from "../core/audio/speechGate.js";
 import { TranscriptClient } from "../core/audio/transcriptClient.js";
 import DeviceSettings from "./DeviceSettings.jsx";
 import RecordingPanel from "./RecordingPanel.jsx";
@@ -114,14 +115,15 @@ const CAP_LEVEL_SILENT = 0.0035;
 const CAP_LEVEL_QUIET = 0.020;
 const CAP_PCT = (v) => `${Math.round(v * 1000) / 10}%`;
 
-// 本端"正在说话"的判定(驱动瓦片的说话描边)。
-// 不能用 LiveKit 的 ActiveSpeakersChanged: 那是服务端按上行音量算的, 本机输入电平实测只有
-// 正常值的十分之一(rms 0.003~0.006), 服务端根本不认为我们在说话 -> 描边永远不亮。
-// 这里直接用 AudioWorklet 每 ~100ms 上报的窗口 RMS: 静音时实测 ~0.0009, 说话时 0.01~0.03,
-// 门限取 0.008 —— 离静音有约 9 倍余量不误亮, 又低于说话电平的下沿不漏亮;
-// 停说后再维持 900ms, 避免句间停顿导致描边一闪一闪。
-const SPEAK_LEVEL_ON = 0.008;
-const SPEAK_HOLD_MS = 900;
+// 稳定的空集合常量: 说话集合的 setter 都以"内容相同返回原引用"为重渲染防线,
+// 空态也必须共用同一引用(相关 effect 每 100ms~300ms 跑一次)
+const EMPTY_SET = new Set();
+
+// "正在说话"的判定统一走 ../core/audio/speechGate.js(自适应噪声本底门限)。
+// 不能用 LiveKit 的 ActiveSpeakersChanged: 那是服务端按固定上行音量算的, 低增益设备
+// (实测说话 RMS 只有 0.003~0.006)根本不被认为在说话 -> 描边与说话提示永远不出来。
+// 也不能用固定 RMS 门限: 原先取 0.008(按某台"静音 0.0009 / 说话 0.01~0.03"的设备校准),
+// 换台机器或改系统输入音量就整体失效。
 
 export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnInit = true, camOn: camOnInit = true }) {
   // webAudioMix=false(SDK 默认值): 远端音频走 <audio> 元素直出, 由 RemoteAudioSink 显式挂载。
@@ -172,12 +174,14 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   const [capNotice, setCapNotice] = useState(null);
   // 输入电平峰值(由 AudioWorklet 每 ~100ms 上报, 按评估窗口清零)
   const inputLevelRef = useRef({ peak: 0, lastAt: 0 });
-  // 本端说话状态的电平驱动源(见 SPEAK_LEVEL_ON 注释): 最近一次"够响"的时刻 + 映射出的布尔
-  const lastLoudAtRef = useRef(0);
+  // 本端"正在说话"的自适应判定器(见 core/audio/speechGate.js)。
+  // 回调闭包建在空依赖的入会 effect 里读不到 state, 故由独立 effect 轮询映射成布尔。
+  const selfGateRef = useRef(null);
+  if (!selfGateRef.current) selfGateRef.current = createSpeechGate();
   const [selfSpeakingByLevel, setSelfSpeakingByLevel] = useState(false);
   // 电平诊断(字幕面板常驻行): worklet 电平回调的窗口计数按评估窗(2s)汇总展示。
   // 排障价值: "说话动画不亮"时能当场区分「worklet 没上报 / 上报了但过不了门限 / 过得了门限是别处的问题」。
-  const levelCountersRef = useRef({ win: 0, loud: 0, max: 0 });
+  const levelCountersRef = useRef({ win: 0, loud: 0, max: 0, floor: 0, gate: 0 });
   const [levelDiag, setLevelDiag] = useState(null);
   // 自己上一次产出 final 的时刻: 判定"长时间没出字幕"的起点
   const lastSelfFinalRef = useRef(Date.now());
@@ -925,17 +929,22 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
             });
           },
           // 输入电平: 1) 供字幕面板判断"麦克风没信号 / 输入音过小"
-          //           2) 记录"够响"时刻 -> 驱动本端"正在说话"描边(见下方 effect)
+          //           2) 喂给自适应判定器 -> 驱动本端"正在说话"(见 core/audio/speechGate.js)
           onInputLevel: (rms) => {
             const now = Date.now();
             const w = inputLevelRef.current;
             if (rms > w.peak) w.peak = rms;
             w.lastAt = now;
-            // 诊断计数: 总窗口数 + 过门限(>=SPEAK_LEVEL_ON)窗口数 + 窗口峰值
+
+            const gate = selfGateRef.current;
+            const on = gate.push(rms, now);
+            const { floor, gate: g } = gate.snapshot();
             const c = levelCountersRef.current;
             c.win++;
             if (rms > c.max) c.max = rms;
-            if (rms >= SPEAK_LEVEL_ON) { c.loud++; lastLoudAtRef.current = now; }
+            c.floor = floor;
+            c.gate = g;
+            if (on) c.loud++;
           },
         });
         // 采集图常驻: 只要拿到了麦克风就建 AudioContext + worklet(先以 level-only 跑)。
@@ -1082,13 +1091,135 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     };
   }, []);
 
-  // 本端"正在说话"(电平驱动): 把 lastLoudAtRef 映射成布尔。
+  // 本端"正在说话"(电平驱动): 把自适应判定器的状态映射成布尔。
   // 必须放在独立 effect 里 —— onInputLevel 回调建在空依赖的入会 effect 内, 闭包读不到最新 state。
   useEffect(() => {
     const timer = setInterval(() => {
-      setSelfSpeakingByLevel(Date.now() - lastLoudAtRef.current < SPEAK_HOLD_MS);
+      setSelfSpeakingByLevel(selfGateRef.current.speakingAt());
     }, 250);
     return () => clearInterval(timer);
+  }, []);
+
+  // ---- 远端"正在说话"的本地检测 ----
+  // 同样不能只信 LiveKit 的 ActiveSpeakersChanged: 那是服务端按固定上行音量算的, 对低增益
+  // 输入设备的远端会整场漏判(表现为"服务器上看不到谁在说话")。这里在浏览器侧对已订阅的
+  // 远端音轨做电平分析: 每人一个 AnalyserNode 共用一个 AudioContext, 判定口径与本端完全一致
+  // (同一个 speechGate 工厂), 保证同场会议里本端与远端的表现不会出现两套标准。
+  // 注意: 分析节点只从源取数据、不接 destination —— 声音仍由 RemoteAudioSink 的 <audio> 播放,
+  // 否则会造成双份播放/回声。
+  const remoteMapRef = useRef(new Map()); // identity -> { track, src, an, gate, buf }
+  const remoteCtxRef = useRef(null);
+  const [remoteSpeakingIds, setRemoteSpeakingIds0] = useState(() => EMPTY_SET);
+  const remoteSpeakingRef = useRef(EMPTY_SET);
+  const setRemoteSpeakingIds = useCallback((next) => {
+    const cur = remoteSpeakingRef.current;
+    if (cur.size === next.size && [...next].every((x) => cur.has(x))) return;
+    remoteSpeakingRef.current = next;
+    setRemoteSpeakingIds0(next);
+  }, []);
+
+  // 自动播放策略会把新建的 AudioContext 压在 suspended, 此时分析读数全 0。
+  // 复用与 retryAudio 相同的手势时机(独立注册, 不并进上面的 effect: 那边早于本块声明,
+  // 引用这里的回调会踩 TDZ)。
+  useEffect(() => {
+    const unlock = () => {
+      const ctx = remoteCtxRef.current;
+      if (ctx && ctx.state === "suspended") ctx.resume().catch(() => {});
+    };
+    document.addEventListener("click", unlock, true);
+    document.addEventListener("keydown", unlock, true);
+    document.addEventListener("touchstart", unlock, true);
+    document.addEventListener("visibilitychange", unlock);
+    return () => {
+      document.removeEventListener("click", unlock, true);
+      document.removeEventListener("keydown", unlock, true);
+      document.removeEventListener("touchstart", unlock, true);
+      document.removeEventListener("visibilitychange", unlock);
+    };
+  }, []);
+
+  // 随远端轨道增删维护分析节点。依赖 remotes(远端轨道列表)而非 entries:
+  // entries 是渲染期才构造的普通变量, 本 effect 在其声明之前, 引用会踩 TDZ。
+  useEffect(() => {
+    const Ctor = window.AudioContext || window.webkitAudioContext;
+    if (!Ctor) return undefined;
+    if (!remoteCtxRef.current) remoteCtxRef.current = new Ctor();
+    const ctx = remoteCtxRef.current;
+    if (ctx.state === "suspended") ctx.resume().catch(() => {});
+    const map = remoteMapRef.current;
+
+    const wanted = new Map();
+    for (const r of remotes) {
+      const pub = r.tracks.find((t) => t.kind === "audio" && t.isSubscribed && t.track && !t.track.isMuted);
+      // 静音的麦不建节点: 轨道 enabled=false 时读数恒 0, 留着只会让状态判定空转
+      if (pub) wanted.set(r.identity, pub.track);
+    }
+    for (const [id, n] of map) {
+      if (wanted.get(id) === n.track) continue;
+      try { n.src.disconnect(); n.an.disconnect(); } catch {}
+      map.delete(id);
+      setRemoteSpeakingIds(new Set([...remoteSpeakingRef.current].filter((x) => x !== id)));
+    }
+    for (const [id, track] of wanted) {
+      if (map.has(id)) continue;
+      try {
+        const src = ctx.createMediaStreamSource(new MediaStream([track]));
+        const an = ctx.createAnalyser();
+        an.fftSize = 1024;
+        an.smoothingTimeConstant = 0; // 自己算时域 RMS, 不需要 SDK 那套指数平滑
+        src.connect(an);
+        map.set(id, { track, src, an, gate: createSpeechGate(), buf: new Float32Array(an.fftSize) });
+      } catch (err) {
+        // 拿不到分析节点只影响说话高亮, 不该影响通话
+        console.warn("[remoteLevel] 分析节点创建失败:", err?.message ?? err);
+      }
+    }
+    return undefined;
+  }, [remotes, setRemoteSpeakingIds]);
+
+  // 轮询读数(100ms, 与本端 worklet 上报节奏一致)。
+  // AudioContext 未 running 时整轮跳过且**不清空集合**: 半更新会让说话状态忽亮忽灭。
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const ctx = remoteCtxRef.current;
+      const map = remoteMapRef.current;
+      if (!ctx || ctx.state !== "running" || map.size === 0) return;
+      const now = Date.now();
+      const next = new Set();
+      for (const [id, n] of map) {
+        n.an.getFloatTimeDomainData(n.buf);
+        let sum = 0, peak = 0;
+        for (let i = 0; i < n.buf.length; i++) {
+          const v = n.buf[i];
+          sum += v * v;
+          const a = v < 0 ? -v : v;
+          if (a > peak) peak = a;
+        }
+        // 全 0 = 这条轨目前没有可分析的样本(被自动播放策略拦下 / 尚未解码):
+        // 不喂判定器(免得把本底误学到 0), 只沿用保持窗内的旧状态
+        if (peak === 0) {
+          if (n.gate.speakingAt(now)) next.add(id);
+          continue;
+        }
+        n.gate.push(Math.sqrt(sum / n.buf.length), now);
+        if (n.gate.speakingAt(now)) next.add(id);
+      }
+      setRemoteSpeakingIds(next);
+    }, 100);
+    return () => clearInterval(timer);
+  }, [setRemoteSpeakingIds]);
+
+  // 离会彻底释放(上面的维护 effect 随 remotes 反复跑, 销毁只能在卸载时做)
+  useEffect(() => {
+    const map = remoteMapRef.current;
+    return () => {
+      for (const [, n] of map) {
+        try { n.src.disconnect(); n.an.disconnect(); } catch {}
+      }
+      map.clear();
+      remoteCtxRef.current?.close().catch(() => {});
+      remoteCtxRef.current = null;
+    };
   }, []);
 
   // 电平诊断行(字幕面板): 每 2s 汇总 worklet 电平上报情况并清零计数。
@@ -1099,8 +1230,9 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       const w = inputLevelRef.current;
       const c = levelCountersRef.current;
       const active = Date.now() - w.lastAt < 3000;
-      setLevelDiag({ active, peak: w.peak, win: c.win, loud: c.loud });
+      setLevelDiag({ active, peak: w.peak, win: c.win, loud: c.loud, floor: c.floor, gate: c.gate });
       w.peak = 0;
+      // floor/gate 不清零: 它们是本底跟踪的当前值, 清零会让诊断行在安静时显示 0
       c.win = 0; c.loud = 0; c.max = 0;
     }, 2000);
     return () => clearInterval(timer);
@@ -1763,9 +1895,9 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
 
   const entries = [];
   // 自己: 摄像头 + 共享
-  // 本端说话 = 服务端判定(ActiveSpeakersChanged) ∪ 本地电平判定。
-  // 本地电平来自链路A的 worklet, 只在 AI 转写开启时存在; 服务端判定则对低电平设备失灵。
-  // 两个信号取并集, 任一命中即算在说话(远端只能用服务端判定, 没有我们的采集数据)。
+  // 说话状态一律取「服务端判定 ∪ 本地电平判定」的并集: 服务端判定(ActiveSpeakersChanged)
+  // 按固定上行音量算, 对低增益设备失灵; 本地电平判定覆盖不到对端发错设备之类的情况。
+  // 本端电平来自链路A的 worklet, 远端电平来自浏览器侧 AnalyserNode(见上方远端检测)。
   const selfSpeaking = speakingIds.has(identity) || selfSpeakingByLevel;
   entries.push({
     key: `${identity}:c`, identity, self: true,
@@ -1777,13 +1909,20 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   }
   for (const r of remotes) {
     const cam = camOf(r);
-    // 高亮用即时说话集合; 焦点(dominantIdentity)另有防抖, 两者互不影响
-    const speaking = speakingIds.has(r.identity);
+    // 服务端判定 ∪ 本地电平判定; 焦点(dominantIdentity)另有防抖, 不受这里影响
+    const speaking = speakingIds.has(r.identity) || remoteSpeakingIds.has(r.identity);
     // 远端音轨需显式挂到 <audio> 才会发声(livekit-client 不自动挂载) -> RemoteAudioSink 消费
     const audioPub = r.tracks.find((t) => t.kind === "audio" && t.isSubscribed && t.track);
     entries.push({ key: `${r.identity}:c`, identity: r.identity, track: cam ? cam.track : null, audioTrack: audioPub?.track ?? null, hand: r.handRaised, micMuted: micMutedOf(r), sharing: false, speaking });
     const st = r.tracks.find(isScreen);
     if (st) entries.push({ key: `${r.identity}:s`, identity: r.identity, screen: true, track: st.track, hand: r.handRaised, micMuted: micMutedOf(r), sharing: true, sharingAt: r.sharingAt || 0, speaking });
+  }
+  // 字幕面板「正在说话…」提示条的数据源: 与瓦片描边完全同口径的并集(服务端 ∪ 本地电平)。
+  // 独立于 entries 计算, 避免自/共享两条重复条目混进提示条。
+  const speakingNow = [];
+  if (selfSpeaking) speakingNow.push(identity);
+  for (const r of remotes) {
+    if (speakingIds.has(r.identity) || remoteSpeakingIds.has(r.identity)) speakingNow.push(r.identity);
   }
 
   // 焦点优先级: 钉选 > 共享中(Jitsi 语义, 全员一致) > 主说话人(自动) > 首个远端 > 自己
@@ -2194,25 +2333,14 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
                 <div className="hint" style={{ marginTop: 0, marginBottom: 12, color: subInfo.connected ? "#3ddc84" : "#e59" }}>
                   {subInfo.connected ? `字幕通道已连接 · 已确认 ${finalTranscripts.length} 条` : "字幕通道未连接/重连中"}
                 </div>
-              {/* 输入电平诊断(常驻): 排障"正在说话动画不亮"的第一现场 —— 三个数字分别对应
-                  采集图是否在跑(win)、设备瞬时电平够不够响(loud)、描边最终是否被点亮(selfSpeaking)。
-                  win≈20 而 loud=0 指向输入设备/音量; win=0 指向采集图未启动;
-                  loud>0 但描边灭才是渲染问题。数据源为本地 worklet, 不经网络, 不受 https/反代影响。 */}
-              {(levelDiag || captureInfo) && (
-                <div
-                  className="hint"
-                  style={{
-                    marginTop: 0,
-                    marginBottom: 12,
-                    color: !levelDiag?.active ? "#ff5d5d" : levelDiag.loud > 0 ? "#3ddc84" : "#e5b03d",
-                  }}
-                >
-                  {!levelDiag?.active ? (
-                    <>输入电平：未收到麦克风采样（采集图未启动，本端说话描边不会亮）。请检查输入设备是否被其他程序占用，或重新入会。</>
-                  ) : (
-                    <>输入电平：{levelDiag.win} 帧/2s · 峰值 {CAP_PCT(levelDiag.peak)} · 达到说话门限 {levelDiag.loud} 帧 · 当前{" "}
-                      {selfSpeaking ? "判定为正在说话" : "未判定说话"}</>
-                  )}
+              {/* 输入电平提示(常驻, 但只挑用户看得懂的状态说人话):
+                  - 采集未启动: 红色 + 可操作指引(唯一需要告诉用户"该怎么办"的场景);
+                  - 其它一切状态(正常说话/安静期/低增益设备)都不显示, 不刷专业计数。
+                  旧版本把所有原始计数都甩到面板上("噪声本底/说话门限/达标 N 帧"), 对终端用户毫无意义,
+                  留给开发者的诊断日志放在 console。 */}
+              {levelDiag && !levelDiag.active && (
+                <div className="hint" style={{ marginTop: 0, marginBottom: 12, color: "#ff5d5d" }}>
+                  麦克风没有采集到任何声音。请检查浏览器/系统是否允许使用麦克风、是否被其他程序占用，或重新加入会议。
                 </div>
               )}
               {/* 能力缺失要排在最前, 且常驻不自动消失: 它不是本次会话的偶发故障,
@@ -2254,7 +2382,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
                   {capNotice.text}
                 </div>
               )}
-              <TranscriptPanel items={panelItems} aiOn={aiTranscribe} />
+              <TranscriptPanel items={panelItems} aiOn={aiTranscribe} speaking={speakingNow} />
               </div>
             </>
           )}
@@ -2769,13 +2897,48 @@ function shortModel(m) {
   return m;
 }
 
-function TranscriptPanel({ items, aiOn }) {
+/* 字幕面板的「XXX 正在说话…」提示条。
+   存在的意义: ASR 出字有延迟(断句 + 识别), 没有这条过渡, 面板会在人开口后
+   沉默一两秒再突然蹦出文字, 看不出"是没人在说"还是"说了但没识别出来"。
+   刻意按 .seg.live 的"进行中条目"形态排版而非独立卡片: 卡片夹在流动的对话流里
+   像贴上去的公告, 对话形态才读得出"这条马上要出字了"。
+   handoff 规则: 某人已经出现 .seg.live(partial) 时隐去他的提示条 ——
+   识别已追上, 再显示会造成同一人两行并存。 */
+function SpeakingBar({ names }) {
+  return (
+    <>
+      {names.map((n) => (
+        <div className="seg live speaking" key={n}>
+          <div className="head">
+            <span className="dot" style={{ background: avColor(n) }} title={`${n} 的身份色`} />
+            <b style={{ color: "#9db4ff" }}>{n}</b>
+          </div>
+          <div className="speaking-line">
+            <span>正在说话</span>
+            <span className="bdots" aria-hidden="true"><span className="d" /><span className="d" /><span className="d" /></span>
+          </div>
+        </div>
+      ))}
+    </>
+  );
+}
+
+function TranscriptPanel({ items, aiOn, speaking = [] }) {
+  // 已有 partial 的人由 .seg.live 表达"正在说话", 提示条只兜还没出字的人
+  const liveNames = new Set(items.filter((it) => it.kind === "partial").map((it) => it.participantName));
+  const pending = (speaking || []).filter((n) => !liveNames.has(n));
+  const speakingBar = pending.length > 0 ? <SpeakingBar names={pending} /> : null;
   if (items.length === 0) {
     return (
-      <div className="hint">
-        暂无转写。
-        {!aiOn && <div>AI 转写当前已关闭，请点击顶栏「AI转写」开启后再试。</div>}
-        <div>若已开启，请说话或让远端说话。</div>
+      <div className="transcript-empty">
+        <div className="empty-title">暂无转写</div>
+        <div className="empty-sub">
+          {!aiOn
+            ? "AI 转写当前已关闭，请点击顶栏「AI转写」开启后再试。"
+            : "请说话或让远端说话。"}
+        </div>
+        {speakingBar && <hr className="empty-sep" />}
+        {speakingBar}
       </div>
     );
   }
@@ -2851,6 +3014,7 @@ function TranscriptPanel({ items, aiOn }) {
           <div className="txt">{it.isProcessing ? "…" : `${it.text}…`}</div>
         </div>
       ))}
+      {speakingBar}
     </div>
   );
 }

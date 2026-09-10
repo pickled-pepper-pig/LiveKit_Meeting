@@ -1510,6 +1510,41 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
   background: linear-gradient(90deg, rgba(242, 201, 76, .07), transparent 70%);
 }
 .seg.legacy-tail .txt { color: #efe4c4; }
+/* 「正在说话…」提示条(SpeakingBar): 复用 .seg.live 的行骨架(虚线分隔/弱化透明度),
+   只补充彩色身份圆点与弹跳动画 —— 与转写条目同一个视觉家族, 读作"这人马上出字"。 */
+.seg.live.speaking .head .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; }
+.seg.live.speaking .bdots { display: inline-flex; gap: 4px; margin-left: 2px; }
+.seg.live.speaking .bdots .d {
+  display: inline-block; flex: none;
+  width: 5px; height: 5px; border-radius: 50%;
+  background: var(--accent); opacity: .3;
+  animation: cap-speaking-dot 1.05s ease-in-out infinite;
+}
+.seg.live.speaking .bdots .d:nth-child(2) { animation-delay: .15s; }
+.seg.live.speaking .bdots .d:nth-child(3) { animation-delay: .3s; }
+@keyframes cap-speaking-dot { 0%, 60%, 100% { opacity: .3; transform: translateY(0); } 30% { opacity: 1; transform: translateY(-3px); } }
+@media (prefers-reduced-motion: reduce) {
+  .seg.live.speaking .bdots .d { animation: none; opacity: .7; }
+}
+
+/* 字幕空态: 主标题 + 浅色副文, 比 .hint 更克制, 不抢正在说话提示条的风头。 */
+.transcript-empty { padding: 6px 2px 4px; }
+.transcript-empty .empty-title { color: var(--muted); font-size: 13px; }
+.transcript-empty .empty-sub { color: #6b7280; font-size: 12px; margin-top: 4px; line-height: 1.55; }
+/* 空态 ↔ 提示条: 一根细虚线把"等待输入"和"已在说话"两个语义块分开, 避免视觉粘连。 */
+.transcript-empty .empty-sep {
+  margin: 12px -2px 0; height: 1px; border: 0;
+  background: repeating-linear-gradient(90deg, var(--border) 0 6px, transparent 6px 12px);
+  opacity: .6;
+}
+
+/* 「正在说话…」提示条的副行: 名字留在 .head 行(与转写条目头部同款),
+   "正在说话 + 弹跳点" 放到 .speaking-line 副行(与 .seg.live 虚线斜体区呼应)。 */
+.seg.live.speaking .speaking-line {
+  display: flex; align-items: center; gap: 8px;
+  margin-top: 4px;
+  color: var(--muted); font-style: italic; font-size: 12.5px;
+}
 /* 聊天弹幕(左下角浮层): 淡入 -> 停留 -> 慢慢淡出(时长与 JS 的 DANMAKU_MS 一致) */
 .danmaku-box {
   position: absolute; left: 16px; bottom: 64px; z-index: 7;
