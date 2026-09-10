@@ -31,7 +31,9 @@ import {
   listMeetingHistory,
   removeRecording,
   deleteMeetings,
+  removeRecordings,
 } from "../core/api/recording.js";
+import { message } from "../core/ui/message.jsx";
 
 const toneVar = (tone) =>
   tone === "live" ? "var(--danger)"
@@ -878,11 +880,16 @@ export default function MeetingHistory({ identity, onBack }) {
     }
   }, [pendingDelete, removing, load]);
 
-  // ---- 多选删除(整场连数据一起删) ----
-  // 只允许选"会议场次"行(kind=meeting, 有 meetingId); "仅录音"行(orphan)无场次可删,
-  // 其录音由抽屉里单条删除兜底。选中集合在翻页/刷新后可能与当页脱节, 但删除用的是
-  // 行本身的 meetingId, 不受分页影响。
-  const bulkRows = useMemo(() => rows.filter((r) => r.kind === "meeting" && r.meetingId != null), [rows]);
+  // ---- 多选删除 ----
+  // 两类行都可多选:
+  //   - meeting 行(kind=meeting, 有 meetingId): 删整场会议(转写/问答/聊天/参与人/录音)。
+  //   - orphan 行(kind=orphan, 仅录音无场次): 删该行名下所有录音(含 MinIO 文件)。
+  // 选中集合在翻页/刷新后可能与当页脱节, 但删除用的是行自身的数据(meetingId / recordings),
+  // 不受分页影响。
+  const bulkRows = useMemo(
+    () => rows.filter((r) => (r.kind === "meeting" && r.meetingId != null) || r.kind === "orphan"),
+    [rows]
+  );
   const bulkSelected = useMemo(
     () => bulkRows.filter((r) => selected.has(r.key)),
     [bulkRows, selected]
@@ -910,15 +917,50 @@ export default function MeetingHistory({ identity, onBack }) {
   const handleBulkDelete = useCallback(async () => {
     if (bulkRemoving || !bulkSelected.length) return;
     setBulkRemoving(true);
-    setDeleteError(null);
     try {
-      const ids = bulkSelected.map((r) => r.meetingId);
-      await deleteMeetings(ids);
+      const meetings = bulkSelected.filter((r) => r.kind === "meeting" && r.meetingId != null);
+      const orphans = bulkSelected.filter((r) => r.kind === "orphan");
+      // 孤儿行: 删该行名下所有录音(含 MinIO 文件)
+      const recIds = orphans.flatMap((r) => (r.recordings ?? []).map((x) => x.id));
+      // 会议行: 删整场会议(级联删转写/问答/聊天/参与人/录音)
+      const meetingIds = meetings.map((r) => r.meetingId);
+
+      let recDeleted = 0, recFailed = 0;
+      if (recIds.length) {
+        const rr = await removeRecordings(recIds);
+        recDeleted = Number(rr?.deleted ?? 0);
+        recFailed = Array.isArray(rr?.failed) ? rr.failed.length : 0;
+      }
+
+      let delCount = 0, missing = 0;
+      if (meetingIds.length) {
+        const res = await deleteMeetings(meetingIds);
+        delCount = Number(res?.deleted ?? 0);
+        missing = Array.isArray(res?.notFound) ? res.notFound.length : 0;
+      }
+
       setSelected(new Set());
       setBulkDeleteOpen(false);
+      // 组装提示: 孤儿(录音)与会议(整场)分别计数
+      const parts = [];
+      if (delCount || meetingIds.length) {
+        parts.push(
+          missing > 0
+            ? `已删除 ${delCount} 场会议，另有 ${missing} 场不存在（可能已删）`
+            : `已删除 ${delCount} 场会议`
+        );
+      }
+      if (recIds.length) {
+        parts.push(
+          recFailed > 0
+            ? `已删除 ${recDeleted} 段录音，另有 ${recFailed} 段失败`
+            : `已删除 ${recDeleted} 段录音`
+        );
+      }
+      if (parts.length) message.success(parts.join("；"));
       await load();
     } catch (e) {
-      setDeleteError(e.message);
+      message.error(`删除失败：${e.message}`);
       setBulkDeleteOpen(false);
     } finally {
       setBulkRemoving(false);
@@ -963,7 +1005,7 @@ export default function MeetingHistory({ identity, onBack }) {
             />
             {bulkSelected.length > 0 && (
               <button className="danger" onClick={() => setBulkDeleteOpen(true)} disabled={bulkRemoving}>
-                {bulkRemoving ? "删除中…" : `删除所选 ${bulkSelected.length} 场`}
+                {bulkRemoving ? "删除中…" : `删除所选 ${bulkSelected.length} 项`}
               </button>
             )}
             <button onClick={load}>刷新</button>
@@ -1002,8 +1044,8 @@ export default function MeetingHistory({ identity, onBack }) {
                         type="checkbox"
                         checked={allBulkChecked}
                         onChange={toggleSelectAll}
-                        aria-label="全选本页会议"
-                        title={bulkRows.length ? "全选/取消本页会议" : "仅会议场次可多选删除"}
+                        aria-label="全选本页会议/录音"
+                        title={bulkRows.length ? "全选/取消本页会议与录音" : "本页无可多选删除的项"}
                       />
                     </th>
                     <th>时间</th>
@@ -1018,7 +1060,8 @@ export default function MeetingHistory({ identity, onBack }) {
                 </thead>
                 <tbody>
                   {rows.map((r) => {
-                    const selectable = r.kind === "meeting" && r.meetingId != null;
+                    // 会议行(有场次)与孤儿行(仅录音)都可多选删除
+                    const selectable = (r.kind === "meeting" && r.meetingId != null) || r.kind === "orphan";
                     return (
                       <tr
                         key={r.key}
@@ -1121,7 +1164,7 @@ export default function MeetingHistory({ identity, onBack }) {
           onConfirm={handleBulkDelete}
           onCancel={() => setBulkDeleteOpen(false)}
         >
-          <p>确定要删除这 <b>{bulkSelected.length}</b> 场会议吗？每场的转写、问答、聊天、参与人与录音（含录音文件）都会一并删除，<b>不可恢复</b>。</p>
+          <p>确定要删除这 <b>{bulkSelected.length}</b> 项吗？会议场次会连同转写、问答、聊天、参与人与录音（含录音文件）一并删除；仅录音行会删除其名下全部录音。<b>不可恢复</b>。</p>
           <ul className="bulk-delete-list">
             {bulkSelected.map((r) => (
               <li key={r.key}>

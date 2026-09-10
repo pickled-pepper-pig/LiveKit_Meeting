@@ -116,6 +116,20 @@ export const removeRecording = (id, { room } = {}) => {
 };
 
 /**
+ * 按 id 批量删除录音(含 MinIO 文件)。孤儿(仅录音)行多选删除走这里。
+ * 经 token-service 透传 egress-ctl 的 /api/recordings/bulk-delete。
+ * @param {number[]} ids
+ * @returns {Promise<{deleted:number, skipped:number[], failed:Array}>}
+ */
+export const removeRecordings = (ids) =>
+  req("/api/recordings/bulk-delete", {
+    method: "POST",
+    // 与 deleteMeetings 同理: 这里传对象即可, req() 内部会 JSON.stringify 一次。
+    body: { ids },
+    timeout: 25000,
+  });
+
+/**
  * 批量删除会议场次(历史页多选删除): 整场连转写/问答/聊天/参与人/录音(含 MinIO 文件)一起删。
  * 走 token-service /api/meetings/delete —— 它会先经 gateway 级联删会议数据, 再经
  * egress-ctl 删该场次名下的录音文件。
@@ -125,7 +139,10 @@ export const removeRecording = (id, { room } = {}) => {
 export const deleteMeetings = (meetingIds) =>
   req("/api/meetings/delete", {
     method: "POST",
-    body: JSON.stringify({ meetingIds }),
+    // 这里传对象即可: req() 内部会 JSON.stringify 一次。若在此处先 stringify,
+    // req() 会再包一层, 服务端 JSON.parse 得到的是字符串而非对象 -> 读不到 meetingIds
+    // (症状: 历史页多选删除报 "meetingIds is required")。
+    body: { meetingIds },
     timeout: 25000,
   });
 
