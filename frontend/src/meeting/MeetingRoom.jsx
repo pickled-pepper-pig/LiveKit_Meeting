@@ -1477,12 +1477,6 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   }, [chatInput, identity, roomName]);
 
   // ---- 会议纪要问答/总结 ----
-  // 已确认字幕(final)口径: subInfo.received 是原始事件数(流式 partial 一句话几十条),
-  // 面板只展示 final, UI 统计一律用 final, 避免"已收251条却只见几条"的困惑
-  const finalTranscripts = useMemo(
-    () => transcripts.filter((t) => t.kind !== "partial" && t.text),
-    [transcripts]
-  );
   // 服务端转写历史(整场会议的持久化记录). 实时字幕只含"本页面打开后"收到的事件,
   // 刷新/晚入会会缺前半段, 故问答上下文 = 历史 ∪ 实时(按 发言人+文本+时间 去重)。
   const [history, setHistory] = useState([]);
@@ -1634,6 +1628,15 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     }
     return [...map.values()].sort((a, b) => (a.endMs || 0) - (b.endMs || 0));
   }, [history, transcripts]);
+
+  // 「已确认 N 条」的口径: 与字幕面板**完全同源**(panelItems = 服务端历史 ∪ 实时 final)。
+  // 早前用的是"本页面订阅后收到的 final 数", 于是晚入会/刷新的人永远显示 1 条左右,
+  // 而同会议室其他人显示几十条 —— 面板内容明明一致, 只有这个数字不一致, 看着像字幕丢了。
+  // 排除 divider / vp 这类无正文的标记行。
+  const confirmedCount = useMemo(
+    () => panelItems.filter((it) => it.kind !== "partial" && it.text).length,
+    [panelItems]
+  );
 
   // 发过言的人(供问答-观点总结选人)
   const speakers = useMemo(() => {
@@ -2047,13 +2050,14 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
               )}
             </div>
           </div>
-          {/* 录制胶囊(常驻顶栏): 未录制=入口按钮; 录制中=红点+计时; 点击展开录制面板 */}
+          {/* 录制胶囊(常驻顶栏): 只反映**本人**那一路(录制是每人一路的私有操作)。
+              未录制=入口按钮; 录制中=红点+计时; 点击展开录制面板 */}
           <button
             className={`rec-pill${recording.active ? ` on ${recording.active.status}` : ""}`}
             title={
               recording.active
-                ? "会议录制中，点击查看录音列表"
-                : isHost ? "开始录制本次会议音频" : "录制（仅主持人可开始，点击查看录音）"
+                ? "你正在录制，点击查看我的录音"
+                : "开始录制本次会议音频（各人独立，互不可见）"
             }
             onClick={() => togglePanel("recording")}
           >
@@ -2329,10 +2333,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
                   <i />
                 </button>
               </div>
-              <div className="side-body">
-                <div className="hint" style={{ marginTop: 0, marginBottom: 12, color: subInfo.connected ? "#3ddc84" : "#e59" }}>
-                  {subInfo.connected ? `字幕通道已连接 · 已确认 ${finalTranscripts.length} 条` : "字幕通道未连接/重连中"}
-                </div>
+              <div className="side-notices">
               {/* 输入电平提示(常驻, 但只挑用户看得懂的状态说人话):
                   - 采集未启动: 红色 + 可操作指引(唯一需要告诉用户"该怎么办"的场景);
                   - 其它一切状态(正常说话/安静期/低增益设备)都不显示, 不刷专业计数。
@@ -2382,7 +2383,12 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
                   {capNotice.text}
                 </div>
               )}
-              <TranscriptPanel items={panelItems} aiOn={aiTranscribe} speaking={speakingNow} />
+              </div>
+              <div className="side-body">
+                <div className="hint" style={{ marginTop: 0, marginBottom: 12, color: subInfo.connected ? "#3ddc84" : "#e59" }}>
+                  {subInfo.connected ? `字幕通道已连接 · 已确认 ${confirmedCount} 条` : "字幕通道未连接/重连中"}
+                </div>
+                <TranscriptPanel items={panelItems} aiOn={aiTranscribe} speaking={speakingNow} />
               </div>
             </>
           )}
@@ -2657,7 +2663,6 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
                 active={recording.active}
                 elapsedMs={recording.elapsedMs}
                 recordings={recording.recordings}
-                isHost={isHost}
                 busy={recording.busy}
                 pendingDelete={recording.pendingDelete}
                 onStart={recording.start}

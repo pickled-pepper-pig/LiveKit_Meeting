@@ -337,12 +337,26 @@ const server = createServer(async (req, res) => {
     }
     return;
   }
-  // POST /api/recording/stop    body {room} 或 {egressId}
+  // POST /api/recording/stop    body {room, operator?} 或 {egressId}
+  //   operator 传入时只停该发起人自己发起的录制(录制是每人一路的私有操作)。
   if (req.method === "POST" && url.pathname === "/api/recording/stop") {
     try {
-      const { room, egressId } = await readJsonBody(req);
-      const result = await recording.stop({ room, egressId });
+      const { room, egressId, operator } = await readJsonBody(req);
+      const result = await recording.stop({ room, egressId, operator });
       json(res, 200, result);
+    } catch (err) {
+      json(res, err.httpStatus ?? 500, { error: err.message });
+    }
+    return;
+  }
+  // POST /api/recording/stop-all  body {room}
+  //   结束会议销毁房间前用: 录制是"每人一路", 该房间可能同时有多路, 必须全部收尾,
+  //   否则 deleteRoom 会连带掐断其余几路、那些人的录音永久丢失。
+  if (req.method === "POST" && url.pathname === "/api/recording/stop-all") {
+    try {
+      const { room } = await readJsonBody(req);
+      if (!room) throw Object.assign(new Error("missing room"), { httpStatus: 400 });
+      json(res, 200, await recording.stopAllInRoom(room));
     } catch (err) {
       json(res, err.httpStatus ?? 500, { error: err.message });
     }
@@ -363,20 +377,24 @@ const server = createServer(async (req, res) => {
     return;
   }
   // GET /api/recordings/:id/url -> presigned 试听/下载 URL
+  //   ?operator= 由 token-service 按验签身份注入: 录音仅发起人可听(空 = 无令牌的历史页路径)。
   const mUrl = url.pathname.match(/^\/api\/recordings\/(\d+)\/url$/);
   if (req.method === "GET" && mUrl) {
     try {
-      json(res, 200, await recording.getUrl(mUrl[1]));
+      json(res, 200, await recording.getUrl(mUrl[1], url.searchParams.get("operator") || undefined));
     } catch (err) {
       json(res, err.httpStatus ?? 500, { error: err.message });
     }
     return;
   }
-  // DELETE /api/recordings/:id -> 删除录制(含 MinIO 对象); 权限由 token-service 校验
+  // DELETE /api/recordings/:id -> 删除录制(含 MinIO 对象)。
+  //   ?operator= 由 token-service 按验签身份注入: 非空时做归属校验(只能删自己发起的)。
+  //   会中删除已改为"仅发起人可删"(录制是每人一路的私有内容, 主持人也不该删别人的),
+  //   历史页(房间已消失)无令牌 -> operator 为空 -> 放行 + 审计(由 token-service 决定)。
   const mDel = url.pathname.match(/^\/api\/recordings\/(\d+)$/);
   if (req.method === "DELETE" && mDel) {
     try {
-      json(res, 200, await recording.remove(mDel[1]));
+      json(res, 200, await recording.remove(mDel[1], url.searchParams.get("operator") || undefined));
     } catch (err) {
       json(res, err.httpStatus ?? 500, { error: err.message });
     }

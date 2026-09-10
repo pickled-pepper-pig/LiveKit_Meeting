@@ -149,14 +149,37 @@ export class RecordingService {
     }
   }
 
+  /**
+   * 录制归属校验: 录制是"每人一路"的私有操作, 只有发起人能停/听/删。
+   *
+   * 两种放行是有意为之:
+   *   - operator 为空: 系统路径(结束会议收尾、历史页无令牌的操作)或内部运维口子,
+   *     没有可信身份可比, 交由调用方(token-service)在自己的层做权限判断;
+   *   - rec.operator 为空: 该列上线前的旧数据无归属, 若一律拒绝, 老录音会永久无人能动。
+   */
+  _assertOwner(rec, operator, action) {
+    if (!operator || !rec.operator) return;
+    if (rec.operator !== operator) {
+      throw Object.assign(
+        new Error(`该录制由 ${rec.operator} 发起，你无权${action}`),
+        { httpStatus: 403 }
+      );
+    }
+  }
+
   async start({ room, title, operator }) {
     if (!room) throw Object.assign(new Error("missing room"), { httpStatus: 400 });
     await this.ensureBucket();
-    const active = await this.store.findActiveByRoom(room);
+    // "每人一路": 同房间同一个人只能有一路进行中; 不同人各自独立(整场混音内容相同,
+    // 但发起/停止/可见性都归各自)。operator 缺失时退回房间级判定, 保持旧的安全兜底。
+    const active = await this.store.findActiveByRoom(room, operator ?? null);
     if (active) {
-      throw Object.assign(new Error(`room ${room} 已有进行中录制 #${active.id} (${active.status})`), { httpStatus: 409 });
+      throw Object.assign(new Error(`你在此房间已有进行中录制 #${active.id} (${active.status})`), { httpStatus: 409 });
     }
-    const key = `recordings/${safeRoomName(room)}/${new Date().toISOString().slice(0, 10)}-${Date.now()}.mp3`;
+    // 对象 key 带上发起人: 同一秒内多人各自开录时, 仅靠时间戳会撞同一个 key
+    // (后启动的 egress 覆盖前一个的文件, 表现为"两个人的录音是同一份")。
+    const owner = safeRoomName(operator ?? "unknown");
+    const key = `recordings/${safeRoomName(room)}/${new Date().toISOString().slice(0, 10)}-${Date.now()}-${owner}.mp3`;
     // RoomCompositeEgress: audioOnly + MP3 文件输出, 落盘走 egress 配置的默认 storage(MinIO)
     const info = await this.egress.startRoomCompositeEgress(
       room,
@@ -170,16 +193,18 @@ export class RecordingService {
     return { id, room, meetingId, egressId: info.egressId, filePath: key, status: "recording" };
   }
 
-  async stop({ room, egressId }) {
+  async stop({ room, egressId, operator }) {
     let rec = null;
     if (egressId) rec = await this.store.findByEgressId(egressId);
-    else if (room) rec = await this.store.findActiveByRoom(room);
-    // 没有 active 记录时, 若该房间最新一条已是终态(egress_ended 先到), 也返回其状态而非 404
+    // 按房间找"我这一路"的进行中录制: 不带 operator 会停掉别人的录制。
+    else if (room) rec = await this.store.findActiveByRoom(room, operator ?? null);
+    // 没有 active 记录时, 若该房间(本人)最新一条已是终态(egress_ended 先到), 也返回其状态而非 404
     if (!rec && room) {
-      const latest = (await this.store.list({ room, limit: 1 }))[0];
-      if (latest) rec = latest;
+      const mine = (await this.store.list({ room, limit: 50 })).filter((r) => !operator || !r.operator || r.operator === operator);
+      if (mine[0]) rec = mine[0];
     }
     if (!rec) throw Object.assign(new Error("没有进行中的录制"), { httpStatus: 404 });
+    this._assertOwner(rec, operator, "停止");
     // 已是终态: 直接返回真实状态, 不再重复 stop
     if (["completed", "failed", "aborted"].includes(rec.status)) {
       return { id: rec.id, status: rec.status, note: "录制已结束" };
@@ -200,12 +225,13 @@ export class RecordingService {
    * 录制列表(轻量): 不签 presigned URL —— URL 只对"即将播放"的单条按需签
    * (GET /api/recordings/:id/url)。列表逐条签会让每次轮询/每次打开历史页
    * 都随 completed 条数线性做 S3 签名, 数据量一大就是明显的浪费。
-   * @param {{ room?: string, meetingId?: number, withUrl?: boolean }} [opts]
+   * @param {{ room?: string, meetingId?: number, operator?: string, withUrl?: boolean }} [opts]
    *   meetingId 透传给 store 做 SQL 层过滤(历史会议页按场次取录音)。
+   *   operator 透传给 store 做发起人过滤(录制仅发起人可见)。
    *   withUrl=true 仅留给测试/特殊场景验证 presign 链路, 默认 false。
    */
-  async list({ room, meetingId, withUrl = false } = {}) {
-    const rows = await this.store.list({ room, meetingId });
+  async list({ room, meetingId, operator, withUrl = false } = {}) {
+    const rows = await this.store.list({ room, meetingId, operator });
     for (const r of rows) {
       if (withUrl && r.status === "completed" && r.filePath) {
         try {
@@ -219,9 +245,10 @@ export class RecordingService {
     return rows;
   }
 
-  async getUrl(id) {
+  async getUrl(id, operator) {
     const rec = await this.store.getById(Number(id));
     if (!rec) throw Object.assign(new Error("recording not found"), { httpStatus: 404 });
+    this._assertOwner(rec, operator, "收听");
     if (rec.status !== "completed") {
       throw Object.assign(new Error(`录制状态为 ${rec.status}, 尚不可播放(completed 才有文件)`), { httpStatus: 409 });
     }
@@ -237,9 +264,10 @@ export class RecordingService {
    * 对象还在 MinIO 白占空间且没人知道"的孤儿文件。对象已不存在视为成功(幂等)。
    * 进行中的录制不允许删(egress 还在跑, 删了 webhook 收尾会找不到行), 必须先停止。
    */
-  async remove(id) {
+  async remove(id, operator) {
     const rec = await this.store.getById(Number(id));
     if (!rec) throw Object.assign(new Error("recording not found"), { httpStatus: 404 });
+    this._assertOwner(rec, operator, "删除");
     if (isRecordingLive(rec.status)) {
       throw Object.assign(
         new Error(`录制处于 ${rec.status}，请先停止录制再删除`),
@@ -300,6 +328,27 @@ export class RecordingService {
       }
     }
     return out;
+  }
+
+  /**
+   * 停掉某房间的**全部**进行中录制(结束会议销毁房间前调用)。
+   *
+   * 录制改成"每人一路"后, 同一房间可能同时有多路; 只停 TOP 1 会让其余几路被
+   * deleteRoom 连带掐断, 文件未落盘 => 那些人的录音永久丢失(对账只能标 failed)。
+   * @returns {Promise<{stopped:number}>}
+   */
+  async stopAllInRoom(room) {
+    const rows = await this.store.listActiveByRoom(room);
+    let stopped = 0;
+    for (const rec of rows) {
+      try {
+        await this.stop({ egressId: rec.egressId });
+        stopped++;
+      } catch (err) {
+        this.log(`[recording] stopAllInRoom 跳过 #${rec.id}: ${err.message}`);
+      }
+    }
+    return { stopped, total: rows.length };
   }
 
   /**

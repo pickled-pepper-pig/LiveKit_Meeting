@@ -499,8 +499,8 @@ const LIVE_RECORDING_STATUSES = new Set(["starting", "recording", "stopping"]);
  *
  * 为什么必须: 录制是 RoomCompositeEgress, 绑在房间上。房间销毁会连带掐断 egress,
  * 若文件还没落盘就销毁, 这段录音就永久丢了(对账也只会标 failed)。
- * 这里先调 egress-ctl 的 stop(它内部 findActiveByRoom + stopEgress 正常收尾),
- * 再轮询直到该房间没有"进行中"录制(全收敛为 completed/failed/aborted)或超时。
+ * 录制已改为"每人一路", 同一房间可能同时有多路, 故走 stop-all 一次停干净
+ * (原先的 /api/recording/stop 只停该房间任意一路, 会漏掉其余人的录音)。
  *
  * 容错: egress-ctl 不可用(404/网络失败/超时)一律不阻塞结束会议 —— 录制收尾有
  * webhook 与对账兜底, 结束会议本身不该因录制服务抖动而失败。
@@ -509,20 +509,20 @@ const LIVE_RECORDING_STATUSES = new Set(["starting", "recording", "stopping"]);
 async function stopRecordingBeforeDeleteRoom(room) {
   const hadRecording = await (async () => {
     try {
-      const r = await gwFetch(`${EGRESS_CTL_HTTP}/api/recording/stop`, {
+      const r = await gwFetch(`${EGRESS_CTL_HTTP}/api/recording/stop-all`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ room }),
         signal: AbortSignal.timeout(6000),
       });
-      // 404(无进行中录制)视为无需处理; 其余非 2xx 也仅告警, 不阻塞
       if (!r.ok && r.status !== 404) {
         const j = await r.json().catch(() => ({}));
         console.warn(`[moderate] 停录制失败(忽略, 依赖 webhook/对账) room=${room}: ${j.error || `HTTP ${r.status}`}`);
         return false;
       }
-      // 200/404 都说明"尝试停"过; 404 意味着本来就没有进行中录制
-      return r.status === 200;
+      // 只要真的停掉了至少一路, 才需要等收尾; stopped=0 说明本来就没有进行中录制
+      const j = await r.json().catch(() => ({}));
+      return Number(j.stopped ?? 0) > 0;
     } catch (e) {
       console.warn(`[moderate] 停录制请求异常(忽略) room=${room}: ${e.message}`);
       return false;
@@ -1048,12 +1048,16 @@ async function handleRequest(req, res) {
     }
   }
 
-  // ---- 会议录制(代理 egress-ctl, 启停需主持人权限) ----
+  // ---- 会议录制(代理 egress-ctl, 录制是"每人一路"的私有操作) ----
   // 浏览器只与 token-service 同源通信, 由本服务转发到 egress-ctl(:18889):
-  //   POST /api/recording/start|stop  -> 验签 join token + 主持人双条件后转发(主持人专用)
-  //   GET  /api/recordings[?room]     -> 全员可看(录制列表)
-  //   GET  /api/recordings/:id/url    -> 全员可看(presigned 试听/下载)
+  //   POST /api/recording/start|stop  -> 验签 join token 后注入 operator, 各自只管自己那一路
+  //   GET  /api/recordings[?room]     -> 会中带令牌时只返回本人发起的录制
+  //   GET  /api/recordings/:id/url    -> 同上, 仅发起人可试听
   // 转发时透传 egress-ctl 的原始状态码与 JSON(409 已有录制 / 404 无进行中等语义由前端处理)。
+  //
+  // operator 一律由本服务按验签身份注入, 绝不采信请求里自报的 operator/caller。
+  // 拿不到令牌(历史会议页 —— 不在会中, 没有 join token)时不注入, 退回该接口原有语义:
+  // 房间已消失则放行并记审计。这是"无可信身份可校验"的取舍, 由 Phase 5-B(session)关闭。
   if (url.pathname.startsWith("/api/recording")) {
     const send = (code, obj) => {
       res.writeHead(code, { "Content-Type": "application/json" });
@@ -1087,14 +1091,18 @@ async function handleRequest(req, res) {
     }
 
     // 删除: DELETE /api/recordings/:id?room=
-    //   带 join token(会议室内的删除): 双条件主持人校验, 校验失败即拒;
-    //   不带 token 但房间仍在(历史页删进行中会议的录音): 403 —— 原先靠自报 caller
-    //   校验(虽可伪造但会拦截绝大多数误操作), 不能因"没有可信身份"反而直接放行;
-    //   不带 token 且房间已消失(历史页删已结束会议的录音): host 只存在于 LiveKit
-    //   房间 metadata, 无从校验, 放行但记审计日志 —— 由 Phase 5-B(session)关闭,
-    //   本步(LiveKit 权限化)只覆盖"会中"场景。
+    //   录制是"每人一路"的私有内容 -> 会中删除只认发起人本人(不再限主持人):
+    //   带 join token(会中删除): 取验签身份注入 operator, 由 egress-ctl 的归属校验判定
+    //     "只能删自己发起的"(非发起人删别人的会拿 403);
+    //   不带 token 但房间仍在(历史页删进行中会议的录音): 403 —— 会议进行中必须回会议室
+    //     由发起人在会中删除, 不能让页面用自报身份绕过;
+    //   不带 token 且房间已消失(历史页删已结束会议的录音): 无从可信识别访问者, 放行但记
+    //     审计(ActorKnown=0) —— 由 Phase 5-B(session)关闭, 本步只覆盖"会中"场景。
     const mDel = url.pathname.match(/^\/api\/recordings\/(\d+)$/);
     let delAudit = null;
+    // 转发给 egress-ctl 的最终 URL: 默认原样; 只读接口与"会中删除"会改写 query 注入 operator。
+    // 提到 DELETE 分支之前声明 —— 删除分支需要写它, 而它在只读注入逻辑之前执行。
+    let forwardUrl = req.url;
     if (req.method === "DELETE" && mDel) {
       const room = String(url.searchParams.get("room") ?? "").trim();
       let note = "无 join token 且房间已消失(历史录音), 未校验";
@@ -1111,13 +1119,13 @@ async function handleRequest(req, res) {
         }
       }
       if (auth && meta) {
-        if (!meta.host) return send(403, { error: "本场会议尚未指定主持人，暂时无法删除录音" });
-        if (!auth.admin || meta.host !== auth.identity) return send(403, { error: "仅主持人可删除录音" });
-        note = `主持人校验通过(${auth.identity})`;
+        // 会议进行中: 必须带有效令牌, 身份透传给 egress-ctl 做归属校验(只能删自己录的)。
+        note = `会中删除, 归属校验交由 egress-ctl(${auth.identity})`;
         delActor = auth.identity;
         delActorKnown = true;
+        forwardUrl = `${url.pathname}?${new URLSearchParams({ ...Object.fromEntries(url.searchParams), operator: auth.identity })}`;
       } else if (!auth && meta) {
-        return send(403, { error: "会议进行中，请在会议室内由主持人删除本场录音" });
+        return send(403, { error: "会议进行中，请在会议室内由录音发起人删除本场录音" });
       }
       // 403 分支在上面已经 return, 不会走到这里 —— 所以落到这里的删除要么校验通过,
       // 要么就是历史录音的"无从校验"路径(ActorKnown=0 如实标出)。
@@ -1132,7 +1140,23 @@ async function handleRequest(req, res) {
       };
     }
 
-    const target = EGRESS_CTL_HTTP + req.url;
+    // 只读接口(列表 / 试听): 注入可信发起人, 由 egress-ctl 在 SQL 侧只返回本人那几路。
+    // 用 readIdentity 而非 verifyJoinToken —— 列表/试听本就是按 query 里的 room 取数,
+    // 不要求令牌房间与之匹配(历史页 room 也可能指向已消失的房间); 而注入 operator 后
+    // 最坏情况也只是"拿到自己在别的房间的录音", 别人的数据不会下发。
+    // 客户端自带的 operator 一律丢弃, 否则前端可以随便改个身份绕过归属过滤。
+    const isList = req.method === "GET" && url.pathname === "/api/recordings";
+    const isUrl = req.method === "GET" && /^\/api\/recordings\/\d+\/url$/.test(url.pathname);
+    if (isList || isUrl) {
+      const who = await readIdentity(req);
+      const q = new URLSearchParams(url.search);
+      q.delete("operator");
+      if (who) q.set("operator", who.identity);
+      const qs = q.toString();
+      forwardUrl = url.pathname + (qs ? `?${qs}` : "");
+    }
+
+    const target = EGRESS_CTL_HTTP + forwardUrl;
     try {
       const r = await gwFetch(target, {
         method: req.method,

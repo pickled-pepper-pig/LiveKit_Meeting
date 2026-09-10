@@ -821,14 +821,27 @@ export default function MeetingHistory({ identity, onBack }) {
     setError(null);
     try {
       const d = await listMeetingHistory({ page, pageSize, from: fromMs, to: toMs, q });
-      setRows(d.rows ?? []);
+      // 录音"仅发起人可见可听": 历史页不在会中、没有 join token, 无法像会中那样由服务端
+      // 按验签身份过滤, 只能在此用当前用户名(identity, 自报)对当页各行名下的录音做过滤。
+      // operator 为 NULL(该列上线前的旧录音)时保留展示, 不凭空隐藏。
+      // recCount 随之重算, 抽屉/批量删除都读 row.recordings, 因此三处口径自动一致。
+      const me = (identity ?? "").trim();
+      const visibleRows = me
+        ? (d.rows ?? []).map((r) => {
+            const mine = (r.recordings ?? []).filter((x) => !x.operator || x.operator === me);
+            return mine.length === (r.recordings ?? []).length
+              ? r
+              : { ...r, recordings: mine, recCount: mine.length };
+          })
+        : (d.rows ?? []);
+      setRows(visibleRows);
       setTotal(d.total ?? 0);
     } catch (e) {
       setError(e.message);
     } finally {
       setLoading(false);
     }
-  }, [page, pageSize, fromMs, toMs, q]);
+  }, [page, pageSize, fromMs, toMs, q, identity]);
 
   useEffect(() => { load(); }, [load]);
 

@@ -63,18 +63,23 @@ export default function useRecording({
         roomCreatedAtMs: roomCreatedAtRef.current,
       });
       // 录制仅自己可见: 列表只显示本人发起的录制(operator === 我的 identity)。
-      // 历史会议页读全量不受影响(那里走 getMeetingQa/历史接口, 不经本 Hook)。
+      // 服务端(token-service 注入验签身份 -> egress-ctl SQL 侧过滤)已经做了同一件事,
+      // 这里再过滤一次是为了"身份已知但服务端未按 operator 返回"的窗口期: 令牌签发前
+      // 的入会首屏、以及服务回滚到旧版本时, 都不能把别人的录制横幅/停止按钮渲染出来。
       // operator 为 NULL(旧数据)时回退显示, 避免老录制凭空消失。
       const self = identityRef.current;
       const mine = self ? visible.filter((r) => !r.operator || r.operator === self) : visible;
       setRecordings(mine);
-      const cur = activeRecording(list);
+      // 进行中状态只看"我这一路": 取全量会让 B 看到 A 发起的录制, 并给出一个
+      // 点了就报 403/404 的「停止」按钮(录制已改成每人一路的私有操作)。
+      const cur = activeRecording(mine);
       setActive((prev) => {
         // 状态未变则复用旧引用, 避免每秒计时被无关数据打断
         if (prev && cur && prev.id === cur.id && prev.status === cur.status) return prev;
         return cur;
       });
-      // 返回本轮计数, 供手动刷新给出确切反馈(计数不必等列表重渲染)
+      // 返回本轮计数, 供手动刷新给出确切反馈(计数不必等列表重渲染)。
+      // hidden = 本轮及以前的录音中不属于我的部分(别人的录制 + 上一场残留)。
       return { total: list.length, shown: mine.length };
     } catch (e) {
       // 录制服务未起(egress-ctl 未部署)属可容忍状态: 提示一次即可,

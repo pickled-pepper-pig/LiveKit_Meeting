@@ -1105,6 +1105,15 @@ kbd {
   padding: 10px 12px;
   border-bottom: 1px solid var(--border);
 }
+/* 字幕面板顶部的诊断提示区(无采集/能力缺失/链路状态/回声防护/字幕未出等):
+   与 vp-bar 同为 .side 的兄弟节点, flex:none 常驻滚动区外 —— 滚动字幕时这些
+   提示始终置顶可见。只有有提示时才占空间, 平时不渲染不占高度。 */
+.side-notices {
+ flex: none;
+ padding: 8px 12px 2px;
+ border-bottom: 1px solid var(--border);
+}
+.side-notices .hint { margin-bottom: 6px; }
 .vp-bar .vp-icon { flex: none; font-size: 14px; filter: grayscale(1) opacity(.7); }
 .vp-bar .vp-name { flex: none; font-size: 13px; color: var(--fg); }
 .vp-bar .vp-desc {

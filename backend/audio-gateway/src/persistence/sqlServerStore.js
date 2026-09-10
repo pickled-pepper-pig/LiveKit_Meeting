@@ -162,6 +162,10 @@ function buildDDL(pfx) {
   `IF COL_LENGTH(N'dbo.${pfx}Recording', N'MeetingId') IS NOT NULL
      AND NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Recording_Meeting' AND object_id = OBJECT_ID(N'dbo.${pfx}Recording'))
      CREATE INDEX IX_Recording_Meeting ON dbo.${pfx}Recording (MeetingId, StartedAt);`,
+  // 历史页行集要 SELECT r.Operator 做"仅发起人可见"过滤, 而列不存在是编译期错误(整条语句失败)。
+  // 该列由 egress-ctl 建, 但表可能是本服务先建的(见上方幂等建表), 故这里同样幂等补列。
+  `IF COL_LENGTH(N'dbo.${pfx}Recording', N'Operator') IS NULL
+     ALTER TABLE dbo.${pfx}Recording ADD Operator NVARCHAR(128) NULL;`,
   // AuditLog (Phase 5 审计). 写入方是 token-service(它才有可信的操作者身份:
   // join token 验签后的 identity), 但 token-service 刻意不引入 mssql 依赖 ——
   // 经 POST /audit 走本服务落库, 与本服务已有的 gwFetch 出站方向一致。
@@ -367,8 +371,10 @@ FROM @rows r
 ORDER BY r.StartedAt DESC OFFSET @off ROWS FETCH NEXT @size ROWS ONLY;
 
 -- 3) 当页各行名下的录音(点开抽屉即可用, 历史页无需再拉全量录音)
+--    RecOperator: 录制发起人, 供历史页做"仅发起人可见"过滤(早期行 NULL 时前端保留展示)
 SELECT p.RowKey, r.Id, r.RoomName, r.MeetingId, r.Status, r.FilePath, r.FileSize,
-       r.DurationMs, r.Title, r.Error, r.StartedAt AS RecStartedAt, r.EndedAt AS RecEndedAt
+       r.DurationMs, r.Title, r.Error, r.Operator AS RecOperator,
+       r.StartedAt AS RecStartedAt, r.EndedAt AS RecEndedAt
 FROM (SELECT * FROM @rows ORDER BY StartedAt DESC OFFSET @off ROWS FETCH NEXT @size ROWS ONLY) p
 JOIN dbo.${pfx}Recording r ON ${buildBelongsSql(pfx)}
 ORDER BY p.StartedAt DESC, r.StartedAt ASC;`;
@@ -953,6 +959,8 @@ export class SqlServerTranscriptStore {
           durationMs: r.DurationMs != null ? Number(r.DurationMs) : null,
           title: r.Title,
           error: r.Error,
+          // 录制发起人: 历史页据此只显示本人发起的录音(旧数据 NULL 时保留展示)
+          operator: r.RecOperator ?? null,
           startedAt: r.RecStartedAt,
           endedAt: r.RecEndedAt,
         });

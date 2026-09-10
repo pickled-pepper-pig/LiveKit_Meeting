@@ -1,13 +1,18 @@
 // 录制面板(侧边栏 panel="recording" 的内容)
 //
-// 上半区: 当前进行中的录制 + 启停按钮(仅主持人可操作, 全员可见)
-// 下半区: 本房间录制列表, completed 内嵌 <audio> 试听 + 下载
+// 上半区: 当前进行中的录制 + 启停按钮
+// 下半区: 本人的录制列表, completed 内嵌 <audio> 试听 + 下载
+//
+// 录制是"每人一路"的私有操作: 同房间每个人各自开各自的(内容都是整场混音),
+// 面板/顶栏胶囊只反映本人那一路, 列表也只列本人发起的录制 —— 服务端按验签身份过滤,
+// 别人的录制行根本不会下发。
 //
 // presigned URL: 列表接口不返回 downloadUrl; 每行进入可视区才按需签一条
 // (useSignedAudioUrl), 播放失败(链接过期)点"重新获取"重签。
 //
-// 删除: 二次确认后删除记录 + MinIO 文件; 进行中的录音不提供删除(后端也会拒),
-// 面板内的删除按钮仅主持人可见(token-service 会再校验一次)。
+// 删除: 二次确认后删除记录 + MinIO 文件; 进行中的录音不提供删除(后端也会拒)。
+// 删除权与录制权一致 = 仅发起人: 列表里本就只有本人的录音, 故每行都给删除按钮
+// (token-service 注入验签身份 -> egress-ctl 做归属校验, 前端不做二次判定)。
 import React, { useEffect, useState } from "react";
 import ConfirmDialog from "./ConfirmDialog.jsx";
 import useSignedAudioUrl from "./useSignedAudioUrl.js";
@@ -132,7 +137,6 @@ export default function RecordingPanel({
   active,
   elapsedMs,
   recordings,
-  isHost,
   busy,
   pendingDelete,
   onStart,
@@ -156,9 +160,10 @@ export default function RecordingPanel({
     // 失败(refresh 内部已 toast 并返回 null)时不报"已更新", 避免与错误提示矛盾
     if (res) {
       const hidden = res.total - res.shown;
+      // hidden 含两类: 上一场残留 + 同房间别人发起的录制 —— 不细分, 统一说"未显示"
       setRefreshMsg(hidden > 0
-        ? `已更新 · 本轮 ${res.shown} 条(已隐藏上一场 ${hidden} 条)`
-        : `已更新 · 本轮录音 ${res.shown} 条`);
+        ? `已更新 · 我的录音 ${res.shown} 条(另有 ${hidden} 条未显示)`
+        : `已更新 · 我的录音 ${res.shown} 条`);
     }
   };
   useEffect(() => {
@@ -209,14 +214,14 @@ export default function RecordingPanel({
         </div>
       </div>
 
-      {/* 本房间录制列表 */}
+      {/* 本人的录制列表 */}
       <div className="rec-list-head">
-        <span>本房间录音</span>
+        <span>我的录音</span>
         <button
           className={`rec-refresh${refreshing ? " spinning" : ""}`}
           onClick={doRefresh}
           disabled={refreshing}
-          title="立即重新拉取本房间录音列表"
+          title="立即重新拉取我的录音列表"
         >
           <svg className="rec-refresh-ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden="true">
             <path d="M20 11a8 8 0 1 0-2.3 6" />
@@ -227,14 +232,14 @@ export default function RecordingPanel({
       </div>
       {refreshMsg && <div className="rec-refresh-hint">{refreshMsg}</div>}
       {recordings.length === 0 ? (
-        <div className="hint">还没有录音。主持人点「开始录制」后，会议全部音频会混音存成 MP3。</div>
+        <div className="hint">还没有你的录音。点「开始录制」后，会议全部音频会混音存成 MP3；其他成员各自录制的内容不会出现在这里。</div>
       ) : (
         <div className={`rec-list${refreshing ? " refreshing" : ""}`}>
           {recordings.map((r) => (
             <RecordingRow
               key={r.id}
               rec={r}
-              canDelete={isHost}
+              canDelete
               deleting={pendingDelete?.id === r.id}
               onDelete={onDelete}
             />

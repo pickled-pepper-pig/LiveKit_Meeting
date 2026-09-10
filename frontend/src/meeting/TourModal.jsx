@@ -50,7 +50,7 @@ export const TOUR_STEPS = [
     // 改圈 tab 而非顶栏胶囊, 因为顶栏胶囊会在工具栏说明里再提一次, 不重复圈。
     id: "rec", icon: "⏺", target: "[data-tour=tab-recording]", place: "bottom",
     panel: "recording", title: "会议录音",
-    desc: "点这里切到录制标签。主持人点「开始录制」后，整场会议的声音会混音存成 MP3；录制中顶栏会出现红点 + 计时，这里列表里也会多出对应的条目。录完的文件可以在线试听、下载或删除。",
+    desc: "点这里切到录制标签。点「开始录制」后，整场会议的声音会混音存成 MP3；录制中顶栏会出现红点 + 计时，这里列表里也会多出对应的条目。每个人各自录制、互相看不到，录完的文件只有发起人能试听、下载或删除。",
   },
   {
     id: "chat", icon: "📝", target: "[data-tour=tab-chat]", place: "bottom",
