@@ -27,6 +27,8 @@ import Markdown from "./Markdown.jsx";
 import useRecording from "./useRecording.js";
 import { fmtClock, reportChat, getMeetingAi, updateMeetingAiItem, getMeetingChat } from "../core/api/recording.js";
 import { setJoinToken, clearJoinToken, configureTokenRefresh, authedFetch } from "../core/api/joinToken.js";
+// 头像色板/首字母: 与历史页共用同一实现(同一人在会内/回看处颜色一致)
+import { avColor, avInitial } from "./avatarColor.js";
 
 async function fetchToken(room, identity) {
   const res = await fetch("/api/token", {
@@ -69,15 +71,6 @@ const AUDIO_CONSTRAINTS = {
   autoGainControl: true,
   channelCount: 1,
 };
-
-// 头像色板(Jitsi 用身份哈希取色, 同一人各处颜色一致)
-const AV_COLORS = ["#4a69bd", "#6ab04c", "#e58e26", "#c23616", "#8e44ad", "#1289a7", "#d980fa", "#38ada9"];
-function avColor(name) {
-  let h = 0;
-  for (let i = 0; i < (name || "").length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
-  return AV_COLORS[h % AV_COLORS.length];
-}
-const avInitial = (name) => (name || "?").trim().slice(0, 1).toUpperCase();
 
 // 会内「纪要」页签暂时隐藏: 展示形态未定稿前不对用户开放(与 App.jsx 的 SHOW_AUDIT_ENTRY 同一做法)。
 // 只隐藏入口 —— NotesPanel、/api/meeting-ai* 链路、会中滚动摘要抽取(rollingSummary)全部照常运行,

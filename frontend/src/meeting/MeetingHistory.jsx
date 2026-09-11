@@ -34,6 +34,7 @@ import {
   removeRecordings,
 } from "../core/api/recording.js";
 import { message } from "../core/ui/message.jsx";
+import { avColor } from "./avatarColor.js";
 
 const toneVar = (tone) =>
   tone === "live" ? "var(--danger)"
@@ -361,7 +362,14 @@ function QaTab({ meetingId }) {
                 actorKnown=0 必然同时没有名字(身份只在 join token 验签成功时才有),
                 所以这里不存在"有名但存疑"的中间态, 直接标成"未知"并说明原因。 */}
             <div className="hist-qa-actor">{it.actor ?? "未知提问人（未验签）"}</div>
-            <div className="qa-bubble qa-bubble-user">{it.question}</div>
+            <div className="qa-bubble qa-bubble-user">
+              {/* 指定了发言人时在问题气泡内标"🙋 谁", 与会内一致(同色)。
+                  时间行的"仅 X"灰字与这里重复, 但气泡标签才是回看时一眼看到的归属。 */}
+              {it.speakerFilter && (
+                <span className="qa-tag" style={{ borderColor: avColor(it.speakerFilter) }}>🙋 {it.speakerFilter}</span>
+              )}
+              {it.question}
+            </div>
           </div>
           <div className="qa-msg qa-msg-ai">
             <div className="qa-bubble qa-bubble-ai">
@@ -1037,9 +1045,15 @@ export default function MeetingHistory({ identity, onBack }) {
           <div className="hint">没有符合筛选条件的记录，换个时间范围或清空筛选试试。</div>
         )}
 
-        {rows.length > 0 && (
+        {rows.length > 0 || loading ? (
           <>
-            <div className="hist-table-wrap">
+            <div className={`hist-table-wrap${loading && rows.length === 0 ? " loading-empty" : ""}`}>
+              {loading && (
+                <div className="hist-table-mask">
+                  <span className="qa-spinner" />
+                  <span>加载中…</span>
+                </div>
+              )}
               <table className="hist-table">
                 <colgroup>
                   <col className="w-select" />
@@ -1118,7 +1132,7 @@ export default function MeetingHistory({ identity, onBack }) {
               onPageSize={setPageSize}
             />
           </>
-        )}
+        ) : null}
       </div>
 
       {/* 详情抽屉: 录音与转写必须同屏, 二者才能共享"当前联动到哪段录音"的状态 */}

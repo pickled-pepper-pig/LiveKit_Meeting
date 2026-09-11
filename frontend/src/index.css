@@ -1897,7 +1897,20 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
 
 /* 必须自己是滚动容器(两个方向), 表头的 position: sticky 才有参照 —— 只写 overflow-x
    时高度自适应、纵向根本不滚, 表头不会吸顶。限高后"50 条/页"也不会把分页器顶出屏幕。 */
-.hist-table-wrap { max-height: 68vh; overflow: auto; border: 1px solid var(--border); border-radius: 10px; }
+/* 相对定位: 加载遮罩(.hist-table-mask)要覆盖整个表格区(含滚动条), 需以本容器为锚 */
+.hist-table-wrap { position: relative; max-height: 68vh; overflow: auto; border: 1px solid var(--border); border-radius: 10px; }
+/* 加载遮罩(Antd Table 风格): loading 时盖半透明遮罩 + 居中转圈, 旧数据保留在遮罩下,
+   避免翻页/刷新时表格内容闪跳; 首屏无数据时表头先出现, 行区由遮罩占住。 */
+.hist-table-mask {
+  position: absolute; inset: 0; z-index: 2;
+  display: flex; align-items: center; justify-content: center; gap: 10px;
+  background: rgba(12, 16, 24, .5);
+  color: var(--muted); font-size: 12.5px;
+}
+.hist-table-mask .qa-spinner { width: 18px; height: 18px; border-width: 2.5px; }
+/* 首屏(loading 且无数据)时表体为空, 表格区会塌成表头一行高 —— 给容器一个最小高度,
+   让遮罩里的转圈有地方摆, 不出现"一条细线+转圈叠在表头上"的怪象 */
+.hist-table-wrap.loading-empty { min-height: 160px; }
 /* table-layout: fixed + colgroup: 默认 auto 布局按内容算列宽, 长会议名会把「时间」列挤到换行 */
 .hist-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 12.5px; }
 /* 全部用百分比: table-layout: fixed 下, 只要有一列是 auto, 它就会吞掉容器的全部剩余
