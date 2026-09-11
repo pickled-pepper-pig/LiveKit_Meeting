@@ -523,7 +523,7 @@ export class SqlServerTranscriptStore {
    *   - 单人会议没有 peers, 但"上一条链路几秒前才断"本身就是重连而非重开的证据。
    * 宽限期只是"会议还活着吗"的间接估计, 有直接证据时一律以直接证据为准。
    */
-  async _meetingForJoin(pool, room, { peersAlive = 0, lastEmptyAt = null } = {}) {
+  async _meetingForJoin(pool, room, { peersAlive = 0, lastEmptyAt = null, source = "?" } = {}) {
     const inProgress =
       peersAlive > 0 ||
       (Number.isFinite(Number(lastEmptyAt)) &&
@@ -535,8 +535,11 @@ export class SqlServerTranscriptStore {
           .request()
           .input("id", sql.BigInt, cur)
           .query(`UPDATE dbo.${this._tbl('Meeting')} SET Status = N'active', EndedAt = NULL WHERE Id = @id;`);
+        // #dbg 空壳排查: 记录 REGISTER/探询每次对场次的裁决, 定位"空场次由谁创建"
+        console.log(`[dbg-meeting] ${source} inProgress reuse cur=${cur} room=${room}`);
         return cur;
       }
+      console.log(`[dbg-meeting] ${source} inProgress but no cur -> insert room=${room}`);
       return this._insertMeeting(pool, room);
     }
     const r = await pool
@@ -544,7 +547,7 @@ export class SqlServerTranscriptStore {
       .input("room", sql.NVarChar, room)
       .input("graceSec", sql.Int, Math.max(0, Math.round(MEETING_IDLE_GRACE_MS / 1000)))
       .query(`
-        SELECT TOP 1 m.Id, m.Status,
+        SELECT TOP 1 m.Id, m.Status, m.StartedAt,
                DATEADD(second, @graceSec, COALESCE(
                  (SELECT MAX(t) FROM (
                     SELECT s.CreatedAt AS t FROM dbo.${this._tbl('TranscriptSegment')} s WHERE s.MeetingId = m.Id
@@ -563,10 +566,23 @@ export class SqlServerTranscriptStore {
             .input("id", sql.BigInt, Number(m.Id))
             .query(`UPDATE dbo.${this._tbl('Meeting')} SET Status = N'active', EndedAt = NULL WHERE Id = @id;`);
         }
+        // #dbg 空壳排查: LiveUntil 仍在宽限内 -> 复用(应为探询/REGISTER 已建的空壳)
+        console.log(
+          `[dbg-meeting] ${source} liveUntil reuse id=${m.Id} status=${m.Status}` +
+            ` started=${String(m.StartedAt)} liveUntil=${String(m.LiveUntil)} now=${new Date().toISOString()} room=${room}`
+        );
         return Number(m.Id);
       }
       // 空闲过久: 关掉旧场次(若还挂着 active), 另起一场
       if (m.Status === "active") await this.endMeeting(room);
+      // #dbg 空壳排查: 最近一场已空闲过宽限 -> 另起新场
+      console.log(
+        `[dbg-meeting] ${source} liveUntil expired -> new insert id=${m.Id} status=${m.Status}` +
+          ` started=${String(m.StartedAt)} liveUntil=${String(m.LiveUntil)} now=${new Date().toISOString()} room=${room}`
+      );
+    } else {
+      // #dbg 空壳排查: 库中无该房间任何场次 -> 直接建
+      console.log(`[dbg-meeting] ${source} no existing meeting -> insert room=${room}`);
     }
     return this._insertMeeting(pool, room);
   }
@@ -576,7 +592,10 @@ export class SqlServerTranscriptStore {
       .request()
       .input("room", sql.NVarChar, room)
       .query(`INSERT INTO dbo.${this._tbl('Meeting')} (RoomName, Status) OUTPUT inserted.Id VALUES (@room, N'active');`);
-    return Number(ins.recordset[0].Id);
+    const id = Number(ins.recordset[0].Id);
+    // #dbg 空壳排查: 任何新建场次都留一条, 与 _meetingForJoin 的 decision 日志配对定位来源
+    console.log(`[dbg-meeting] INSERT meeting id=${id} room=${room} at=${new Date().toISOString()}`);
+    return id;
   }
 
   /** 当前会议 = 该房间最近一场(进行中的, 或刚结束的那场) */
@@ -716,7 +735,7 @@ export class SqlServerTranscriptStore {
    */
   async markParticipantJoined(room, participant, displayName, opts = {}) {
     return this._run(async (pool) => {
-      const meetingId = await this._meetingForJoin(pool, room, opts);
+      const meetingId = await this._meetingForJoin(pool, room, { ...opts, source: "register" });
       await this._ensureParticipant(pool, meetingId, participant, displayName ?? null);
     }, undefined);
   }
@@ -768,7 +787,7 @@ export class SqlServerTranscriptStore {
         // 场次可能在链路A REGISTER 时被宽限判"空闲过久"而另开新场 —— 这是 10s 宽限
         // (MEETING_IDLE_GRACE_MS)的既有取舍, 由前端兜底(见 MeetingRoom loadHistory:
         // meetingId 命中空场次时回退用 ?room= 取最新一场)吸收, 后端无需另建场次。
-        const meetingId = await this._meetingForJoin(pool, room, { peersAlive, lastEmptyAt });
+        const meetingId = await this._meetingForJoin(pool, room, { peersAlive, lastEmptyAt, source: "probe" });
         return { meetingId, openedNew: before == null || meetingId !== before };
       }
       await pool
