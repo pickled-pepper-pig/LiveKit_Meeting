@@ -25,6 +25,12 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
     this.levelWindowSamples = Math.max(1, Math.round(this.sampleRate * 0.1));
     this._sumSq = 0;
     this._samples = 0;
+    // 连续"数字零"窗口数(每窗 100ms): 输入全是 0 就累加, 出现任何非零样本即清零。
+    // 为什么单独数这个: 实测过一种故障 —— 采集图活着、worklet 照常产帧, 但轨道送出的
+    // 采样点**全部为 0**(网关侧连续上千包 rawMax=0)。那是"轨道已死"(被 stop 的旧轨道
+    // /设备被系统换掉), 与"用户声音很轻"是两种病: 后者只能提示调音量, 前者重取轨道即可救。
+    // 主线程据此决定是否自救, 见 MeetingRoom 的静默看门狗。
+    this._zeroWindows = 0;
 
     this.port.onmessage = (evt) => {
       const d = evt.data;
@@ -72,14 +78,21 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
 
     // 只测电平: 直接在 Float32 上累加能量就返回, 不做 Int16 转换、不分配数组
     if (this.levelOnly) {
+      let nonZero = false;
       for (let i = 0; i < ch.length; i++) {
         const v = ch[i];
         const s = v < -1 ? -1 : v > 1 ? 1 : v;
         this._sumSq += s * s;
+        if (s !== 0) nonZero = true;
       }
       this._samples += ch.length;
       if (this._samples >= this.levelWindowSamples) {
-        this.port.postMessage({ type: "level", rms: Math.sqrt(this._sumSq / this._samples) });
+        this._zeroWindows = nonZero ? 0 : this._zeroWindows + 1;
+        this.port.postMessage({
+          type: "level",
+          rms: Math.sqrt(this._sumSq / this._samples),
+          zeroWindows: this._zeroWindows,
+        });
         this._sumSq = 0;
         this._samples = 0;
       }
@@ -87,15 +100,22 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
     }
 
     const append = new Int16Array(ch.length);
+    let nonZero = false;
     for (let i = 0; i < ch.length; i++) {
       const v = ch[i];
       const s = v < -1 ? -1 : v > 1 ? 1 : v;
       append[i] = (s * 32767) | 0;
       this._sumSq += s * s;
+      if (s !== 0) nonZero = true;
     }
     this._samples += ch.length;
     if (this._samples >= this.levelWindowSamples) {
-      this.port.postMessage({ type: "level", rms: Math.sqrt(this._sumSq / this._samples) });
+      this._zeroWindows = nonZero ? 0 : this._zeroWindows + 1;
+      this.port.postMessage({
+        type: "level",
+        rms: Math.sqrt(this._sumSq / this._samples),
+        zeroWindows: this._zeroWindows,
+      });
       this._sumSq = 0;
       this._samples = 0;
     }

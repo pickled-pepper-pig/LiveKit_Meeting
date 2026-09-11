@@ -64,6 +64,9 @@ export class AudioCaptureLinkA {
     this.onTrackSettings = opts.onTrackSettings || (() => {});
     // 输入电平回调(rms 0..1, 每 ~500ms 一次): 供 UI 判断"麦克风基本没信号/输入音过小"
     this.onInputLevel = opts.onInputLevel || (() => {});
+    // 轨道静默看门狗回调(facts): 采集图在跑但输入连续 ≥3s 全为数字零时触发一次。
+    // 上层据此自救(重绑/重取音轨)并向用户说明 —— 见 MeetingRoom 的 onSilentTrack。
+    this.onSilentTrack = opts.onSilentTrack || (() => {});
     this._ws = null;
     this._ctx = null;
     this._node = null;
@@ -409,53 +412,46 @@ export class AudioCaptureLinkA {
       if (d.type === "pcm") {
         this._sendFrame(new Int16Array(d.data), d.sampleRate);
       } else if (d.type === "level") {
-        // 直接透传(约 2Hz): 是否节流、如何展示由上层决定
+        // 直接透传(约 10Hz): 是否节流、如何展示由上层决定
         this.onInputLevel(d.rms);
-        // #region debug-point silent-mic-firstlevel
-        // 首窗电平: 判定「轨道是否静音/AEC 未就绪」(H2/H3)。只上报一次, 不刷屏。
-        if (this._dbgFirstLevel === undefined) {
-          this._dbgFirstLevel = d.rms;
-          try {
-            fetch("http://127.0.0.1:7777/event", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                session: "silent-mic-recording",
-                hypothesis: "H2",
-                event: "linkA_first_level",
-                rms: d.rms,
-                t: Date.now(),
-              }),
-            }).catch(() => {});
-          } catch {}
+        // 轨道"数字静默"看门狗: 采集图活着(否则收不到本回调)但输入连续多窗全为 0。
+        // 按每 30 窗(3s)一档周期上报, 而非"只报一次": 上层重取轨道后若仍静默,
+        // 得能再次触发重试(见 MeetingRoom 的 onSilentTrack)。
+        const zw = d.zeroWindows || 0;
+        if (zw > 0 && zw % 30 === 0) {
+          console.warn(`[linkA] silent track: ${zw * 100}ms of digital silence`);
+          this.onSilentTrack(this.trackFacts());
         }
-        // #endregion
       }
     };
-    // #region debug-point silent-mic-init
-    try {
-      const s = this.track?.getSettings?.() ?? {};
-      fetch("http://127.0.0.1:7777/event", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          session: "silent-mic-recording",
-          hypothesis: "H2",
-          event: "linkA_start_worklet",
-          muted: !!this.track?.muted,
-          readyState: this.track?.readyState,
-          trackLabel: this.track?.label ?? null,
-          deviceId: s.deviceId ?? null,
-          echoCancellation: s.echoCancellation ?? null,
-          ctxState: this._ctx?.state ?? null,
-          ctxSampleRate: this._ctx?.sampleRate ?? null,
-          reqSampleRate: this._sr ?? null,
-          t: Date.now(),
-        }),
-      }).catch(() => {});
-    } catch {}
-    // #endregion
     this._logTrackSettings();
+  }
+
+  /**
+   * 当前轨道与采集图的客观事实, 供排障与自救决策。
+   * 只放浏览器认为"应该是什么样"的字段: 判"该轨道已死还是用户没声音"要的是
+   * enabled/readyState/deviceId 这类硬事实, 不是主观感受。
+   */
+  trackFacts() {
+    const s = (() => {
+      try {
+        return this.track?.getSettings?.() ?? {};
+      } catch {
+        return {};
+      }
+    })();
+    return {
+      enabled: this.track?.enabled ?? null,
+      muted: this.track?.muted ?? null,
+      readyState: this.track?.readyState ?? null,
+      label: this.track?.label ?? null,
+      deviceId: s.deviceId ?? null,
+      echoCancellation: s.echoCancellation ?? null,
+      ctxState: this._ctx?.state ?? null,
+      ctxSampleRate: this._ctx?.sampleRate ?? null,
+      running: this._running,
+      transcribing: this._transcribing,
+    };
   }
 
   /**
@@ -466,6 +462,9 @@ export class AudioCaptureLinkA {
    * @param {MediaStreamTrack} newTrack
    */
   async replaceTrack(newTrack) {
+    // 同一轨道重复传入是空转: 拆图重建一次要几十 ms, 而 SDK 的 Restarted 监听与
+    // applyMicChange/healSilentTrack 都可能先后触发同一新轨 —— 幂等化避免双重重绑。
+    if (newTrack === this.track) return;
     // 启动进行中先等它结束(成败都无所谓): 直接 stop 会让进行中的 startCapture 作废,
     // 而 wasRunning 此刻还是 false -> 不会重启, 结果停在"用户以为在采集"的死状态
     if (this._starting) await this._starting.catch(() => {});

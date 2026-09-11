@@ -13,6 +13,7 @@ import {
   RoomEvent,
   DisconnectReason,
   LocalAudioTrack,
+  TrackEvent,
   createLocalScreenTracks,
 } from "livekit-client";
 import { AudioCaptureLinkA, probeCaptureSupport } from "../core/audio/audioCaptureLinkA.js";
@@ -132,6 +133,8 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   const linkARef = useRef(null);
   // publishTrack 返回的本地音轨 publication, 静音按钮直接用它 (不能用 getTrackPublication("mic"))
   const audioPubRef = useRef(null);
+  // 轨道数字静默自愈状态: 限频 + 封顶, 防止"轨道持续静默"时每 3s 重取一次麦克风死循环
+  const silentSelfHealRef = useRef({ lastAt: 0, attempts: 0 });
   const camPubRef = useRef(null);        // 摄像头 publication(开=发布, 关=unpublish+stop 释放设备)
   const screenPubRef = useRef(null);     // 屏幕共享 publication
   const [localVideo, setLocalVideo] = useState(null);
@@ -893,6 +896,21 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
           audioPubRef.current = await room.localParticipant.publishTrack(localAudioTrack);
           // 创建页选择「不开麦」入会: 轨道照常发布但置静音(会中可随时打开)
           if (!micOnInit) await localAudioTrack.mute().catch(() => {});
+          // LiveKit 可能**内部**换掉音轨(轨道 ended -> 回退默认设备等), 此时 SDK 的
+          // track.mediaStreamTrack 已是新轨道, 而链路A 仍绑着旧轨 —— 旧轨被 stop 后输出恒 0,
+          // 表现正是"麦克风开着却没字幕"(见 onSilentTrack 注释)。这里监听 Restarted,
+          // SDK 一换轨就把链路A 同步过去, 而不是等 3s 静默看门狗再重取麦克风。
+          const onTrackRestarted = () => {
+            const pub = audioPubRef.current;
+            const nt = pub?.track?.mediaStreamTrack;
+            const linkA = linkARef.current;
+            if (linkA && nt && nt !== linkA.track) {
+              console.warn("[linkA] track restarted by SDK, re-binding capture");
+              linkA.replaceTrack(nt).catch((e) => console.warn("[linkA] rebind after restart failed", e?.message ?? e));
+            }
+          };
+          localAudioTrack.on(TrackEvent.Restarted, onTrackRestarted);
+          audioPubRef.current._onTrackRestarted = onTrackRestarted;
         }
         if (localVideoTrack) {
           camPubRef.current = await room.localParticipant.publishTrack(localVideoTrack);
@@ -945,6 +963,15 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
             c.floor = floor;
             c.gate = g;
             if (on) c.loud++;
+            // 恢复了非零电平: 重置自愈计数(下次再静默可以重新开始试)
+            if (rms > 0.001) silentSelfHealRef.current.attempts = 0;
+          },
+          // 轨道数字静默看门狗(采集图在跑但输入连续 3s 全为 0): 本端采集坏了, 与"没说话"无关。
+          // 这与"静音按钮"(enabled=false 是有意的)不同 —— 用户麦克风是开着的却没声音,
+          // 常见于 LiveKit 静音切换/系统换设备后链路A 仍采样旧轨道(旧轨道已 stop 输出恒 0)。
+          // 处理: 就地重取音轨并重绑链路A(见 healSilentTrack, 内含限频/封顶)。
+          onSilentTrack: (facts) => {
+            healSilentTrackRef.current?.(facts);
           },
         });
         // 采集图常驻: 只要拿到了麦克风就建 AudioContext + worklet(先以 level-only 跑)。
@@ -973,6 +1000,10 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       cancelled = true;
       clearTimeout(dominantTimer.current);
       clearTimeout(hostLeaveTimer.current);
+      // 摘掉 Restarted 监听, 防止离会后 SDK 再换轨时回调访问已停的链路A
+      if (audioPubRef.current?._onTrackRestarted) {
+        try { audioPubRef.current.track?.off?.(TrackEvent.Restarted, audioPubRef.current._onTrackRestarted); } catch {}
+      }
       if (linkARef.current) { linkARef.current.stop(); linkARef.current = null; }
       // disconnect 不会停止 MediaStreamTrack: 不显式 stop 则离会后摄像头灯仍亮着
       if (camPubRef.current?.track) { try { camPubRef.current.track.stop(); } catch {} camPubRef.current = null; }
@@ -1387,6 +1418,39 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   const applyCamChange = useCallback(async (deviceId) => {
     await roomRef.current.switchActiveDevice("videoinput", deviceId);
   }, []);
+
+  // ---- 轨道数字静默自愈 ----
+  // 触发: 链路A 报"采集图在跑但输入连续 3s 全为 0"。此时用户麦克风开着、worklet 也在产帧,
+  // 唯独采样对象是死的 —— 最常见是 LiveKit 静音切换/系统换设备后链路A 仍绑着旧轨道。
+  // 处理: 重取音轨并重绑(与 applyMicChange 同法), 但**不**重发静音按钮状态。
+  // 限频/封顶: 看门狗每 3s 报一次, 无闸会一直重取麦克风; 每场最多 2 次, 且两次间隔 ≥10s。
+  const healSilentTrack = useCallback(async () => {
+    const pub = audioPubRef.current;
+    const linkA = linkARef.current;
+    if (!pub?.track || !linkA) return;
+    // 有意静音时轨道 enabled=false, 采样同样全为 0 —— 那不是故障, 不该重取麦克风
+    if (pub.track.isMuted) return;
+    const now = Date.now();
+    const st = silentSelfHealRef.current;
+    if (now - st.lastAt < 10000) return; // 距离上次尝试不足 10s: 等下一轮看门狗
+    if (st.attempts >= 2) return;        // 已试过 2 次仍静默: 说明不是轨道问题, 停下别刷
+    st.lastAt = now;
+    st.attempts += 1;
+    console.warn(`[linkA] silent-track self-heal attempt ${st.attempts}/2`);
+    try {
+      // 重取音轨(与设备切换同法): restartTrack 由 SDK 重新 getUserMedia(保留请求值)。
+      // 成功后 SDK 会 emit Restarted, onTrackRestarted 监听在轨道**身份变了**时重绑链路A;
+      // 若 SDK 复用同一轨道对象(同设备重启), 监听里的 `nt !== linkA.track` 不成立,
+      // 这里显式重绑一次兜底。
+      await pub.track.restartTrack({ ...AUDIO_CONSTRAINTS, ...micSettingsRef.current });
+      const nt = pub.track.mediaStreamTrack;
+      if (nt && nt !== linkA.track) await linkA.replaceTrack(nt);
+    } catch (e) {
+      console.warn(`[linkA] silent-track self-heal failed: ${e?.message ?? e}`);
+    }
+  }, []);
+  const healSilentTrackRef = useRef(healSilentTrack);
+  healSilentTrackRef.current = healSilentTrack;
 
   const applySpeakerChange = useCallback(async (deviceId) => {
     // SDK 会对所有已挂载的远端音频元素 setSinkId; 失败(如 Safari 不支持)则抛错由面板回退
@@ -2634,7 +2698,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
           {panel === "people" && (
             <div className="side-body">
               {isHost && (
-                <div className="mod-hint">你是主持人：可对其他参会人闭麦 / 关闭视频</div>
+                <div className="mod-hint">你是主持人：可对其他参会人闭麦</div>
               )}
               <PeopleRow name={identity} me hand={handRaised} mic={muted} cam={camOn} sharing={sharing} color={avColor(identity)} host={isHost} />
               {remotes.map((r) => (
@@ -2647,9 +2711,9 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
                   sharing={r.tracks.some((t) => isScreen(t))}
                   color={avColor(r.identity)}
                   host={hostIdentity === r.identity}
-                  // 主持人: 直接点击该行的麦/摄像头图标即可管控
+                  // 主持人: 点击该行的麦图标即可管控其音频(闭麦/开麦)。
+                  // 摄像头**不**开放管控: 远端的摄像头状态只读(见 PeopleRow 注释)。
                   onToggleMic={isHost ? () => hostModerate(r.identity, { muteAudio: !micMutedOf(r) }) : undefined}
-                  onToggleCam={isHost ? () => hostModerate(r.identity, { muteVideo: !!camOf(r) }) : undefined}
                 />
               ))}
               <div style={{ marginTop: 14 }}>
@@ -2788,6 +2852,10 @@ function Tb({ title, onClick, off, on, alert, danger, label, children }) {
   );
 }
 
+// 参会者行。麦/摄像头图标:
+//   - 传了 onToggleMic/onToggleCam 才渲染为可点击的管控按钮;
+//   - 不传则只读显示状态。产品上摄像头**不**开放主持人管控, 故远端行 onToggleCam
+//     恒不传(摄像头仅显示开/关, 点击无动作), 音频仍可管控(闭麦/开麦)。
 function PeopleRow({ name, me, hand, mic, cam, sharing, color, host, onToggleMic, onToggleCam }) {
   return (
     <div className="p-row">

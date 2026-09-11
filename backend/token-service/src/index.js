@@ -64,6 +64,18 @@ const QA_MIN_SEGMENTS = Number(process.env.QA_MIN_SEGMENTS ?? 10);
 // LLM 网关偶发 5xx/网络抖动, 失败后重试次数(含首次)与退避
 const LLM_RETRIES = Number(process.env.LLM_RETRIES ?? 2);
 const LLM_RETRY_DELAY_MS = Number(process.env.LLM_RETRY_DELAY_MS ?? 800);
+// ---- 深度思考(reasoning)开关: 默认关闭 ----
+// 这个网关上的模型默认会"先思考再作答", 而思考 token 与正文**共用** max_tokens 预算。
+// 实测(一场 115 段、prompt 仅 6185 字的会议总结): 思考模式吐了 5408 字 reasoning 后
+// 预算就被吃光 —— finish_reason=length、completion_tokens=4096 全是 reasoning_tokens、
+// 正文一个字都没有。对用户表现为"思考中…"转到天荒地老也不出字, 且完全没有重试机会。
+// 关掉后同一请求 646ms 出首字、3s 收尾。
+// 另外思考内容走的是非标准字段 delta.reasoning, 而 consumeLlmSse 只认 delta.content,
+// 所以那段"思考"既不能展示给用户、也不能提前结束等待 —— 只能从源头关掉。
+// 需要恢复思考时设 LLM_ENABLE_THINKING=1(届时应同时调大 LLM_MAX_TOKENS)。
+const LLM_ENABLE_THINKING = /^(1|true|yes|on)$/i.test((process.env.LLM_ENABLE_THINKING ?? "").trim());
+/** 思考开关的请求体片段: 关闭时经 vLLM 的 chat_template_kwargs 在模板层不生成思考段 */
+const LLM_THINKING_BODY = LLM_ENABLE_THINKING ? {} : { chat_template_kwargs: { enable_thinking: false } };
 
 // ---- LLM 出网代理(可选) ----
 // 背景: 某些内网 LLM 网关对"非宿主机来源"的 TLS 连接做 SNI 级重置 —— 本机实测容器到
@@ -2264,6 +2276,7 @@ async function callLlmRawOnce({ system, user }) {
         ],
         temperature: LLM_TEMPERATURE,
         max_tokens: LLM_MAX_TOKENS,
+        ...LLM_THINKING_BODY,
       }),
     });
     if (!resp.ok) {
@@ -2389,6 +2402,7 @@ async function callLlmRawStreamOnce({ system, user, onDelta }) {
         temperature: LLM_TEMPERATURE,
         max_tokens: LLM_MAX_TOKENS,
         stream: true,
+        ...LLM_THINKING_BODY,
       }),
     });
     if (!resp.ok) {
