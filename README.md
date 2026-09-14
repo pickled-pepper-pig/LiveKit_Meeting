@@ -56,8 +56,8 @@ Phase 1-E：录制 / MinIO / Egress（✅ 完成，RoomComposite 混音音频→
 Phase 1-F：会议业务能力
    ├── 聊天 / 举手 / 屏幕共享 / 主持人管控 / 会议结束       ✅
    ├── AI 转写开关 + 模型热切 + 字幕 + 问答总结             ✅
-   ├── 录制前端 UI（顶栏胶囊 + 录制面板，仅主持人可启停）    ✅
-   ├── 历史会议页（各场次转写 + 录音试听/下载/删除）         ✅
+   ├── 录制前端 UI（顶栏胶囊 + 录制面板，全员可启停、各自只看自己那一路） ✅
+   ├── 历史会议页（各场次转写全员可看；录音会中只认发起人、已结束则放行+审计） ✅
    ├── 转写导出（txt）                                      ✅
    ├── 会议回放（转写↔音频时间轴联动）                      ✅
    ├── 特权接口验签 LiveKit join token（不再信自报 caller）      ✅
@@ -102,8 +102,12 @@ Phase 1-F：会议业务能力
 
 
 > **Phase 1-F 录制闭环说明**：
-> - 录制权限：**列表/试听/下载全员可看，启停仅主持人**（token-service 验签入会 join token，
->   主持人 = token 带 `roomAdmin` ∧ token identity === 房间 metadata.host，再转发 egress-ctl）。
+> - 录制权限：**启停全员可操作，试听/下载/删除只认发起人**（token-service 验签入会 join token
+>   取 `sub` 作 operator 落库；自报的 `operator`/`caller` 一律丢弃，无令牌 401）。
+>   设计是"每人一路"：同房间每人各自开录、互相看不到，同一个人同房间只能有一路进行中（409）。
+>   启停**不判主持人**（录的是本人本就能实时听到的整场混音，开录不影响他人，故全员可操作）；
+>   `/api/moderate` 判主持人是因为闭麦/结束会议**会影响他人** —— 两个口径不同是有意的。
+>   真正的边界在**归属**而非入口：试听/删除只认发起人，越权 403，批量删除把越权 id 归入 `denied`。
 >   主持人**刷新页面/断线重连后仍保持主持人**（重签时 `meta.host === 本人` 照样授予 admin）。
 >   长会跨过 6h TTL 不掉线：媒体连接由 LiveKit 原生 `RefreshToken` 续期，特权 API 用的令牌副本
 >   由前端按 `exp` 预续 + 401 自动重放（`core/api/joinToken.js`）。
@@ -252,7 +256,7 @@ Phase 0 实验表明两条链路各有价值，最终架构按"用途"分工而�
  AEC/NS/AGC —─→ LiveKit ──┤  /ws/audio  (链路A 订阅+字幕)   │
                    │      │  /ws/egress (链路B TrackEgress)│
                    └──────┤  Fake ASR → Speaker Transcript│
-文档 §7.3: ASR 必须吃 AEC 处理后音轨                        └──────────────────────────────┘
+ASR 必须吃 AEC 处理后的音轨                                  └──────────────────────────────┘
 ```
 
 - **链路A**：浏览器对"发布给 LiveKit 的同一路 AEC 处理音轨"做 AudioWorklet → Int16 PCM → WebSocket 直推 `audio-gateway`。
@@ -350,7 +354,7 @@ Phase 0 实验表明两条链路各有价值，最终架构按"用途"分工而�
 ```
 livikit_meeting/
 ├── infra/livekit/          # LiveKit Server + Egress + Redis + MinIO + PostgreSQL (docker compose)
-├── infra/app/              # 六个应用服务的容器编排 (compose + 共用 Dockerfile；见技术方案 §11 5.5)
+├── infra/app/              # 六个应用服务的容器编排 (compose + 共用 Dockerfile + deploy.sh，见下方"4) 可选")
 ├── backend/
 │   ├── token-service/      # 签发 LiveKit token (用户名+room), 端口 18890
 │   ├── audio-gateway/      # 接收 A/B 两链路 PCM + Fake ASR + Speaker Transcript, 端口 18882
@@ -417,7 +421,7 @@ cd frontend && npm i && npm run dev        # http://localhost:18173
 
 ### 4) 可选：把上面 2)+3) 的六个进程整体跑在容器里
 
-与宿主机进程模式**二选一**（同一组端口不能两边同时占）。设计取舍与踩过的坑记在技术方案 §11 的 5.5：
+与宿主机进程模式**二选一**（同一组端口不能两边同时占）。以下是容器化的关键取舍与踩过的坑：
 
 ```bash
 cd infra/livekit && docker compose up -d           # 基础设施栈照旧
@@ -427,14 +431,22 @@ docker compose -f infra/app/docker-compose.yml up -d --build
 docker compose -f infra/app/docker-compose.yml ps  # 除 asr-service 外应几秒内 healthy
 ```
 
-- 机密不复制：compose 的 `env_file` 直接指向各服务既有的 `.env`，`infra/app/.env` 只放部署侧可调项。
-- `ASR_MODEL_CACHE` 不指过去 = 在容器里重下 3.8G 权重，期间字幕一条不出。
-- `wss-proxy` 默认不启动，需 `--profile wss`（它依赖 mkcert 生成的本机证书，证书在 gitignore 里）。
+- **应用栈与基础设施栈刻意不合并**：`infra/app/` 是天天重启的自己代码，`infra/livekit/` 是长期常驻的第三方组件，合一份会让 `compose down` 顺手删掉数据库卷所在的容器。
+- **两栈之间一律 `host.docker.internal`**（`extra_hosts` 显式写死——Docker Desktop 内置值在 Linux 不存在）：实测它既能打到宿主机进程、也能打到容器发布到宿主机的端口，任一栈退回宿主机进程都不用改配置。
+- **机密不复制**：compose 的 `env_file` 直接指向各服务既有的 `.env`，`infra/app/.env` 只放部署侧可调项。
+- **`ASR_MODEL_CACHE` 不指过去 = 在容器里重下 3.8G 权重，期间字幕一条不出。**
+- **`ASR_MEM_LIMIT` 默认 5g**：CPU 版三个模型加载完稳态就占 3.8~4.0G（cgroup anon 4.03G，是权重常驻不是泄漏），写过 4g 必被 OOMKill，配 `restart` 就是「加载一分钟→被杀→重载」死循环，现象只有字幕永远出不来。
+- **两个 LiveKit 地址必须分开**：`LIVEKIT_WS_API_URL`（ws://，token-service 内调）与 `LIVEKIT_API_HTTP`（http://，egress-ctl + 信令代理），合并的后果分别是「房间状态接口超时」与「录制起不来」。
+- **`EGRESS_GATEWAY_WS` 必须是宿主机地址**：这个 URL 由 **egress 容器**去连（LiveKit 发起的 egress），写成 `gateway:18882` 会跨栈解析不到服务名，录制卡在 starting 直到超时；同理 `livekit.yaml` 的 `webhook.urls` 恒为 `host.docker.internal:18889`。
+- **两个 MinIO 地址方向相反**：`S3_ENDPOINT` 是容器自己连 MinIO 用的（只有容器能解析 `host.docker.internal`）；`S3_PUBLIC_ENDPOINT` 会被签进 presigned URL 交给**浏览器**解析——那里解析不了 `host.docker.internal`（实测宿主机 fetch 直接 ENOTFOUND），故默认 `http://localhost:18900`，跨设备改宿主机 IP。两者共用一变量的后果是「录音列表正常，点播放必失败」。
+- **`wss-proxy` 默认不启动，需 `--profile wss`**（它依赖 mkcert 生成的本机证书，证书在 gitignore 里；缺证书时该进程读不到 key 就退出，配 `restart` 即无限重启刷日志）。
+- **ASR 镜像依赖与宿主机逐版对齐**（`requirements-docker.txt` 从运行中的宿主机进程实测抓取：funasr 1.3.30 / modelscope 1.37.1 / numpy 1.26.4 / torch 2.8.0 / websockets 15.0.1），不钉版的后果是首建漂到 funasr 1.4.14 + transformers 5.x，识别行为与宿主机不一致而无人察觉。torch 单独 `requirements-torch.txt` 且放通用 requirements 之前，否则改一行普通依赖会击穿 100MB 的 torch 层。
+- **服务器一键部署：`scripts/deploy.sh`**（`--check` 只预检不动容器；`--no-build` 按当前镜像收敛）。预检占一半篇幅——本系统的失败模式几乎都是「容器全 healthy 但链路不通」（密钥不一致→入会失败；`NODE_IP` 没填→信令通而 RTC 不通），docker 健康检查只看端口通不通，一条都抓不到。`.env` 只在缺失时从 example 生成、**绝不覆盖**（覆盖一次就把服务器上填好的 `NODE_IP` / `S3_PUBLIC_ENDPOINT` 冲掉）。
 - 看日志：`docker compose -f infra/app/docker-compose.yml logs -f gateway`。
 
 ---
 
-## 验证清单（Phase 0，全部 ✅；对应技术方案 §34 POC Checklist 子集）
+## 验证清单（Phase 0，全部 ✅）
 
 | 项目 | 怎么验证 |
 |---|---|
@@ -474,11 +486,12 @@ docker compose -f infra/app/docker-compose.yml ps  # 除 asr-service 外应几�
 | audio-gateway | `GET /transcript?meetingId=` | **指定历史场次**的 final 转写(历史会议页) |
 | audio-gateway | `GET /meetings` | 会议列表(含 segmentCount); **无参数时返回旧形态 `{meetings:[…]}`**, 带 `page` 时改为分页行集(见下一行) |
 | audio-gateway | `GET /meetings?page=&pageSize=&from=&to=&q=` | **历史页统一行集**(会议场次 + 仅录音房间混排, 孤儿判定/排序/筛选/计数全在 SQL 侧) → `{total,page,pageSize,rows:[{key,kind,meetingId,roomName,title,status,startedAt,endedAt,segmentCount,participantCount,recCount,recordings:[…]}]}`; `from`/`to` 为 epoch 毫秒, `pageSize` 上限 200 |
-| token-service | `POST /api/recording/start` | **开始录制**(需主持人) body `{room,title?}` + `Authorization: Bearer <join token>` → 转发 egress-ctl |
-| token-service | `POST /api/recording/stop` | **停止录制**(需主持人) body `{room}` + Bearer |
-| token-service | `GET /api/recordings[?room=&meetingId=]` | 录制列表(全员可看, 轻量: 不含签名 URL; `&withUrl=1` 才逐条签) |
-| token-service | `GET /api/recordings/:id/url` | **按需签**单条 presigned 试听/下载 URL(全员可看, TTL 3600s) |
-| token-service | `DELETE /api/recordings/:id?room=` | **删除录音**(房间内仅主持人; 房间已消失则放行+审计) |
+| token-service | `POST /api/recording/start` | **开始录制**(全员可操作, 需本房 join token) body `{room,title?}` + `Authorization: Bearer <join token>` → 注入验签 operator 后转发 egress-ctl; 同发起人同房间已有进行中 → 409 |
+| token-service | `POST /api/recording/stop` | **停止录制**(只认发起人) body `{room}` + Bearer |
+| token-service | `GET /api/recordings[?room=&meetingId=]` | 录制列表(轻量: 不含签名 URL; `&withUrl=1` 才逐条签); 带本房 join token → **只返回自己发起的那一路**, 无令牌返回全量(历史页) |
+| token-service | `GET /api/recordings/:id/url` | **按需签**单条 presigned 试听/下载 URL(TTL 3600s); 带 token 时非发起人 403 |
+| token-service | `DELETE /api/recordings/:id?room=` | **删除录音**(房间内只认发起人本人; 房间已消失则放行+审计) |
+| token-service | `POST /api/recordings/bulk-delete` | **批量删除录音** body `{ids:[…]}`: 带 `Bearer <join token>` 时按验签身份注入 operator、由 egress-ctl **逐条**判归属 → `{deleted,skipped,denied,failed}`(越权 id 进 `denied`, 不整批失败); **不带 token 时不注入身份 → 归属校验退化为放行**(历史页删已结束会议的录音, 审计记 `actorKnown=0`)。自报 `operator` 一律丢弃 |
 | token-service | `GET /api/meetings[?page=&pageSize=&from=&to=&q=]` | 历史会议列表(仅透传 query 给 gateway `/meetings`, 参数含义见上一行) |
 | token-service | `POST /api/meetings/delete` | **历史会议多选删除** body `{meetingIds:[…]}`: 转 gateway 级联删会议数据 + 转 egress-ctl 删关联录音(整场连数据一起删); 历史页无 join token 时走"房间已消失则放行+审计"分支 |
 | token-service | `GET /api/transcript-history?room=｜?meetingId=[&all=1]` | 转写历史(默认截最近 `HISTORY_MAX=500` 条; `all=1` 取整场, 导出用) |
@@ -503,10 +516,14 @@ docker compose -f infra/app/docker-compose.yml ps  # 除 asr-service 外应几�
 > 拿它当凭证等于没有门槛。**未配置该口令时查询功能整体禁用(一律 401)**。
 > 已知局限: 共享口令无逐人认证、无法撤销单人，逐人审计要等 Phase 5-B 的 SSO。
 > 保留策略在 gateway `.env`: `AUDIT_RETENTION_DAYS`(默认 365, `0`=永久需显式声明) +
-> `AUDIT_PURGE_INTERVAL_MS`(默认 6h)，详见技术方案 §11 的 5.3。
+> `AUDIT_PURGE_INTERVAL_MS`(默认 6h)。清理启动时做一次 + 每周期一轮, 分页 `DELETE TOP (5000)`
+> 而非一条 `DELETE WHERE`(一次删百万行会撑大事务日志并长时间持锁, 而这张表正在被写);
+> 删除量用清理前后 COUNT 差分测而非累加 `@@ROWCOUNT`(会把清理期间并发写入的行也算进来)。
+> 另有 `POST /audit-purge` 供改配置后立即执行一轮。
 
 > 前端录制统一走 token-service(:18890) 同源入口：启停由 token-service **验签入会 join token**
-> （`roomAdmin` grant ∧ `metadata.host` 双条件）后转发 egress-ctl(:18889)；列表/URL 全员可看。
+> （只验签取 operator，**不判主持人**，理由见上方"Phase 1-F 录制闭环说明"）后转发 egress-ctl(:18889)；
+> 列表带 token 只返回自己那一路，无令牌返回全量。
 > `Recording.MeetingId` 记录录制所属场次(audio-gateway 的 Meeting.Id)；早期行为 NULL，
 > 历史页按 `room + 时间窗` 兜底匹配。
 > presigned URL 的 host 由 egress-ctl `.env` 的 `S3_PUBLIC_ENDPOINT` 决定，
@@ -528,3 +545,5 @@ docker compose -f infra/app/docker-compose.yml ps  # 除 asr-service 外应几�
 - **Track Egress → WebSocket → PCM** 是官方支持的 [Track egress](https://docs.livekit.io/transport/media/ingress-egress/egress/track.md)，但需在目标 LiveKit/Egress 版本上确认行为。
 - 链路A 与测试端统一使用**固定 256 字节 header**（JSON 左对齐、尾部 0 填充）+ PCM，网关按此解析，不再截断（曾因 32 字节 header 丢失每帧 sampleRate/seq）。
 - Fake ASR 只做媒体链路打通，不做识别。VAD 为能量阈值（Phase 1 换 FunASR/Silero）。
+- **录制知情权未实现**：录制启停是全员可操作（见"Phase 1-F 录制闭环说明"），因此**普通成员私自开录时主持人无从阻止**，也没有入会提示"本场可被录制"或会议级录制开关。这是产品待办，不是权限校验漏洞（录音内容不超出该成员本来就能实时听到的范围）。
+- **录制并发无资源上限**：全员可录意味着 N 人会议最多同时跑 N 路 RoomComposite Egress（每路独立 ffmpeg 进程），而 egress 容器当前**未设 CPU/内存限制**。要收口应加"房间级并发上限"，而不是把启停收成仅主持人——后者是功能回退且安全收益极小。

@@ -120,9 +120,23 @@ try {
   ok("越权调用未改动房间状态(无 ended)", metaAfterAbuse.ended !== true && metaAfterAbuse.host === "Host",
     JSON.stringify(metaAfterAbuse));
 
-  // 录音启停同样受双条件保护(未转发到 egress-ctl 前就被拒)
+  // 录制启停**不在**主持人权限之列: 它是"每人一路"的私有操作(录的是本人本就能
+  // 实时听到的整场混音), 不影响他人 -> 全员可操作。这里用带 caller=Host 的 guest
+  // 令牌发请求, 验的是本文件不变式 2 的另一半: 落库 operator 取验签身份(Guest),
+  // 自报的 caller(Host) 无效。无令牌仍必须 401。
   r = await call("POST", "/api/recording/start", { room: ROOM, caller: "Host" }, guestToken);
-  ok("Guest 令牌启动录制 -> 403", r.status === 403, `status=${r.status} ${r.json.error || ""}`);
+  ok("Guest 令牌启动录制 -> 200(全员可录)", r.status === 200, `status=${r.status} ${r.json.error || ""}`);
+  const guestRecId = r.json.id;
+  // 必须在 stop 之前取列表: 无令牌 GET 才回全量(带令牌会按 operator 过滤),
+  // 而本文件要验的正是"别人那一路的归属列落成了什么"。
+  // 走 18890 同源入口而非直连 18889: 本文件不加载 .env, 没有 INTERNAL_TOKEN。
+  const guestRow = ((await call("GET", `/api/recordings?room=${ROOM}`)).json.recordings ?? [])
+    .find((x) => x.id === guestRecId);
+  ok("落库 operator=Guest(自报 caller=Host 无效)", guestRow?.operator === "Guest",
+    `operator=${guestRow?.operator}`);
+  if (guestRecId) await call("POST", "/api/recording/stop", { room: ROOM }, guestToken);
+  // 等 egress_ended 落定再开主持人那一路, 避免两路 RoomComposite 抢同一个 egress worker
+  await sleep(3000);
   r = await call("POST", "/api/recording/start", { room: ROOM });
   ok("无令牌启动录制 -> 401", r.status === 401, `status=${r.status} ${r.json.error || ""}`);
 

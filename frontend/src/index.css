@@ -130,36 +130,62 @@ input:focus { border-color: var(--accent); }
   right: 20px;
   z-index: 2;
   display: flex;
-  gap: 8px;
+  gap: 10px;
 }
+/* 「图标 + 文案」毛玻璃胶囊: 纯图标入口要悬停出 tooltip 才知道是什么,
+   加一枚常驻文案把这层猜测省掉; 悬停整体微微上浮 + 蓝色辉光, 让"可点"不言自明。 */
 .pj-corner-btn {
-  width: 38px;
-  height: 38px;
-  padding: 0;
-  display: grid;
-  place-items: center;
-  color: var(--muted);
-  background: rgba(28, 32, 36, .6);
-  border: 1px solid rgba(255, 255, 255, .08);
-  border-radius: 10px;
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  transition: all .15s ease;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 15px;
+  color: #c6ccd3;
+  background: rgba(28, 32, 36, .55);
+  border: 1px solid rgba(255, 255, 255, .10);
+  border-radius: 999px;
+  font-size: 13px;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, .28);
+  transition: all .18s ease;
 }
-.pj-corner-btn:hover { color: var(--fg); background: var(--hover); border-color: var(--accent); }
-.pj-corner-btn:active { transform: scale(.94); }
+.pj-corner-btn svg { flex-shrink: 0; transition: transform .18s ease; }
+.pj-corner-btn:hover {
+  color: #fff;
+  border-color: rgba(0, 164, 224, .65);
+  background: rgba(0, 164, 224, .14);
+  box-shadow: 0 6px 22px rgba(0, 140, 220, .25);
+  transform: translateY(-1px);
+}
+.pj-corner-btn:hover svg { transform: scale(1.08); }
+.pj-corner-btn:active { transform: translateY(0) scale(.96); box-shadow: 0 2px 10px rgba(0, 0, 0, .3); }
+/* 创建卡片: 半透明玻璃拟态 —— 让背后的极光透上来一点, 卡片不再是一块死板的
+   实心深灰。顶部一枚渐变高光线(::before)模拟"玻璃受光边缘", 与右上角胶囊
+   入口同一套视觉语言。 */
 .pj-card {
   position: relative;
   z-index: 1;
   width: 420px;
   max-width: 100%;
-  padding: 34px 32px 28px;
-  background: linear-gradient(180deg, #22272c 0%, var(--panel) 40%);
-  border: 1px solid rgba(255, 255, 255, .06);
-  border-radius: 16px;
-  box-shadow: 0 24px 64px rgba(0, 0, 0, .6), 0 0 0 1px rgba(0, 0, 0, .4);
+  padding: 32px 30px 26px;
+  background: linear-gradient(180deg, rgba(22, 26, 31, .86), rgba(12, 15, 18, .90));
+  border: 1px solid rgba(255, 255, 255, .09);
+  border-radius: 20px;
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow:
+    0 24px 72px rgba(0, 0, 0, .55),
+    inset 0 1px 0 rgba(255, 255, 255, .06); /* 内受光: 玻璃厚度的来源 */
   display: grid;
   gap: 16px;
+  overflow: hidden;
+}
+.pj-card::before {
+  content: "";
+  position: absolute;
+  top: 0; left: 12%; right: 12%;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(120, 190, 255, .5), transparent);
 }
 .pj-head { display: grid; gap: 4px; }
 .pj-brand { display: flex; align-items: center; gap: 10px; }
@@ -181,20 +207,37 @@ input:focus { border-color: var(--accent); }
   color: var(--muted);
   text-transform: uppercase;
 }
+/* 卡片内输入框: 比全局默认更高圆角更柔和, 聚焦时描一圈品牌蓝(外发光代替
+   生硬实线), 与整卡的玻璃质感同一层级。 */
+.pj-card input {
+  background: rgba(10, 13, 16, .55);
+  border: 1px solid rgba(255, 255, 255, .10);
+  border-radius: 11px;
+  padding: 11px 13px;
+  font-size: 14px;
+  transition: border-color .18s ease, box-shadow .18s ease, background .18s ease;
+}
+.pj-card input::placeholder { color: #6d747b; }
+.pj-card input:hover { border-color: rgba(255, 255, 255, .18); }
+.pj-card input:focus {
+  border-color: rgba(0, 164, 224, .75);
+  box-shadow: 0 0 0 3px rgba(0, 164, 224, .16);
+  background: rgba(10, 13, 16, .75);
+}
 
 .pj-room-group { display: flex; gap: 8px; }
 .pj-room-group input { flex: 1; }
 .pj-dice {
-  width: 42px;
+  width: 44px;
   flex-shrink: 0;
-  background: #15191c;
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  background: rgba(10, 13, 16, .55);
+  border: 1px solid rgba(255, 255, 255, .10);
+  border-radius: 11px;
   font-size: 17px;
   padding: 0;
   transition: all .15s ease;
 }
-.pj-dice:hover { background: var(--panel-2); border-color: var(--accent); transform: rotate(-8deg); }
+.pj-dice:hover { background: rgba(0, 164, 224, .12); border-color: rgba(0, 164, 224, .65); transform: rotate(-8deg); }
 .pj-dice:active { transform: rotate(-8deg) scale(.94); }
 
 /* ASR 模型选择面板 */
@@ -264,42 +307,47 @@ input:focus { border-color: var(--accent); }
   align-items: center;
   justify-content: center;
   gap: 8px;
-  padding: 9px 10px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: rgba(255, 255, 255, .04);
+  padding: 10px 10px;
+  border: 1px solid rgba(255, 255, 255, .10);
+  border-radius: 11px;
+  background: rgba(10, 13, 16, .45);
   color: var(--fg);
   cursor: pointer;
-  transition: border-color .15s, background .15s, color .15s;
+  transition: border-color .15s, background .15s, color .15s, transform .1s;
 }
 .pj-dev-btn svg { color: var(--accent); transition: color .15s; flex-shrink: 0; }
-.pj-dev-btn span { font-size: 12.5px; color: var(--muted); white-space: nowrap; }
-.pj-dev-btn:hover { border-color: rgba(0, 164, 224, .6); }
-.pj-dev-btn.off { border-color: rgba(203, 39, 45, .5); background: rgba(203, 39, 45, .10); }
+.pj-dev-btn span { font-size: 12.5px; color: #b7bdc4; white-space: nowrap; }
+.pj-dev-btn:hover { border-color: rgba(0, 164, 224, .6); background: rgba(0, 164, 224, .10); }
+.pj-dev-btn:active { transform: scale(.97); }
+.pj-dev-btn.off { border-color: rgba(203, 39, 45, .55); background: rgba(203, 39, 45, .12); }
 .pj-dev-btn.off svg { color: var(--danger); }
+.pj-dev-btn.off span { color: #e8b0b3; }
 
+/* 创建按钮: 渐变 + 顶部内高光线, 悬停辉光加深(与卡片的受光语言一致) */
 button.pj-join-btn.primary {
+  position: relative;
   padding: 14px;
   font-size: 16px;
-  border-radius: 10px;
+  letter-spacing: 2px;
+  border-radius: 12px;
   background: linear-gradient(135deg, #00a4e0, #2f6fed);
-  box-shadow: 0 6px 18px rgba(0, 140, 220, .30);
+  box-shadow: 0 6px 18px rgba(0, 140, 220, .30), inset 0 1px 0 rgba(255, 255, 255, .25);
   transition: filter .15s ease, transform .1s ease, box-shadow .15s ease;
   margin-top: 2px;
 }
-button.pj-join-btn.primary:hover { background: linear-gradient(135deg, #10b0ec, #4079f0); filter: none; box-shadow: 0 8px 22px rgba(0, 140, 220, .42); }
+button.pj-join-btn.primary:hover { background: linear-gradient(135deg, #10b0ec, #4079f0); filter: none; box-shadow: 0 10px 28px rgba(0, 140, 220, .45), inset 0 1px 0 rgba(255, 255, 255, .25); }
 button.pj-join-btn.primary:active { transform: translateY(1px); box-shadow: 0 4px 12px rgba(0, 140, 220, .3); }
 
 .pj-tips {
-  background: rgba(255, 255, 255, .035);
-  border: 1px solid rgba(255, 255, 255, .05);
-  border-radius: 10px;
+  background: rgba(10, 13, 16, .38);
+  border: 1px solid rgba(255, 255, 255, .07);
+  border-radius: 12px;
   padding: 12px 15px;
   color: var(--muted);
   font-size: 12px;
   line-height: 1.7;
 }
-.pj-tips-title { font-weight: 600; color: var(--fg); margin-bottom: 4px; font-size: 12.5px; }
+.pj-tips-title { font-weight: 600; color: #c9cfd5; margin-bottom: 4px; font-size: 12.5px; }
 .pj-tips ul { margin: 0; padding-left: 17px; }
 .pj-tips li::marker { color: var(--accent); }
 
@@ -836,6 +884,45 @@ button.pj-join-btn.primary:active { transform: translateY(1px); box-shadow: 0 4p
 .menu-row:hover { background: var(--hover); }
 .menu-sep { height: 1px; background: var(--border); margin: 6px 4px; }
 
+/* 「结束会议」二次确认 tooltip: 挂红色挂断钮上方的确认气泡(向上弹出, 带小箭头)。
+   与「更多」菜单同层级视觉(深色面板 + 上浮阴影), 但不盖全屏 —— 误点防护要轻,
+   不该打断对视频流的观察。 */
+.tb-hold { position: relative; flex: none; }
+.leave-tip {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 12px);
+  width: 300px;
+  max-width: calc(100vw - 24px);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, .6);
+  padding: 12px 14px;
+  z-index: 30;
+  font-size: 13px;
+  color: var(--fg);
+  line-height: 1.6;
+}
+.leave-tip::after {
+  content: "";
+  position: absolute;
+  right: 20px;
+  bottom: -6px;
+  width: 11px; height: 11px;
+  background: var(--panel);
+  border-right: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  transform: rotate(45deg);
+}
+.leave-tip-msg b { color: var(--fg); }
+.leave-tip-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+.leave-tip-btn { padding: 7px 14px; border-radius: 8px; font-size: 13px; }
+.leave-tip-btn.cancel { background: var(--panel-2); color: var(--fg); }
+.leave-tip-btn.cancel:hover { background: var(--hover); }
+.leave-tip-btn.ok { background: var(--danger); color: #fff; font-weight: 600; }
+.leave-tip-btn.ok:hover { background: #e0343a; }
+
 /* 快捷键弹窗 */
 .modal-mask {
   position: fixed; inset: 0;
@@ -1207,6 +1294,14 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
 
 /* 对话流: 提问右气泡 / 回答左侧卡片 */
 .qa-msgs { display: flex; flex-direction: column; }
+/* 历史抽屉的问答流(当场「问答」与跨会议「历史问答」): 轮与轮之间加分隔线。
+   每轮以灰字时间行开头, 连续两轮挨着时"上一轮的答案"和"下一轮的时间"只隔一点
+   空隙, 长答案里翻起来容易串行 —— 一条线把归属彻底切开。首轮不画(上方已有页签
+   边框/提示行, 再叠一条就成了双线)。 */
+.hist-qa .qa-turn + .qa-turn {
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+}
 .qa-turn { margin-bottom: 14px; }
 .qa-msg { display: flex; }
 .qa-msg-user { justify-content: flex-end; }
@@ -1916,8 +2011,10 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
 /* 全部用百分比: table-layout: fixed 下, 只要有一列是 auto, 它就会吞掉容器的全部剩余
    宽度 —— 之前只有「会议/房间」是 auto, 结果它撑到一千多像素, 右边四个数字列全被顶到
    最右贴边, 中间一大片空白。六列按比例分配才能均摊。 */
-.hist-table .w-time { width: 14%; }
-.hist-table .w-title { width: 40%; }
+.hist-table .w-time { width: 13%; }
+.hist-table .w-title { width: 32%; }
+/* 召集人(主持人)列: 内容为人名, 与时长同量级; 超长由 .cell-ell 截断 */
+.hist-table .w-host { width: 11%; }
 /* 时长最坏内容是"不足 1 分钟", 配 .dur 的 nowrap 保证不折行(折行会让行高忽高忽低) */
 .hist-table .w-dur { width: 11%; }
 .hist-table .dur { white-space: nowrap; }
@@ -2110,6 +2207,10 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
    元信息标灰且不抢视觉 —— 它回答"这一轮是什么时候基于多少转写问的", 属于
    溯源线索, 不该比答案本身更显眼。 */
 .hist-qa { padding-top: 2px; }
+/* 历史抽屉里的提问卡直接复用会中 .qa-composer(共享组件 QaShared.jsx, 逻辑与视觉
+   完全一致)。抽屉主体自带左右 20px 内边距, 这里去掉输入卡的横向 padding,
+   并补一条顶分隔线 —— 与滚动区之间总要有个边界, 否则流式答案贴着输入卡分不清层。 */
+.hist-drawer-body .qa-composer { padding: 10px 0 12px; border-top: 1px solid var(--border); }
 .hist-qa-meta {
   margin-bottom: 6px; font-size: 11.5px; color: var(--muted);
   word-break: break-word;

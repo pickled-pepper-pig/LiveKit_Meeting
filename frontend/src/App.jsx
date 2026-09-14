@@ -119,9 +119,10 @@ export default function App() {
           aria-label="查看历史会议与录音"
           onClick={() => setView("history")}
         >
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
             <path d="M3 12a9 9 0 1 0 3-6.7" /><polyline points="3 4 3 8 7 8" /><polyline points="12 7 12 12 15.5 14" />
           </svg>
+          <span>历史会议</span>
         </button>
         {SHOW_AUDIT_ENTRY && (
           <button
@@ -131,9 +132,10 @@ export default function App() {
             aria-label="查看审计日志"
             onClick={() => setView("audit")}
           >
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
               <rect x="4" y="3" width="16" height="18" rx="2" /><path d="M8 8h8" /><path d="M8 12h8" /><path d="M8 16h5" />
             </svg>
+            <span>审计日志</span>
           </button>
         )}
       </nav>

@@ -11,6 +11,7 @@ export default function ConfirmDialog({
   cancelText = "取消",
   danger = false,
   busy = false,
+  width,
   onConfirm,
   onCancel,
 }) {
@@ -24,7 +25,13 @@ export default function ConfirmDialog({
 
   return (
     <div className="modal-mask" onClick={() => !busy && onCancel?.()}>
-      <div className="modal confirm-modal" onClick={(e) => e.stopPropagation()}>
+      <div
+        className="modal confirm-modal"
+        // 默认沿用 .confirm-modal 的窄版; 带明细清单的批量操作传宽版,
+        // 免得长房间名/时间戳在 360px 里折成两三行。
+        style={width ? { width } : undefined}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="modal-head">{title}</div>
         <div className="modal-body confirm-body">{children}</div>
         <div className="confirm-actions">

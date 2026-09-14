@@ -116,6 +116,43 @@ console.log("\n== buildQaUserPrompt: 覆盖范围写进 prompt ==");
   ok("未限定发言人时不出现该标注", !buildQaUserPrompt({ question: "q", coverage: {} }).includes("限定发言人"));
 }
 
+// ---------------- 4.5 会议元信息: 时间范围/条数不再靠模型数行数 ----------------
+// 回归的缺陷(13widpq8ee 实测): 会议 10:01 开始, 但总结写"时间范围 10:32 起"、
+// "约 60 条" —— 因为摘要无时间戳, 模型只能从原文尾巴行首时间戳和行数推。
+// 修复 = 组装器把已知事实(开始时刻/提问时刻/人数/条数构成)写进 prompt。
+console.log("\n== buildQaUserPrompt: 会议元信息与条数构成 ==");
+{
+  const pm = buildQaUserPrompt({
+    question: "请生成本次会议的总结。",
+    tail: ["[10:50:35] GS：好"],
+    summaryBlocks: ["[摘要段] 前面的讨论"],
+    coverage: {
+      totalSegs: 443, coveredSegs: 270, coveredFromMs: 1725000000000,
+      meetingStartedMs: 1725000000000, questionAtMs: 1725000300000,
+      participantCount: 3, summarySegs: 210, tailSegs: 60,
+      tailFromMs: 1725000000000, tailToMs: 1725000200000,
+    },
+  });
+  ok("渲染会议元信息段", pm.includes("【会议元信息】") && pm.includes("开始于 "));
+  ok("元信息带提问时刻与人数", pm.includes("本次提问发生于") && pm.includes("共 3 人加入"));
+  ok("条数构成拆开(摘要+原文)", pm.includes("270 条") && pm.includes("210 条为更早讨论的压缩摘要") && pm.includes("60 条为最近的转写原文"));
+  ok("规模行标注未含全部", pm.includes("共 443 条发言") && pm.includes("未含全部"));
+
+  // 进行中场次: 无 meetingEndedMs -> 用提问时刻; 传了则如实写"已于…结束"
+  const live = buildQaUserPrompt({ question: "q", coverage: { totalSegs: 5, coveredSegs: 5, meetingStartedMs: 1725000000000, questionAtMs: 1725000300000 } });
+  ok("进行中会议写提问时刻", live.includes("本次提问发生于") && !live.includes("已结束"));
+  const done = buildQaUserPrompt({ question: "q", coverage: { totalSegs: 5, coveredSegs: 5, meetingStartedMs: 1725000000000, meetingEndedMs: 1725000900000 } });
+  ok("已结束会议写结束时刻", done.includes("已于") && done.includes("结束"));
+
+  // 全部覆盖时如实写"全部"
+  const all = buildQaUserPrompt({ question: "q", tail: ["x"], coverage: { totalSegs: 50, coveredSegs: 50, tailSegs: 50 } });
+  ok("全覆盖时不谎称有摘要", all.includes("全部") && !all.includes("压缩摘要"));
+
+  // 老式入参(无任何新字段): 退回原行为, 不渲染元信息
+  const bare = buildQaUserPrompt({ question: "q", tail: ["x"], coverage: { totalSegs: 9, coveredSegs: 9 } });
+  ok("无元信息时不渲染该段", !bare.includes("【会议元信息】"));
+}
+
 // ---------------- 5. formatLine / msOf ----------------
 console.log("\n== formatLine / msOf: 时间口径与兜底 ==");
 {

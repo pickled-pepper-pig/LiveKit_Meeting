@@ -20,6 +20,13 @@ export const endMsOf = (it) => Number(it?.endMs) || msOf(it);
 const CN_TZ = "Asia/Shanghai";
 const fmtTime = (ms) =>
   Number(ms) > 0 ? new Date(Number(ms)).toLocaleTimeString("zh-CN", { timeZone: CN_TZ, hour12: false }) : "??:??";
+/** 含日期的完整时刻: 会议开始/结束时间是跨天事实, 只给 HH:MM:SS 会被模型当成"今天" */
+const fmtDateTime = (v) => {
+  const d = v == null ? NaN : new Date(v).getTime();
+  return Number.isFinite(d) && d > 0
+    ? new Date(d).toLocaleString("zh-CN", { timeZone: CN_TZ, hour12: false }).replace(/\//g, "-")
+    : "";
+};
 
 /** 一条转写渲染成模型看到的一行。问答与抽取共用, 保证两处时间格式的口径一致。
  *  优先用声纹说话人标签(speakerLabel), 没有才回退到采集端(speaker/sender)。
@@ -233,12 +240,53 @@ export const hhmmss = (ms) => fmtTime(ms);
  * @param {string[]} [p.summaryBlocks] 各轮摘要(已含标注行), 时间升序
  * @param {string[]} [p.compiled] map 步压缩出的片段笔记, 时间升序(与 summaryBlocks 二选一)
  * @param {string[]} [p.tail] 最近原文行, 时间升序
- * @param {object} [p.coverage] 覆盖范围说明用的数字
+ * @param {object} [p.coverage] 覆盖范围说明用的数字; 除 totalSegs/coveredSegs/coveredFromMs/
+ *   droppedSummaries 外, 还可带服务端已知的事实(缺省即不渲染对应行):
+ *   meetingStartedMs/questionAtMs/participantCount/summarySegs/tailSegs/tailFromMs/tailToMs
  */
 export function buildQaUserPrompt({ question, speaker = "", summaryBlocks = [], compiled = [], tail = [], coverage = {} }) {
   const parts = [];
   const total = Number(coverage.totalSegs) || 0;
-  parts.push(`【本场会议转写规模】共 ${total || "若干"} 条发言。`);
+  const coveredSegs = Number(coverage.coveredSegs) || 0;
+  const summarySegs = Number(coverage.summarySegs) || 0;
+  const tailSegs = Number(coverage.tailSegs) || 0;
+
+  // 【会议元信息】: 开始时间/提问时刻/人数是"组装器知道、模型看不到"的事实 —— 摘要与压缩
+  // 笔记都是无时间戳的散文, 模型能读到的时间只有原文行首的 HH:MM:SS。不把这些写进来,
+  // 总结里的"时间范围"就会从原文尾巴第一行开始(实测 10:01 的会被写成 10:32 开始)、
+  // "发言条数"就变成对原文行数的清点(实测 270 条的会被写成"约 60 条")。
+  const metaBits = [];
+  if (Number(coverage.meetingStartedMs) > 0) metaBits.push(`开始于 ${fmtDateTime(coverage.meetingStartedMs)}`);
+  if (Number(coverage.meetingEndedMs) > 0) {
+    // 已结束场次的结束时刻是事实; 进行中场次没有它, 模型按提示词退回"最后一条原文时间"
+    metaBits.push(`已于 ${fmtDateTime(coverage.meetingEndedMs)} 结束`);
+  } else if (Number(coverage.questionAtMs) > 0) {
+    metaBits.push(`本次提问发生于 ${fmtDateTime(coverage.questionAtMs)}`);
+  }
+  if (Number(coverage.participantCount) > 0) metaBits.push(`共 ${Number(coverage.participantCount)} 人加入`);
+  if (metaBits.length) {
+    parts.push(`【会议元信息】(服务端记录的事实，总结中的开始时间、结束时间、参与人数以此为准) ${metaBits.join("，")}。`);
+  }
+
+  if (total > 0 && coveredSegs > 0) {
+    // 条数构成如实拆开: 模型据此写"发言条数"，覆盖不全时也不会把尾巴当成整场
+    const detail = [];
+    if (summarySegs > 0) detail.push(`${summarySegs} 条为更早讨论的压缩摘要`);
+    if (tailSegs > 0) {
+      const range =
+        Number(coverage.tailFromMs) > 0 && Number(coverage.tailToMs) > 0
+          ? `（${hhmmss(coverage.tailFromMs)} - ${hhmmss(coverage.tailToMs)}）`
+          : "";
+      detail.push(`${tailSegs} 条为最近的转写原文${range}`);
+    }
+    const whole = coveredSegs >= total ? "（全部，均为转写原文）" : "（未含全部）";
+    parts.push(
+      `【本场会议转写规模】共 ${total} 条发言；本次输入包含其中 ${coveredSegs} 条${whole}` +
+        (detail.length ? `：${detail.join("，")}。` : "。")
+    );
+  } else {
+    parts.push(`【本场会议转写规模】共 ${total || "若干"} 条发言。`);
+  }
   // 限定发言人时必须显式说出来: 下面的原文已按人过滤，但摘要摘的是全场讨论
   // (抽掉某人会让摘要读不通，刻意不过滤) —— 两个口径混在一起，若不标注，
   // 模型会把全场摘要当成"这个人的全部"来答；而用户的问题几乎总用代词

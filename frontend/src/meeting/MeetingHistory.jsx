@@ -19,11 +19,11 @@ import {
   REC_STATUS,
   fmtClock,
   fmtDateTime,
-  fmtDuration,
+   fmtDuration,
   fmtShortTime,
   fmtSize,
   getMeetingTranscript,
-  getMeetingQa,
+  getRoomQa,
   getMeetingChat,
   getMeetingAi,
   updateMeetingAiItem,
@@ -33,8 +33,10 @@ import {
   deleteMeetings,
   removeRecordings,
 } from "../core/api/recording.js";
+import { askQaStream } from "../core/api/qa.js";
 import { message } from "../core/ui/message.jsx";
 import { avColor } from "./avatarColor.js";
+import { QaComposer, QaWelcome } from "./QaShared.jsx";
 
 const toneVar = (tone) =>
   tone === "live" ? "var(--danger)"
@@ -257,12 +259,12 @@ function TranscriptTab({ meeting, recordings, onDelete }) {
 }
 
 /**
- * 抽屉主体 = Tab 外壳(转写 / 问答 / 聊天 / 纪要)。
+ * 抽屉主体 = Tab 外壳(转写 / 问答 / 问答记录 / 聊天 / 纪要)。
  *
- * 页签默认恒显示, 不因为"本场计数为 0"就把问答/聊天/纪要页签藏起来: 用户要的是
- * "问答/聊天/纪要在历史里能被看到", 一个只在有数据时才出现的页签等于让"这个功能到底
+ * 页签默认恒显示, 不因为"计数为 0"就把问答/问答记录/聊天/纪要藏起来: 用户要的是
+ * "这些能力在历史里能被看到", 一个只在有数据时才出现的页签等于让"这个功能到底
  * 存不存在"取决于手头那场会议碰巧问没问过/发没发过 —— 可发现性比少一次空点击更重要。
- * 空态交给页签自己说明。qaCount/chatCount 为 null 是对端还没返回该字段(旧 gateway),
+ * 空态交给页签自己说明。chatCount 为 null 是对端还没返回该字段(旧 gateway),
  * 此时不显示数字即可, 页签照在。
  *
  * SHOW_NOTES_ENTRY=false: 「纪要」页签暂时隐藏(与会内 MeetingRoom 同名开关同一决定)。
@@ -271,8 +273,25 @@ function TranscriptTab({ meeting, recordings, onDelete }) {
  */
 const SHOW_NOTES_ENTRY = false;
 
-function MeetingBody({ meeting, recordings, qaCount, chatCount, onDelete }) {
+function MeetingBody({ meeting, recordings, chatCount, onDelete }) {
   const [tab, setTab] = useState("transcript");
+  // 本页签打开时把 room 带进 state: 提问完成后 +1, 角标与会中问答一样即时增长
+  const [localQaCount, setLocalQaCount] = useState(0);
+  // 「问答记录」是跨场次聚合, 行集只带当场条数(qaCount)不够挂角标 —— 抽屉打开时
+  // 按房间拉一次(服务端 TOP 500 截断)。数据同时喂给 AllQaTab: 切页签不再重复请求,
+  // 抽屉生命周期内就是"一次打开, 一次跨服务查询"。
+  const [roomQa, setRoomQa] = useState({ loading: true, error: null, items: [] });
+
+  useEffect(() => {
+    let alive = true;
+    setRoomQa({ loading: true, error: null, items: [] });
+    getRoomQa(meeting.roomName)
+      .then((d) => alive && setRoomQa({ loading: false, error: null, items: d.items ?? [] }))
+      .catch((e) => alive && setRoomQa({ loading: false, error: e.message, items: [] }));
+    return () => { alive = false; };
+  }, [meeting.roomName]);
+
+  const roomQaTotal = roomQa.items.length + localQaCount;
 
   return (
     <>
@@ -285,13 +304,24 @@ function MeetingBody({ meeting, recordings, qaCount, chatCount, onDelete }) {
         >
           转写
         </button>
+        {/* 页签命名: 「问答」= 对着当场问(不回流显), 「问答记录」= 回看本房间全部
+            历史问答。曾叫「问答 / 历史问答」, 但在历史抽屉里这对名字像"当前 vs 归档"
+            的两份同类数据, 看不出一个是入口一个是存档。 */}
         <button
           role="tab"
           aria-selected={tab === "qa"}
           className={`hist-tab${tab === "qa" ? " on" : ""}`}
           onClick={() => setTab("qa")}
         >
-          问答{qaCount > 0 ? <span className="hist-tab-n">{qaCount}</span> : null}
+          问答
+        </button>
+        <button
+          role="tab"
+          aria-selected={tab === "allqa"}
+          className={`hist-tab${tab === "allqa" ? " on" : ""}`}
+          onClick={() => setTab("allqa")}
+        >
+          问答记录{roomQaTotal > 0 ? <span className="hist-tab-n">{roomQaTotal}</span> : null}
         </button>
         <button
           role="tab"
@@ -315,7 +345,9 @@ function MeetingBody({ meeting, recordings, qaCount, chatCount, onDelete }) {
       {tab === "transcript" ? (
         <TranscriptTab meeting={meeting} recordings={recordings} onDelete={onDelete} />
       ) : tab === "qa" ? (
-        <QaTab meetingId={meeting.id} />
+        <QaTab meetingId={meeting.id} onAskDone={() => setLocalQaCount((n) => n + 1)} />
+      ) : tab === "allqa" ? (
+        <AllQaTab room={meeting.roomName} state={roomQa} extraCount={localQaCount} />
       ) : tab === "chat" ? (
         <ChatTab meetingId={meeting.id} />
       ) : (
@@ -325,68 +357,228 @@ function MeetingBody({ meeting, recordings, qaCount, chatCount, onDelete }) {
   );
 }
 
-// 某一场的问答记录回看。
-// 打开抽屉时并不拉它(见 MeetingBody 的注释: 只数了条数), 切到本页签才按需加载 ——
-// 绝大多数抽屉只翻转写, 每开一个抽屉就多打一次跨服务查询不值。
-function QaTab({ meetingId }) {
-  const [state, setState] = useState({ loading: true, error: null, items: [] });
+/**
+ * 当场提问(与会中问答同一后端 /api/qa, 服务端组装上下文)。
+ *
+ * 刻意**不回显该场的历史问答记录**: 回看统一在「问答记录」页签(当场记录本来就
+ * 包含在房间聚合里, 两处各列一份只会让两个页签长得一样)。本页签只保留"本次打开
+ * 抽屉期间问出的轮次"—— 刚问完总得看到答案; 关掉抽屉再回来, 它们就去「问答记录」里找。
+ *
+ * 会议结束后提问仍然全量可用: 上下文走 /qa-context?meetingId(滚动摘要 + 最近原文 +
+ * 超长分块压缩), 答案照常落 MeetingQa —— 与"会中问答"的唯一区别是场次已结束、转写
+ * 不再增长。这让"结束会议后突然想起要问什么"不必重新入会。
+ */
+function QaTab({ meetingId, onAskDone }) {
+  // 本次打开期间完成的轮次(只存本地, 不拉历史 —— 理由见上方注释)
+  const [asked, setAsked] = useState([]);
+  // 进行中的一轮: null = 没有提问在飞。流式期间不进 asked(避免每帧重渲染列表),
+  // 单独渲染在列表尾部; 完成后并入 asked 并清空。
+  const [asking, setAsking] = useState(null);
+  // 本场转写规模与发言人(供欢迎卡"基于 N 条转写"与"观点总结"选人, 与会中问答同源口径)。
+  // 发言人是服务端 filter 参数, 必须取自转写段而非"出现在过的人"。
+  const [context, setContext] = useState({ count: 0, speakers: [] });
+  const listRef = useRef(null);
+  const askingRef = useRef(null);
+  askingRef.current = asking;
 
   useEffect(() => {
     let alive = true;
-    setState({ loading: true, error: null, items: [] });
-    getMeetingQa(meetingId)
-      .then((d) => alive && setState({ loading: false, error: null, items: d.items ?? [] }))
-      .catch((e) => alive && setState({ loading: false, error: e.message, items: [] }));
+    setAsked([]);
+    setAsking(null);
+    // 拉全量转写取发言人与条数(问答上下文由服务端自组装, 这里只用于展示口径)
+    getMeetingTranscript(meetingId, true)
+      .then((d) => {
+        if (!alive) return;
+        const segs = Array.isArray(d?.segments) ? d.segments : [];
+        const whoOf = (s) => s?.speakerLabel || s?.speaker || s?.participantName || s?.participant || "unknown";
+        const seen = new Set();
+        const speakers = [];
+        for (const s of segs) {
+          if (!s?.text) continue;
+          const w = whoOf(s);
+          if (!seen.has(w)) { seen.add(w); speakers.push(w); }
+        }
+        setContext({ count: segs.length, speakers });
+      })
+      .catch(() => { /* 条数/发言人拿不到不阻塞提问 */ });
     return () => { alive = false; };
   }, [meetingId]);
 
-  if (state.loading) return drawerHint("问答加载中…");
-  if (state.error) return drawerHint(`问答加载失败：${state.error}`, true);
-  if (state.items.length === 0) {
-    return drawerHint("本场会议没有问答记录。");
-  }
+  const ask = useCallback(async (question, speaker = null) => {
+    const q = String(question ?? "").trim();
+    if (!q || askingRef.current) return;
+    setAsking({ q, a: "", pending: true, coverage: null, speakerFilter: speaker });
+    const scroll = () => {
+      const el = listRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    };
+    scroll();
+    try {
+      let answer = "";
+      const r = await askQaStream({ meetingId, question: q, speaker }, {
+        onDelta: (d) => { answer += d; setAsking((cur) => (cur ? { ...cur, a: answer } : cur)); scroll(); },
+        onCoverage: (c) => setAsking((cur) => (cur ? { ...cur, coverage: c } : cur)),
+      });
+      if (r.errored) {
+        setAsking((cur) => (cur ? { ...cur, a: r.text, pending: false, failed: true } : cur));
+        return;
+      }
+      // 完成: 留在本页签展示(actor 是本人 —— 刚验签发出的提问, 与会中同款署名口径)
+      setAsked((prev) => [...prev, {
+        id: `justasked-${Date.now()}`,
+        question: q,
+        answer: r.text,
+        actor: "你",
+        createdAt: new Date().toISOString(),
+        speakerFilter: speaker ?? null,
+        contextSegs: r.coverage?.coveredSegs ?? null,
+        totalSegs: r.coverage?.totalSegs ?? null,
+        coveredFromMs: r.coverage?.coveredFromMs ?? null,
+      }]);
+      setAsking(null);
+      onAskDone?.();
+    } catch (e) {
+      setAsking((cur) => (cur ? { ...cur, a: `网络错误: ${e.message}`, pending: false, failed: true } : cur));
+    } finally {
+      scroll();
+    }
+  }, [meetingId, onAskDone]);
+
+  // 历史轮与进行中轮共用同一套气泡结构(QaTurn; isLive 区分数据来源与"署名=本人")
+  const turnNode = (it, isLive) => <QaTurn it={it} isLive={isLive} />;
+
+  // 欢迎卡/输入卡与"流式思考态"统一走共享组件与样式(会中/历史同款逻辑, 见 QaShared.jsx)
+  const composer = (
+    <QaComposer
+      speakers={context.speakers}
+      busy={!!asking}
+      onAsk={ask}
+    />
+  );
 
   return (
-    <div className="qa-msgs hist-qa hist-scroll">
-      {state.items.map((it) => (
-        <div className="qa-turn" key={it.id}>
-          <div className="hist-qa-meta">
-            {fmtDateTime(it.createdAt)}
-            {it.speakerFilter ? ` · 仅 ${it.speakerFilter}` : ""}
-            {it.contextSegs ? ` · 基于 ${it.contextSegs} 条转写` : ""}
-          </div>
-          <div className="qa-msg qa-msg-user">
-            {/* 提问人贴着问题气泡标在右上方(与气泡同侧对齐): 一轮问答里问题、答案、
-                时间、上下文条数并存, 归属写在整轮开头那行灰字里, 事后翻看起来根本对不上
-                是谁问的 —— 尤其一场会有多人提问时。
-                actorKnown=0 必然同时没有名字(身份只在 join token 验签成功时才有),
-                所以这里不存在"有名但存疑"的中间态, 直接标成"未知"并说明原因。 */}
-            <div className="hist-qa-actor">{it.actor ?? "未知提问人（未验签）"}</div>
-            <div className="qa-bubble qa-bubble-user">
-              {/* 指定了发言人时在问题气泡内标"🙋 谁", 与会内一致(同色)。
-                  时间行的"仅 X"灰字与这里重复, 但气泡标签才是回看时一眼看到的归属。 */}
-              {it.speakerFilter && (
-                <span className="qa-tag" style={{ borderColor: avColor(it.speakerFilter) }}>🙋 {it.speakerFilter}</span>
-              )}
-              {it.question}
-            </div>
-          </div>
-          <div className="qa-msg qa-msg-ai">
-            <div className="qa-bubble qa-bubble-ai">
-              <Markdown md={it.answer} />
-            </div>
-            {/* 覆盖范围如实标注: 只有分母(totalSegs)才能说明"这个答案覆盖了全场吗"
-                —— contextSegs 120 条既可能是整场就 120 条, 也可能是 3 小时会议的后 120 条 */}
-            {it.totalSegs != null && it.contextSegs != null && it.contextSegs < it.totalSegs && (
-              <div className="qa-coverage-note">
-                ⚠ 本回答未覆盖全场：基于 {it.contextSegs}/{it.totalSegs} 条发言
-                {it.coveredFromMs ? `（自 ${new Date(it.coveredFromMs).toLocaleTimeString()} 起）` : ""}
-                ，已按时间分块压缩处理。
-              </div>
-            )}
-          </div>
+    <>
+      {asked.length === 0 && !asking ? (
+        <div className="qa-msgs hist-qa hist-scroll" ref={listRef}>
+          <QaWelcome
+            count={context.count}
+            speakers={context.speakers}
+            busy={!!asking}
+            onAsk={ask}
+          />
         </div>
-      ))}
+      ) : (
+        <div className="qa-msgs hist-qa hist-scroll" ref={listRef}>
+          {asked.map((it) => turnNode(it, false))}
+          {asking && turnNode(asking, true)}
+        </div>
+      )}
+      {composer}
+    </>
+  );
+}
+
+/**
+ * 一轮问答的气泡(时间行 + 提问人 + 问题 + 答案)。
+ * 抽屉里三个只读视图(当场问答/历史问答)与进行中轮共用 —— 归属、发言人标签、
+ * 覆盖范围警示这些细节一处维护, 别处抄一份就会漏掉"未验签"这类边界口径。
+ * 额外字段: sessionLabel(跨会议视图标记这条来自哪一场)。
+ */
+function QaTurn({ it, isLive }) {
+  return (
+    <div className="qa-turn" key={isLive ? "live" : it.id}>
+      <div className="hist-qa-meta">
+        {isLive ? "刚刚" : fmtDateTime(it.createdAt)}
+        {it.sessionLabel ? ` · ${it.sessionLabel}` : ""}
+        {it.speakerFilter ? ` · 仅 ${it.speakerFilter}` : ""}
+        {(isLive ? it.coverage?.coveredSegs : it.contextSegs)
+          ? ` · 基于 ${isLive ? it.coverage.coveredSegs : it.contextSegs} 条转写` : ""}
+      </div>
+      <div className="qa-msg qa-msg-user">
+        {/* 提问人贴着问题气泡标在右上方(与气泡同侧对齐): 一轮问答里问题、答案、
+            时间、上下文条数并存, 归属写在整轮开头那行灰字里, 事后翻看起来根本对不上
+            是谁问的 —— 尤其一场会有多人提问时。
+            actorKnown=0 必然同时没有名字(身份只在 join token 验签成功时才有),
+            所以这里不存在"有名但存疑"的中间态, 直接标成"未知"并说明原因。 */}
+        <div className="hist-qa-actor">{(isLive ? "你" : it.actor) ?? "未知提问人（未验签）"}</div>
+        <div className="qa-bubble qa-bubble-user">
+          {/* 指定了发言人时在问题气泡内标"🙋 谁", 与会内一致(同色)。
+              时间行的"仅 X"灰字与这里重复, 但气泡标签才是回看时一眼看到的归属。 */}
+          {it.speakerFilter && (
+            <span className="qa-tag" style={{ borderColor: avColor(it.speakerFilter) }}>🙋 {it.speakerFilter}</span>
+          )}
+          {it.question ?? it.q}
+        </div>
+      </div>
+      <div className="qa-msg qa-msg-ai">
+        <div className="qa-bubble qa-bubble-ai">
+          {/* 与会内问答同款流式: 等待且尚无内容时显示思考占位, 一旦有首个 token 就实时渲染 */}
+          {isLive && it.pending && !it.a ? (
+            <span className="qa-thinking">
+              <span className="qa-spinner" />
+              <span>思考中…</span>
+            </span>
+          ) : (
+            <>
+              <Markdown md={(isLive ? it.a : it.answer) || (it.pending ? "思考中…" : "（空）")} />
+              {isLive && it.pending && <span className="qa-cursor" />}
+            </>
+          )}
+        </div>
+        {it.failed && (
+          <div className="qa-coverage-note" style={{ color: "var(--warn)" }}>回答失败，可重新提问。</div>
+        )}
+        {/* 覆盖范围如实标注: 只有分母(totalSegs)才能说明"这个答案覆盖了全场吗"
+            —— contextSegs 120 条既可能是整场就 120 条, 也可能是 3 小时会议的后 120 条 */}
+        {it.totalSegs != null && it.contextSegs != null && it.contextSegs < it.totalSegs && (
+          <div className="qa-coverage-note">
+            ⚠ 本回答未覆盖全场：基于 {it.contextSegs}/{it.totalSegs} 条发言
+            {it.coveredFromMs ? `（自 ${new Date(it.coveredFromMs).toLocaleTimeString()} 起）` : ""}
+            ，已按时间分块压缩处理。
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * 某房间的「问答记录」: 跨场次聚合该房间历次会议的全部问答(只读)。
+ *
+ * 为什么需要: 同名房间每开一场是一行新 Meeting, 而「问答」页签只负责当场提问、
+ * 不再回显记录 —— 房间反复开会时"上次那个结论"落在另一场的行里, 只能靠翻会议逐场
+ * 点开。本页签按房间一次拉全(服务端 TOP 500 截断), 每条标出来自哪一场。
+ * 刻意不放提问框: 提问总得先选定"问哪一场"(上下文按 meetingId 组装), 跨场提问
+ * 语义不成立 —— 要问就在「问答」页签对着当场问。
+ *
+ * 数据由 MeetingBody 在抽屉打开时拉好并透传(state): 页签角标要用同一份条数,
+ * 各自拉一次会出现"角标 3 条、点进去 2 条"的对不上。
+ * extraCount: 抽屉打开之后新问出的条数(那些行还没进本次结果, 只补进提示文案)。
+ */
+function AllQaTab({ room, state, extraCount = 0 }) {
+  if (state.loading) return drawerHint("问答记录加载中…");
+  if (state.error) return drawerHint(`问答记录加载失败：${state.error}`, true);
+  if (state.items.length === 0 && extraCount === 0) {
+    return drawerHint(`房间「${room}」的全部会议还没有问答记录。可以在「问答」页签里提问。`);
+  }
+
+  // 服务端按发生顺序升序返回, 回看场景"最近的在最上面"更顺手(与聊天记录直觉一致)
+  const items = [...state.items].reverse();
+  return (
+    <div className="hist-scroll">
+      <div className="hist-hint">
+        房间「{room}」全部 {new Set(state.items.map((i) => i.meetingId)).size} 场会议的 {state.items.length + extraCount} 条问答
+        {extraCount > 0 ? `（含本次刚提问 ${extraCount} 条）` : ""}
+        （最近的在最前；最多展示 500 条）
+      </div>
+      <div className="qa-msgs hist-qa">
+        {items.map((it) => (
+          <QaTurn
+            key={it.id}
+            it={{ ...it, sessionLabel: `会议 ${fmtDateTime(it.meetingStartedAt)}` }}
+          />
+        ))}
+      </div>
     </div>
   );
 }
@@ -946,11 +1138,12 @@ export default function MeetingHistory({ identity, onBack }) {
       // 会议行: 删整场会议(级联删转写/问答/聊天/参与人/录音)
       const meetingIds = meetings.map((r) => r.meetingId);
 
-      let recDeleted = 0, recFailed = 0;
+      let recDeleted = 0, recFailed = 0, recDenied = 0;
       if (recIds.length) {
         const rr = await removeRecordings(recIds);
         recDeleted = Number(rr?.deleted ?? 0);
         recFailed = Array.isArray(rr?.failed) ? rr.failed.length : 0;
+        recDenied = Array.isArray(rr?.denied) ? rr.denied.length : 0;
       }
 
       let delCount = 0, missing = 0;
@@ -972,13 +1165,17 @@ export default function MeetingHistory({ identity, onBack }) {
         );
       }
       if (recIds.length) {
-        parts.push(
-          recFailed > 0
-            ? `已删除 ${recDeleted} 段录音，另有 ${recFailed} 段失败`
-            : `已删除 ${recDeleted} 段录音`
-        );
+        const bits = [`已删除 ${recDeleted} 段录音`];
+        if (recDenied > 0) bits.push(`${recDenied} 段为他人的录音未删`);
+        if (recFailed > 0) bits.push(`${recFailed} 段失败`);
+        parts.push(bits.join("，"));
       }
-      if (parts.length) message.success(parts.join("；"));
+      // 有越权/失败条目时不能报"成功": 历史页随后仍会列出残留行, 绿色成功提示与
+      // 界面自相矛盾(正是本项目一路在消灭的"假的安全感"那一类)。
+      if (parts.length) {
+        if (recDenied > 0 || recFailed > 0) message.warning(parts.join("；"));
+        else message.success(parts.join("；"));
+      }
       await load();
     } catch (e) {
       message.error(`删除失败：${e.message}`);
@@ -1059,6 +1256,7 @@ export default function MeetingHistory({ identity, onBack }) {
                   <col className="w-select" />
                   <col className="w-time" />
                   <col className="w-title" />
+                  <col className="w-host" />
                   <col className="w-dur" />
                   <col className="w-num" />
                   <col className="w-num" />
@@ -1077,6 +1275,7 @@ export default function MeetingHistory({ identity, onBack }) {
                     </th>
                     <th>时间</th>
                     <th title="会议标题（AI 纪要生成后填充，未生成时显示房间名）；括号内为 LiveKit 房间名">会议/房间</th>
+                    <th title="召集人：首位入会并被认定为主持人的人（先到先得）；旧会议未记录">召集人</th>
                     <th title="会议开始到结束的时长；未结束的会议不显示">时长</th>
                     {/* 计数列的数字是右对齐的(.num), 表头必须同侧: 列宽拉宽后
                         "表头靠左、数字靠右"会错开得很难看 */}
@@ -1113,6 +1312,11 @@ export default function MeetingHistory({ identity, onBack }) {
                             {rowTitle(r)}
                             {rowHasTitle(r) && <span className="hist-room"> ({r.roomName})</span>}
                           </span>
+                        </td>
+                        <td>
+                          {/* 召集人 = 入会时 claimHost 先到先得落库的 Meeting.Host;
+                              旧场次与该列无值(仅录音行)显示占位符, 不猜一个人 */}
+                          <span className="cell-ell">{r.host || "—"}</span>
                         </td>
                         <td className="dur">{rowDur(r) ?? "—"}</td>
                         <td className="num">{r.participantCount ?? "—"}</td>
@@ -1159,7 +1363,6 @@ export default function MeetingHistory({ identity, onBack }) {
                 <MeetingBody
                   meeting={detailMeeting}
                   recordings={detailRow.recordings ?? []}
-                  qaCount={detailRow.qaCount ?? null}
                   chatCount={detailRow.chatCount ?? null}
                   onDelete={setPendingDelete}
                 />
@@ -1188,6 +1391,7 @@ export default function MeetingHistory({ identity, onBack }) {
           confirmText="确认删除"
           danger
           busy={bulkRemoving}
+          width="min(620px, 92vw)"
           onConfirm={handleBulkDelete}
           onCancel={() => setBulkDeleteOpen(false)}
         >

@@ -179,11 +179,13 @@ export const getMeetingTranscript = (meetingId, all = false, isExport = false) =
   req(`/api/transcript-history?meetingId=${encodeURIComponent(meetingId)}${all ? "&all=1" : ""}${isExport ? "&export=1" : ""}`);
 
 /**
- * 指定场次的问答记录 @returns {Promise<{meetingId,roomName,items}>}
- * items: [{ id, actor, actorKnown, question, answer, speakerFilter, contextSegs, createdAt }]
+ * 某房间全部场次的问答聚合(「历史问答」页签: 同名房间跨会议回看;
+ * 单场记录包含在内, 前端不再单独按 meetingId 拉取)
+ * @returns {Promise<{roomName,items}>} items 比单场多两个字段:
+ *   meetingId / meetingStartedAt(标记每条问答来自哪一场)
  */
-export const getMeetingQa = (meetingId) =>
-  req(`/api/qa-history?meetingId=${encodeURIComponent(meetingId)}`);
+export const getRoomQa = (room) =>
+  req(`/api/qa-history?room=${encodeURIComponent(room)}`);
 
 /**
  * 指定场次的聊天消息 @returns {Promise<{meetingId,roomName,items}>}

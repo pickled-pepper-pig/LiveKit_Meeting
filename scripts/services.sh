@@ -13,6 +13,11 @@ SERVICES=(
   "egress-ctl|18889|$ROOT/backend/egress-ctl|node src/index.mjs"
   "plain-frontend|18080|$ROOT/infra/livekit|env NODE_PATH=$NODE_PATH_GATEWAY node plain-frontend.cjs"
   "wss-proxy|18443|$ROOT/infra/livekit|env NODE_PATH=$NODE_PATH_GATEWAY node wss-proxy.cjs"
+  # 宿主机侧 LLM CONNECT 代理(infra/app/llm-proxy.mjs): 本环境容器直连 slapi 会被
+  # SNI 级重置, token-service 配了 LLM_PROXY_URL 指向这里。它曾是游离的临时进程,
+  # 会话一结束就被杀 -> 问答/摘要全体 "fetch failed"(排查很绕)。纳入服务清单后,
+  # start-all 拉起、stop-all 收尾、status 可见, 不会再悄悄掉线。
+  "llm-proxy|18899|$ROOT/infra/app|node llm-proxy.mjs"
 )
 
 # 只取服务名(给"未知服务"的报错与校验用), 从 SERVICES 派生而非另写一份清单。

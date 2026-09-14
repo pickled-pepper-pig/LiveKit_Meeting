@@ -27,12 +27,25 @@ export class AsrSessionManager {
     this._rebuildAt = new Map(); // key -> 上次由音频帧触发重建的时刻(5s 冷却)
     this._lastModel = new Map(); // key -> 最近一次请求的模型(自动重建时沿用)
     this._lastSpkMode = new Map(); // key -> 最近一次请求的声纹模式(自动重建时沿用)
+    this._touchedAt = new Map(); // key -> 该参与者最近一次 getOrCreate 的时刻(回收判据)
+    this._capacityAt = new Map(); // key -> 上次广播 capacity_exceeded 的时刻(节流)
     // room -> { epoch, lastLive }  该房间当前会议的场次代号, 见 _epochForRoom
     this._roomEpoch = new Map();
   }
 
   key(room, participant) {
     return `${room}:${participant}`;
+  }
+
+  /**
+   * 记录该参与者键最近一次被使用(建 session / 喂音频), 作为 sweep 的回收判据。
+   * 喂音频每 ~600ms 一次, 故刻意做 30s 粒度的粗化: 判据只需区分"活跃/已离场",
+   * 不需要毫秒精度, 但每帧写一次 Map 是没必要的开销。
+   */
+  _touch(key) {
+    const now = Date.now();
+    if (now - (this._touchedAt.get(key) ?? 0) < 30_000) return;
+    this._touchedAt.set(key, now);
   }
 
   /**
@@ -98,6 +111,7 @@ export class AsrSessionManager {
 
   getOrCreate({ room, participant, asrModel, spkVoiceprint }) {
     const key = this.key(room, participant);
+    this._touch(key);
     // 两个控制帧各只带自己那一维(set_model 不带开关、set_voiceprint 不带模型),
     // 未提供的一维沿用最近值 —— 否则"开声纹后再切模型"会把声纹静默关掉, 反之亦然
     const model = asrModel || this._lastModel.get(key) || "SenseVoiceSmall";
@@ -147,20 +161,34 @@ export class AsrSessionManager {
     // (模型热切全员重建时, 若按 map.size 判定会误报 capacity_exceeded 导致切换失败)
     const sizeIfReplaced = this.sessions.size - (this.sessions.has(key) ? 1 : 0);
     if (sizeIfReplaced >= this.maxSessions) {
-      // 满员时先回收已死的占位行(重连耗尽/收尾完成但清理定时器未到), 避免死占用
+      // 满员时先回收已死的占位行, 避免死占用。
+      // 原先只回收 closed, 漏了 closing: closing 态会持续 END_FLUSH_MS(15s, SenseVoice
+      // 尾段 API 识别可能就要十几秒), 于是"全员同时切模型/切声纹"时这 15s 里每个人都
+      // 被自己那个正在收尾的旧 session 挡住 -> 集体 capacity_exceeded, 切换失败。
+      // closing 的 session 已经 end() 过、不会再收音频, 摘掉 map 引用不丢任何数据
+      // (其 finalize 结果仍会照常广播, 只是不再占名额)。
       for (const [k, s] of this.sessions) {
-        if (s.state === "closed") this.sessions.delete(k);
+        if (s.state === "closed" || s.state === "closing") this.sessions.delete(k);
       }
       const nowSize = this.sessions.size - (this.sessions.has(key) ? 1 : 0);
       if (nowSize < this.maxSessions) {
         this.log(`[asr] ${key} 满员回收后获得名额 (now=${this.sessions.size}/${this.maxSessions})`);
       } else {
-        const evt = { type: "asr_status", status: "capacity_exceeded", room, participant, capacity: this.maxSessions };
-        this.log(`[asr] capacity_exceeded (max=${this.maxSessions}) for ${key}`);
-        this.onStatus?.(evt);
+        // 节流: 容量满是一个"持续状态"而非"一次事件", 而本方法会被后续每个音频帧
+        // (feed 的自愈重建, 5s 冷却)反复触达 —— 不节流就是每人每 5s 一条
+        // capacity_exceeded 广播, 全员满员时订阅通道每秒十几条重复告警, 既刷日志
+        // 又让前端的"并发已满"提示反复闪。30s 一条足够让用户知道"还是没排上"。
+        const lastCap = this._capacityAt.get(key) ?? 0;
+        if (Date.now() - lastCap >= 30_000) {
+          this._capacityAt.set(key, Date.now());
+          const evt = { type: "asr_status", status: "capacity_exceeded", room, participant, capacity: this.maxSessions };
+          this.log(`[asr] capacity_exceeded (max=${this.maxSessions}) for ${key}`);
+          this.onStatus?.(evt);
+        }
         return null;
       }
     }
+    this._capacityAt.delete(key);
 
     const session = new ParticipantAsrSession({
       room,
@@ -196,6 +224,7 @@ export class AsrSessionManager {
 
   feed(room, participant, pcm16kS16le) {
     const key = this.key(room, participant);
+    this._touch(key);
     let s = this.sessions.get(key);
     if (!s || s.state === "closed") {
       // session 没了(启动时 asr-service 不可达 / 重连耗尽 give_up 被摘除):
@@ -237,12 +266,65 @@ export class AsrSessionManager {
     };
   }
 
+  /**
+   * 回收离场参与者留下的侧表条目与陈旧房间 epoch。
+   *
+   * 原由: `_lastModel` / `_lastSpkMode` / `_rebuildAt` / `_roomEpoch` 只在 closeAll
+   * 里清, endParticipant 不碰。单个条目只有几十字节, 但网关常年不重启、房间名又复用,
+   * 于是按"历史 (room, participant) 组合数"无界增长 —— 长跑后是确定的内存泄漏。
+   *
+   * 只清"超过 maxIdleMs 未被 _touch 过"的键: 音频每 ~600ms 喂一次, 会持续刷新时间戳,
+   * 因此进行中的会议永不会被误清; 而条目被清后若该参与者再来, 重建时 `_lastModel`
+   * 取不到值会退回默认模型 —— 这只影响"离开很久后回来且没重新发注册帧"的路径,
+   * 现实中重连必然重发注册帧(带最新 asrModel/spkVoiceprint), 故代价可忽略。
+   *
+   * _roomEpoch 不能无条件清: 它决定说话人注册表的换场, 清掉会立刻换新 epoch。
+   * 但它的 lastLive 在 session 销毁后就不再刷新, 空场超阈值时 _epochForRoom 反正会
+   * 生成新 epoch —— 于是"陈旧条目"的实际语义与"空场已久"等价, 清掉不改变行为,
+   * 只是让这些键不至于永远占位。
+   *
+   * @param {number} maxIdleMs
+   * @returns {number} 清除的键数(侧表 + epoch 合计)
+   */
+  sweep(maxIdleMs = 30 * 60_000) {
+    const now = Date.now();
+    // 本进程仍在服务的房间: 其 epoch 绝不能清。lastLive 只在 session 建立/销毁时刷新
+    // (见 _markLive), 一场开 1 小时的会议其 lastLive 就停在 1 小时前 —— 若按"陈旧"处理,
+    // 清掉后下一次 _epochForRoom 会当场生成新 epoch, 于是说话人注册表在**会议中途**换场,
+    // 全员编号跳号(与 2026-09-04「全场都是说话人1」同一类事故)。侧表同理: 活跃 key 不清。
+    const liveRooms = new Set();
+    for (const s of this.sessions.values()) liveRooms.add(s.room);
+    let removed = 0;
+    for (const [key, at] of this._touchedAt) {
+      if (now - at <= maxIdleMs) continue;
+      // 仍持有活跃 session 的键绝不清(理论上 _touch 与 session 同生命周期, 这是兜底)。
+      // 刻意"先看还在不在, 再决定删不删": 反过来(先删 touched 再 return)会让这个键的
+      // 空闲计时被重置, 下一轮 sweep 又从零开始计, 于是它永远清不掉。
+      if (this.sessions.has(key)) continue;
+      this._touchedAt.delete(key);
+      this._lastModel.delete(key);
+      this._lastSpkMode.delete(key);
+      this._rebuildAt.delete(key);
+      this._capacityAt.delete(key);
+      removed += 1;
+    }
+    for (const [room, st] of this._roomEpoch) {
+      if (liveRooms.has(room)) continue;
+      if (now - st.lastLive > maxIdleMs) {
+        this._roomEpoch.delete(room);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
   closeAll() {
     for (const s of this.sessions.values()) s.end();
     this.sessions.clear();
     this._rebuildAt.clear();
     this._lastModel.clear();
     this._lastSpkMode.clear();
+    this._touchedAt.clear();
     // 进程退出: 注册表随 asr-service 一起消失, 不留"上一场"的场次代号
     this._roomEpoch.clear();
   }

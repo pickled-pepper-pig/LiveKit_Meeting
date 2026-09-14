@@ -362,15 +362,19 @@ const server = createServer(async (req, res) => {
     }
     return;
   }
-  // GET /api/recordings[?room=&meetingId=&withUrl=1]
+  // GET /api/recordings[?room=&meetingId=&operator=&withUrl=1]
   //   默认不签 downloadUrl(轻量列表); 试听/下载走 GET /api/recordings/:id/url 按需签。
+  //   ?operator= 由 token-service 按验签身份注入, 必须在 SQL 侧过滤: 录制是"每人一路"的
+  //   私有内容, 别人的 recording 行本身(发起时间/时长/发起人)就不该下发。此前本处理器
+  //   漏读该参数, 下游 store 的过滤能力完整但没人传, 界面又靠客户端二次过滤掩盖了泄漏。
   if (req.method === "GET" && url.pathname === "/api/recordings") {
     try {
       const room = url.searchParams.get("room") ?? undefined;
       const mid = url.searchParams.get("meetingId");
       const meetingId = mid != null && mid !== "" ? Number(mid) : undefined;
       const withUrl = url.searchParams.get("withUrl") === "1";
-      json(res, 200, { recordings: await recording.list({ room, meetingId, withUrl }) });
+      const operator = url.searchParams.get("operator") || undefined;
+      json(res, 200, { recordings: await recording.list({ room, meetingId, operator, withUrl }) });
     } catch (err) {
       json(res, err.httpStatus ?? 500, { error: err.message });
     }
@@ -400,15 +404,17 @@ const server = createServer(async (req, res) => {
     }
     return;
   }
-  // POST /api/recordings/bulk-delete body {ids: number[]}
-  //   批量删除(历史页删整场会议时, 该场次名下的录音一起删)。权限由 token-service 校验。
+  // POST /api/recordings/bulk-delete body {ids: number[], operator?}
+  //   批量删除(历史页删整场会议时, 该场次名下的录音一起删; 以及"孤儿(仅录音)"行多选删除)。
+  //   operator 由 token-service 按验签身份注入 -> 逐条做归属校验(只能删自己发起的);
+  //   为空 = 历史页无令牌/结束会议的系统路径, 放行(归属无从可信识别, 审计由 token-service 记)。
   if (req.method === "POST" && url.pathname === "/api/recordings/bulk-delete") {
     try {
-      const { ids } = await readJsonBody(req);
+      const { ids, operator } = await readJsonBody(req);
       if (!Array.isArray(ids) || !ids.length) {
         throw Object.assign(new Error("missing ids"), { httpStatus: 400 });
       }
-      json(res, 200, await recording.removeMany(ids));
+      json(res, 200, await recording.removeMany(ids, operator || undefined));
     } catch (err) {
       json(res, err.httpStatus ?? 500, { error: err.message });
     }

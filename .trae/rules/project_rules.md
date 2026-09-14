@@ -1,0 +1,39 @@
+# 项目环境与运维规则（本机开发踩坑记录）
+
+## 1. LLM 出站必须经宿主机 CONNECT 代理（问答/摘要报 "fetch failed" 先看这里）
+
+- 本环境容器直连 `slapi.silan.com.cn` 的 TLS 会被 SNI 级重置，因此 token-service 配置了
+  `LLM_PROXY_URL=http://host.docker.internal:18899`，所有 LLM 出站经宿主机上的
+  `infra/app/llm-proxy.mjs` 代为拨号。
+- **该代理已纳入 `scripts/services.sh` 服务清单**（服务名 `llm-proxy`，端口 18899）：
+  `scripts/start-all.sh` 会拉起、`stop-all.sh` 会收尾、`status.sh` 可见。
+  不要再用裸 `node infra/app/llm-proxy.mjs` 起临时前台进程——它随终端会话结束被杀，
+  会造成问答/滚动摘要全体 `fetch failed`，且症状误导到前端/接口层。
+- 排查口诀：token-service 日志出现 `[llm:qa] 流式调用失败: fetch failed` 或
+  `[summarize] 抽取失败: fetch failed` 时，先查 `scripts/status.sh` 里 `llm-proxy`
+  是否在跑、`lsof -iTCP:18899 -sTCP:LISTEN`，再怀疑代码。
+  容器直连该域名 `fetch failed` 但宿主机 curl 正常，即为代理掉线。
+
+## 2. 前端改动的生效路径（plain-frontend 的 dist 烧在镜像里）
+
+- `frontend/dist` 由 `infra/app/Dockerfile.app` 的多阶段构建在容器内生成，**不是挂载卷**。
+  改完前端代码后，只跑 `scripts/build-frontend.sh`（只更新宿主机 dist）页面不会变。
+- 完整生效步骤（三步缺一不可）：
+  1. `docker compose -f infra/app/docker-compose.yml build plain-frontend`
+  2. `docker compose -f infra/app/docker-compose.yml up -d plain-frontend`
+  3. 验证：`curl -s http://localhost:18080/ | grep -o 'index-[^"]*\.js'`
+     的 hash 应与最近一次本地 `npm run build` 产物一致。
+- 本地快速语法验证可在仓库内跑 `cd frontend && npm run build`。
+
+## 3. 会中/历史问答是同一套共享实现
+
+- 输入卡/欢迎卡在 `frontend/src/meeting/QaShared.jsx`（`QaComposer`/`QaWelcome`），
+  SSE 请求封装在 `frontend/src/core/api/qa.js`（`askQaStream`）。
+  会中面板（MeetingRoom.jsx）与历史抽屉（MeetingHistory.jsx 的 QaTab）共用。
+  **改问答交互只改这一处**，不要在任一调用方内联复制一份。
+- 发言人（speaker）是服务端过滤参数，不是提示词拼接；跨轮不沿用。
+
+## 4. Docker / 容器
+
+- Docker Hub 在本机不可达时，用 `--pull never` 以本地镜像启动。
+- 容器重启后若连不上 `livekit-redis`，多为 DNS 缓存失效，重启该依赖容器即可。

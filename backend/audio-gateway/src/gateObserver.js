@@ -154,4 +154,42 @@ export class GateObserver {
       reason: gated ? `convWin+remote(${remoteRecent.join(",")})` : "",
     };
   }
+
+  /**
+   * 回收长时间没有新音频帧的 participant 状态。
+   *
+   * 必须有: rooms/lastLogAt 原先只增不删 —— 参与者离开、会议结束、房间名复用都不会
+   * 抹掉条目, 于是长跑的网关按"历史 (room, participant) 组合数"无界增长。
+   *
+   * 判据取 lastUpdateAt(最后一次真正被 update 的时刻) 而非 ws close 事件: 帧到达是
+   * 唯一可靠的"这个键还活着"的证据, 而 close 钩子里的 participant 取自注册帧, 与
+   * 每帧 header 可覆盖的 participant 未必同值(见 index.js 的 header.participant),
+   * 按 close 删会漏掉后者留下的条目。
+   *
+   * 误杀的代价很小: 条目只是几毫秒的门控状态, 下一帧到达即重建(firstSeenAt 归零 ->
+   * 重新走收敛窗口), 而这正是"离开很久再回来"应有的行为。
+   *
+   * @param {number} maxIdleMs 空闲超过该时长的条目被清除
+   * @returns {number} 清除的 participant 条目数
+   */
+  sweep(maxIdleMs = 5 * 60_000) {
+    const now = Date.now();
+    let removed = 0;
+    for (const [room, roomMap] of this.rooms) {
+      for (const [participant, st] of roomMap) {
+        if (now - st.lastUpdateAt > maxIdleMs) {
+          roomMap.delete(participant);
+          this.lastLogAt.delete(`${room}:${participant}`);
+          removed += 1;
+        }
+      }
+      if (roomMap.size === 0) this.rooms.delete(room);
+    }
+    // lastLogAt 里可能有房间条目已空但键残留的(理论上随 participant 一起删了,
+    // 这里兜底扫一遍, 防历史遗留条目常驻)
+    for (const [key, at] of this.lastLogAt) {
+      if (now - at > maxIdleMs) this.lastLogAt.delete(key);
+    }
+    return removed;
+  }
 }

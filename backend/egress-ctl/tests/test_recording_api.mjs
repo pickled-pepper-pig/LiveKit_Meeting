@@ -64,9 +64,23 @@ try {
   let r = await call("POST", "/api/room-state", { room: ROOM, claimHost: "Host" }, hostToken);
   ok("claimHost -> host=Host", r.status === 200 && r.json.host === "Host", `host=${r.json.host}`);
 
-  // 2. 非主持人启停 -> 403(令牌有效但不是 host)
-  r = await call("POST", "/api/recording/start", { room: ROOM }, guestToken);
-  ok("非主持人开始录制 -> 403", r.status === 403, `status=${r.status} ${r.json.error || ""}`);
+  // 2. 录制启停: 全员可操作(录制是"每人一路"的私有内容, 录的是本就能实时听到的
+  //    整场混音), 但身份必须验签 —— 这里用带 caller=Host 的 guest 令牌发请求,
+  //    验的是"落库的 operator 取验签身份(Guest), 不是客户端自报的 caller(Host)"。
+  //    旧断言"非主持人 -> 403"是 8214662 之前的模型, 与现行产品语义(每人各自录、
+  //    互相看不到、仅发起人可听/删)冲突, 已于回归中订正。
+  r = await call("POST", "/api/recording/start", { room: ROOM, caller: "Host" }, guestToken);
+  ok("成员(Guest)可开始录制 -> 200", r.status === 200, `status=${r.status} ${r.json.error || ""}`);
+  const guestRecId = r.json.id;
+  // 无令牌取列表可看到两路, 据此核对 Guest 那路的归属列
+  const seen = (await call("GET", `/api/recordings?room=${ROOM}`)).json.recordings ?? [];
+  const guestRow = seen.find((x) => x.id === guestRecId);
+  ok("Guest 那路 operator 落库为验签身份 Guest(非自报 caller Host)",
+    guestRow?.operator === "Guest", `operator=${guestRow?.operator}`);
+  // 收尾: 不留进行中录制, 否则会污染下面的主持人路径与 egress 资源
+  if (guestRecId) await call("POST", "/api/recording/stop", { room: ROOM }, guestToken);
+  // 让 egress_ended 先落, 再开主持人那一路 —— 两路 RoomComposite 挨太近会抢 egress worker
+  await sleep(3000);
 
   // 3. 缺 room -> 400; 无令牌 -> 401(自报 caller 已不参与鉴权)
   r = await call("POST", "/api/recording/start", {}, hostToken);

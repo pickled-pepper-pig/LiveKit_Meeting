@@ -24,9 +24,11 @@ import RecordingPanel from "./RecordingPanel.jsx";
 import TourModal from "./TourModal.jsx";
 import ConfirmDialog from "./ConfirmDialog.jsx";
 import Markdown from "./Markdown.jsx";
+import { QaComposer, QaWelcome } from "./QaShared.jsx";
 import useRecording from "./useRecording.js";
 import { fmtClock, reportChat, getMeetingAi, updateMeetingAiItem, getMeetingChat } from "../core/api/recording.js";
-import { setJoinToken, clearJoinToken, configureTokenRefresh, authedFetch } from "../core/api/joinToken.js";
+import { askQaStream } from "../core/api/qa.js";
+import { setJoinToken, configureTokenRefresh, authedFetch } from "../core/api/joinToken.js";
 // 头像色板/首字母: 与历史页共用同一实现(同一人在会内/回看处颜色一致)
 import { avColor, avInitial } from "./avatarColor.js";
 
@@ -264,6 +266,21 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       showState(`管控请求失败: ${e.message}`);
     }
   }, [roomName, identity, showState]);
+
+  // 「结束会议」(本端离开)的二次确认: 误点即退会, 且会议中用户几乎只有一个高成本操作
+  // 可能手滑 —— 与「结束全员会议」「删除录音」同等待遇。文案按房内是否还有其他人区分:
+  // 有人时如实告知"你离开后其余人约 15 秒后判定会议结束"(与主持人宽限期机制一致)。
+  // 采用 tooltip 气泡而非全屏弹窗: 会议界面的误点防护要轻, 不该打断对视频流的观察。
+  const [leaveTipOpen, setLeaveTipOpen] = useState(false);
+  const leaveHoldRef = useRef(null); // tooltip 挂载容器(用于"点击外部关闭")
+  useEffect(() => {
+    if (!leaveTipOpen) return;
+    const onDown = (e) => {
+      if (!leaveHoldRef.current?.contains(e.target)) setLeaveTipOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [leaveTipOpen]);
 
   // 主持人主动结束全员会议: 走 /api/moderate {end:true} 把 ended 写进房间元数据,
   // 服务端广播 RoomMetadataChanged -> 全员(含主持人自己)同步退出回创建页;
@@ -523,18 +540,10 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   });
 
   // ---- 会议纪要问答(经 token-service /api/qa 调 LLM, 复用 jitsi 总结接口逻辑) ----
+  // 输入文本/发言人胶囊/斜杠菜单等纯 UI 状态在共享组件 QaComposer 内部(与历史抽屉
+  // 问答同一实现, 见 QaShared.jsx); 这里只保留问答流与在飞标记。
   const [qaList, setQaList] = useState([]);         // {q, a, ts, pending}
-  const [qaInput, setQaInput] = useState("");
   const [qaLoading, setQaLoading] = useState(false);
-  const qaInputRef = useRef(null);                  // 斜杠菜单插入 @姓名 后要重设光标
-  // 斜杠菜单(输入 / 唤起发言人列表): open=是否展开, idx=键盘高亮项, filter=/ 后的过滤串
-  const [qaSlashOpen, setQaSlashOpen] = useState(false);
-  const [qaSlashIdx, setQaSlashIdx] = useState(0);
-  const [qaSlashFilter, setQaSlashFilter] = useState("");
-  // 本轮提问限定的发言人。刻意不进 textarea 文本而是单独存 + 渲染成胶囊:
-  // ① 它本来就该是服务端的 speaker 过滤参数, 混在文本里退化成"靠模型自己在全文里找人";
-  // ② 中文输入法/多行/粘贴都不会把一个可编辑的名字拆坏。
-  const [qaSpeaker, setQaSpeaker] = useState(null);
   const [joinedAt] = useState(() => Date.now());
   const [now, setNow] = useState(() => Date.now());
   const [layout, setLayout] = useState("speaker");  // speaker | gallery
@@ -1001,9 +1010,11 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       // disconnect 不会停止 MediaStreamTrack: 不显式 stop 则离会后摄像头灯仍亮着
       if (camPubRef.current?.track) { try { camPubRef.current.track.stop(); } catch {} camPubRef.current = null; }
       room.disconnect().catch(() => {});
-      // 令牌只在会中有意义: 离会后清掉, 历史会议页的删除请求因此不带 Authorization,
-      // 走服务端"房间已消失则放行+审计"分支(见 token-service DELETE 处理)。
-      clearJoinToken();
+      // 离会只注销续期回调(停掉定时器, 不再重新签发), **令牌本身保留**:
+      // 历史会议页的提问(/api/qa)同样靠验签确定提问人, 令牌若随离会清掉,
+      // 会后提问会全部落 ActorKnown=0("未知提问人(未验签)")。令牌已持久化到
+      // sessionStorage(joinToken.js), 关标签页即失效; 再入会时 setJoinToken 覆盖。
+      configureTokenRefresh(null);
     };
   }, [roomName, identity, refreshRemotes]);
 
@@ -1702,28 +1713,6 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     return [...s];
   }, [qaContext]);
 
-  // 斜杠菜单候选: 按 / 后输入的子串过滤(不区分大小写)
-  const qaSlashList = useMemo(() => {
-    const f = qaSlashFilter.trim().toLowerCase();
-    return f ? speakers.filter((s) => s.toLowerCase().includes(f)) : speakers;
-  }, [speakers, qaSlashFilter]);
-
-  // 选中发言人: 清掉 "/xxx" 片段, 发言人作为胶囊独立展示(不写进输入文本), 光标回到文本
-  const insertSpeaker = useCallback((name) => {
-    const cur = qaInputRef.current?.value ?? qaInput;
-    setQaInput(cur.replace(/(^|\s)\/\S*$/, "$1"));
-    setQaSpeaker(name);
-    setQaSlashOpen(false);
-    requestAnimationFrame(() => {
-      const el = qaInputRef.current;
-      if (el) {
-        el.focus();
-        const n = el.value.length;
-        el.setSelectionRange(n, n);
-      }
-    });
-  }, [qaInput]);
-
   // 把问题发给 /api/qa(token-service 代理 LLM)。请求参数对齐 OpenAI /v1/chat/completions:
   //   messages(最后一条 user 消息即问题) + stream:true; 上下文**仍由服务端组装**(走 gateway
   //   /qa-context: 滚动摘要覆盖全场 + 游标后最近原文 + 分块压缩) —— 前端只传问题, 不再上传
@@ -1734,79 +1723,32 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     if (!q || qaLoading) return;
     const tsIdx = qaList.length;
     setQaList((prev) => [...prev, { q, a: "", ts: Date.now(), startAt: Date.now(), pending: true, coverage: null, speaker }]);
-    setQaInput("");
-    // 发言人是"本轮提问"的范围, 不跨轮沿用 —— 否则下一问悄悄继承上一问的过滤,
-    // 而界面上已看不到胶囊, 会变成"我问全场、它只答某人"且无从察觉。
-    setQaSpeaker(null);
+    // 输入框清空与"发言人只作用于本轮"由 QaComposer 内部负责(与历史抽屉同一实现)
     setQaLoading(true);
     // 局部 patch 该轮气泡(避免闭包拿到旧的 qaList)
     const patch = (p) => setQaList((prev) => prev.map((it, i) => (i === tsIdx ? { ...it, ...p } : it)));
     try {
-      // 必须走 authedFetch: 服务端把 qa.ask 记进审计时, 操作者身份只从
-      // Authorization: Bearer <join token> 验签取得, 裸 fetch 会让 Actor 恒为 NULL。
-      // 而问答是"把整场会议内容送出系统边界"的动作, 审计唯一要回答的就是谁干的。
-      const res = await authedFetch("/api/qa", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      // 请求与 SSE 解析在共享封装里(历史抽屉问答同款, 见 core/api/qa.js)
+      let answer = "";
+      const r = await askQaStream(
+        {
           // 优先用当前场次 id(服务端权威, 入会 room-state 带回)定位上下文:
           // 只传 room 会让服务端按"该房间最新一场"取数, 同名房间复用时可能命中
           // StartedAt 最新但 0 条的空场次, 表现为"有转写却答不出/返回暂无转写"。
           ...(roomMeetingId ? { meetingId: roomMeetingId } : { room: roomName }),
-          // OpenAI 标准输入: 问题放 messages 最后一条 user 消息
-          messages: [{ role: "user", content: q }],
-          stream: true,
+          question: q,
           // 限定发言人时一并上报: 服务端据此在 SQL 侧过滤上下文(而不是把全场转写发给
           // 模型让它自己找人), 并落库 —— 否则事后在历史页分不清"问了全场"和
           // "只问了 Alice"—— 两者的问题文本可能一模一样
           speaker,
-        }),
-      });
-      const ctype = res.headers?.get?.("content-type") || "";
-      // 非流式路径(stream:false 的 chat.completion JSON, 或 HTTP 错误): 一次性替换整段答案
-      if (!res.ok || !ctype.includes("text/event-stream") || !res.body) {
-        const data = await res.json().catch(() => ({}));
-        const err = data?.error;
-        const answer = res.ok
-          ? (data?.choices?.[0]?.message?.content ?? data?.answer ?? "")
-          : (typeof err === "string" ? err : (err?.message ?? `请求失败(HTTP ${res.status})`));
-        patch({ a: answer, pending: false, coverage: res.ok ? (data?.coverage ?? null) : null });
-        return;
-      }
-      // ---- SSE 流式路径(标准 OpenAI 输出: chat.completion.chunk + [DONE]) ----
-      // 内容增量在 choices[0].delta.content; 首个 chunk 的 delta 带 role 无正文;
-      // 收尾 chunk 的 finish_reason:"stop" 且 coverage 扩展字段挂在同层;
-      // 流开始后服务端出错会发 { error } 事件; [DONE] 为结束标记。
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = "";
-      let answer = "";
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        let idx;
-        while ((idx = buf.indexOf("\n\n")) !== -1) {
-          const raw = buf.slice(0, idx);
-          buf = buf.slice(idx + 2);
-          for (const line of raw.split("\n")) {
-            if (!line.startsWith("data:")) continue;
-            const data = line.slice(5).trim();
-            if (!data || data === "[DONE]") continue;
-            let ev;
-            try { ev = JSON.parse(data); } catch { continue; }
-            if (ev?.error) throw new Error(ev.error.message || "流式应答失败");
-            const delta = ev?.choices?.[0]?.delta?.content;
-            if (typeof delta === "string" && delta) {
-              answer += delta;
-              patch({ a: answer });
-            }
-            if (ev?.coverage) patch({ coverage: ev.coverage });
-            if (ev?.choices?.[0]?.finish_reason) patch({ pending: false });
-          }
+        },
+        {
+          onDelta: (d) => patch({ a: (answer += d) }),
+          onCoverage: (c) => patch({ coverage: c }),
         }
-      }
-      // 流提前断开但没收到 finish_reason/[DONE](网络抖动): 已展示的内容保留, 标注未完成
+      );
+      if (r.errored) patch({ a: r.text });
+      // 流提前断开但没收到 [DONE](网络抖动): 已展示的内容保留, 标注未完成
       patch({ pending: false });
     } catch (e) {
       patch({ a: `网络错误: ${e.message}`, pending: false });
@@ -1926,6 +1868,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
         if (devSettingsOpen) setDevSettingsOpen(false);
         else if (showKbd) setShowKbd(false);
         else if (moreOpen) setMoreOpen(false);
+        else if (leaveTipOpen) setLeaveTipOpen(false);
         else if (panel) setPanel(null);
         return;
       }
@@ -1940,7 +1883,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [toggleMute, toggleCam, toggleHand, toggleFullscreen, showKbd, moreOpen, panel, devSettingsOpen, tourOpen]);
+  }, [toggleMute, toggleCam, toggleHand, toggleFullscreen, showKbd, moreOpen, leaveTipOpen, panel, devSettingsOpen, tourOpen]);
 
   const allHands = [
     ...(handRaised ? [{ identity, color: avColor(identity) }] : []),
@@ -2259,9 +2202,29 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
             </div>
           )}
         </div>
-        <Tb title="离开会议" label="结束会议" onClick={onLeave} danger>
-          <PhoneIcon />
-        </Tb>
+        {/* 「结束会议」(本端离开)二次确认用 tooltip: 点红色挂断钮后原地弹气泡(向上),
+            文案与按钮随房内人数变化; 点外部 / Esc / 再点挂断钮即收起, 关掉即原位留在会中。 */}
+        <div className="tb-hold" ref={leaveHoldRef}>
+          <Tb title="离开会议" label="结束会议" onClick={() => setLeaveTipOpen((v) => !v)} danger>
+            <PhoneIcon />
+          </Tb>
+          {leaveTipOpen && (
+            <div className="leave-tip">
+              <div className="leave-tip-msg">
+                {remotes.length > 0 ? (
+                  <>确定要离开本次会议吗？你离开后，<b>其余 {remotes.length} 位</b>参会者约 15 秒后将判定会议结束。</>
+                ) : (
+                  <>确定要结束本次会议并返回创建页吗？</>
+                )}
+                <div className="hint" style={{ marginTop: 6 }}>已生成的转写与录音仍可在「历史会议」中查看。</div>
+              </div>
+              <div className="leave-tip-actions">
+                <button type="button" className="leave-tip-btn cancel" onClick={() => setLeaveTipOpen(false)}>取消</button>
+                <button type="button" className="leave-tip-btn ok" onClick={() => { setLeaveTipOpen(false); onLeave(); }}>确认离开</button>
+              </div>
+            </div>
+          )}
+        </div>
       </nav>
 
       {/* 主持人结束全员会议: 二次确认 */}
@@ -2481,31 +2444,12 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
             <>
               <div className="side-body qa-chat">
                 {qaList.length === 0 ? (
-                  <div className="qa-welcome">
-                    <div className="qa-welcome-hi">
-                      👋 嗨，这里是会议AI，可以实时总结会议内容，回答各种会议相关问题
-                    </div>
-                    <button className="qa-quick" disabled={qaLoading} onClick={() => askQA("请生成本次会议的总结。")}>
-                      📝 总结会议内容：快速回顾会议
-                      <span className="qa-quick-sub">基于本场会议 {qaContext.length} 条转写记录</span>
-                    </button>
-                    {speakers.length > 0 ? (
-                      <div className="qa-quick qa-quick-speakers">
-                        🙋 观点总结：选择发言人，总结其观点与立场
-                        <div className="qa-spk-row">
-                          {speakers.map((s) => (
-                            <button key={s} className="qa-spk-chip" disabled={qaLoading} title={`总结 ${s} 的观点`}
-                              onClick={() => askQA(`请只总结「${s}」在本次会议中的观点和立场。`, s)}>
-                              {s}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="qa-quick qa-quick-off">🙋 观点总结：有人发言后可总结其观点</div>
-                    )}
-                    <div className="qa-quick qa-quick-off">💬 也可以直接在下方输入问题，例如：这次会议决定了什么？</div>
-                  </div>
+                  <QaWelcome
+                    count={qaContext.length}
+                    speakers={speakers}
+                    busy={qaLoading}
+                    onAsk={askQA}
+                  />
                 ) : (
                   <div className="qa-msgs">
                     {qaList.map((it, i) => (
@@ -2552,133 +2496,9 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
                 )}
               </div>
 
-              {/* 底部输入卡: 渐变描边 + 快捷指令 chips + 圆形发送(图1 风格) */}
-              <form className="qa-composer" onSubmit={(e) => { e.preventDefault(); askQA(qaInput, qaSpeaker); }}>
-                {/* 斜杠菜单: 输入 / 唤起发言人列表(定位在输入卡上方, 不挤压布局) */}
-                {qaSlashOpen && (
-                  <div className="qa-slash" role="listbox" aria-label="选择发言人">
-                    <div className="qa-slash-title">🙋 选择发言人{qaSlashFilter ? `（匹配“${qaSlashFilter}”）` : ""}</div>
-                    {qaSlashList.length ? (
-                      <div className="qa-slash-items">
-                        {qaSlashList.map((s, i) => (
-                          <button
-                            key={s}
-                            type="button"
-                            role="option"
-                            aria-selected={i === qaSlashIdx}
-                            className={`qa-slash-item${i === qaSlashIdx ? " sel" : ""}`}
-                            onMouseEnter={() => setQaSlashIdx(i)}
-                            onClick={() => insertSpeaker(s)}
-                          >
-                            <span className="qa-slash-dot" style={{ background: avColor(s) }} />
-                            <span className="qa-slash-name">{s}</span>
-                            {i === qaSlashIdx && <span className="qa-slash-enter">Enter ↵</span>}
-                          </button>
-                        ))}
-                      </div>
-                    ) : (
-                      <div className="qa-slash-empty">暂无匹配的发言人</div>
-                    )}
-                  </div>
-                )}
-                <div className="qa-composer-box">
-                  <div className="qa-composer-inner">
-                    <div className={`qa-input-row${qaSpeaker ? " has-pill" : ""}`}>
-                      {qaSpeaker && (
-                        <span className="qa-pill" style={{ borderColor: avColor(qaSpeaker) }}>
-                          <span className="qa-slash-dot" style={{ background: avColor(qaSpeaker) }} />
-                          {qaSpeaker}
-                          <button
-                            type="button"
-                            className="qa-pill-x"
-                            aria-label={`取消限定 ${qaSpeaker}`}
-                            onMouseDown={(e) => e.preventDefault() /* 别抢走 textarea 焦点 */}
-                            onClick={() => setQaSpeaker(null)}
-                          >
-                            ×
-                          </button>
-                        </span>
-                      )}
-                      <textarea
-                        ref={qaInputRef}
-                        className="qa-input"
-                        rows={2}
-                        value={qaInput}
-                        onChange={(e) => {
-                          const v = e.target.value;
-                          setQaInput(v);
-                          // 斜杠菜单: 输入以 / 结尾(或 / 前只有空白, / 后可跟过滤子串)时展开
-                          const m = v.match(/(^|\s)\/([^\s/]*)$/);
-                          if (m) {
-                            setQaSlashFilter(m[2] ?? "");
-                            setQaSlashIdx(0);
-                            setQaSlashOpen(true);
-                          } else {
-                            setQaSlashOpen(false);
-                          }
-                        }}
-                        onKeyDown={(e) => {
-                          // 斜杠菜单展开时优先处理导航/确认, 不触发发送
-                          if (qaSlashOpen) {
-                            if (e.key === "ArrowDown" && qaSlashList.length) {
-                              e.preventDefault();
-                              setQaSlashIdx((i) => (i + 1) % qaSlashList.length);
-                              return;
-                            }
-                            if (e.key === "ArrowUp" && qaSlashList.length) {
-                              e.preventDefault();
-                              setQaSlashIdx((i) => (i - 1 + qaSlashList.length) % qaSlashList.length);
-                              return;
-                            }
-                            if (e.key === "Escape") {
-                              e.preventDefault();
-                              setQaSlashOpen(false);
-                              return;
-                            }
-                            if ((e.key === "Enter" && !e.shiftKey || e.key === "Tab") && qaSlashList.length) {
-                              e.preventDefault();
-                              insertSpeaker(qaSlashList[Math.min(qaSlashIdx, qaSlashList.length - 1)]);
-                              return;
-                            }
-                          }
-                          // 胶囊整体删除: 光标停在文本最前(含输入框已空)时退格删掉整个发言人。
-                          // 名字不在 textarea 里, 浏览器无从代删 —— 不拦下这一次按键, 表现就是
-                          // "退格按了没反应", 用户会以为界面卡住。
-                          if (
-                            e.key === "Backspace" && qaSpeaker &&
-                            e.target.selectionStart === 0 && e.target.selectionEnd === 0
-                          ) {
-                            e.preventDefault();
-                            setQaSpeaker(null);
-                            return;
-                          }
-                          // Enter 发送, Shift+Enter 换行
-                          if (e.key === "Enter" && !e.shiftKey) {
-                            e.preventDefault();
-                            if (!qaLoading && qaInput.trim()) askQA(qaInput, qaSpeaker);
-                          }
-                        }}
-                        placeholder={qaSpeaker ? "向这位发言人提问…" : "输入你感兴趣的内容，输入 / 可指定发言人"}
-                        disabled={qaLoading}
-                      />
-                    </div>
-                    <div className="qa-composer-bar">
-                      <button type="button" className="qa-chip" disabled={qaLoading} onClick={() => askQA("请生成本次会议的总结。")}>
-                        📝 总结会议
-                      </button>
-                      {/* 刻意不再逐个列出发言人: 一人一枚 chip 会把工具栏挤满
-                          (人一多就换行成一片), 且与输入 / 选人是同一件事的两个入口。
-                          限定发言人统一走输入框的 / + 胶囊, 它会真正参与服务端过滤。 */}
-                      <button className="qa-send" type="submit" disabled={qaLoading || !qaInput.trim()} title="发送">
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                          <line x1="22" y1="2" x2="11" y2="13" />
-                          <polygon points="22 2 15 22 11 13 2 9 22 2" />
-                        </svg>
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </form>
+              {/* 底部输入卡(渐变描边 + / 斜杠指定发言人 + 圆形发送): 与历史抽屉问答
+                  共用 QaComposer, 输入文本/胶囊/斜杠菜单等状态都在组件内部 */}
+              <QaComposer speakers={speakers} busy={qaLoading} onAsk={askQA} />
             </>
           )}
 
@@ -2990,9 +2810,11 @@ function SpeakingBar({ names }) {
 }
 
 function TranscriptPanel({ items, aiOn, speaking = [] }) {
-  // 已有 partial 的人由 .seg.live 表达"正在说话", 提示条只兜还没出字的人
+  // 已有 partial 的人由 .seg.live 表达"正在说话", 提示条只兜还没出字的人。
+  // 转写关闭时不渲染: 这条提示的语义是"ASR 马上会出字", 关着就永远不会出字,
+  // 与同面板的"AI 转写当前已关闭"直接矛盾(电平采集常驻是给瓦片描边用的, 与此无关)。
   const liveNames = new Set(items.filter((it) => it.kind === "partial").map((it) => it.participantName));
-  const pending = (speaking || []).filter((n) => !liveNames.has(n));
+  const pending = aiOn ? (speaking || []).filter((n) => !liveNames.has(n)) : [];
   const speakingBar = pending.length > 0 ? <SpeakingBar names={pending} /> : null;
   if (items.length === 0) {
     return (

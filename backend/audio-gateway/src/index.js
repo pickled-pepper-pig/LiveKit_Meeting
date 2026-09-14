@@ -207,6 +207,16 @@ function participantKey(link, room, participant) {
 }
 
 function feedParticipant(header, pcmBuffer) {
+  // link 只认 A/B。注册帧已把它归一成 A|B, 但链路B 的 egressSink 与任何直连
+  // /ws/audio 的客户端都能改写每帧 header —— 而 link 是 linkStats 的索引,
+  // 一个 {"link":"C"} 会让 linkStats["C"] 取到 undefined, 下一行 += 直接抛
+  // TypeError。此处收口而不是各调用点各自校验: 脏 link 按 A 处理并留一条告警。
+  if (header.link !== "A" && header.link !== "B") {
+    if (linkStats[header.link] === undefined) {
+      console.warn(`[gateway] 忽略非法 link=${JSON.stringify(String(header.link).slice(0, 32))}, 按链路A 处理`);
+    }
+    header = { ...header, link: "A" };
+  }
   const key = participantKey(header.link, header.room, header.participant);
   let p = participants.get(key);
   if (!p) {
@@ -223,9 +233,13 @@ function feedParticipant(header, pcmBuffer) {
       speechBuf: Buffer.alloc(0),
       speaking: false,
       segments: [],
+      // 最近一次收到该参与者音频帧的时刻: 空闲回收判据(见 sweepIdleParticipants)。
+      // 活跃链路约每 320ms 一帧, 与回收阈值(5min)相差三个数量级, 不会误杀。
+      lastSeenAt: Date.now(),
     };
     participants.set(key, p);
   }
+  p.lastSeenAt = Date.now();
   p.track = header.track;
   // 记录上游采样率(仅用于 stats/对照), 但 ASR 统一用归一化后的 16k mono
   p.inputSampleRate = header.sampleRate || p.inputSampleRate;
@@ -240,22 +254,6 @@ function feedParticipant(header, pcmBuffer) {
   );
   p.normalizedSampleRate = ASR_SAMPLE_RATE;
   p.channels = 1;
-
-  // ---- 临时调试: 链路A 振幅 ----
-  p.dbgPkts = (p.dbgPkts || 0) + 1;
-  if (header.link === "A" && p.dbgPkts % 100 === 0) {
-    let maxRaw = 0;
-    for (let i = 0; i < pcmBuffer.length; i += 2) {
-      const a = Math.abs(pcmBuffer.readInt16LE(i));
-      if (a > maxRaw) maxRaw = a;
-    }
-    let maxNorm = 0;
-    for (let i = 0; i < normalized.length; i += 2) {
-      const a = Math.abs(normalized.readInt16LE(i));
-      if (a > maxNorm) maxNorm = a;
-    }
-    console.log(`[dbg-A] ${header.participant} pkt=${p.dbgPkts} rawMax=${maxRaw} normMax=${maxNorm}`);
-  }
 
   // ---- Phase 1-B: 链路A 门控判定(AEC 收敛窗口 + 远端 holdover) ----
   let gate = { gated: false };
@@ -316,6 +314,57 @@ function pcmToFloat(buf) {
     out[i] = buf.readInt16LE(i * 2) / 32768;
   }
   return out;
+}
+
+/**
+ * 回收"离场参与者"留下的进程内状态。
+ *
+ * participants 原先只增不删(全文没有任何 delete): 每个 key 一条记录、各自还挂着一个
+ * 封顶 500 条的 segments 数组。房间名是复用的、参会名单在变, 于是长跑的网关按
+ * "历史 (link, room, participant) 组合数"无界增长 —— 这是确定的内存泄漏, 且 /stats
+ * 的响应体会跟着一起无界膨胀。同理 roomLastEmptyAt 也只在归零时打点、从不清理。
+ *
+ * 为什么不挂在 ws close 上删: close 钩子里的 participant 取自**注册帧**, 而每帧 header
+ * 可以覆盖 participant(index.js 里 header.participant || identity.participant) —— 按
+ * close 删会漏掉后者产生的条目; 链路B 的 egressSink 也不走同一个 close 路径。故统一
+ * 用"多久没有新帧"判定, 与 gateObserver/sessionManager 的回收同一套判据。
+ *
+ * 阈值远大于任何合理的静音时长(活跃链路 ~320ms 一帧), 且被误清的后果只是"该参与者
+ * 的 stats/对照数据丢失", 不影响后续音频与字幕(下一帧即重建条目)。
+ *
+ * 刻意不删 roomLastEmptyAt 里"最近 1 小时内"归零的房间: 它是"刚散会又重开算同一场"
+ * 的直接证据(见其定义), 清得太急会把刷新页面误判成新会议。
+ */
+const PARTICIPANT_IDLE_MS = 5 * 60_000;
+const ROOM_EMPTY_TTL_MS = 60 * 60_000;
+function sweepIdleState() {
+  const now = Date.now();
+  let dropped = 0;
+  for (const [key, p] of participants) {
+    if (now - (p.lastSeenAt ?? 0) > PARTICIPANT_IDLE_MS) {
+      participants.delete(key);
+      dropped += 1;
+    }
+  }
+  let roomsDropped = 0;
+  for (const [room, at] of roomLastEmptyAt) {
+    if (roomALinks.has(room)) {
+      // 房间又有活跃链路了, 这条"归零时刻"已经作废
+      roomLastEmptyAt.delete(room);
+      roomsDropped += 1;
+    } else if (now - at > ROOM_EMPTY_TTL_MS) {
+      roomLastEmptyAt.delete(room);
+      roomsDropped += 1;
+    }
+  }
+  const gate = gateObserver.sweep(PARTICIPANT_IDLE_MS);
+  const asr = asrManager?.sweep() ?? 0;
+  if (dropped || roomsDropped || gate || asr) {
+    console.log(
+      `[sweep] participants -${dropped} (rest=${participants.size})` +
+      ` roomEmptyMarks -${roomsDropped} gateStates -${gate} asrKeys -${asr}`
+    );
+  }
 }
 
 function emitSegment(p) {
@@ -745,6 +794,12 @@ const httpServer = createServer(async (req, res) => {
       meetingId: mid,
       room: meeting.roomName ?? room,
       speaker: speaker || null,
+      // 场次时刻与人数: 问答总结的「时间范围/参与人数」以此为准 —— 转写尾巴只覆盖最近
+      // 部分, 让模型从行首时间戳推断会把 10:01 开始的会写成 10:32 开始(组装器知道事实,
+      // 就必须把它写进 prompt, 见 buildQaUserPrompt 的【会议元信息】)。
+      startedAt: meeting.startedAt ?? null,
+      endedAt: meeting.endedAt ?? null,
+      participantCount: Number(meeting.participantCount) || 0,
       // 口径与 tail 一致: 带 speaker 时这三个数都是"该发言人"的口径, 不是全场的。
       // 摘要不受 speaker 影响(摘的是全场讨论, 抽掉某人会让摘要读不通), 故 coveredToSegId
       // 仍是全场游标 —— 覆盖范围的算法因此必须把"摘要覆盖全场"与"原文覆盖某人"分开算。
@@ -785,13 +840,21 @@ const httpServer = createServer(async (req, res) => {
       return json(200, result);
     }
     if (req.method === "GET") {
+      // 两种口径: ?meetingId=N 只看当场; ?room=X 聚合该房间全部场次(跨会议的「历史问答」)。
+      // 同给 meetingId 时以 meetingId 为准(调用方拿到了权威场次 id 就不会想要更宽的结果)。
       const meetingId = Number(url.searchParams.get("meetingId"));
-      if (!Number.isFinite(meetingId) || meetingId <= 0) {
-        return json(400, { error: "meetingId is required" });
+      if (Number.isFinite(meetingId) && meetingId > 0) {
+        const qa = await transcriptStore.listQa(meetingId);
+        if (!qa) return json(404, { error: `meeting ${meetingId} not found` });
+        return json(200, qa);
       }
-      const qa = await transcriptStore.listQa(meetingId);
-      if (!qa) return json(404, { error: `meeting ${meetingId} not found` });
-      return json(200, qa);
+      const room = String(url.searchParams.get("room") ?? "").trim();
+      if (room) {
+        const qa = await transcriptStore.listQaByRoom(room);
+        if (!qa) return json(503, { error: "store unavailable" });
+        return json(200, qa);
+      }
+      return json(400, { error: "meetingId or room is required" });
     }
     return json(405, { error: "method not allowed" });
   }
@@ -863,6 +926,22 @@ const httpServer = createServer(async (req, res) => {
     // 且把进行中的会话与上一场质心割裂)。判据不等价, 见 AsrSessionManager.rotateEpoch。
     if (res.openedNew) asrManager?.rotateEpoch(room);
     return json(200, { ok: true, room, meetingId: res.meetingId, openedNew: res.openedNew });
+  }
+
+  // ---- 会议召集人落库(供 token-service 在 claimHost 首次成功时转调) ----
+  // "谁召开了这场会"= 房间元数据 meta.host 的先到先得裁决结果, 但元数据随房间销毁
+  // 而丢失, 历史页要永久可见只能落库。幂等在 store 侧(SQL 的 WHERE Host IS NULL /
+  // 内存的 null 判定): 主持人刷新重连、后来者重复 claimHost 都覆盖不了第一次的值。
+  //   POST /meeting/host  body { meetingId, host }  -> { ok, written }
+  if (url.pathname === "/meeting/host" && req.method === "POST") {
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (e) {
+      return json(e.statusCode ?? 400, { error: e.message });
+    }
+    const written = await transcriptStore.setMeetingHost(body?.meetingId, body?.host);
+    return json(200, { ok: true, written });
   }
 
   // ---- 历史页批量删除会议场次 ----
@@ -997,6 +1076,8 @@ function guardSocketErrors(ws, label, req) {
 wss.on("connection", (ws, req) => {
   guardSocketErrors(ws, "audio", req);
   let identity = null;
+  // feedParticipant 异常日志的节流时刻(每连接独立, 避免一条坏链路刷屏)
+  let lastFeedErrAt = 0;
 
   ws.on("message", (data, isBinary) => {
     if (!identity) {
@@ -1087,15 +1168,29 @@ wss.on("connection", (ws, req) => {
         header = {};
       }
       const pcm = data.subarray(HEADER_SIZE);
-      feedParticipant({
-        link: identity.link,
-        room: identity.room,
-        participant: header.participant || identity.participant,
-        track: header.track || identity.track,
-        sampleRate: header.sampleRate,
-        channels: header.channels,
-        bytesPerSample: header.bytesPerSample,
-      }, pcm);
+      // 整条音频处理链必须有兜底: guardSocketErrors 的注释把"未捕获异常打死于进程"
+      // 定性成随手可得的 DoS(opcode=13 裸帧曾让整进程退出), 但那只挡住了 WS 层自己抛的
+      // 错。归一化/门控/ASR 转发在 message 回调里同步抛出同样会逸出到 EventEmitter
+      // —— 那正是"一帧脏数据打断全服务器所有会议"的形状。
+      // 刻意只跳过这一帧而不关连接: 处理链的异常几乎都源自本帧内容, 后续帧大概率正常,
+      // 断开反而把一次可恢复的异常放大成一次重连(重连期间的语音永久丢失)。
+      try {
+        feedParticipant({
+          link: identity.link,
+          room: identity.room,
+          participant: header.participant || identity.participant,
+          track: header.track || identity.track,
+          sampleRate: header.sampleRate,
+          channels: header.channels,
+          bytesPerSample: header.bytesPerSample,
+        }, pcm);
+      } catch (err) {
+        const now = Date.now();
+        if (now - (lastFeedErrAt ?? 0) > 5000) {
+          lastFeedErrAt = now;
+          console.error(`[gateway] feedParticipant 异常(已丢弃该帧) room=${identity.room} participant=${identity.participant}: ${err?.stack ?? err}`);
+        }
+      }
     }
   });
 
@@ -1141,6 +1236,39 @@ wss.on("connection", (ws, req) => {
   }
 });
 
+/**
+ * 向一个订阅者发送一条广播消息, 并做两件事:
+ *   1) 背压: 发送缓冲超限时直接丢弃该条(而不是继续堆进 Node 的 socket 缓冲)。
+ *      字幕订阅者里包含 plain-frontend 这类跨机转发, 对端慢/卡在公网上时
+ *      bufferedAmount 会持续增长; 逐条堆积 = 网关内存无界上涨, 且"终于发出去"的
+ *      是一堆几分钟前的旧字幕, 对用户毫无价值。丢掉比堆堆更有用。
+ *   2) 隔离: 单个 send 抛错绝不能中断整轮广播 —— 否则一个坏订阅者能让同房间
+ *      所有人一起收不到这条字幕。
+ *
+ * @returns {boolean} 是否真的发出去了(计入日志的 sent 计数)
+ */
+const SEND_BUFFER_LIMIT = Number(process.env.TRANSPORT_BUFFER_LIMIT_BYTES ?? 1024 * 1024);
+function safeSend(ws, msg) {
+  if (ws.readyState !== 1) return false;
+  if ((ws.bufferedAmount ?? 0) > SEND_BUFFER_LIMIT) {
+    // 刻意不 close: 订阅通道断了前端会退避重连, 但"暂时丢几条字幕"不该升级成
+    // 整个面板重连(重连期间字幕一条都收不到, 反而更糟)。
+    if (ws._backpressureLogged !== true) {
+      ws._backpressureLogged = true;
+      console.warn(`[gateway] 订阅者发送缓冲超限(${ws.bufferedAmount}B > ${SEND_BUFFER_LIMIT}B), 开始丢弃其字幕`);
+    }
+    return false;
+  }
+  ws._backpressureLogged = false;
+  try {
+    ws.send(msg);
+    return true;
+  } catch (err) {
+    console.warn(`[gateway] 订阅者 send 失败(已跳过该订阅者): ${err?.message ?? err}`);
+    return false;
+  }
+}
+
 function broadcastTranscript(seg) {
   const msg = JSON.stringify({ type: "transcript", ...seg });
   let n = 0;
@@ -1149,7 +1277,7 @@ function broadcastTranscript(seg) {
     // 否则 A 房间的字幕会串到 B 房间的订阅者 —— 多人同时开多个会时, 各自面板
     // 会混进别的会的发言(本次 wangdi 切房后旧房仍出他字幕即此)。
     if (w.room && w.room !== seg.room) continue;
-    if (w.ws.readyState === 1) { w.ws.send(msg); n++; }
+    if (safeSend(w.ws, msg)) n++;
   }
   const lat = seg.latencyMs != null ? ` | latency=${seg.latencyMs}ms` : "";
   console.log(`[transcript] [${seg.link}] ${seg.participant}: ${seg.text}${lat} (sent=${n}/${transcriptWatchers.size})`);
@@ -1174,7 +1302,7 @@ function broadcastStatus(evt) {
   let n = 0;
   for (const w of transcriptWatchers) {
     if (w.room && w.room !== evt.room) continue;
-    if (w.ws.readyState === 1) { w.ws.send(msg); n++; }
+    if (safeSend(w.ws, msg)) n++;
   }
   console.log(`[asr_status] ${evt.status}${evt.participant ? ` ${evt.participant}` : ""} (sent=${n}/${transcriptWatchers.size})`);
 }
@@ -1245,6 +1373,11 @@ httpServer.listen(PORT, () => {
   // 而"清得比写慢"就是这张表无限增长的成因。
   purgeAuditNow("boot");
   setInterval(() => purgeAuditNow("timer"), AUDIT_PURGE_INTERVAL_MS).unref();
+
+  // 进程内状态回收(见 sweepIdleState): 与审计保留策略同因 —— 网关常年不重启,
+  // 只增不删的 Map 就是确定性泄漏。周期取回收阈值的 1/5, 保证"离场 5~10 分钟"
+  // 之间一定被清到, 又不必为每个空闲条目单独挂定时器。
+  setInterval(sweepIdleState, 60_000).unref();
   console.log(
     AUDIT_RETENTION_DAYS > 0
       ? `[audit] 保留策略: ${AUDIT_RETENTION_DAYS} 天 (每 ${Math.round(AUDIT_PURGE_INTERVAL_MS / 3600000)}h 清理一次)`

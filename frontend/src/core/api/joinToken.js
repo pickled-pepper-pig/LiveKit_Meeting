@@ -4,8 +4,12 @@
 // 改为验签 join token(Authorization: Bearer <LiveKit AccessToken>)取操作者身份,
 // 请求体自报的 caller 不再参与鉴权。浏览器端唯一可信的"我是谁"就是这把令牌。
 //
-// 令牌只在会中有意义(6h TTL, 随入会签发); 历史会议页没有令牌,
-// 相应请求不带 Authorization, 由服务端按"房间是否仍存在"决定放行(审计)或 403。
+// 令牌只在会中有意义(6h TTL, 随入会签发); 但**会中签发的那把**要活到会后:
+// 历史会议页的提问/删会议同样经 /api/qa 等接口, Actor 只从验签结果取 —— 令牌若随
+// 离会只留在内存里, 历史页提问就全部落 ActorKnown=0("未知提问人(未验签)")。
+// 故持久化到 sessionStorage: 同一标签页内(会中↔历史页来回切)有效, 关标签页即焚,
+// 不留长期凭据。没有令牌的请求仍然照常放行, 由服务端按"房间是否仍存在"决定
+// 放行(审计)或 403。
 //
 // 会中自动续期(长会不掉线)双保险:
 //   1) LiveKit 媒体连接: 服务端原生能力 —— token 临期前 server 会通过信令通道推送
@@ -14,6 +18,7 @@
 //      所以按 JWT exp 在临期前经刷新回调重新签发, 且 401 时自动续期后重放一次。
 //      重签只替换本地副本, 不动 LiveKit 连接 —— 用户全程无感、不掉线。
 let currentToken = "";
+try { currentToken = sessionStorage.getItem("lm_join_token") || ""; } catch { /* 隐私模式等: 退化为纯内存 */ }
 let refresh = null; // () => Promise<string>: 由 MeetingRoom 注册(重新签发同 room/identity)
 let timer = null;
 let gen = 0; // 离会自增: 作废在途的刷新结果, 防止离会后把新令牌"续"回来
@@ -51,20 +56,18 @@ function scheduleRefresh() {
 
 export function setJoinToken(token) {
   currentToken = typeof token === "string" ? token : "";
+  try {
+    if (currentToken) sessionStorage.setItem("lm_join_token", currentToken);
+    else sessionStorage.removeItem("lm_join_token");
+  } catch { /* 存不下不影响本次会话内的使用 */ }
   scheduleRefresh();
 }
 
-/** 注册令牌续期回调(入会成功后调用); 传 null 注销 */
+/** 注册令牌续期回调(入会成功后调用); 传 null 注销(离会时调用: 停定时器、不再重签,
+ *  令牌本身保留给历史页的验签归属 —— 见文件头注释) */
 export function configureTokenRefresh(fn) {
   refresh = typeof fn === "function" ? fn : null;
   scheduleRefresh();
-}
-
-export function clearJoinToken() {
-  gen++;
-  currentToken = "";
-  refresh = null;
-  if (timer) { clearTimeout(timer); timer = null; }
 }
 
 /** 401 触发的按需续期; 5s 内只放行一次(并发 401 共享同一次重放节奏) */

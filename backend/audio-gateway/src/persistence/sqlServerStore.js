@@ -56,6 +56,7 @@ function buildDDL(pfx) {
        Id          BIGINT IDENTITY(1,1)  NOT NULL CONSTRAINT PK_Meeting PRIMARY KEY,
        RoomName    NVARCHAR(128)         NOT NULL,
        Title       NVARCHAR(256)         NULL,
+       Host        NVARCHAR(128)         NULL,
        Status      NVARCHAR(16)          NOT NULL CONSTRAINT DF_Meeting_Status DEFAULT N'active',
        StartedAt   DATETIME2(3)          NOT NULL CONSTRAINT DF_Meeting_StartedAt DEFAULT SYSUTCDATETIME(),
        EndedAt     DATETIME2(3)          NULL,
@@ -64,6 +65,11 @@ function buildDDL(pfx) {
      CREATE INDEX IX_Meeting_Room_Started ON dbo.${pfx}Meeting (RoomName, StartedAt);
      CREATE INDEX IX_Meeting_Status ON dbo.${pfx}Meeting (Status, StartedAt);
    END`,
+  // 召集人(主持人): "谁召开了这场会"此前只活在 LiveKit 房间元数据 meta.host 里,
+  // 房间销毁即消失, 历史页无从回看。claimHost 先到先得的裁决结果在本服务落库
+  // (见 setMeetingHost), 旧场次无此信息, 展示为"未记录"而不是猜一个。
+  `IF COL_LENGTH(N'dbo.${pfx}Meeting', N'Host') IS NULL
+     ALTER TABLE dbo.${pfx}Meeting ADD Host NVARCHAR(128) NULL;`,
   // MeetingParticipant
   `IF OBJECT_ID(N'dbo.${pfx}MeetingParticipant', N'U') IS NULL
    BEGIN
@@ -330,6 +336,7 @@ DECLARE @rows TABLE (
   MeetingId BIGINT        NULL,
   RoomName  NVARCHAR(128) NOT NULL,
   Title     NVARCHAR(256) NULL,
+  Host      NVARCHAR(128) NULL,
   Status    NVARCHAR(16)  NOT NULL,
   StartedAt DATETIME2(3)  NOT NULL,
   EndedAt   DATETIME2(3)  NULL,
@@ -337,14 +344,14 @@ DECLARE @rows TABLE (
 );
 
 INSERT INTO @rows
-  SELECT N'meeting', m.Id, m.RoomName, m.Title, m.Status, m.StartedAt, m.EndedAt,
+  SELECT N'meeting', m.Id, m.RoomName, m.Title, m.Host, m.Status, m.StartedAt, m.EndedAt,
          N'm:' + CONVERT(NVARCHAR(32), m.Id)
   FROM dbo.${pfx}Meeting m
   WHERE (@from IS NULL OR m.StartedAt >= @from)
     AND (@to   IS NULL OR m.StartedAt <= @to)
     AND (@q    IS NULL OR m.RoomName LIKE @q OR m.Title LIKE @q)
   UNION ALL
-  SELECT N'orphan', NULL, o.RoomName, NULL, N'orphan', o.FirstAt, NULL, N'room:' + o.RoomName
+  SELECT N'orphan', NULL, o.RoomName, NULL, NULL, N'orphan', o.FirstAt, NULL, N'room:' + o.RoomName
   FROM (SELECT r.RoomName, MIN(r.StartedAt) AS FirstAt
           FROM dbo.${pfx}Recording r
           WHERE ${buildOrphanSql(pfx)}
@@ -357,7 +364,7 @@ INSERT INTO @rows
 SELECT COUNT(*) AS Total FROM @rows;
 
 -- 2) 当页行 + 派生计数
-SELECT r.Kind, r.MeetingId, r.RoomName, r.Title, r.Status, r.StartedAt, r.EndedAt, r.RowKey,
+SELECT r.Kind, r.MeetingId, r.RoomName, r.Title, r.Host, r.Status, r.StartedAt, r.EndedAt, r.RowKey,
        (SELECT COUNT(*) FROM dbo.${pfx}TranscriptSegment s WHERE s.MeetingId = r.MeetingId)        AS SegmentCount,
        -- 问答条数只用于抽屉 Tab 上"有没有东西可看"的计数。它同样必须在 SQL 侧算:
        -- 与 SegmentCount 同一条语句、同一批行, 才不会出现在别的页就把计数漏掉的问题。
@@ -457,10 +464,22 @@ export class SqlServerTranscriptStore {
     } finally {
       await master.close().catch(() => {});
     }
-    // 2) 连目标库并幂等建表
+    // 2) 连目标库并幂等建表。
+    //    DDL 阶段必须自己兜住连接池: this.pool 一旦赋值, 抛错后 _ensureReady 会把
+    //    _ready 重置成 null, 下次调用再 new 一个新池 —— 旧池那 5 条连接只能等
+    //    idleTimeoutMillis 自己回收, 而 close() 只关最新那个池。偏偏"DDL 失败"正是
+    //    应用账号缺 ALTER TABLE 权限这类配置问题的常态, 每次重试都泄漏一池连接,
+    //    反复失败下去会把服务端连接数打满(症状: 整个持久层静默降级 + 数据库连接告急)。
     this.pool = await new sql.ConnectionPool(this._baseConfig(this.cfg.database)).connect();
-    for (const stmt of buildDDL(this.pfx)) {
-      await this.pool.request().batch(stmt);
+    try {
+      for (const stmt of buildDDL(this.pfx)) {
+        await this.pool.request().batch(stmt);
+      }
+    } catch (err) {
+      const leaked = this.pool;
+      this.pool = null;
+      await leaked.close().catch(() => {});
+      throw err;
     }
     console.log(`[db] ready mssql://${this.cfg.host}:${this.cfg.port}/${this.cfg.database}`);
   }
@@ -616,7 +635,7 @@ export class SqlServerTranscriptStore {
         .request()
         .input("id", sql.BigInt, Number(meetingId))
         .query(`
-          SELECT m.Id, m.RoomName, m.Title, m.Status, m.StartedAt, m.EndedAt, m.CreatedAt,
+          SELECT m.Id, m.RoomName, m.Title, m.Host, m.Status, m.StartedAt, m.EndedAt, m.CreatedAt,
                  (SELECT COUNT(*) FROM dbo.${this._tbl('MeetingParticipant')} mp WHERE mp.MeetingId = m.Id) AS ParticipantCount
           FROM dbo.${this._tbl('Meeting')} m WHERE m.Id = @id;`);
       return r.recordset.length ? this._mapMeeting(r.recordset[0]) : null;
@@ -650,6 +669,11 @@ export class SqlServerTranscriptStore {
       id: Number(row.Id),
       roomName: row.RoomName,
       title: row.Title,
+      // 召集人。刻意在此统一带出(而非只在 listHistoryRows 里映射): 内存实现靠
+      // `{...m}` 天然带 host, SQL 实现若漏掉, DB_ENABLED 一开一关就会让
+      // /api/meetings 的 host 字段时有时无 —— 消费方得按配置分情况写, 正是要避免的。
+      // 调用方 SELECT 未列出 Host 列时取到 undefined -> 归一成 null(未知, 不是"没有主持人")。
+      host: row.Host ?? null,
       status: row.Status,
       startedAt: row.StartedAt,
       endedAt: row.EndedAt,
@@ -868,7 +892,7 @@ export class SqlServerTranscriptStore {
         .request()
         .input("room", sql.NVarChar, room)
         .query(`
-          SELECT TOP 1 m.Id, m.RoomName, m.Title, m.Status, m.StartedAt, m.EndedAt, m.CreatedAt,
+          SELECT TOP 1 m.Id, m.RoomName, m.Title, m.Host, m.Status, m.StartedAt, m.EndedAt, m.CreatedAt,
                  (SELECT COUNT(*) FROM dbo.${this._tbl('MeetingParticipant')} mp WHERE mp.MeetingId = m.Id) AS ParticipantCount
           FROM dbo.${this._tbl('Meeting')} m WHERE m.RoomName = @room
           ORDER BY m.StartedAt DESC, m.Id DESC;`);
@@ -883,21 +907,39 @@ export class SqlServerTranscriptStore {
    * @param {string} room
    * @param {{ limit?: number, meetingId?: number }} [opts]
    *   meetingId 指定场次(历史会议页查看任意一场); 不传则取该房间"最近一场"。
+   *   limit = 取**最近** N 条(先按 EndMs 倒序取 N, 再回正为升序), 与内存实现的
+   *   `slice(-limit)` 同口径。原先 SQL 版写成 `ORDER BY EndMs ASC OFFSET 0 FETCH N`
+   *   = 最早 N 条, 与内存实现**语义相反**: 长会议一旦用上 limit, 问答看到的是开头
+   *   而不是刚说的话(症状是"问它刚才决定了什么, 它答开场寒暄")。单测只断言条数,
+   *   恰好掩盖了这个差异。
+   *   limit 一律参数化: 拼进 SQL 时 limit=NaN 会写出 `FETCH NEXT NaN` 这种语法错误,
+   *   而 _run 把异常吞成"返回空数组" —— 与"这场会真的没有转写"完全无法区分。
    */
   async getSegments(room, { limit, meetingId } = {}) {
     return this._run(async (pool) => {
       const mid = meetingId != null ? Number(meetingId) : await this._currentMeetingId(pool, room);
       if (mid == null) return [];
-      const tail = typeof limit === "number"
-        ? ` OFFSET 0 ROWS FETCH NEXT ${Math.max(0, Math.floor(limit))} ROWS ONLY`
-        : "";
+      const lim = typeof limit === "number" && Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : null;
+      if (lim == null) {
+        const r = await pool
+          .request()
+          .input("meetingId", sql.BigInt, mid)
+          .query(`
+            SELECT s.* FROM dbo.${this._tbl('TranscriptSegment')} s
+            WHERE s.MeetingId = @meetingId
+            ORDER BY s.EndMs ASC;`);
+        return r.recordset.map((row) => this._mapSegment(row));
+      }
       const r = await pool
         .request()
         .input("meetingId", sql.BigInt, mid)
+        .input("limit", sql.Int, lim)
         .query(`
-          SELECT s.* FROM dbo.${this._tbl('TranscriptSegment')} s
-          WHERE s.MeetingId = @meetingId
-          ORDER BY s.EndMs ASC${tail};`);
+          SELECT * FROM (
+            SELECT TOP (@limit) s.* FROM dbo.${this._tbl('TranscriptSegment')} s
+            WHERE s.MeetingId = @meetingId
+            ORDER BY s.EndMs DESC
+          ) t ORDER BY t.EndMs ASC;`);
       return r.recordset.map((row) => this._mapSegment(row));
     }, []);
   }
@@ -915,7 +957,7 @@ export class SqlServerTranscriptStore {
         .request()
         .input("limit", sql.Int, Math.max(1, Math.floor(limit)))
         .query(`
-        SELECT TOP (@limit) m.Id, m.RoomName, m.Title, m.Status, m.StartedAt, m.EndedAt, m.CreatedAt,
+        SELECT TOP (@limit) m.Id, m.RoomName, m.Title, m.Host, m.Status, m.StartedAt, m.EndedAt, m.CreatedAt,
                (SELECT COUNT(*) FROM dbo.${this._tbl('TranscriptSegment')} s WHERE s.MeetingId = m.Id) AS SegmentCount,
                (SELECT COUNT(*) FROM dbo.${this._tbl('MeetingQa')} q WHERE q.MeetingId = m.Id) AS QaCount,
                (SELECT COUNT(*) FROM dbo.${this._tbl('MeetingChat')} c WHERE c.MeetingId = m.Id) AS ChatCount,
@@ -994,6 +1036,7 @@ export class SqlServerTranscriptStore {
           meetingId: row.MeetingId != null ? Number(row.MeetingId) : null,
           roomName: row.RoomName,
           title: row.Title,
+          host: row.Host ?? null,
           status: row.Status,
           startedAt: row.StartedAt,
           endedAt: row.EndedAt,
@@ -1010,6 +1053,26 @@ export class SqlServerTranscriptStore {
   }
 
   /**
+   * 记录一场会议的召集人(主持人)。由 token-service 在 claimHost **首次**成功时调用;
+   * WHERE Host IS NULL 在 SQL 层保证幂等且不可覆盖 —— 后续成员入会、主持人刷新重连
+   * 再发 claimHost 都不会改动本字段(先到先得的裁决结果以第一次为准)。
+   * @returns {Promise<boolean>} 本次是否真正写入(false = 已有记录 / 参数无效 / 库不可用)
+   */
+  async setMeetingHost(meetingId, host) {
+    const mid = Number(meetingId);
+    const h = String(host ?? "").trim().slice(0, 128);
+    if (!Number.isFinite(mid) || mid <= 0 || !h) return false;
+    return this._run(async (pool) => {
+      const r = await pool
+        .request()
+        .input("meetingId", sql.BigInt, mid)
+        .input("host", sql.NVarChar(128), h)
+        .query(`UPDATE dbo.${this._tbl('Meeting')} SET Host = @host WHERE Id = @meetingId AND Host IS NULL;`);
+      return (r.rowsAffected[0] ?? 0) > 0;
+    }, false);
+  }
+
+  /**
    * 删除一场或多场会议(历史页批量删除) —— 级联清掉该场次名下全部数据。
    *
    * 删除顺序有讲究: 各子表都有 FK REFERENCES Meeting(Id), 必须先删子表再删主表,
@@ -1019,6 +1082,13 @@ export class SqlServerTranscriptStore {
    *
    * 级联清单(按 FK 依赖): MeetingParticipant / TranscriptSegment / MeetingDecision /
    * MeetingTodo / MeetingQa / MeetingChat / MeetingRollingSummary, 最后删 Meeting 行。
+   *
+   * 整个级联在一个事务内: 原先是 5 次以上独立往返、无事务, 中途任一张表被别的会话
+   * 长锁阻塞到 requestTimeout 就会留下"子数据删了一半、主行还在"的中间态 —— 而重试
+   * 时 notFound/recordingIds 的返回值会变, 调用方(token-service 拿 recordingIds 去
+   * egress-ctl 删 MinIO)可能漏删或删两遍。删除是不可逆操作, 更不能半途而废。
+   * 读查询(录音 id / 存在性)一并放进事务, 保证"报给调用方的 recordingIds"与"实际删掉
+   * 的场次"是同一个快照 —— 否则并发下会报出属于另一场会议的录音 id。
    *
    * @param {number[]} meetingIds
    * @returns {Promise<{ok:boolean, deleted:number, recordingIds:number[], notFound:number[]}|null>}
@@ -1031,42 +1101,45 @@ export class SqlServerTranscriptStore {
       .filter((n) => Number.isFinite(n) && n > 0);
     if (!ids.length) return { ok: true, deleted: 0, recordingIds: [], notFound: [] };
     return this._run(async (pool) => {
-      // 1) 受影响录音 id(供 egress-ctl 删 MinIO 文件)。表可能不存在(egress-ctl 未初始化),
-      //    此时 Recording 查询编译期会失败 —— 用 OBJECT_ID 保护, 没有录音表就当 0 条。
-      const recIds = [];
-      const recTableExists = await pool
-        .request()
-        .query(`SELECT CASE WHEN OBJECT_ID(N'dbo.${this._tbl('Recording')}', N'U') IS NULL THEN 0 ELSE 1 END AS X;`);
-      if (recTableExists.recordset[0]?.X === 1) {
-        const qr = await pool
-          .request()
-          .query(`
-            SELECT Id FROM dbo.${this._tbl('Recording')}
-            WHERE MeetingId IN (${ids.join(",")}) AND MeetingId IS NOT NULL;`);
-        for (const r of qr.recordset) recIds.push(Number(r.Id));
+      const tx = new sql.Transaction(pool);
+      await tx.begin();
+      try {
+        // 1) 受影响录音 id(供 egress-ctl 删 MinIO 文件)。表可能不存在(egress-ctl 未初始化),
+        //    此时 Recording 查询编译期会失败 —— 用 OBJECT_ID 保护, 没有录音表就当 0 条。
+        const recIds = [];
+        const recTableExists = await new sql.Request(tx)
+          .query(`SELECT CASE WHEN OBJECT_ID(N'dbo.${this._tbl('Recording')}', N'U') IS NULL THEN 0 ELSE 1 END AS X;`);
+        if (recTableExists.recordset[0]?.X === 1) {
+          const qr = await new sql.Request(tx)
+            .query(`
+              SELECT Id FROM dbo.${this._tbl('Recording')}
+              WHERE MeetingId IN (${ids.join(",")}) AND MeetingId IS NOT NULL;`);
+          for (const r of qr.recordset) recIds.push(Number(r.Id));
+        }
+        // 2) 确认存在哪些场次(用于 notFound 报告; 不存在的场次不报错)
+        const exists = new Set();
+        const er = await new sql.Request(tx)
+          .query(`SELECT Id FROM dbo.${this._tbl('Meeting')} WHERE Id IN (${ids.join(",")});`);
+        for (const r of er.recordset) exists.add(Number(r.Id));
+        // 3) 级联删除: 先子表后主表(依赖 FK 顺序)。IN 列表已由 ids 过滤成纯数字, 无注入面。
+        for (const tbl of ["MeetingParticipant", "TranscriptSegment", "MeetingDecision", "MeetingTodo", "MeetingQa", "MeetingChat", "MeetingRollingSummary"]) {
+          await new sql.Request(tx)
+            .query(`DELETE FROM dbo.${this._tbl(tbl)} WHERE MeetingId IN (${ids.join(",")});`);
+        }
+        const dr = await new sql.Request(tx)
+          .query(`DELETE FROM dbo.${this._tbl('Meeting')} OUTPUT deleted.Id WHERE Id IN (${ids.join(",")});`);
+        await tx.commit();
+        const deleted = dr.recordset.length;
+        return {
+          ok: true,
+          deleted,
+          recordingIds: recIds,
+          notFound: ids.filter((n) => !exists.has(n)),
+        };
+      } catch (e) {
+        await tx.rollback().catch(() => {});
+        throw e;
       }
-      // 2) 确认存在哪些场次(用于 notFound 报告; 不存在的场次不报错)
-      const exists = new Set();
-      const er = await pool
-        .request()
-        .query(`SELECT Id FROM dbo.${this._tbl('Meeting')} WHERE Id IN (${ids.join(",")});`);
-      for (const r of er.recordset) exists.add(Number(r.Id));
-      // 3) 级联删除: 先子表后主表(依赖 FK 顺序)。IN 列表已由 ids 过滤成纯数字, 无注入面。
-      for (const tbl of ["MeetingParticipant", "TranscriptSegment", "MeetingDecision", "MeetingTodo", "MeetingQa", "MeetingChat", "MeetingRollingSummary"]) {
-        await pool
-          .request()
-          .query(`DELETE FROM dbo.${this._tbl(tbl)} WHERE MeetingId IN (${ids.join(",")});`);
-      }
-      const dr = await pool
-        .request()
-        .query(`DELETE FROM dbo.${this._tbl('Meeting')} OUTPUT deleted.Id WHERE Id IN (${ids.join(",")});`);
-      const deleted = dr.recordset.length;
-      return {
-        ok: true,
-        deleted,
-        recordingIds: recIds,
-        notFound: ids.filter((n) => !exists.has(n)),
-      };
     }, null);
   }
 
@@ -1600,6 +1673,46 @@ export class SqlServerTranscriptStore {
           createdAt: r.CreatedAt,
         })),
       };
+    }, null);
+  }
+
+  /**
+   * 某个房间**全部场次**的问答(与 MemoryTranscriptStore.listQaByRoom 同构)。
+   * 同名房间每开一场是一行新 Meeting, 抽屉的「问答」只看当场, 而"这个房间最近问过
+   * 什么"要 JOIN 回 Meeting 按 RoomName 聚合。按时间升序, 上限 500 条(给"更早的
+   * 还在后面"留预期, 与 HISTORY_MAX 同一套截断语义)。
+   * 房间从未开过 → items 空数组(不是 null: "没问过"是正常答案, 库挂了才走 _run 的 null)。
+   */
+  async listQaByRoom(room) {
+    return this._run(async (pool) => {
+      const qs = await pool
+        .request()
+        .input("room", sql.NVarChar(128), String(room))
+        .query(`
+          SELECT TOP (500)
+                 q.Id, q.MeetingId, m.StartedAt AS MeetingStartedAt,
+                 q.Actor, q.ActorKnown, q.Question, q.Answer, q.SpeakerFilter,
+                 q.ContextSegs, q.TotalSegs, q.CoveredFromMs, q.CreatedAt
+          FROM dbo.${this._tbl('MeetingQa')} q
+          JOIN dbo.${this._tbl('Meeting')} m ON m.Id = q.MeetingId
+          WHERE m.RoomName = @room
+          ORDER BY q.CreatedAt DESC;`);
+      // SQL 侧取最近的 500 条(DESC), 返回前翻回升序与 listQa 的"按发生顺序"一致
+      const items = qs.recordset.map((r) => ({
+        id: Number(r.Id),
+        meetingId: Number(r.MeetingId),
+        meetingStartedAt: r.MeetingStartedAt,
+        actor: r.Actor ?? null,
+        actorKnown: !!r.ActorKnown,
+        question: r.Question,
+        answer: r.Answer,
+        speakerFilter: r.SpeakerFilter ?? null,
+        contextSegs: Number(r.ContextSegs) || 0,
+        totalSegs: r.TotalSegs != null ? Number(r.TotalSegs) : null,
+        coveredFromMs: r.CoveredFromMs != null ? Number(r.CoveredFromMs) : null,
+        createdAt: r.CreatedAt,
+      })).reverse();
+      return { roomName: String(room), items };
     }, null);
   }
 

@@ -73,3 +73,44 @@ jobs:
       # SqlServerTranscriptStore 段 SKIP。DB_ENABLED=false 由测试内部 spawn 时注入。
       - name: 纪要 append/覆盖语义 + 窄口回归
         run: node tests/test_meeting_ai.mjs
+
+  # 录音归属(operator)。单独成 job 的理由: 这两条链路此前**全仓测试零命中**, 于是留下
+  # 两个静默回归 —— 列表接口漏读 ?operator 让他人录音元数据下发(前端客户端过滤把它
+  # 掩盖得看不出来), bulk-delete 全程无归属校验让任何人能给个 id 就删别人的录音。
+  # 测试用内存 store/S3 stub, 不需要 LiveKit/MinIO/SQL Server, 所以能进 CI。
+  recording-operator-scope:
+    name: 录音归属回归 (test_operator_scope.mjs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: backend/egress-ctl
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: 安装依赖
+        run: npm ci --no-audit --no-fund
+      - name: operator 列表过滤 + bulk-delete 归属校验
+        run: node tests/test_operator_scope.mjs
+
+  # 长跑状态回收 + 容量事件节流。都属于"跑几秒看不出来、跑几天才炸"的类别:
+  # 只增不删的 Map 是确定性内存泄漏, closing 态占用名额会让全员切模型时集体失败。
+  # 依赖 ws(假 asr-service)与 mssql(store 侧源码契约), 均在 audio-gateway 的依赖里。
+  memory-sweep:
+    name: 状态回收与容量回归 (test_memory_sweep.mjs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: backend/audio-gateway
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: 安装依赖
+        run: npm ci --no-audit --no-fund
+      - name: sweep 回收 + capacity 节流 + 广播兜底
+        run: node tests/test_memory_sweep.mjs

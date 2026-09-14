@@ -29,6 +29,8 @@ import {
   buildQaUserPrompt,
   formatLine,
   hhmmss,
+  msOf,
+  endMsOf,
   EXTRACT_SYSTEM_PROMPT,
   COMPILE_SYSTEM_PROMPT,
 } from "./aiExtract.js";
@@ -897,6 +899,18 @@ async function handleRequest(req, res) {
       if (typeof payload.spkVoiceprint === "boolean") meta.spkVoiceprint = payload.spkVoiceprint;
       if (payload.claimHost && !meta.host) {
         meta.host = String(payload.claimHost).slice(0, 128);
+        // 召集人落库: meta.host 随房间销毁即消失, 历史会议页要永久展示"谁召开的"
+        // 只能在这里(裁决发生的现场)抄一份进 Meeting.Host。幂等在 gateway 侧
+        // (WHERE Host IS NULL), 重复 claimHost 覆盖不了第一次; 失败只记日志 ——
+        // 历史页少一列信息, 不能代价是入会链路多一个失败点。
+        if (newMeetingId != null) {
+          gwFetch(`${GATEWAY_HTTP}/meeting/host`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ meetingId: newMeetingId, host: meta.host }),
+            signal: AbortSignal.timeout(5000),
+          }).catch((e) => console.error(`[room-state] 召集人落库投递失败 room=${room}: ${e.message}`));
+        }
       }
       // 本轮会话起点: 仅在"新一轮会议"开始时写(房间新建 / 上一场已结束后重开)。
       // 注意不能每次入会都刷新 —— 中途入会者会把分界推到当前时间, 反而把本场
@@ -1082,7 +1096,8 @@ async function handleRequest(req, res) {
     try { payload = JSON.parse(body || "{}"); } catch { payload = {}; }
 
     // 启停: 全员可操作(录制是整场混音, 任何成员发起内容都一样) —— 但身份必须验签,
-    // 用于落库标注"谁录的"(operator)与审计。删除仍限主持人(见下方 DELETE 分支)。
+    // 用于落库标注"谁录的"(operator)与审计。权限边界在归属而非入口: 试听/删除
+    // 只认发起人本人(见下方 DELETE 分支与 egress-ctl 的 _assertOwner)。
     const isControl =
       req.method === "POST" &&
       (url.pathname === "/api/recording/start" || url.pathname === "/api/recording/stop");
@@ -1168,6 +1183,22 @@ async function handleRequest(req, res) {
       forwardUrl = url.pathname + (qs ? `?${qs}` : "");
     }
 
+    // 批量删除(历史页"孤儿(仅录音)"行多选删除): POST /api/recordings/bulk-delete
+    //   body {ids}。原先本分支既不在 isControl 也不在 isList/isUrl 里, 请求体被原样
+    //   转发、既不注入身份也不做归属校验, 而 egress-ctl 的 removeMany 也不校验 ——
+    //   注释里写的"权限由 token-service 校验"当时并不成立, 任何人给个 id 就能删别人的
+    //   录音 + MinIO 文件。现在与单条 DELETE 同口径: 身份由本服务按验签结果注入,
+    //   由 egress-ctl 逐条判定"只能删自己发起的"。
+    //   客户端自报的 operator 一律丢弃(与启停/只读分支一致), 否则改个身份就能绕过过滤。
+    const isBulk = req.method === "POST" && url.pathname === "/api/recordings/bulk-delete";
+    let bulkActor = null;
+    if (isBulk) {
+      const who = await readIdentity(req);
+      const { operator: _op, caller: _c, ...rest } = payload;
+      bulkActor = who?.identity ?? null;
+      forwardBody = bulkActor ? { ...rest, operator: bulkActor } : rest;
+    }
+
     const target = EGRESS_CTL_HTTP + forwardUrl;
     try {
       const r = await gwFetch(target, {
@@ -1184,7 +1215,19 @@ async function handleRequest(req, res) {
       // 尝试的事实 —— 只记成功会漏掉"谁在什么时候试过但没成功"这半个问题。
       const result = r.ok ? "ok" : "fail";
       if (delAudit) audit(req, { ...delAudit, result });
-      else if (isControl) {
+      else if (isBulk) {
+        // 批量删录音是不可恢复操作, 原先整条路径无任何审计(只有 /api/meetings/delete
+        // 走 meeting.delete 时会记一笔)。与单条 recording.delete 同口径留痕。
+        audit(req, {
+          action: "recording.bulk_delete",
+          room: null,
+          target: `recordings:${(Array.isArray(payload.ids) ? payload.ids : []).join(",")}`,
+          detail: `上游 HTTP ${r.status}`,
+          result,
+          actor: bulkActor,
+          actorKnown: Boolean(bulkActor),
+        });
+      } else if (isControl) {
         audit(req, {
           action: url.pathname === "/api/recording/start" ? "recording.start" : "recording.stop",
           room: String(payload.room ?? "") || null,
@@ -1395,7 +1438,9 @@ async function handleRequest(req, res) {
     return;
   }
 
-  // ---- 某一场的问答记录(历史会议页回看; 代理 audio-gateway /qa) ----
+  // ---- 问答记录回看(历史会议页; 代理 audio-gateway /qa) ----
+  // 两种口径: ?meetingId=N 看当场; ?room=X 聚合该房间全部场次(「历史问答」页签 ——
+  // 同名房间每场是一行新 Meeting, "这个房间最近问过什么"要跨场次聚合)。
   // 与 /api/transcript-history 同一口径: 全员可看、不额外要口令 —— 问答内容是那场会议
   // 转写的衍生, 能看到转写的人就能看到它, 在这里加一道闸门只会造成"转写看得见、
   // 总结看不见"这种无法解释的割裂。
@@ -1407,16 +1452,20 @@ async function handleRequest(req, res) {
       res.end(JSON.stringify(obj));
     };
     const meetingId = String(url.searchParams.get("meetingId") ?? "").trim();
-    if (!/^\d+$/.test(meetingId)) return send(400, { error: "meetingId is required" });
+    const roomQ = String(url.searchParams.get("room") ?? "").trim();
+    if (!/^\d+$/.test(meetingId) && !roomQ) return send(400, { error: "meetingId or room is required" });
+    const qs = /^\d+$/.test(meetingId)
+      ? `meetingId=${encodeURIComponent(meetingId)}`
+      : `room=${encodeURIComponent(roomQ)}`;
     try {
-      const r = await gwFetch(`${GATEWAY_HTTP}/qa?meetingId=${encodeURIComponent(meetingId)}`, {
+      const r = await gwFetch(`${GATEWAY_HTTP}/qa?${qs}`, {
         signal: AbortSignal.timeout(8000),
       });
       const data = await r.json().catch(() => ({}));
       if (!r.ok) return send(r.status === 404 ? 404 : 502, { error: data?.error ?? `gateway HTTP ${r.status}` });
       return send(200, data);
     } catch (e) {
-      console.error(`[qa-history] 拉取失败 meeting=${meetingId}: ${e.message}`);
+      console.error(`[qa-history] 拉取失败 ${qs}: ${e.message}`);
       return send(502, { error: `问答记录不可用: ${e.message}` });
     }
   }
@@ -1683,6 +1732,12 @@ async function handleRequest(req, res) {
       tailTotal: Number(ctx.tailTotal) || 0,
       tailDropped: Number(ctx.tailDropped) || 0,
       firstSegMs: Number(ctx.firstSegMs) || 0,
+      // 场次事实(gateway 从 Meeting 行带出): 总结「时间范围/参与人数」的权威来源。
+      // 会议进行中 EndedAt 为 null -> 组装器回退到"最后一条原文时间/提问时刻"。
+      meetingStartedMs: ctx.startedAt ? new Date(ctx.startedAt).getTime() : 0,
+      meetingEndedMs: ctx.endedAt ? new Date(ctx.endedAt).getTime() : 0,
+      participantCount: Number(ctx.participantCount) || 0,
+      questionAtMs: Date.now(),
     };
 
     // 兜底文案(不调 LLM): 无转写 / 条数个位数。当作"完整答案"正常流出, 不记 MeetingQa。
@@ -1877,7 +1932,7 @@ async function handleRequest(req, res) {
 // ---- 会议总结系统提示词（复用 jitsi/silan-asr-service/app/llm_service） ----
 const SYSTEM_PROMPT_BASE = `你是一个专业的会议纪要助手。你可以：
 1. 根据会议的转写文本，回答关于会议内容的任何问题（谁说了什么、某个议题的结论、待办事项等）。
-2. 当用户请求总结时，生成结构清晰的会议总结。
+2. 当用户请求总结时，生成**简短、忠实于转写原文**的会议总结。
 
 ## 总结时的输出格式（Markdown）
 
@@ -1886,15 +1941,21 @@ const SYSTEM_PROMPT_BASE = `你是一个专业的会议纪要助手。你可以�
 - **参与人数**：[N] 人
 - **发言条数**：[N] 条
 
-### 关键议题
-（列出会议讨论的主要议题，每个议题 1-2 句话概括）
+以上三项**必须以用户消息里的【会议元信息】与【本场会议转写规模】为准**，不要用转写行的时间戳推断：
+- 时间范围：开始时间取【会议元信息】的会议开始时刻；结束时间取所依据内容覆盖到的最后时刻（提问之后不再发生新发言）。转写原文只覆盖会议的最近部分，更早的讨论以无时间戳的摘要/笔记形式给出——它们同属会议内容，不要因为那些段落没有时间戳就把时间范围截短到原文起始处。
+- 参与人数：取【会议元信息】的"共 N 人加入"（若未提供，再按转写中出现的说话人计数）。
+- 发言条数：取【本场会议转写规模】的条数构成，写明总量与本次依据的范围（如"共 443 条，本回答基于其中 270 条"）；不要自行清点转写行数。
 
-### 重要结论
-（列出会议达成的共识或决定）
+### 讨论要点
+（按讨论顺序列出主要议题，每个议题一条、至多两句话；只写转写里真实讨论过的内容）
 
-### 待办事项
-（列出需要跟进的任务，格式：- [ ] 任务内容 @负责人）
-如果无法确定负责人，省略 @负责人 部分。
+### 结论与待办
+（合并为一节：达成的决定和需要跟进的任务各用一行列出，任务能确定负责人时标 @负责人，否则省略；两类都没有就整节省略）
+
+## 总结篇幅与忠实度（重要）
+- **宁短勿长**：概览之外控制在 10 行以内；内容本来就少的短会，三五行讲完即可，不要为凑结构把一句话能说完的事拆成多段。
+- **措辞尽量贴紧转写原文**：保留发言人原本的说法与用词，优先直接摘引原话中的关键短语；不做文学化改写、不替换同义词、不扩写成更"正式"的表述。
+- **只提炼，不加工**：不补充背景解释、不推断意图、不添加转写中没有的信息；没有结论/待办的部分不要硬造小节。
 
 ## 注意事项
 1. 只基于转写内容回答，不要编造未提及的信息；转写中没有的内容请明确说明"会议记录中未提及"
@@ -2067,6 +2128,20 @@ async function answerQuestion({ question, speaker, tail, summaries, coverage, on
       coveredSegs: coveredSegsOf({ summaries: keptSummaries, tailSegs: tailSegsUsed, speaker }),
       coveredFromMs: coveredFromMsOf({ keptSummaries, tail, coverage }),
       droppedSummaries: summaries.length - keptSummaries.length,
+      // 以下供【会议元信息】与条数构成使用(缺省即不渲染): 组装器知道但模型
+      // 从内容里读不到的事实 —— 没有它们, 总结的时间范围会从原文尾巴开始、
+      // 发言条数会变成对行数的清点(13widpq8ee 实测两处都错)。
+      meetingStartedMs: coverage.meetingStartedMs || 0,
+      meetingEndedMs: coverage.meetingEndedMs || 0,
+      questionAtMs: coverage.questionAtMs || 0,
+      participantCount: coverage.participantCount || 0,
+      // 发言人分支不报摘要构成: 摘要是全场口径, 与按人过滤的分母相加会造出
+      // "覆盖 300/80 条"的谎数(见 coveredSegsOf 注释)
+      summarySegs: speaker ? 0 : keptSummaries.reduce((n, s) => n + (Number(s.segCount) || 0), 0),
+      tailSegs: tailSegsUsed,
+      // planQaBudget 从后往前装且保持时序 -> 纳入的正是 tail 末尾的 N 条, 首末即覆盖端点
+      tailFromMs: keptTail.length ? msOf(tail[tail.length - tailSegsUsed]) : 0,
+      tailToMs: keptTail.length ? endMsOf(tail[tail.length - 1]) : 0,
     },
   });
 

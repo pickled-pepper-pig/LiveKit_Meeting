@@ -300,16 +300,27 @@ export class RecordingService {
    * 进行中的录音(starting/recording/stopping)跳过并记进 skipped —— 批量删除会议场次
    * 时该类录音应由"结束会议"路径先收尾, 这里兜底不删, 避免删了 egress 还在写的文件。
    *
+   * operator 语义与单条 remove 完全一致(见 _assertOwner): 非空时只能删自己发起的。
+   * 这里刻意**不抛 403 而是记进 denied 列表** —— 一次批量可能混着别人的 id, 整批失败
+   * 会让"删自己那几条"这个正当诉求也办不成; 越权条目原样回报给调用方即可。
+   * operator 为空 = 历史页无令牌路径, 与单条删除同口径放行(token-service 已记审计)。
+   *
    * @param {number[]} ids
-   * @returns {Promise<{deleted:number, skipped:number[], failed:Array<{id:number, error:string}>}>}
+   * @param {string} [operator] 由 token-service 按验签身份注入
+   * @returns {Promise<{deleted:number, skipped:number[], denied:number[], failed:Array<{id:number, error:string}>}>}
    */
-  async removeMany(ids) {
+  async removeMany(ids, operator) {
     const list = (Array.isArray(ids) ? ids : []).map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0);
-    const out = { deleted: 0, skipped: [], failed: [] };
+    const out = { deleted: 0, skipped: [], denied: [], failed: [] };
     for (const id of list) {
       try {
         const rec = await this.store.getById(id);
         if (!rec) { out.skipped.push(id); continue; } // 库行已不存在, 视为已删
+        if (operator && rec.operator && rec.operator !== operator) {
+          out.denied.push(id);
+          this.log(`[recording] BULK-DELETE #${id} 拒绝: 归属 ${rec.operator} != ${operator}`);
+          continue;
+        }
         if (isRecordingLive(rec.status)) { out.skipped.push(id); continue; } // 进行中, 交由结束会议收尾
         if (rec.filePath) {
           try {

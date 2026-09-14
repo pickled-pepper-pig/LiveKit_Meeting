@@ -91,6 +91,7 @@ class MemoryTranscriptStore {
       id: this._nextId(),
       roomName: room,
       title: null,
+      host: null,
       status: "active",
       startedAt: this._now(),
       endedAt: null,
@@ -286,6 +287,10 @@ class MemoryTranscriptStore {
    * @param {string} room
    * @param {{ limit?: number, meetingId?: number }} [opts]
    *   meetingId 指定场次(历史会议页查看任意一场); 不传则取该房间"最近一场"。
+   *   limit = 取**最近** N 条, 与 SQL 实现的 `TOP (n) ORDER BY EndMs DESC` 同口径。
+   *   非有限数(NaN/undefined)一律视为"不限制", 与 SQL 版对齐 —— 原先写成
+   *   `rows.slice(-limit)`: limit=0 时 slice(-0) 等价 slice(0) 返回**全部**, limit=NaN
+   *   时同样返回全部, 与"最多 0 条/不限制"的字面意思都不符。
    */
   async getSegments(room, { limit, meetingId } = {}) {
     const mid =
@@ -294,7 +299,9 @@ class MemoryTranscriptStore {
     const rows = (this.segments.get(room) ?? [])
       .filter((r) => r.meetingId === mid)
       .sort((a, b) => a.endMs - b.endMs);
-    return typeof limit === "number" ? rows.slice(-limit) : rows;
+    if (typeof limit !== "number" || !Number.isFinite(limit)) return rows;
+    const n = Math.max(0, Math.floor(limit));
+    return rows.slice(Math.max(0, rows.length - n));
   }
 
   async listMeetings() {
@@ -304,6 +311,11 @@ class MemoryTranscriptStore {
         segmentCount: (this.segments.get(m.roomName) ?? []).filter((r) => r.meetingId === m.id).length,
         qaCount: (this.qa.get(m.id) ?? []).length,
         chatCount: (this.chat.get(m.id) ?? []).length,
+        // participants 的键是 `${meetingId}:${participant}`, 与 SQL 版的
+        // (SELECT COUNT(*) FROM MeetingParticipant WHERE MeetingId=...) 同口径。
+        // 缺这个字段会让内存模式下的历史页"参与人数"恒为空 —— 而 DB_ENABLED 一开
+        // 就有值, 这种"换个开关字段就消失"的差异正是双实现最该消除的。
+        participantCount: [...this.participants.keys()].filter((k) => k.startsWith(`${m.id}:`)).length,
       }))
       .sort((a, b) => b.startedAt - a.startedAt);
   }
@@ -370,6 +382,7 @@ class MemoryTranscriptStore {
         meetingId: m.id,
         roomName: m.roomName,
         title: m.title ?? null,
+        host: m.host ?? null,
         status: m.status,
         startedAt: m.startedAt,
         endedAt: m.endedAt ?? null,
@@ -381,6 +394,21 @@ class MemoryTranscriptStore {
         recordings: [],
       }));
     return { total: rows.length, rows: rows.slice((cur - 1) * size, cur * size) };
+  }
+
+  /**
+   * 记录召集人 —— 与 SqlServerTranscriptStore.setMeetingHost 同构:
+   * 只在 Host 尚为 null 时写入(先到先得, 不可覆盖)。
+   * @returns {Promise<boolean>} 本次是否真正写入
+   */
+  async setMeetingHost(meetingId, host) {
+    const mid = Number(meetingId);
+    const h = String(host ?? "").trim().slice(0, 128);
+    if (!Number.isFinite(mid) || mid <= 0 || !h) return false;
+    const m = this.meetingLog.find((x) => x.id === mid);
+    if (!m || m.host != null) return false;
+    m.host = h;
+    return true;
   }
 
   /**
@@ -542,6 +570,25 @@ class MemoryTranscriptStore {
       roomName: m.roomName,
       items: (this.qa.get(mid) ?? []).map((r) => ({ ...r })),
     };
+  }
+
+  /**
+   * 某个房间**全部场次**的问答(与 SqlServerTranscriptStore.listQaByRoom 同构):
+   * 同名房间每开一场是一行新 Meeting, 会中/历史抽屉的「问答」只看当场, 而"这半个
+   * 月在这个房间问过什么"要跨场次聚合。房间从未开过返回 items 空数组(不是 null ——
+   * "没问过"是正常答案, "库挂了"才是错误, 两者不该共用一个信号)。
+   */
+  async listQaByRoom(room) {
+    const ms = this.meetingLog.filter((x) => x.roomName === room);
+    const items = [];
+    for (const m of ms) {
+      for (const r of this.qa.get(m.id) ?? []) {
+        items.push({ ...r, meetingId: m.id, meetingStartedAt: m.startedAt });
+      }
+    }
+    // meetingLog 按时间序追加、场内 qa 按落库序, 拼起来天然升序; 保险再排一次
+    items.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+    return { roomName: room, items };
   }
 
   /**
