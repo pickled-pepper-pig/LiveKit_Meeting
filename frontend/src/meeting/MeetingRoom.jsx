@@ -267,21 +267,6 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     }
   }, [roomName, identity, showState]);
 
-  // 「结束会议」(本端离开)的二次确认: 误点即退会, 且会议中用户几乎只有一个高成本操作
-  // 可能手滑 —— 与「结束全员会议」「删除录音」同等待遇。文案按房内是否还有其他人区分:
-  // 有人时如实告知"你离开后其余人约 15 秒后判定会议结束"(与主持人宽限期机制一致)。
-  // 采用 tooltip 气泡而非全屏弹窗: 会议界面的误点防护要轻, 不该打断对视频流的观察。
-  const [leaveTipOpen, setLeaveTipOpen] = useState(false);
-  const leaveHoldRef = useRef(null); // tooltip 挂载容器(用于"点击外部关闭")
-  useEffect(() => {
-    if (!leaveTipOpen) return;
-    const onDown = (e) => {
-      if (!leaveHoldRef.current?.contains(e.target)) setLeaveTipOpen(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    return () => document.removeEventListener("mousedown", onDown);
-  }, [leaveTipOpen]);
-
   // 主持人主动结束全员会议: 走 /api/moderate {end:true} 把 ended 写进房间元数据,
   // 服务端广播 RoomMetadataChanged -> 全员(含主持人自己)同步退出回创建页;
   // 服务端随后(延迟 5s)真正销毁房间。
@@ -1868,7 +1853,6 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
         if (devSettingsOpen) setDevSettingsOpen(false);
         else if (showKbd) setShowKbd(false);
         else if (moreOpen) setMoreOpen(false);
-        else if (leaveTipOpen) setLeaveTipOpen(false);
         else if (panel) setPanel(null);
         return;
       }
@@ -1883,7 +1867,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [toggleMute, toggleCam, toggleHand, toggleFullscreen, showKbd, moreOpen, leaveTipOpen, panel, devSettingsOpen, tourOpen]);
+  }, [toggleMute, toggleCam, toggleHand, toggleFullscreen, showKbd, moreOpen, panel, devSettingsOpen, tourOpen]);
 
   const allHands = [
     ...(handRaised ? [{ identity, color: avColor(identity) }] : []),
@@ -2202,28 +2186,10 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
             </div>
           )}
         </div>
-        {/* 「结束会议」(本端离开)二次确认用 tooltip: 点红色挂断钮后原地弹气泡(向上),
-            文案与按钮随房内人数变化; 点外部 / Esc / 再点挂断钮即收起, 关掉即原位留在会中。 */}
-        <div className="tb-hold" ref={leaveHoldRef}>
-          <Tb title="离开会议" label="结束会议" onClick={() => setLeaveTipOpen((v) => !v)} danger>
+        <div className="tb-hold">
+          <Tb title="离开会议" label="结束会议" onClick={onLeave} danger>
             <PhoneIcon />
           </Tb>
-          {leaveTipOpen && (
-            <div className="leave-tip">
-              <div className="leave-tip-msg">
-                {remotes.length > 0 ? (
-                  <>确定要离开本次会议吗？你离开后，<b>其余 {remotes.length} 位</b>参会者约 15 秒后将判定会议结束。</>
-                ) : (
-                  <>确定要结束本次会议并返回创建页吗？</>
-                )}
-                <div className="hint" style={{ marginTop: 6 }}>已生成的转写与录音仍可在「历史会议」中查看。</div>
-              </div>
-              <div className="leave-tip-actions">
-                <button type="button" className="leave-tip-btn cancel" onClick={() => setLeaveTipOpen(false)}>取消</button>
-                <button type="button" className="leave-tip-btn ok" onClick={() => { setLeaveTipOpen(false); onLeave(); }}>确认离开</button>
-              </div>
-            </div>
-          )}
         </div>
       </nav>
 

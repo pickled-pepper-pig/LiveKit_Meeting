@@ -884,44 +884,7 @@ button.pj-join-btn.primary:active { transform: translateY(1px); box-shadow: 0 4p
 .menu-row:hover { background: var(--hover); }
 .menu-sep { height: 1px; background: var(--border); margin: 6px 4px; }
 
-/* 「结束会议」二次确认 tooltip: 挂红色挂断钮上方的确认气泡(向上弹出, 带小箭头)。
-   与「更多」菜单同层级视觉(深色面板 + 上浮阴影), 但不盖全屏 —— 误点防护要轻,
-   不该打断对视频流的观察。 */
 .tb-hold { position: relative; flex: none; }
-.leave-tip {
-  position: absolute;
-  right: 0;
-  bottom: calc(100% + 12px);
-  width: 300px;
-  max-width: calc(100vw - 24px);
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  box-shadow: 0 12px 40px rgba(0, 0, 0, .6);
-  padding: 12px 14px;
-  z-index: 30;
-  font-size: 13px;
-  color: var(--fg);
-  line-height: 1.6;
-}
-.leave-tip::after {
-  content: "";
-  position: absolute;
-  right: 20px;
-  bottom: -6px;
-  width: 11px; height: 11px;
-  background: var(--panel);
-  border-right: 1px solid var(--border);
-  border-bottom: 1px solid var(--border);
-  transform: rotate(45deg);
-}
-.leave-tip-msg b { color: var(--fg); }
-.leave-tip-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
-.leave-tip-btn { padding: 7px 14px; border-radius: 8px; font-size: 13px; }
-.leave-tip-btn.cancel { background: var(--panel-2); color: var(--fg); }
-.leave-tip-btn.cancel:hover { background: var(--hover); }
-.leave-tip-btn.ok { background: var(--danger); color: #fff; font-weight: 600; }
-.leave-tip-btn.ok:hover { background: #e0343a; }
 
 /* 快捷键弹窗 */
 .modal-mask {
