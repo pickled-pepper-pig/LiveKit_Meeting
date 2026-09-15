@@ -990,6 +990,15 @@ async function handleRequest(req, res) {
         await rsc.updateRoomMetadata(room, JSON.stringify(meta));
         // 记在广播之后: 元数据写失败(抛异常)时不该留下一条"某人结束了会议"的假记录
         audit(req, { action: "meeting.end", room, actor: caller, actorKnown: true });
+        // 显式关掉持久层里进行中的场次行(fire-and-forget): 探询建的会议行没有链路A
+        // (入会从未开转写), 不显式关就要等网关的运行期对账兜底(空闲 600s + 5min 轮询),
+        // 用户点了结束、历史页仍会显示"未结束"一刻钟。失败不重试不阻塞 —— 兜底照常。
+        fetch(`${AUDIO_GATEWAY_HTTP}/meeting/end`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-internal-token": INTERNAL_TOKEN },
+          body: JSON.stringify({ room }),
+          signal: AbortSignal.timeout(5000),
+        }).catch((e) => console.error(`[moderate] 结束会议关场投递失败 room=${room}: ${e.message}`));
         setTimeout(async () => {
           // 先停掉进行中的录制并等它落盘收尾, 再销毁房间 —— 录制是 RoomCompositeEgress,
           // 绑在房间上, 不先停就销毁会把还没落盘的文件掐断, 这段录音就永久丢了。

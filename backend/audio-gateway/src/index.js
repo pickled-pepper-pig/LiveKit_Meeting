@@ -1004,6 +1004,28 @@ const httpServer = createServer(async (req, res) => {
     return json(200, res);
   }
 
+  // ---- 结束会议显式关场(供 token-service 在用户点「结束会议」时转调) ----
+  // 为什么需要这个端点: "入会但从未开转写"的会议(探询建的行, 无链路A)在会议结束时
+  // 没有任何显式关闭者 —— 链路A 归零的关路不会发生, 只能等运行期对账兜底
+  // (空闲 600s + 5min 轮询), 用户点了结束、历史页却一刻钟还显示"未结束"。
+  // 结束的权威裁决在 token-service(验签 + 主持人判定 + 写 meta.ended), 由它把
+  // "结束了"这个事实送进来, 关行仍在这里(store 归本服务维护)。
+  // 幂等: endMeeting 只关 active 行, 与链路A 断开时的关路重复触发无害。
+  //   POST /meeting/end  body { room }  -> { ok }
+  if (url.pathname === "/meeting/end" && req.method === "POST") {
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (e) {
+      return json(e.statusCode ?? 400, { error: e.message });
+    }
+    const room = String(body?.room ?? "").trim();
+    if (!room) return json(400, { error: "room is required" });
+    await transcriptStore.endMeeting(room);
+    roomMeetingAbsent.delete(room); // 已显式结束, "未建场"标记随之作废
+    return json(200, { ok: true });
+  }
+
   // ---- Phase 5: 审计日志写入(供 token-service 服务端转调) ----
   // 为什么审计由 token-service 发过来、而不是本服务自己记: 只有它做过 join token 验签,
   // 才有可信的操作者身份; 本服务看到的每个请求都是 token-service 转发的, 无从分辨是谁。
