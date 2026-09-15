@@ -401,7 +401,13 @@ def add_punctuation(text: str) -> str:
 #
 # 第一档的边界: 只产出 SpkSimSelf(这段语音与"这个采集端既往声纹"的相似度),
 # **不改写 Speaker、不建声纹库、不下发判定结论**。改归属要等阈值标定完(第二档)。
-SPK_MODEL_ID = "iic/speech_campplus_sv_zh-cn_16k-common"
+# 声纹模型可换(环境变量 SPK_MODEL_ID), 换/回滚只改 .env 重启, 不用动代码:
+#   iic/speech_campplus_sv_zh-cn_16k-common   (默认, CAM++ 7.2M 参数)
+#   iic/speech_eres2netv2_sv_zh-cn_16k-common (ERes2NetV2, 110M 参数)
+# 两者同走 funasr sv 任务: 输出 spk_embedding 192 维, 下游提取/匹配/落库全兼容。
+# 注意: 不同模型的分数分布不同, 换模型后 DIAR_MATCH_THR/SPK_SIM_THRESHOLD 作废,
+# 必须用 tools/spk_probe.py 对着真实录音重新标定。
+SPK_MODEL_ID = os.environ.get("SPK_MODEL_ID", "iic/speech_campplus_sv_zh-cn_16k-common")
 
 _spk_model = None
 # 有会话显式请求过 spk_mode=diarize(见 get_spk_model 的加载条件)
