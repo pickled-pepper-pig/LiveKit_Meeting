@@ -108,6 +108,41 @@ const S3 = {
 const RECONCILE_INTERVAL_MS = Number(process.env.RECONCILE_INTERVAL_MS ?? 60_000);
 const RECONCILE_GRACE_MS = Number(process.env.RECONCILE_GRACE_MS ?? 300_000);
 
+// ---- 录音保留策略 ----
+// 审计表有周期清理, 录音(MinIO 对象 + 账本行)此前只进不出 —— 会议音频是内网里
+// 最敏感的数据形态之一, 无限期堆积本身就是合规负担(磁盘只会以可预见的速度填满)。
+// 但"自动删用户内容"是影响面最大的操作, 所以默认 0 = 永久保留, 必须由部署方显式
+// 声明天数才生效(与 audio-gateway 审计保留期的立场一致: "永久"应是显式选择,
+// 而不是没人配置出来的默认结果)。
+const RECORDING_RETENTION_DAYS = Number(process.env.RECORDING_RETENTION_DAYS ?? 0);
+const RECORDING_PURGE_INTERVAL_MS = Number(process.env.RECORDING_PURGE_INTERVAL_MS ?? 6 * 3600_000);
+// 状态供 /health 与手动触发回显: 运维要能回答"策略到底跑没跑、删了多少、有没有在失败"
+const purgeState = { runs: 0, lastAt: 0, lastDeleted: 0, totalDeleted: 0, failed: 0, lastError: "" };
+
+async function purgeRecordingsNow(trigger = "timer") {
+  if (!(RECORDING_RETENTION_DAYS > 0)) {
+    return { enabled: false, retentionDays: 0 };
+  }
+  try {
+    const r = await recording.purgeExpired(RECORDING_RETENTION_DAYS);
+    purgeState.runs += 1;
+    purgeState.lastAt = Date.now();
+    purgeState.lastDeleted = r.deleted;
+    purgeState.totalDeleted += r.deleted;
+    purgeState.failed += r.failed;
+    purgeState.lastError = r.lastError || "";
+    if (r.deleted || r.failed) {
+      console.log(`[retention](${trigger}) 清理超 ${RECORDING_RETENTION_DAYS} 天录音: 删 ${r.deleted}, 失败 ${r.failed}${r.lastError ? ` (${r.lastError})` : ""}, 本批扫 ${r.scanned}`);
+    }
+    return { enabled: true, retentionDays: RECORDING_RETENTION_DAYS, ...r };
+  } catch (err) {
+    purgeState.failed += 1;
+    purgeState.lastError = err?.message || String(err);
+    console.error(`[retention](${trigger}) 清理失败(下轮重试):`, err?.message || err);
+    return { enabled: true, retentionDays: RECORDING_RETENTION_DAYS, error: purgeState.lastError };
+  }
+}
+
 const receiver = new WebhookReceiver(API_KEY, API_SECRET);
 // 新版 livekit-server-sdk: LiveKitAPI 接受 options 对象 {host, apiKey, secret}
 const api = new LiveKitAPI({
@@ -442,10 +477,24 @@ const server = createServer(async (req, res) => {
     }
     return;
   }
+  // POST /api/recording/purge -> 手动触发一轮保留策略清理(未启用时回 enabled:false)。
+  //   存在的意义: 调整 RECORDING_RETENTION_DAYS 后无需等下个调度周期即可验证效果。
+  if (req.method === "POST" && url.pathname === "/api/recording/purge") {
+    json(res, 200, await purgeRecordingsNow("manual"));
+    return;
+  }
 
   if (url.pathname === "/health") {
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ok: true, activeEgress: activeEgress.size }));
+    res.end(JSON.stringify({
+      ok: true,
+      activeEgress: activeEgress.size,
+      retention: {
+        days: RECORDING_RETENTION_DAYS,
+        ...purgeState,
+        lastAt: purgeState.lastAt ? new Date(purgeState.lastAt).toISOString() : null,
+      },
+    }));
     return;
   }
 
@@ -462,6 +511,11 @@ server.listen(PORT, async () => {
   );
   console.log(`  gateway(链路B) -> ${GATEWAY_WS} (track 自动发起: ${TRACK_AUTOSTART ? "开" : "关, EGRESS_TRACK_AUTOSTART=true 打开"})`);
   console.log(`  recording API  -> /api/recording/start|stop, /api/recordings (minio ${S3.endpoint} bucket=${S3.bucket})`);
+  console.log(
+    RECORDING_RETENTION_DAYS > 0
+      ? `  retention      -> 录音保留 ${RECORDING_RETENTION_DAYS} 天, 每 ${Math.round(RECORDING_PURGE_INTERVAL_MS / 3600_000)}h 清理一批(≤500 条)`
+      : "  retention      -> 录音永久保留 (RECORDING_RETENTION_DAYS>0 启用清理; 0 是显式选择, 磁盘与合规请自行权衡)"
+  );
   // 启动时确保 bucket 存在(失败不阻塞服务)
   try { await recording.ensureBucket(); } catch (err) { console.error(`[recording] bucket 初始化失败: ${err.message}`); }
   // 启动自愈: 补扫 webhook 丢失遗留的非终态录制 + 恢复内存态 track egress 映射。
@@ -472,6 +526,12 @@ server.listen(PORT, async () => {
   }, 5_000).unref();
   // 周期对账(兜底运行期丢 webhook)
   setInterval(() => runReconcile("interval"), RECONCILE_INTERVAL_MS).unref();
+  // 保留策略调度(未启用不注册定时器)。启动首扫延后 20s: 不与启动对账抢
+  // DB/S3, 且刚重启就大批删除不是好时机 —— 首轮安排在依赖都稳定之后。
+  if (RECORDING_RETENTION_DAYS > 0) {
+    setTimeout(() => purgeRecordingsNow("startup"), 20_000).unref();
+    setInterval(() => purgeRecordingsNow("interval"), RECORDING_PURGE_INTERVAL_MS).unref();
+  }
 });
 
 // ---- 优雅关闭 ----

@@ -28,6 +28,12 @@ import { normAiItems, normAiKey } from "./transcriptStore.js";
 // 同一个口径, 否则会出现"库里还是同一场会议, 但说话人编号已重排"的割裂。
 export const MEETING_IDLE_GRACE_MS = Number(process.env.MEETING_IDLE_GRACE_MS ?? 10 * 1000);
 
+// 空壳收编窗: 无任何内容(转写/聊天/录音)的场次行, 在创建后该时长内可被下一次使用
+// 直接复用而非另建(见 _insertMeeting)。与刷新窗刻意不同量级 —— 刷新窗(10s)管
+// "断开重连算不算同一场", 收编窗管"空壳行还要不要占一行"; 入会后过场十几分钟再开口
+// 是常态, 空壳不该因此裂成两行, 故取小时级。跨出收编窗的旧空壳极少, 由历史页手动清理。
+export const MEETING_EMPTY_SHELL_ADOPT_MS = Number(process.env.MEETING_EMPTY_SHELL_ADOPT_MS ?? 2 * 3600 * 1000);
+
 // 幂等建表 DDL(无 GO; tedious 不支持 GO, 每个元素作为一个 batch 执行)。
 // pfx = 表名前缀(服务器为 "Meet_", 本地为空字符串): 表名 = dbo.<前缀>base。
 // 约束名/索引名(PK_/FK_/UQ_/DF_/IX_...)保持裸名不变 —— 它们是 schema/表级作用域,
@@ -511,15 +517,40 @@ export class SqlServerTranscriptStore {
   /**
    * 追加转写用: 归属到该房间"最近一场"(不分状态)。
    * 会议结束后仍可能有迟到 final 推过来, 应落到刚结束的那场, 而不是新开一场。
+   *
+   * forceNew: 链路A REGISTER 因"无活动证据"未建场(方案一空壳防护)后, 首条真实音频
+   * 落库时才建场。若期间已被聊天/新 REGISTER 续上(最近一场活期未过)仍归它,
+   * 避免再开一个重复空壳。
    */
-  async _meetingForAppend(pool, room) {
+  async _meetingForAppend(pool, room, { forceNew = false } = {}) {
     const r = await pool
       .request()
       .input("room", sql.NVarChar, room)
       .query(`
-        SELECT TOP 1 Id FROM dbo.${this._tbl('Meeting')}
+        SELECT TOP 1 Id, Status FROM dbo.${this._tbl('Meeting')}
         WHERE RoomName = @room ORDER BY StartedAt DESC, Id DESC;`);
-    if (r.recordset.length) return Number(r.recordset[0].Id);
+    if (!r.recordset.length) return this._insertMeeting(pool, room);
+    const m = r.recordset[0];
+    if (!forceNew) return Number(m.Id);
+    const live = await pool
+      .request()
+      .input("room", sql.NVarChar, room)
+      .input("graceSec", sql.Int, Math.max(0, Math.round(MEETING_IDLE_GRACE_MS / 1000)))
+      .query(`
+        SELECT TOP 1 m.Id,
+               DATEADD(second, @graceSec, COALESCE(
+                 (SELECT MAX(t) FROM (
+                    SELECT s.CreatedAt AS t FROM dbo.${this._tbl('TranscriptSegment')} s WHERE s.MeetingId = m.Id
+                    UNION ALL
+                    SELECT c.CreatedAt AS t FROM dbo.${this._tbl('MeetingChat')} c WHERE c.MeetingId = m.Id
+                 ) a),
+                 m.StartedAt)) AS LiveUntil
+        FROM dbo.${this._tbl('Meeting')} m
+        WHERE m.RoomName = @room ORDER BY m.StartedAt DESC, m.Id DESC;`);
+    if (live.recordset.length && live.recordset[0].LiveUntil > new Date()) {
+      return Number(live.recordset[0].Id);
+    }
+    if (m.Status === "active") await this.endMeeting(room);
     return this._insertMeeting(pool, room);
   }
 
@@ -542,7 +573,7 @@ export class SqlServerTranscriptStore {
    *   - 单人会议没有 peers, 但"上一条链路几秒前才断"本身就是重连而非重开的证据。
    * 宽限期只是"会议还活着吗"的间接估计, 有直接证据时一律以直接证据为准。
    */
-  async _meetingForJoin(pool, room, { peersAlive = 0, lastEmptyAt = null, source = "?" } = {}) {
+  async _meetingForJoin(pool, room, { peersAlive = 0, lastEmptyAt = null, source = "?", createIfIdleExpired = true } = {}) {
     const inProgress =
       peersAlive > 0 ||
       (Number.isFinite(Number(lastEmptyAt)) &&
@@ -592,21 +623,78 @@ export class SqlServerTranscriptStore {
         );
         return Number(m.Id);
       }
-      // 空闲过久: 关掉旧场次(若还挂着 active), 另起一场
-      if (m.Status === "active") await this.endMeeting(room);
-      // #dbg 空壳排查: 最近一场已空闲过宽限 -> 另起新场
+      // 空闲过久: 默认关掉旧场次(若还挂着 active), 另起一场。
+      // 方案一(空壳防护): 链路A REGISTER 是**被动注册**, 没有任何活动证据(无 peers、
+      // 无近宽限归零、无在途音频)时不建场 —— gateway 重启后重连/静默探询会不断给
+      // "已散场的房间"堆出空场次(同名同时间). 场次推迟到首条真实音频
+      // (_meetingForAppend forceNew)或聊天(appendChat 走 createIfIdleExpired=true)再建。
+      if (createIfIdleExpired) {
+        if (m.Status === "active") await this.endMeeting(room);
+        // #dbg 空壳排查: 最近一场已空闲过宽限 -> 另起新场
+        console.log(
+          `[dbg-meeting] ${source} liveUntil expired -> new insert id=${m.Id} status=${m.Status}` +
+            ` started=${String(m.StartedAt)} liveUntil=${String(m.LiveUntil)} now=${new Date().toISOString()} room=${room}`
+        );
+        return this._insertMeeting(pool, room);
+      }
+      // #dbg 空壳排查: 无活动证据 -> 不建场(方案一), 等首条真实音频/聊天再建
       console.log(
-        `[dbg-meeting] ${source} liveUntil expired -> new insert id=${m.Id} status=${m.Status}` +
+        `[dbg-meeting] ${source} liveUntil expired no-create (方案一) id=${m.Id} status=${m.Status}` +
           ` started=${String(m.StartedAt)} liveUntil=${String(m.LiveUntil)} now=${new Date().toISOString()} room=${room}`
       );
+      return null;
     } else {
-      // #dbg 空壳排查: 库中无该房间任何场次 -> 直接建
+      // #dbg 空壳排查: 库中无该房间任何场次 -> 直接建(首次入会必须建, 否则历史无行可挂)
       console.log(`[dbg-meeting] ${source} no existing meeting -> insert room=${room}`);
+      return this._insertMeeting(pool, room);
     }
-    return this._insertMeeting(pool, room);
   }
 
-  async _insertMeeting(pool, room) {
+  async _insertMeeting(pool, room, { adoptShell = true } = {}) {
+    // 空壳收编(历史页"一场会议只留一行"的兜底): probe 探询/参会注册建的场次可能永远
+    // 没有内容(入会后没转写没聊天就离开), 留下 0 内容行; 下次再用同名房间若直接另建,
+    // 一次会议就堆出多行(历史页一排同时间的行, 用户视角=数据错乱)。
+    // 该房间"最近一场"若创建时间在收编窗内(默认 2h, 覆盖"入会后过场再开口")且
+    // **没有任何内容**(无转写、无聊天、无归属录音), 它就不配单独占一行 —— 直接续活
+    // 复用, 新内容落进同一行。参会者行保留(入会事实), Host 保留(claimHost 先到先得
+    // 的裁决不因收编重置, 清了反而丢召集人)。有内容的旧场永不收编 —— 跨场隔离不受影响。
+    if (adoptShell) {
+      const shell = await pool
+        .request()
+        .input("room", sql.NVarChar, room)
+        .input("winSec", sql.Int, Math.max(0, Math.round(MEETING_EMPTY_SHELL_ADOPT_MS / 1000)))
+        .query(`
+          SELECT TOP 1 m.Id FROM dbo.${this._tbl('Meeting')} m
+          WHERE m.RoomName = @room
+            AND m.StartedAt > DATEADD(second, -@winSec, SYSUTCDATETIME())
+            AND NOT EXISTS (SELECT 1 FROM dbo.${this._tbl('TranscriptSegment')} s WHERE s.MeetingId = m.Id)
+            AND NOT EXISTS (SELECT 1 FROM dbo.${this._tbl('MeetingChat')} c WHERE c.MeetingId = m.Id)
+          ORDER BY m.StartedAt DESC, m.Id DESC;`);
+      if (shell.recordset.length) {
+        const shellId = Number(shell.recordset[0].Id);
+        // 录音归属也算内容。Recording.MeetingId 列由 egress-ctl 后补, 列不存在时
+        // 引用该列是**编译期**错误(整条语句失败), 必须先 COL_LENGTH 探列再查。
+        let hasRecording = false;
+        const col = await pool
+          .request()
+          .query(`SELECT COL_LENGTH(N'dbo.${this._tbl('Recording')}', N'MeetingId') AS has;`);
+        if (col.recordset[0]?.has) {
+          const rec = await pool
+            .request()
+            .input("mid", sql.BigInt, shellId)
+            .query(`SELECT TOP 1 1 AS x FROM dbo.${this._tbl('Recording')} WHERE MeetingId = @mid;`);
+          hasRecording = rec.recordset.length > 0;
+        }
+        if (!hasRecording) {
+          await pool
+            .request()
+            .input("id", sql.BigInt, shellId)
+            .query(`UPDATE dbo.${this._tbl('Meeting')} SET Status = N'active', EndedAt = NULL WHERE Id = @id;`);
+          console.log(`[dbg-meeting] ADOPT empty shell id=${shellId} room=${room} (无转写/聊天/录音 -> 复用不新建)`);
+          return shellId;
+        }
+      }
+    }
     const ins = await pool
       .request()
       .input("room", sql.NVarChar, room)
@@ -707,13 +795,14 @@ export class SqlServerTranscriptStore {
   // ---------------- 公开接口 (与 MemoryTranscriptStore 同构) ----------------
 
   /** 落一条 final 转写段 (partial 不会走到这里) */
-  async appendSegment(seg) {
+  async appendSegment(seg, { forceNew = false } = {}) {
     // meetingId 一并回传: 会中滚动摘要要在每条转写落库后判断"该不该起新一轮",
     // 它需要场次身份。让调用方再查一次 getMeeting(room) 反而会拿错 —— 那个查的是
     // "该房间当前场次", 与本条转写实际落到的场次在换场的一瞬间会不一致。
+    // forceNew: REGISTER 无证据未建场(方案一)后, 首条真实音频落库时建场(见 _meetingForAppend)。
     const fallback = { id: -1, meetingId: null, room: seg.room, speaker: seg.participantName ?? seg.participant, speakerOverridden: false };
     return this._run(async (pool) => {
-      const meetingId = await this._meetingForAppend(pool, seg.room);
+      const meetingId = await this._meetingForAppend(pool, seg.room, { forceNew });
       await this._ensureParticipant(pool, meetingId, seg.participant, seg.participantName);
       const r = await pool
         .request()
@@ -756,12 +845,20 @@ export class SqlServerTranscriptStore {
    * 参会者加入(链路A REGISTER); 上一场已结束则开启新的一场
    * @param {object} [opts] { peersAlive?, lastEmptyAt? } —— "会议正在进行中"的直接证据,
    *   透传给 _meetingForJoin(理由见那边注释)。
+   * @returns {Promise<number|null>} 归属的场次 Id; null = 无活动证据未建场
+   *   (方案一空壳防护), 等首条真实音频(appendSegment forceNew)/聊天再建。
    */
   async markParticipantJoined(room, participant, displayName, opts = {}) {
     return this._run(async (pool) => {
-      const meetingId = await this._meetingForJoin(pool, room, { ...opts, source: "register" });
+      const meetingId = await this._meetingForJoin(pool, room, {
+        ...opts,
+        source: "register",
+        createIfIdleExpired: false,
+      });
+      if (meetingId == null) return null;
       await this._ensureParticipant(pool, meetingId, participant, displayName ?? null);
-    }, undefined);
+      return meetingId;
+    }, null);
   }
 
   /** 参会者离开(链路A 断开); 只影响当前这一场 */
@@ -820,7 +917,10 @@ export class SqlServerTranscriptStore {
         .query(`
           UPDATE dbo.${this._tbl('Meeting')} SET Status = N'ended', EndedAt = SYSUTCDATETIME()
           WHERE RoomName = @room AND Status = N'active';`);
-      return { meetingId: await this._insertMeeting(pool, room), openedNew: true };
+      // force 必须真开新行(adoptShell=false): token-service 按 openedNew=true 才清
+      // meta.ended/host 并重置 sessionStart —— 收编会让 openedNew=false, meta.ended
+      // 残留导致之后每次入会都走 force, 语义坏掉。
+      return { meetingId: await this._insertMeeting(pool, room, { adoptShell: false }), openedNew: true };
     }, null);
   }
 
@@ -1324,16 +1424,19 @@ export class SqlServerTranscriptStore {
    * 为什么按 Id 而不是 EndMs 划区间: EndMs 是墙上时间戳, 多人并发说话会重复、乱序,
    * 用它划界要么漏摘要么重摘同一条; Id 单调且唯一, 划出来的区间正好无缝衔接。
    */
-  async listSegmentsAfter(meetingId, afterSegId = 0, limit = 2000) {
+  async listSegmentsAfter(meetingId, afterSegId = 0, limit = 2000, speaker = "") {
+    const sp = typeof speaker === "string" ? speaker.trim() : "";
     return this._run(async (pool) => {
       const r = await pool.request()
         .input("id", sql.BigInt, Number(meetingId))
         .input("after", sql.BigInt, Number(afterSegId) || 0)
         .input("lim", sql.Int, Math.max(1, Math.min(5000, Math.trunc(limit) || 2000)))
+        .input("spk", sql.NVarChar, sp || null)
         .query(`
           SELECT TOP (@lim) Id, Speaker, SpeakerLabel, Participant, Text, StartMs, EndMs
           FROM dbo.${this._tbl('TranscriptSegment')}
           WHERE MeetingId = @id AND Link = N'A' AND Id > @after
+            AND (@spk IS NULL OR Speaker = @spk OR Participant = @spk OR SpeakerLabel = @spk)
           ORDER BY Id;`);
       return r.recordset.map((x) => ({
         id: Number(x.Id),

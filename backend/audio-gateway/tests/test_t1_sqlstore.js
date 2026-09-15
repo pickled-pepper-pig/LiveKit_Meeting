@@ -72,6 +72,19 @@ async function main() {
   const segs1 = await storeA.getSegments(ROOM, { limit: 1 });
   check("getSegments limit=1", segs1.length === 1, `count=${segs1.length}`);
 
+  // 4.5 按发言人过滤取区间(/qa-context 与问答压缩兜底共用同一口径):
+  //     Speaker / Participant / SpeakerLabel 三条件之一命中即算此人。
+  //     seg2 是"采集端 Alice、声纹覆盖归属到 Far" —— 恰好同时验证两个口径列。
+  const mid = Number(meeting.id ?? meeting.meetingId);
+  const allOfAlice = await storeA.listSegmentsAfter(mid, 0, 100, "Alice");
+  const allOfFar = await storeA.listSegmentsAfter(mid, 0, 100, "Far");
+  const allOfNone = await storeA.listSegmentsAfter(mid, 0, 100, "Nobody-xyz");
+  const cntFar = await storeA.countSegmentsAfter(mid, 0, "Far");
+  check("listSegmentsAfter speaker=Alice 命中 2(含 Participant 匹配)", allOfAlice.length === 2, `count=${allOfAlice.length}`);
+  check("listSegmentsAfter speaker=Far 命中 1(Speaker 覆盖列)", allOfFar.length === 1 && allOfFar[0].speaker === "Far", `count=${allOfFar.length}`);
+  check("listSegmentsAfter 无匹配返回空", allOfNone.length === 0);
+  check("countSegmentsAfter speaker=Far == 1", cntFar === 1, `cnt=${cntFar}`);
+
   // 5. 参会者离开 + 会议结束
   await storeA.markParticipantLeft(ROOM, "Alice");
   await storeA.endMeeting(ROOM);

@@ -286,6 +286,28 @@ export class RecordingStore {
   }
 
   /**
+   * 保留策略用: 终态且 StartedAt 早于 N 天前的录制(按时间最旧优先, 分批限量)。
+   *
+   * 只圈终态(completed/failed/aborted): 进行中的录制归"状态机"世界(对账/收尾),
+   * 不归保留期世界 —— 对一条还在写的文件执行删除是最不该发生的事故。
+   * 用 StartedAt 而非 EndedAt: 与 list 的展示排序同口径(用户在历史页按开始时间找
+   * 录音), "被清理的正好是列表里最老的"才对得上直觉; 且 EndedAt 可能为 NULL。
+   */
+  async listExpired(retentionDays, limit = 500) {
+    const pool = await this._getPool();
+    const r = await pool
+      .request()
+      .input("days", sql.Int, Math.max(1, Math.trunc(retentionDays) || 1))
+      .input("lim", sql.Int, Math.max(1, Math.min(1000, Math.trunc(limit) || 500)))
+      .query(`
+        SELECT TOP (@lim) * FROM dbo.${this._tbl('Recording')}
+        WHERE Status IN (N'completed', N'failed', N'aborted')
+          AND StartedAt < DATEADD(day, -@days, SYSUTCDATETIME())
+        ORDER BY StartedAt;`);
+    return r.recordset.map((row) => this._map(row));
+  }
+
+  /**
    * @param {{ room?: string, meetingId?: number, operator?: string, limit?: number }} [opts]
    *   meetingId: 只看某一场会议的录音(历史会议页精确关联用)。
    *   注意早期行 MeetingId 为 NULL, 只按 meetingId 查会漏掉它们;

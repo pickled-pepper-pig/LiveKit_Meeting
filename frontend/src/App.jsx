@@ -23,12 +23,13 @@ function generateRoomName() {
 const SHOW_AUDIT_ENTRY = false;
 
 export default function App() {
-  // 支持邀请链接 ?room=xxx 直达指定会议室; 否则使用固定默认房间名(🎲 按钮仍可随机)
+  // 支持邀请链接 ?room=xxx 直达指定会议室; 否则默认就是随机房间名
+  // (等价于进页即点一次 🎲 —— 固定默认房名会让不同会议的人撞进同一房间)
   const [roomName, setRoomName] = useState(() => {
     try {
-      return new URLSearchParams(location.search).get("room") || "seminar-aec";
+      return new URLSearchParams(location.search).get("room") || generateRoomName();
     } catch {
-      return "seminar-aec";
+      return generateRoomName();
     }
   });
   const [identity, setIdentity] = useState(() => {

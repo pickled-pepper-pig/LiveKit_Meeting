@@ -140,6 +140,13 @@ const roomALinks = new Map();
 // 只在归零时打点, 不做清理: 条目仅 room 数量级, 重启即清空。
 const roomLastEmptyAt = new Map();
 
+// 方案一空壳防护: room -> 链路A REGISTER "无活动证据"未建场(或结果尚未返回)的标记。
+// 置位后首条真实音频(appendSegment)传 forceNew 兜底建场 —— 否则 REGISTER 不建场、
+// 首条音频又会按"最近一场"挂到已结束的旧会上。任何路径证明场次存在(REGISTER 建场/
+// 聊天/开轮/音频落库)即清除, 避免"场次其实已存在、只是静默超宽限"时首条音频仍
+// forceNew 把一场会劈成两行。与 roomALinks/roomLastEmptyAt 同属进程内存, 重启即清。
+const roomMeetingAbsent = new Map();
+
 const fakeASR = createFakeASR(ASR_SAMPLE_RATE);
 const vad = new EnergyVAD({ sampleRate: ASR_SAMPLE_RATE });
 
@@ -357,12 +364,25 @@ function sweepIdleState() {
       roomsDropped += 1;
     }
   }
+  // roomMeetingAbsent 与 roomLastEmptyAt 同生命周期: 只在"房内还有活链路"(可能被在途
+  // 首条音频消费)或"刚散不久"(短时间重连会重判, 见 REGISTER)时保留, 否则清掉。
+  // 留过头无正确性影响 —— 下一次 REGISTER 会按最新证据重判重设; 这里只是防止
+  // "曾经无证据注册过"的房间名在长跑网关里无限堆积。
+  let absentDropped = 0;
+  for (const room of roomMeetingAbsent.keys()) {
+    if (roomALinks.has(room)) continue;
+    const emptyAt = roomLastEmptyAt.get(room);
+    if (emptyAt == null || now - emptyAt > ROOM_EMPTY_TTL_MS) {
+      roomMeetingAbsent.delete(room);
+      absentDropped += 1;
+    }
+  }
   const gate = gateObserver.sweep(PARTICIPANT_IDLE_MS);
   const asr = asrManager?.sweep() ?? 0;
-  if (dropped || roomsDropped || gate || asr) {
+  if (dropped || roomsDropped || gate || asr || absentDropped) {
     console.log(
       `[sweep] participants -${dropped} (rest=${participants.size})` +
-      ` roomEmptyMarks -${roomsDropped} gateStates -${gate} asrKeys -${asr}`
+      ` roomEmptyMarks -${roomsDropped} absentMarks -${absentDropped} gateStates -${gate} asrKeys -${asr}`
     );
   }
 }
@@ -374,6 +394,11 @@ function emitSegment(p) {
   if (seg && seg.text) {
     seg.link = p.link;
     seg.kind = "final"; // 与 ASR 的 partial/final 统一字段
+    // Fake ASR 输出只有旧的 meetingId/participantId 字段, 不带 room/participant ——
+    // 必须补齐, 否则 broadcastTranscript 的 seg.room 为 undefined, 首条音频会落进一个
+    // 房间名为 "undefined" 的场次(空壳), 订阅广播/持久化全串不对房间。
+    seg.room = p.room;
+    seg.participant = p.participant;
     seg.inputSampleRate = p.inputSampleRate;
     p.segments.push(seg);
     if (p.segments.length > 500) p.segments.shift();
@@ -744,7 +769,7 @@ const httpServer = createServer(async (req, res) => {
   }
 
   // ---- 取"上一轮摘要之后新增的转写"(供 token-service 的抽取端点) ----
-  //   GET /transcript/tail?meetingId=N[&afterSegId=M][&limit=K]
+  //   GET /transcript/tail?meetingId=N[&afterSegId=M][&limit=K][&speaker=X]
   // 单独一个端点而不是复用 /transcript: 后者按 EndMs 排序且返回整场, 而摘要要的恰好是
   // "按 Id 划出的增量区间" —— 语义正交, 塞进同一个端点会让两边各自多一段条件分支。
   if (url.pathname === "/transcript/tail" && req.method === "GET") {
@@ -752,9 +777,12 @@ const httpServer = createServer(async (req, res) => {
     if (!Number.isFinite(meetingId) || meetingId <= 0) return json(400, { error: "meetingId is required" });
     const afterSegId = Number(url.searchParams.get("afterSegId")) || 0;
     const limit = Math.min(2000, Number(url.searchParams.get("limit")) || 400);
+    // speaker: 按人过滤(口径与 /qa-context 完全一致)。供"观点总结某人"超预算时
+    // 压缩**该人自己**的更早发言用 —— 不带过滤会把别人的发言压进"某某的观点笔记"。
+    const speaker = (url.searchParams.get("speaker") ?? "").trim();
     const view = await transcriptStore.getRollingSummary(meetingId);
     if (!view) return json(404, { error: `meeting ${meetingId} not found` });
-    const segments = await transcriptStore.listSegmentsAfter(meetingId, afterSegId, limit);
+    const segments = await transcriptStore.listSegmentsAfter(meetingId, afterSegId, limit, speaker);
     return json(200, { meetingId, afterSegId, coveredToSegId: view.coveredToSegId, count: segments.length, segments });
   }
 
@@ -787,8 +815,14 @@ const httpServer = createServer(async (req, res) => {
 
     const mid = Number(meeting.id ?? meeting.meetingId);
     const view = (await transcriptStore.getRollingSummary(mid)) ?? { coveredToSegId: 0, items: [] };
-    const tail = await transcriptStore.listRecentSegmentsAfter(mid, view.coveredToSegId, tailWant, speaker);
-    const tailTotal = await transcriptStore.countSegmentsAfter(mid, view.coveredToSegId, speaker);
+    // 带 speaker 时, 尾巴与计数从 0 起取(不用全场摘要游标划界): 调用方对"某人观点"类
+    // 提问**不使用**全场摘要 —— 摘要摘的是全场讨论、没有发言人颗粒度, 对它毫无价值
+    // (见 token-service answerQuestion 的 speaker 分支)。若仍按游标截, 摘要每推进一轮
+    // 游标就前移一次, 该人的早期发言会被永久挡在窗口外 —— "总结 X 的观点"就只剩他
+    // 最后几句话(片面)。压缩兜底的下界同样是 0(fetchDroppedSegments 带 speaker)。
+    const tailFrom = speaker ? 0 : view.coveredToSegId;
+    const tail = await transcriptStore.listRecentSegmentsAfter(mid, tailFrom, tailWant, speaker);
+    const tailTotal = await transcriptStore.countSegmentsAfter(mid, tailFrom, speaker);
     const totalSegs = await transcriptStore.countSegmentsAfter(mid, 0, speaker);
     return json(200, {
       meetingId: mid,
@@ -801,8 +835,9 @@ const httpServer = createServer(async (req, res) => {
       endedAt: meeting.endedAt ?? null,
       participantCount: Number(meeting.participantCount) || 0,
       // 口径与 tail 一致: 带 speaker 时这三个数都是"该发言人"的口径, 不是全场的。
-      // 摘要不受 speaker 影响(摘的是全场讨论, 抽掉某人会让摘要读不通), 故 coveredToSegId
-      // 仍是全场游标 —— 覆盖范围的算法因此必须把"摘要覆盖全场"与"原文覆盖某人"分开算。
+      // summaries 仍原样返回(全场口径), 但 speaker 分支的调用方刻意不用它 ——
+      // coveredToSegId 也保持全场游标语义(滚动摘要自己的进度), 与本端点 tail 的
+      // 取数起点(tailFrom)在 speaker 时无关, 两边不要互相"对齐"。
       totalSegs,
       coveredToSegId: view.coveredToSegId,
       summaries: view.items,
@@ -883,6 +918,8 @@ const httpServer = createServer(async (req, res) => {
       });
       if (result.error) return json(400, result);
       if (!result.ok) return json(503, { ...result, error: "store unavailable" });
+      // 聊天已自动建/续场(appendChat 保留"超宽限必新建"语义), 首条音频无需再 forceNew
+      roomMeetingAbsent.delete(String(body?.room ?? ""));
       return json(200, result);
     }
     if (req.method === "GET") {
@@ -922,6 +959,8 @@ const httpServer = createServer(async (req, res) => {
       lastEmptyAt: roomLastEmptyAt.get(room) ?? null,
     });
     if (!res) return json(503, { ok: false, error: "store unavailable" });
+    // 开轮/续场已确认场次(probe/force 都保留建场语义), 首条音频无需再 forceNew
+    if (res.meetingId != null) roomMeetingAbsent.delete(room);
     // 声纹注册表与持久层同步换场: 只在真开了新轮时轮换(续场时轮换会让编号中途跳号,
     // 且把进行中的会话与上一场质心割裂)。判据不等价, 见 AsrSessionManager.rotateEpoch。
     if (res.openedNew) asrManager?.rotateEpoch(room);
@@ -1114,6 +1153,11 @@ wss.on("connection", (ws, req) => {
           // lastEmptyAt: 该房间链路A 最近一次归零时刻 —— 单人会议没有 peers 时,
           // "几秒前才断过"本身就是重连证据。两者都是"会议正在进行中"的直接证据,
           // 压过宽限期的间接估计(见 _meetingForJoin)。
+          // 方案一(空壳防护): 无活动证据时 markParticipantJoined 返回 null 不建场。
+          // 先乐观置位"未建场"标记(结果未返回前就可能来首条音频, 防竞态), 结果非空
+          // 再清除; 标记在首条真实音频落库(appendSegment forceNew)前生效, 拦截
+          // "旧场超宽限必新建"的旧语义, 又不影响 REGISTER 自身的建/续场。
+          roomMeetingAbsent.set(identity.room, true);
           transcriptStore.markParticipantJoined(
             identity.room,
             identity.participant,
@@ -1122,7 +1166,9 @@ wss.on("connection", (ws, req) => {
               peersAlive: Math.max(roomALinks.get(identity.room) ?? 0, Number(identity.peers) || 0),
               lastEmptyAt: roomLastEmptyAt.get(identity.room) ?? null,
             }
-          );
+          ).then((meetingId) => {
+            if (meetingId != null) roomMeetingAbsent.delete(identity.room);
+          }).catch(() => {});
           roomALinks.set(identity.room, (roomALinks.get(identity.room) ?? 0) + 1);
         }
       } catch {
@@ -1284,7 +1330,11 @@ function broadcastTranscript(seg) {
 
   // ---- Track 1: 只持久化 final(partial 是实时预览, 会被 final 覆盖) ----
   if (seg.kind === "final") {
-    transcriptStore.appendSegment(seg).then((row) => {
+    // 方案一: REGISTER 无活动证据未建场时, 首条真实音频 forceNew 兜底建场(见
+    // _meetingForAppend); 场次一旦落定(meetingId 非空)即清除标记, 后续音频正常归属。
+    const forceNew = roomMeetingAbsent.get(seg.room) === true;
+    transcriptStore.appendSegment(seg, { forceNew }).then((row) => {
+      if (row?.meetingId != null) roomMeetingAbsent.delete(seg.room);
       console.log(`[persist] ${seg.room} #${row.id} speaker=${row.speaker} over=${row.speakerOverridden ? 1 : 0} "${seg.text}"`);
       // 滚动摘要的判定挂在落库之后: 只有"这条真的进了库"才配拿去做摘要。
       // 刻意不 await(且 maybeFire 内部吞掉一切异常) —— 摘要慢到超时、token-service

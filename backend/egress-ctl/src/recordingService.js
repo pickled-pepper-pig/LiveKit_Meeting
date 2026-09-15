@@ -363,6 +363,32 @@ export class RecordingService {
   }
 
   /**
+   * 保留策略执行单元: 删除"终态且开始时间早于 retentionDays 天前"的录制(分批)。
+   *
+   * 删除路径刻意复用 removeMany —— 它与人工删除共用"先删 MinIO 对象再删库行、
+   * 对象不存在视为成功"的幂等语义。两条删除路径若各写一份, 失败恢复行为会分叉
+   * (策略删失败的能不能重试、人工删失败的会不会被策略再动), 那是最难查的一类不一致。
+   *
+   * operator 传空 = 系统路径: 保留期清理不是"某个人的删除动作", 归属校验没有
+   * 对应主体; 越权风险不存在(它只按时间圈定), 审计价值在于"这批日期前的录音
+   * 在某日被策略删除"—— 由本方法的日志与入口的 purge 状态承担。
+   *
+   * @returns {Promise<{scanned:number, deleted:number, skipped:number, failed:number, lastError:string}>}
+   */
+  async purgeExpired(retentionDays, limit = 500) {
+    const rows = await this.store.listExpired(retentionDays, limit);
+    if (!rows.length) return { scanned: 0, deleted: 0, skipped: 0, failed: 0, lastError: "" };
+    const r = await this.removeMany(rows.map((x) => x.id), undefined);
+    return {
+      scanned: rows.length,
+      deleted: r.deleted,
+      skipped: r.skipped.length,
+      failed: r.failed.length,
+      lastError: r.failed[0]?.error ?? "",
+    };
+  }
+
+  /**
    * 从 EgressInfo 推导终态并写库(webhook 与对账共用同一条收尾路径)。
    * @returns {Promise<string|null>} 写入的终态; 未变更(已被别处收尾)时 null
    */

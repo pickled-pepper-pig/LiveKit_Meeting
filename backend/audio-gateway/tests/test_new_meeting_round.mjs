@@ -46,6 +46,21 @@ const ok = (name, cond, extra = "") => {
   else { fail++; console.log(`  FAIL  ${name}${extra ? " — " + extra : ""}`); }
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// 合成正弦波 PCM(s16le)+ 固定 256B header 的二进制帧, 与网关解析格式一致(见 e2e_gateway.mjs)
+const synthPcm = (durationMs, freq, sampleRate = 16000) => {
+  const n = Math.floor((sampleRate * durationMs) / 1000);
+  const buf = Buffer.alloc(n * 2);
+  for (let i = 0; i < n; i++) {
+    const v = Math.round(Math.sin(2 * Math.PI * freq * (i / sampleRate)) * 0.5 * 32767);
+    buf.writeInt16LE(v, i * 2);
+  }
+  return buf;
+};
+const audioFrame = (participant, freq) => {
+  const header = Buffer.alloc(256);
+  Buffer.from(JSON.stringify({ participant, track: `TR_${participant}`, sampleRate: 16000, channels: 1 })).copy(header, 0);
+  return Buffer.concat([header, synthPcm(200, freq)]); // 200ms 语音帧
+};
 setTimeout(() => { console.log("WATCHDOG timeout"); process.exit(2); }, 90000);
 
 const SRC = new URL("..", import.meta.url).pathname;
@@ -112,21 +127,68 @@ console.log("\n== _meetingForJoin: 重连不被宽限期劈开 ==");
   await s.markParticipantJoined(room, "p1", null, { lastEmptyAt: Date.now() - 3000 });
   ok("lastEmptyAt 很近 -> 复用同一场(单人重连)", (await s.getMeeting(room)).id === midB);
 
-  // 场景C: 无任何进行证据、最后活动超宽限 -> 应当开新轮(保护跨场隔离的本职)
+  // 场景C: 无任何进行证据、最后活动超宽限 -> 方案一: REGISTER 不建场(空壳防护),
+  // 场次推迟到首条真实音频(appendSegment forceNew)落库时才建 —— 这正是"gateway 重启
+  // 丢失内存证据后, 每个已散场房间在重连时不断堆零时长空壳"的根治判据。
   await s.endMeeting(room);
-  await s.markParticipantJoined(room, "p9", null, { lastEmptyAt: Date.now() - 10 * 60 * 1000 });
-  ok("无证据 + 超宽限 -> 仍开新轮", (await s.getMeeting(room)).id !== midB);
-  ok("新轮是干净的(旧转写不跟随)", (await s.getSegments(room)).length === 0);
+  const joinedC = await s.markParticipantJoined(room, "p9", null, { lastEmptyAt: Date.now() - 10 * 60 * 1000 });
+  ok("无证据 + 超宽限 REGISTER -> 返回 null 不建场", joinedC === null, `joined=${joinedC}`);
+  ok("场次仍停在旧场(未新增空壳)", (await s.getMeeting(room)).id === midB);
+  const segC = await s.appendSegment({ room, participant: "p9", text: "新场的话", startMs: 1, endMs: 2 }, { forceNew: true });
+  ok("★ 首条真实音频 forceNew -> 建出新场次", segC.meetingId !== midB, `meetingId=${segC.meetingId}`);
+  ok("新场次是干净的(旧转写不跟随)", (await s.getSegments(room)).length === 1 && (await s.getSegments(room))[0].text === "新场的话");
+  const segC2 = await s.appendSegment({ room, participant: "p9", text: "继续说", startMs: 3, endMs: 4 });
+  ok("后续音频(forceNew=false)归属同一新场不劈场", segC2.meetingId === segC.meetingId);
 
   // 场景D: probe 与 _meetingForJoin 判据一致 —— 把当前场次的活动拨回宽限外后:
   //   "刚断开的 probe"(lastEmptyAt 很近)必须续场(重连不被切场的核心);
   //   无证据的 probe 则开新轮(修掉问答残留的入口)。
-  s.current.get(room).startedAt = new Date(old); // 该场次无落库行 -> 最后活动=startedAt
+  // (场景C 已给新场次落过转写, 最后活动=转写落库时间, 开场时间与转写时间都要拨回)
+  s.current.get(room).startedAt = new Date(old);
+  for (const list of s.segments.values()) for (const r of list) r.createdAt = new Date(old);
   const rD1 = await s.startNewMeeting(room, { lastEmptyAt: Date.now() - 500 });
   ok("★ probe 带近期断开证据 -> 续场(重连不切场)", rD1.openedNew === false);
   await s.endMeeting(room);
   const rD2 = await s.startNewMeeting(room);
   ok("★ probe 无证据 + 超宽限 -> 开新轮(修掉问答残留)", rD2.openedNew === true);
+}
+
+// ---------------- 1c. 空壳收编: 无内容的场次不配占一行 ----------------
+// 产品要求: 历史页一场会议就一行。probe 探询/注册建的 0 内容行(入会后没转写没聊天
+// 就离开)在收编窗内被下次使用直接复用; 有内容的旧场永不收编(跨场隔离不受影响)。
+console.log("\n== 空壳收编: 无内容场次不占新行 ==");
+{
+  const s = new MemoryTranscriptStore();
+  const room = "nr-shell";
+  const r0 = await s.startNewMeeting(room);
+  const shellId = r0.meetingId;
+  ok("首次 probe 建场", r0.openedNew === true && shellId > 0);
+  // 入会者没开转写就离开(close 钩子 endMeeting), 过场 1 分钟后有人回来:
+  // 拨出刷新窗(10s)、仍在收编窗(2h) -> probe 必须收编, 不许开第二行
+  await s.endMeeting(room);
+  s.current.get(room).startedAt = new Date(Date.now() - 60 * 1000);
+  const r1 = await s.startNewMeeting(room);
+  ok("★ 超刷新窗的 probe 再入会 -> 收编空壳(不开新行)",
+    r1.openedNew === false && r1.meetingId === shellId, JSON.stringify(r1));
+  ok("收编后续回 active", (await s.getMeeting(room)).status === "active");
+  // 方案一入口(首条真实音频 forceNew)同样落在收编行上, 而不是裂出第三行
+  await s.endMeeting(room);
+  s.current.get(room).startedAt = new Date(Date.now() - 60 * 1000);
+  const seg = await s.appendSegment({ room, participant: "p1", text: "终于开口", startMs: 1, endMs: 2 }, { forceNew: true });
+  ok("★ 空壳上的首条音频 -> 落进同一行(不裂两行)", seg.meetingId === shellId, `meetingId=${seg.meetingId}`);
+  ok("★ 历史页视角: 该房间只有一行",
+    (await s.listMeetings()).filter((m) => m.roomName === room).length === 1);
+  // 有内容之后不再收编: 结束并拨出刷新窗 -> probe 必须开新轮(跨场隔离的本职)
+  await s.endMeeting(room);
+  const old = Date.now() - 60 * 1000;
+  s.current.get(room).startedAt = new Date(old);
+  for (const list of s.segments.values()) for (const r of list) r.createdAt = new Date(old);
+  const r2 = await s.startNewMeeting(room);
+  ok("★ 有内容的场次不被收编 -> 开新轮(跨场隔离)", r2.openedNew === true && r2.meetingId !== shellId);
+  // force(meta.ended) 永不收编: 最新行虽是空壳也必须真开新行(openedNew 契约)
+  await s.endMeeting(room);
+  const r3 = await s.startNewMeeting(room, { force: true });
+  ok("force 不收编空壳(openedNew 恒 true)", r3.openedNew === true && r3.meetingId !== r2.meetingId);
 }
 
 // ---------------- 2. SQL Server store(真实库, 不可达则 SKIP) ----------------
@@ -347,20 +409,38 @@ console.log("\n== gateway 端到端: 断线重连 vs 断开重开 ==");
       rows.length === 1 && rows[0].id === mid1, `rows=${rows.map((r) => r.id).join(",")}`);
     ok("★ 重连后场次续回 active", rows[0]?.status === "active");
 
-    // 断开且**超过**宽限再连 = 语义上的"重开" -> 必须开新场(保护跨场隔离)
+    // 断开且**超过**宽限再连: REGISTER 无活动证据 -> 方案一不建场(空壳防护),
+    // 场次推迟到首条真实音频落库时才建。
     w.close();
     await sleep(1500);          // > 宽限(1s)
     w = await link("p1");
     rows = await latest();
-    ok("★ 断开超宽限再连 -> 开新场次(跨场隔离不被削弱)",
-      rows.length === 2 && rows[0].id !== mid1, `rows=${rows.map((r) => r.id).join(",")}`);
-    ok("★ 旧场次 ended 且保留在列表(历史可查)", rows.find((r) => r.id === mid1)?.status === "ended");
+    ok("★ 断开超宽限再连 REGISTER -> 不建空场(rows 仍 1)",
+      rows.length === 1 && rows[0].id === mid1, `rows=${rows.map((r) => r.id).join(",")}`);
+    ok("★ 旧场次保持 ended(未被续活)", rows[0]?.status === "ended");
 
-    // 重开的新场次上再问一次 probe(token-service 入会探询的等价请求): 不得再切
+    // 推真实语音: 链路A + ASR_ENABLED=false -> 能量 VAD + Fake ASR; 攒够 2s 语音出
+    // 首条 final。该场从未有过内容 -> forceNew 走"空壳收编": 落进原行续活, 历史页
+    // 自始至终只有一行(一场会议一条记录)。
+    const frames = 12;          // 200ms/帧 * 12 = 2.4s 语音(分段阈值 2s)
+    for (let i = 0; i < frames; i++) {
+      w.send(audioFrame("p1", 440), { binary: true });
+      await sleep(160);
+    }
+    await sleep(800);           // 等 VAD 分段 + 落库
+    rows = await latest();
+    ok("★ 首条真实音频 -> 收编空壳续活, 历史页始终只有一行",
+      rows.length === 1 && rows[0].id === mid1 && rows[0].status === "active",
+      `rows=${rows.map((r) => `${r.id}:${r.status}`).join(",")}`);
+    const tr = await (await fetch(`${HTTP}/transcript?meetingId=${mid1}`)).json();
+    ok("★ 转写落进被收编的原行(不裂新行)",
+      Array.isArray(tr.segments) && tr.segments.length >= 1, `segs=${tr.segments?.length}`);
+
+    // 该行上再问一次 probe(token-service 入会探询的等价请求): 不得再切
     const rr = await (await fetch(`${HTTP}/meeting/new-round`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ room }),
     })).json();
-    ok("★ 重开后 probe -> 续场(不连环切场)", rr.openedNew === false && rr.meetingId === rows[0].id,
+    ok("★ 收编后 probe -> 续场(不连环切场)", rr.openedNew === false && rr.meetingId === mid1,
       JSON.stringify(rr));
     w.close();
   } catch (e) {

@@ -107,12 +107,15 @@ console.log("\n== buildQaUserPrompt: 覆盖范围写进 prompt ==");
 
   const p3 = buildQaUserPrompt({
     question: "她提的方案可行吗", speaker: "Alice",
-    tail: ["[10:00:00] Alice：方案 A"], summaryBlocks: ["[摘要段] 全场讨论"],
+    tail: ["[10:00:00] Alice：方案 A"],
     coverage: { totalSegs: 30, coveredSegs: 30 },
   });
   ok("限定发言人时标注发言人与指代落点", p3.includes("限定发言人") && p3.includes("Alice"));
-  // 摘要是全场口径、原文是按人过滤后的 —— 不点破就会把别人的观点算到 Alice 头上
-  ok("点明摘要/原文两种口径不同", p3.includes("全场的讨论") && p3.includes("只含本人发言"));
+  // 个人分支的料只有此人自己的(全场摘要已被 answerQuestion 刻意排除) —— prompt 必须
+  // 声明这一点, 否则模型可能因"看不到别人的话"而推断会议没发生过别的讨论
+  ok("点明材料只含本人发言且不含他人内容",
+    p3.includes("只含 Alice 本人的发言") && p3.includes("不含其他人的内容"));
+  ok("不再出现全场摘要混入的旧口径警示", !p3.includes("全场的讨论"));
   ok("未限定发言人时不出现该标注", !buildQaUserPrompt({ question: "q", coverage: {} }).includes("限定发言人"));
 }
 

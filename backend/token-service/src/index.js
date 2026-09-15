@@ -99,6 +99,9 @@ const LLM_CHUNK_CHARS = Number(process.env.LLM_CHUNK_CHARS ?? 30000);
 const QA_TAIL_RATIO = Number(process.env.QA_TAIL_RATIO ?? 0.7);
 // 向 gateway 一次最多要多少条尾巴。与预算解耦: 预算决定实际用多少, 这个值只封顶传输量。
 const QA_TAIL_SEGS = Number(process.env.QA_TAIL_SEGS ?? 400);
+// 按发言人过滤时向 gateway 索取的尾巴上限(=gateway 的硬上限): 单人条数远小于全场,
+// 放宽它才能让"观点总结某人"基于其**全部**发言(而非最后 400 条), 从 0 起取时尤其需要。
+const QA_SPEAKER_TAIL_SEGS = Number(process.env.QA_SPEAKER_TAIL_SEGS ?? 2000);
 // map-reduce 的 map 步最多压多少个片段。超限即放弃压缩、退回"只用摘要 + 最近原文"并如实
 // 标注范围 —— 不设上限的话, 一场五小时的会能排二十几次串行 LLM 调用, 问答会等到用户放弃
 // 且费用随会议时长线性膨胀(那已经不是"问答", 是后台批处理该做的事)。
@@ -1706,7 +1709,7 @@ async function handleRequest(req, res) {
         ? `meetingId=${encodeURIComponent(meetingId)}`
         : `room=${encodeURIComponent(room)}`;
       const r = await gwFetch(
-        `${GATEWAY_HTTP}/qa-context?${qs}&tail=${QA_TAIL_SEGS}` +
+        `${GATEWAY_HTTP}/qa-context?${qs}&tail=${speaker ? QA_SPEAKER_TAIL_SEGS : QA_TAIL_SEGS}` +
           (speaker ? `&speaker=${encodeURIComponent(speaker)}` : ""),
         { signal: AbortSignal.timeout(10_000) }
       );
@@ -2075,16 +2078,23 @@ function completionObject({ id, created, model, text, coverage }) {
  */
 async function answerQuestion({ question, speaker, tail, summaries, coverage, onDelta }) {
   const totalSegs = coverage.totalSegs;
-  const summaryLens = summaries.map((s) => String(s.summary ?? "").length);
+  // 「观点总结 · 某人」: 全场滚动摘要整体出局。摘要没有发言人颗粒度 —— 塞进来只会
+  // 挤占这个人自己的原文预算, 模型被迫拿"全场会议纪要"去凑个人的观点(片面),
+  // 还得靠提示词提醒"区分是谁说的"(模型物理上做不到)。个人分支只用此人自己的料:
+  // 原文(按人从会议第一条起取, 见 gateway /qa-context 的 tailFrom) + 超预算时
+  // 压缩此人更早的发言。
+  const useSummaries = speaker ? [] : summaries;
+  const summaryLens = useSummaries.map((s) => String(s.summary ?? "").length);
   const tailLines = tail.map(formatLine);
 
   const plan = planQaBudget({
     summaryLens,
     tailLines,
     maxChars: LLM_MAX_INPUT_CHARS,
-    tailRatio: QA_TAIL_RATIO,
+    // 个人分支没有摘要参与竞价: 预算几乎全给此人原文(留 10% 给问题与标注行)
+    tailRatio: speaker ? 0.9 : QA_TAIL_RATIO,
   });
-  const keptSummaries = summaries.slice(Math.max(0, summaries.length - plan.keptSummaries));
+  const keptSummaries = useSummaries.slice(Math.max(0, useSummaries.length - plan.keptSummaries));
   const summaryBlocks = keptSummaries.map((s) => `[摘要段] ${s.summary}`);
 
   // ---- 判定是否需要 map 步 ----
@@ -2098,12 +2108,15 @@ async function answerQuestion({ question, speaker, tail, summaries, coverage, on
 
   let compiled = [];
   let compiledChunks = 0;
-  // 「观点总结 · 某人」暂不做压缩: 需要压缩的原文得按发言人过滤后再分块, 而 gateway 的
-  // 区间取数(/transcript/tail)是全人口径 —— 拿全场片段压出来的笔记会混进别人的发言,
-  // 那比"少一段笔记"糟得多。此处如实标注覆盖不全(见 droppedSegs), 而不是给一个混了
-  // 别人观点的"某某的观点总结"。
-  if (missingSegs > 0 && !speaker) {
-    const dropped = await fetchDroppedSegments(coverage.meetingId, coverage.coveredToSegId, missingSegs);
+  let compressedSegs = 0;
+  if (missingSegs > 0) {
+    // 被压缩段的下界: 全场分支是"摘要游标之后"(游标前已被摘要覆盖, 再压就重复);
+    // 个人分支的材料从会议第一条起算(gateway 对 speaker 从 0 起取尾巴), 压缩必须
+    // 同起点才不重不漏 —— 且带 speaker 过滤: 拿全场片段压出来的笔记会混进别人的
+    // 发言, 那比"少一段笔记"糟得多(这正是历史上个人分支跳过压缩的原因, 如今
+    // /transcript/tail 支持按人过滤, 障碍已消除)。
+    const droppedFrom = speaker ? 0 : coverage.coveredToSegId;
+    const dropped = await fetchDroppedSegments(coverage.meetingId, droppedFrom, missingSegs, speaker);
     const chunks = buildChunks(dropped, { maxChars: LLM_CHUNK_CHARS });
     if (chunks.length && chunks.length <= QA_MAX_COMPILES) {
       // 串行而不是并发: LLM 网关的 429 就发生在我们对它并发的时候, 而这一层的失败
@@ -2114,8 +2127,9 @@ async function answerQuestion({ question, speaker, tail, summaries, coverage, on
           user: buildCompileUserPrompt(c.text, `${hhmmss(c.fromMs)} - ${hhmmss(c.toMs)}`),
           task: "compile",
         });
-        compiled.push(`【${hhmmss(c.fromMs)} 前后】${note}`);
+        compiled.push(`【${hhmmss(c.fromMs)} 前后${speaker ? `·${speaker} 的更早发言` : ""}】${note}`);
         compiledChunks += 1;
+        compressedSegs += Number(c.count) || 0;
       }
     } else if (chunks.length) {
       console.warn(
@@ -2133,9 +2147,10 @@ async function answerQuestion({ question, speaker, tail, summaries, coverage, on
     tail: keptTail,
     coverage: {
       totalSegs,
-      coveredSegs: coveredSegsOf({ summaries: keptSummaries, tailSegs: tailSegsUsed, speaker }),
+      coveredSegs: coveredSegsOf({ summaries: keptSummaries, tailSegs: tailSegsUsed, speaker, compressedSegs }),
       coveredFromMs: coveredFromMsOf({ keptSummaries, tail, coverage }),
-      droppedSummaries: summaries.length - keptSummaries.length,
+      // speaker 分支是"刻意不用摘要", 不是"摘要装不下被丢弃" —— 不该向模型播报丢弃
+      droppedSummaries: speaker ? 0 : summaries.length - keptSummaries.length,
       // 以下供【会议元信息】与条数构成使用(缺省即不渲染): 组装器知道但模型
       // 从内容里读不到的事实 —— 没有它们, 总结的时间范围会从原文尾巴开始、
       // 发言条数会变成对行数的清点(13widpq8ee 实测两处都错)。
@@ -2143,9 +2158,9 @@ async function answerQuestion({ question, speaker, tail, summaries, coverage, on
       meetingEndedMs: coverage.meetingEndedMs || 0,
       questionAtMs: coverage.questionAtMs || 0,
       participantCount: coverage.participantCount || 0,
-      // 发言人分支不报摘要构成: 摘要是全场口径, 与按人过滤的分母相加会造出
-      // "覆盖 300/80 条"的谎数(见 coveredSegsOf 注释)
-      summarySegs: speaker ? 0 : keptSummaries.reduce((n, s) => n + (Number(s.segCount) || 0), 0),
+      // 条数构成里的"压缩记录"来源: 全场分支是滚动摘要; 个人分支是此人自己的
+      // 压缩笔记(同样该计入构成 —— 同一份过滤口径, 不会造出跨口径谎数)
+      summarySegs: speaker ? compressedSegs : keptSummaries.reduce((n, s) => n + (Number(s.segCount) || 0), 0),
       tailSegs: tailSegsUsed,
       // planQaBudget 从后往前装且保持时序 -> 纳入的正是 tail 末尾的 N 条, 首末即覆盖端点
       tailFromMs: keptTail.length ? msOf(tail[tail.length - tailSegsUsed]) : 0,
@@ -2163,7 +2178,7 @@ async function answerQuestion({ question, speaker, tail, summaries, coverage, on
   // 最终答案走流式(标准 OpenAI stream:true), 增量即时上抛给 /api/qa 转发给浏览器。
   const text = await callLlmRawStream({ system: systemPrompt(), user, task: "qa", onDelta });
 
-  const coveredSegs = coveredSegsOf({ summaries: keptSummaries, tailSegs: tailSegsUsed, speaker });
+  const coveredSegs = coveredSegsOf({ summaries: keptSummaries, tailSegs: tailSegsUsed, speaker, compressedSegs });
   const complete = coveredSegs >= totalSegs && totalSegs > 0;
   return {
     text,
@@ -2190,13 +2205,13 @@ async function answerQuestion({ question, speaker, tail, summaries, coverage, on
  * 传入的必须是**实际进入上下文**的摘要(keptSummaries): 用被丢弃的那些算分母, 等于把
  * "没给模型看的内容"也算成覆盖 —— 那正是本次改动要消灭的谎报。
  *
- * 「观点总结 · 某人」是个例外, 必须单独排除在求和之外: 摘要摘的是**全场**讨论, 而这一支
- * 的分母(totalSegs)是按该发言人过滤后的条数。两个口径相加会算出"覆盖了 300/80 条"这种
- * 荒谬数字, 而荒谬的分母比没有分母更糟 —— 它会让人以为覆盖是完整的。
- * 此时宁可少报(只报纳入的原文条数), 由 complete=false 逼出界面提示。
+ * 「观点总结 · 某人」走另一条口径: 分母(totalSegs)是按该发言人过滤后的条数,
+ * 全场摘要与这个分母毫无关系(相加会算出"覆盖了 300/80 条"这种荒谬数字), 所以
+ * speaker 分支**不碰 summaries** —— 覆盖 = 纳入的原文 + 压缩过的此人片段(两者
+ * 同一份过滤口径, 相加合法)。压缩失败/跳过时宁可少报, 由 complete=false 逼出界面提示。
  */
-function coveredSegsOf({ summaries, tailSegs, speaker }) {
-  if (speaker) return tailSegs;
+function coveredSegsOf({ summaries, tailSegs, speaker, compressedSegs = 0 }) {
+  if (speaker) return tailSegs + compressedSegs;
   return summaries.reduce((n, s) => n + (Number(s.segCount) || 0), 0) + tailSegs;
 }
 
@@ -2217,13 +2232,14 @@ function coveredFromMsOf({ keptSummaries, tail, coverage }) {
  * 失败一律退回空数组(而不是抛出): 压缩是"让答案更完整"的增益步骤, 它挂了应当退回到
  * "只用摘要 + 最近原文并如实标注覆盖不全", 而不是让整个问答失败。
  */
-async function fetchDroppedSegments(meetingId, afterSegId, count) {
+async function fetchDroppedSegments(meetingId, afterSegId, count, speaker = "") {
   if (!meetingId) return [];
   const lim = Math.min(2000, Math.max(1, Math.trunc(count) || 200));
   try {
     const r = await gwFetch(
       `${GATEWAY_HTTP}/transcript/tail?meetingId=${encodeURIComponent(meetingId)}` +
-        `&afterSegId=${Math.max(0, Number(afterSegId) || 0)}&limit=${lim}`,
+        `&afterSegId=${Math.max(0, Number(afterSegId) || 0)}&limit=${lim}` +
+        (speaker ? `&speaker=${encodeURIComponent(speaker)}` : ""),
       { signal: AbortSignal.timeout(10_000) }
     );
     if (!r.ok) {

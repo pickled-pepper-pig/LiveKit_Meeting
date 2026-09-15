@@ -16,6 +16,10 @@
 // 上一场的录音/转写/问答不再混入本次会议。默认 10s(理由见 sqlServerStore.js 同名常量)。
 const MEETING_IDLE_GRACE_MS = Number(process.env.MEETING_IDLE_GRACE_MS ?? 10 * 1000);
 
+// 空壳收编窗(与 SqlServerTranscriptStore 的 MEETING_EMPTY_SHELL_ADOPT_MS 同口径, 理由见那边):
+// 无内容的场次行在窗内被下次使用直接复用, 不再另建 —— 历史页"一场会议只留一行"。
+const MEETING_EMPTY_SHELL_ADOPT_MS = Number(process.env.MEETING_EMPTY_SHELL_ADOPT_MS ?? 2 * 3600 * 1000);
+
 // 决策/待办正文与负责人的入库长度上限(与 SQL Server 列宽一致; 超长截断而不是让整次
 // 写入失败 —— LLM 输出长度不可控, 单条超长不该连带丢掉本场其它纪要项)
 const AI_TEXT_MAX = 1024;
@@ -86,7 +90,35 @@ class MemoryTranscriptStore {
     return new Date();
   }
 
-  _insertMeeting(room) {
+  /**
+   * 该场次是否"空壳": 没有任何转写、没有聊天。与 SqlServerTranscriptStore 的收编判据同构。
+   * 录音判据只在 SQL 版有(内存模式拿不到 Recording 表), 内存模式本就无录音链路。
+   * 参会者/Host 刻意不算内容: 入会事实跟着复用行走, 不因收编丢召集人。
+   */
+  _isEmptyShell(m) {
+    if ((this.segments.get(m.roomName) ?? []).some((r) => r.meetingId === m.id)) return false;
+    if ((this.chat.get(m.id) ?? []).length) return false;
+    return true;
+  }
+
+  _insertMeeting(room, { adoptShell = true } = {}) {
+    // 空壳收编(历史页"一场会议只留一行"的兜底): 该房间最近一场若是收编窗内创建、
+    // 且没有任何内容的空壳(入会后没转写没聊天就离开留下的), 直接续活复用, 不另建一行。
+    // 有内容的旧场永不收编 —— 跨场隔离不受影响。理由详见 SQL 版 _insertMeeting 注释。
+    if (adoptShell) {
+      const cur = this.current.get(room);
+      if (
+        cur &&
+        this._isEmptyShell(cur) &&
+        this._now().getTime() - new Date(cur.startedAt).getTime() <= MEETING_EMPTY_SHELL_ADOPT_MS
+      ) {
+        if (cur.status !== "active") {
+          cur.status = "active";
+          cur.endedAt = null;
+        }
+        return cur;
+      }
+    }
     const m = {
       id: this._nextId(),
       roomName: room,
@@ -102,9 +134,20 @@ class MemoryTranscriptStore {
     return m;
   }
 
-  /** 追加转写用: 归属当前这一场(已 ended 也归它, 会议结束后的迟到 final 不应新开一场) */
-  _meetingForAppend(room) {
-    return this.current.get(room) ?? this._insertMeeting(room);
+  /**
+   * 追加转写用: 归属当前这一场(已 ended 也归它, 会议结束后的迟到 final 不应新开一场)。
+   *
+   * forceNew(方案一空壳防护): REGISTER 因"无活动证据"未建场后, 首条真实音频落库时才
+   * 建场。最近一场仍"活着"(最后活动 + 宽限 > now) -> 复用(期间可能已被聊天/新 REGISTER
+   * 续上, 不再重复建壳); 已死 -> 关掉旧场并新开, 避免把首条音频挂到一场已结束的旧会上。
+   */
+  async _meetingForAppend(room, { forceNew = false } = {}) {
+    const m = this.current.get(room);
+    if (!m) return this._insertMeeting(room);
+    if (!forceNew) return m;
+    if (Date.now() - this._lastActivity(m) < MEETING_IDLE_GRACE_MS) return m;
+    await this.endMeeting(room);
+    return this._insertMeeting(room);
   }
 
   /** 场次最后活动时间(最后一条转写/聊天落库时间; 都没有则用开始时间) */
@@ -137,7 +180,7 @@ class MemoryTranscriptStore {
    *                  短暂断开留的; 用断开间隔而不是最后转写时间来量它, 才量得准)。
    * 宽限期只是"会议还活着吗"的间接估计, 有直接证据时一律以直接证据为准。
    */
-  _meetingForJoin(room, { peersAlive = 0, lastEmptyAt = null } = {}) {
+  _meetingForJoin(room, { peersAlive = 0, lastEmptyAt = null, createIfIdleExpired = true } = {}) {
     const inProgress =
       peersAlive > 0 ||
       (Number.isFinite(Number(lastEmptyAt)) &&
@@ -150,6 +193,9 @@ class MemoryTranscriptStore {
       }
       return m;
     }
+    // 方案一(空壳防护): 链路A REGISTER 是被动注册, 无活动证据时不建场,
+    // 等首条真实音频(appendSegment forceNew)/聊天(createIfIdleExpired=true)再建。
+    if (!createIfIdleExpired && m) return null;
     return this._insertMeeting(room);
   }
 
@@ -178,9 +224,9 @@ class MemoryTranscriptStore {
    * @param {object} seg gateway transcript 事件(final)
    * @returns {Promise<object>} 落库后的行(带 id/createdAt)
    */
-  async appendSegment(seg) {
+  async appendSegment(seg, { forceNew = false } = {}) {
     const room = seg.room;
-    const meeting = this._meetingForAppend(room);
+    const meeting = await this._meetingForAppend(room, { forceNew });
     this._upsertParticipant(meeting.id, seg.participant);
 
     const row = {
@@ -211,10 +257,17 @@ class MemoryTranscriptStore {
    * 参会者加入(链路A REGISTER); 上一场已结束则开启新的一场
    * @param {object} [opts] { peersAlive?, lastEmptyAt? } —— "会议正在进行中"的直接证据,
    *   透传给 _meetingForJoin(理由见那边注释)。
+   * @returns {Promise<number|null>} 归属的场次 Id; null = 无活动证据未建场
+   *   (方案一空壳防护), 等首条真实音频(appendSegment forceNew)/聊天再建。
    */
   async markParticipantJoined(room, participant, displayName, opts = {}) {
-    const meeting = this._meetingForJoin(room, opts);
-    return this._upsertParticipant(meeting.id, participant, displayName);
+    // 方案一: 链路A REGISTER 是被动注册, 无活动证据时不建场(createIfIdleExpired=false),
+    // 场次推迟到首条真实音频(appendSegment forceNew)/聊天(appendChat)再建 —— 否则 gateway
+    // 重启丢失内存证据后, 每个已散场的房间都会在重连时堆出一排零时长空壳。
+    const meeting = this._meetingForJoin(room, { ...opts, createIfIdleExpired: false });
+    if (!meeting) return null;
+    this._upsertParticipant(meeting.id, participant, displayName);
+    return meeting.id;
   }
 
   /**
@@ -251,7 +304,9 @@ class MemoryTranscriptStore {
       return { meetingId: m.id, openedNew: m.id !== before };
     }
     await this.endMeeting(room);
-    return { meetingId: this._insertMeeting(room).id, openedNew: true };
+    // force 必须真开新行(adoptShell=false, 同 SQL 版): token-service 按 openedNew=true
+    // 才清 meta.ended/host —— 收编会让 meta.ended 残留, 之后每次入会都走 force。
+    return { meetingId: this._insertMeeting(room, { adoptShell: false }).id, openedNew: true };
   }
 
   /** 参会者离开(链路A 断开); 只影响当前这一场 */
@@ -635,23 +690,24 @@ class MemoryTranscriptStore {
    * 与 SqlServerTranscriptStore.listSegmentsAfter 同构: 某场 afterSegId 之后的转写
    * (链路A, 按 Id 升序)。区间用 Id 而非 EndMs 的理由见 SQL 侧注释。
    */
-  async listSegmentsAfter(meetingId, afterSegId = 0, limit = 2000) {
+  async listSegmentsAfter(meetingId, afterSegId = 0, limit = 2000, speaker = "") {
     const mid = Number(meetingId);
     const after = Number(afterSegId) || 0;
     const lim = Math.max(1, Math.min(5000, Math.trunc(limit) || 2000));
+    const sp = typeof speaker === "string" ? speaker.trim() : "";
     const rows = [];
     for (const list of this.segments.values()) {
       for (const r of list) {
-        if (r.meetingId === mid && String(r.link ?? "A") === "A" && r.id > after) {
-          rows.push({
-            id: r.id,
-            speaker: r.speaker ?? r.participant ?? "",
-            speakerLabel: r.speakerLabel ?? null,
-            text: r.text ?? "",
-            startMs: Number(r.startMs) || 0,
-            endMs: Number(r.endMs) || 0,
-          });
-        }
+        if (r.meetingId !== mid || String(r.link ?? "A") !== "A" || r.id <= after) continue;
+        if (sp && (r.speaker ?? r.participant) !== sp && r.participant !== sp && r.speakerLabel !== sp) continue;
+        rows.push({
+          id: r.id,
+          speaker: r.speaker ?? r.participant ?? "",
+          speakerLabel: r.speakerLabel ?? null,
+          text: r.text ?? "",
+          startMs: Number(r.startMs) || 0,
+          endMs: Number(r.endMs) || 0,
+        });
       }
     }
     rows.sort((a, b) => a.id - b.id);
