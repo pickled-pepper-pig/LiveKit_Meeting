@@ -137,7 +137,7 @@ console.log("\n== buildQaUserPrompt: 会议元信息与条数构成 ==");
     },
   });
   ok("渲染会议元信息段", pm.includes("【会议元信息】") && pm.includes("开始于 "));
-  ok("元信息带提问时刻与人数", pm.includes("本次提问发生于") && pm.includes("共 3 人加入"));
+  ok("元信息带提问时刻与设备数", pm.includes("本次提问发生于") && pm.includes("共 3 台设备加入"));
   ok("条数构成拆开(摘要+原文)", pm.includes("270 条") && pm.includes("210 条为更早讨论的压缩摘要") && pm.includes("60 条为最近的转写原文"));
   ok("规模行标注未含全部", pm.includes("共 443 条发言") && pm.includes("未含全部"));
 

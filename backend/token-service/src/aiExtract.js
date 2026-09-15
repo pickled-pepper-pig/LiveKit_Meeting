@@ -263,9 +263,9 @@ export function buildQaUserPrompt({ question, speaker = "", summaryBlocks = [], 
   } else if (Number(coverage.questionAtMs) > 0) {
     metaBits.push(`本次提问发生于 ${fmtDateTime(coverage.questionAtMs)}`);
   }
-  if (Number(coverage.participantCount) > 0) metaBits.push(`共 ${Number(coverage.participantCount)} 人加入`);
+  if (Number(coverage.participantCount) > 0) metaBits.push(`共 ${Number(coverage.participantCount)} 台设备加入`);
   if (metaBits.length) {
-    parts.push(`【会议元信息】(服务端记录的事实，总结中的开始时间、结束时间、参与人数以此为准) ${metaBits.join("，")}。`);
+    parts.push(`【会议元信息】(服务端记录的事实，总结中的开始时间、结束时间、参与设备数以此为准) ${metaBits.join("，")}。`);
   }
 
   if (total > 0 && coveredSegs > 0) {
