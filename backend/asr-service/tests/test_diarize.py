@@ -12,6 +12,7 @@ import asyncio
 import os
 import sys
 import time
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -347,6 +348,140 @@ ok("人数封顶在 diar_max_speakers(封顶是防御, 不是数不完就罢工)
    server.spk_count(k("cap")) == server.CFG.diar_max_speakers,
    f"{server.spk_count(k('cap'))} / {server.CFG.diar_max_speakers}")
 ok("封顶后仍照常输出标签", server.diarize_assign(k("cap"), "A", orth(0))[0] is not None)
+
+# ============ [9] 第一层: 设备级 self 自适应归属阈值(统计与钳位) ============
+# 背景: 0.45/0.47 这类常数是在个别录音上标的, 换麦/浏览器/距离会让分数分布整体
+# 平移(实测同人 p50 0.335~0.96), 固定阈值顾此失彼。第一层把阈值搬进会话运行时:
+# 每个采集端用自己的可信 self 分数算 clamp(μ - k·σ, floor, ceil)。
+print("\n[9] 第一层: 设备级自适应阈值(统计与钳位)")
+reset()
+dev = server.spk_key("ad", "A")
+ok("无轨迹 -> 全局 DIAR_MATCH_THR(与自适应引入前相同)",
+   server.spk_device_thr(dev) == server.CFG.diar_match_thr)
+
+
+def mk_traj(scores):
+    """直接造一条已攒好可信 self 分数的轨迹(统计逻辑与攒法无关, 见 spk_similarity)。"""
+    return {"win": deque([unit(0)], maxlen=20), "run": 0, "frozen": False, "last": time.time(),
+            "scores": deque(scores, maxlen=server.CFG.spk_adapt_max)}
+
+
+old_min, old_sw = server.CFG.spk_adapt_min, server.CFG.spk_adapt_self
+server.CFG.spk_adapt_min = 4
+arr = np.array([0.80, 0.83, 0.77, 0.81, 0.79, 0.82])
+expect = min(max(arr.mean() - server.CFG.spk_adapt_k * arr.std(),
+                 server.CFG.spk_adapt_floor), server.CFG.spk_adapt_ceil)
+server._spk_traj[dev] = mk_traj(list(arr))
+ok("μ−kσ 落在钳位区间内 -> 取 μ−kσ",
+   abs(server.spk_device_thr(dev) - expect) < 1e-9,
+   f"{server.spk_device_thr(dev):.4f} vs {expect:.4f}")
+server._spk_traj[dev] = mk_traj([0.92, 0.95, 0.90, 0.93])
+ok("高分稳定设备(好麦) -> 钳到 SPK_ADAPT_CEIL(阈值抬高)",
+   server.spk_device_thr(dev) == server.CFG.spk_adapt_ceil, f"{server.spk_device_thr(dev):.3f}")
+server._spk_traj[dev] = mk_traj([0.37, 0.41, 0.34, 0.39])
+ok("低分设备(差麦) -> 钳到 SPK_ADAPT_FLOOR(阈值压低)",
+   server.spk_device_thr(dev) == server.CFG.spk_adapt_floor, f"{server.spk_device_thr(dev):.3f}")
+server._spk_traj[dev] = mk_traj([0.8, 0.8, 0.8])
+ok("可信样本不足 -> 退回全局(冷启动行为不变)",
+   server.spk_device_thr(dev) == server.CFG.diar_match_thr)
+server._spk_traj[dev] = mk_traj([0.92, 0.95, 0.90, 0.93])
+server.CFG.spk_adapt_self = False
+ok("SPK_ADAPT_SELF=false -> 退回全局(一键回滚)",
+   server.spk_device_thr(dev) == server.CFG.diar_match_thr)
+server.CFG.spk_adapt_self = old_sw
+
+# ============ [10] 第一层端到端: 「两个人并成说话人1」的回归 ============
+# 好麦上本人 self 分数常在 0.9 上下, 路人段 cos≈0.5 仍过全局 0.45 -> 固定阈值下
+# 被并进说话人1(线上看到的"一直识别成说话人1")。第一层按该设备把阈值校准到钳位
+# 上限 0.60 后, 同一条路人段应另立说话人2; 而本人段(1.0)归属不受影响。
+print("\n[10] 第一层端到端: 好麦不再'够像就并入'")
+_owner, _stranger = unit(0), unit(0) * 0.5 + unit(5) * np.sqrt(0.75)  # cos=0.5: >全局线, <校准线
+_M2 = {0.1: _owner, 0.4: _stranger}
+
+
+def fake2(seg):
+    for mk, vv in _M2.items():
+        if abs(float(seg[0]) - mk) < 1e-6:
+            return vv
+    return None
+
+
+_原嵌入2 = server.compute_spk_embedding
+server.compute_spk_embedding = fake2
+a_own = np.full(int(2 * server.SR), 0.1, np.float32)
+a_str = np.full(int(2 * server.SR), 0.4, np.float32)
+server.CFG.spk_adapt_min = 3
+
+
+async def _feed(room, seed_scores, adapt_on):
+    """同一设备(同 spk_key)先攒 self 历史再说两句: 本人段 + 路人段, 返回各段 seg。"""
+    reset()
+    if seed_scores:
+        server._spk_traj[server.spk_key(room, "A")] = mk_traj(seed_scores)
+    server.CFG.spk_adapt_self = adapt_on
+    s = {"spk_key": server.spk_key(room, "A"), "diar_key": k(room, "M"),
+         "spk_mode": "diarize", "label": "A"}
+    out = []
+    for audio in (a_own, a_own, a_str):
+        sg = {"text": "x", "audio": audio}
+        await server.attach_spk_self(s, sg)
+        out.append(sg)
+    return out
+
+
+base_segs = asyncio.run(_feed("gd", None, False))
+ok("对照(自适应关): cos=0.5 的路人过 0.45 被并进说话人1(用户报的现象)",
+   base_segs[2].get("spk_label") == "A·说话人1", str(base_segs[2].get("spk_label")))
+adapt_segs = asyncio.run(_feed("gd", [0.92, 0.95, 0.90, 0.93], True))
+ok("自适应开: 同一条路人段在好麦上另立说话人2(阈值被本设备 self 分布抬高)",
+   adapt_segs[2].get("spk_label") == "A·说话人2", str(adapt_segs[2].get("spk_label")))
+ok("本人段不受抬高阈值的影响(归回说话人1, 不跳号)",
+   adapt_segs[0].get("spk_label") == "A·说话人1" and adapt_segs[1].get("spk_label") == "A·说话人1")
+ok("防污染: 路人段(0.5)虽被第一档接纳进 win, 但不配进 μ/σ 统计(接纳线=自适应阈值)",
+   all(v >= 0.6 or v == 0.5 for v in server._spk_traj[server.spk_key("gd", "A")]["scores"])
+   and 0.5 not in list(server._spk_traj[server.spk_key("gd", "A")]["scores"])[:4],
+   str(list(server._spk_traj[server.spk_key("gd", "A")]["scores"])))
+server.CFG.spk_adapt_self = old_sw
+server.CFG.spk_adapt_min = old_min
+server.compute_spk_embedding = _原嵌入2
+
+# ============ [11] 第二层: 房内质心 z 归一(只放宽, 不收紧) ============
+# 在册 >= 3 时, best 只要比"其余质心对本段的分数分布"高出 z_min 个 σ, 就允许把
+# 归属阈值放宽到 mean + z_min·σ —— 免疫远讲/噪声造成的整句分数下沉; 放宽只降不升,
+# 分数整体抬高的方向归第一层管。参照系没有区分度(其余质心几乎同分)时不动。
+print("\n[11] 第二层: z 归一按段放宽")
+reset()
+for v in (unit(0), unit(1), unit(2)):
+    server.diarize_assign(k("z1"), "A", v)
+ok("前置: 三册在册", server.spk_count(k("z1")) == 3, str(server.spk_count(k("z1"))))
+# 构造整句下沉的段: 对三册的 cos 分别 0.30 / 0.10 / 0.02(全局 0.45 谁都够不着)
+q = (unit(0) * 0.30 + unit(1) * 0.10 + unit(2) * 0.02
+     + unit(7) * np.sqrt(1 - 0.09 - 0.01 - 0.0004))
+nm, ov = server.diarize_assign(k("z1"), "A", q)
+ok("整句分数低于全局线, 但 best 明显突出(超其余质心均值 z_min·σ) -> 归说话人1",
+   nm == "A·说话人1", nm)
+ok("该段与次优也进了余量 -> 如实标 overlap, 不写任何质心",
+   ov is True and [sp["n"] for sp in server._room_speakers[k("z1")]["list"]] == [1, 1, 1],
+   str([sp["n"] for sp in server._room_speakers[k("z1")]["list"]]))
+reset()
+for v in (unit(0), unit(1), unit(2)):
+    server.diarize_assign(k("z2"), "A", v)
+server.CFG.diar_z_norm = False
+ok("DIAR_Z_NORM=false: 同一条段按全局判 -> 另立说话人4(一键回滚)",
+   server.diarize_assign(k("z2"), "A", q)[0] == "A·说话人4")
+server.CFG.diar_z_norm = True
+reset()
+for v in (unit(0), unit(1), unit(2)):
+    server.diarize_assign(k("z3"), "A", v)
+q_flat = unit(0) * 0.3 + unit(7) * np.sqrt(1 - 0.09)   # 其余质心全是 0 分: 参照系无区分度
+ok("其余质心几乎同分(std 过小) -> 不放宽, 低分段照旧立新人",
+   server.diarize_assign(k("z3"), "A", q_flat)[0] == "A·说话人4")
+reset()
+server.diarize_assign(k("z4"), "A", unit(0))
+server.diarize_assign(k("z4"), "A", unit(1))
+q_low = unit(0) * 0.3 + unit(1) * 0.1 + unit(3) * np.sqrt(1 - 0.09 - 0.01)
+ok("在册不足 3 册 -> 没有参照系, 不启用 z 归一(前两个人冷启动行为不变)",
+   server.diarize_assign(k("z4"), "A", q_low)[0] == "A·说话人3")
 
 reset()
 print(f"\n===== {PASS}/{PASS + FAIL} 通过 =====")

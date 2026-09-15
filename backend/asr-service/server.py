@@ -133,6 +133,27 @@ class Cfg:
     # 静默间隔, 否则开会中途没人说话一段时间就会把在册说话人清光、编号从 1 重排
     # (屏幕上已有的标签集体跳号)。
     diar_ttl: float = float(os.getenv("DIAR_TTL", "7200"))
+    # ---- 自适应归属阈值(2026-09-15): 把阈值从全局常数变成随会话变化的估计 ----
+    # 背景: 0.45/0.47 这类常数是在个别录音上标的, 换麦/换浏览器/换距离后分数分布会
+    # 整体平移(实测同人 p50 从 0.335 到 0.96), 固定阈值必然顾此失彼 —— 定高了把本人
+    # 拆成多个说话人, 定低了两个人并成一个(浏览器麦 + AEC 下"一直识别成说话人1")。
+    # 第一层(设备级): 该采集端攒够可信 self 分数后, 归属阈值 = clamp(μ - k·σ, 下限, 上限)。
+    #   好麦(self 分数高而稳)自动抬高 -> 路人不再"够像说话人1"就并入;
+    #   差麦(self 分数整体低)自动压低 -> 本人不再被拆成多册。
+    #   可信样本不足(< spk_adapt_min)时退回全局 DIAR_MATCH_THR, 与引入前行为相同。
+    # 第二层(段级, 见 diarize_assign): 在册说话人 >= 3 时, 用"其余质心"对本段的分数
+    #   分布做 z 归一, 阈值可被放宽到 mean + z_min·σ —— 免疫"这一句整体分数都低"
+    #   (远讲/噪声)的情况; 分布本身没有区分度(std 过小)时不动。
+    # 两层都只作用于**归属判决**; 第一档的冻结门控仍用 SPK_SIM_THRESHOLD, 不在此动。
+    # 换声纹模型(SPK_MODEL_ID)后 μ/σ 会重攒, 头几段自动退回全局阈值, 无需重标自适应参数。
+    spk_adapt_self: bool = os.getenv("SPK_ADAPT_SELF", "true") == "true"
+    spk_adapt_min: int = int(os.getenv("SPK_ADAPT_MIN", "8"))        # 可信 self 分数少于该数不启用第一层
+    spk_adapt_max: int = int(os.getenv("SPK_ADAPT_MAX", "30"))       # 参与统计的最近可信 self 分数条数
+    spk_adapt_k: float = float(os.getenv("SPK_ADAPT_K", "2.5"))      # 阈值 = μ - k·σ
+    spk_adapt_floor: float = float(os.getenv("SPK_ADAPT_FLOOR", "0.35"))  # 安全钳位: 再差也不低于
+    spk_adapt_ceil: float = float(os.getenv("SPK_ADAPT_CEIL", "0.60"))    # 安全钳位: 再好也不高于
+    diar_z_norm: bool = os.getenv("DIAR_Z_NORM", "true") == "true"   # 第二层总开关
+    diar_z_min: float = float(os.getenv("DIAR_Z_MIN", "1.0"))        # best 须超出其余质心均值多少个 σ
 
 
 CFG = Cfg()
@@ -394,7 +415,7 @@ def add_punctuation(text: str) -> str:
     return text
 
 
-# =============== 说话人声纹 (CAM++ embedding, 第一档只观测) ===============
+# =============== 说话人声纹 (embedding 模型可换, 见 SPK_MODEL_ID) ===============
 # 为什么在 asr-service 算而不是 gateway: gateway 的依赖只有 mssql + ws, 绝不能为了
 # 声纹把 torch/funasr 塞进去(镜像体积、启动时间、崩溃面全都翻一个量级)。相似度必须在
 # 音频还在这里的时候算完, 只把一个小数随 final 下发。
@@ -436,7 +457,7 @@ def get_spk_model():
                 _spk_model = AutoModel(
                     model=SPK_MODEL_ID, disable_pbar=True, disable_update=True, device=CFG.device
                 )
-                log.info("CAM++ 声纹模型加载完成")
+                log.info("声纹模型加载完成")
             except Exception as e:
                 log.warning(f"声纹模型加载失败, 说话人相似度关闭: {e}")
                 return None
@@ -515,6 +536,18 @@ def spk_key(room, participant):
     return (room or "", participant or "")
 
 
+def _adapt_thr_from(scores, base):
+    """μ − k·σ 及设备钳位(见 Cfg 里 spk_adapt_* 注释块)。调用方须已持 _spk_lock。
+
+    总开关关闭或可信样本不足 -> 原样返回 base, 行为与自适应引入前逐字节相同。
+    """
+    if not CFG.spk_adapt_self or len(scores) < CFG.spk_adapt_min:
+        return base
+    arr = np.array(scores, dtype=np.float64)
+    return min(max(float(arr.mean()) - CFG.spk_adapt_k * float(arr.std()),
+                   CFG.spk_adapt_floor), CFG.spk_adapt_ceil)
+
+
 def spk_similarity(key, emb):
     """返回 (与本人基线的 cosine, 比对时的可信历史段数); 历史不足时相似度为 None。
 
@@ -531,9 +564,18 @@ def spk_similarity(key, emb):
     with _spk_lock:
         traj = _spk_traj.get(key)
         if traj is None:
-            traj = {"win": deque(maxlen=CFG.spk_traj_max), "run": 0, "frozen": False, "last": now}
+            traj = {"win": deque(maxlen=CFG.spk_traj_max), "run": 0, "frozen": False, "last": now,
+                    # 被基线接纳的段各自的 self 分数(μ/σ 的原料, 供第一层自适应阈值;
+                    # 只装接纳段: 低分段可能是别人, 让它们进统计等于让别人的分布定自己的阈值)
+                    "scores": deque(maxlen=CFG.spk_adapt_max)}
             _spk_traj[key] = traj
         prev_n = len(traj["win"])
+        # self 分数进统计的门槛: 全局线与该设备**当前**自适应阈值取高者(bootstrap)。
+        # 只用全局线会漏: 好麦上路人 cos≈0.5 过了 0.45 被接纳, 它的分数混进统计会把
+        # μ 拉低、σ 拉大 -> 阈值跌破全局线 -> 更多路人分混入 —— 污染螺旋, 与 win
+        # 被冒名者占领是同一类病, 只是发生在统计量这一侧。接纳线随统计自我收紧,
+        # 一段混入后也会被 maxlen 挤出去, 不会锁死。
+        gate = max(thr, _adapt_thr_from(traj["scores"], thr))
         sim = None
         if prev_n:
             base = np.mean(list(traj["win"]), axis=0)
@@ -557,6 +599,8 @@ def spk_similarity(key, emb):
                 traj["frozen"] = False
                 traj["run"] = 0
                 traj["win"].append(emb)
+                if sim is not None and sim >= gate:
+                    traj["scores"].append(sim)
         elif prev_n < SPK_MIN_HISTORY or sim is None or sim >= thr:
             # 样本不足时无条件入窗: 门槛要保护的是"已经建立的本人基线", 此刻还没有
             # 基线可言。若在这里也讲门控, 一个质量差的种子段(咳嗽/串音)会让轨迹永远
@@ -564,6 +608,8 @@ def spk_similarity(key, emb):
             # SpkSimSelf 从此长期为 NULL, 比误报更难发现。
             traj["run"] = 0
             traj["win"].append(emb)
+            if sim is not None and sim >= gate:
+                traj["scores"].append(sim)
         else:
             # 低分段一律不入库: 它就是那个冒名者, 写进去等于让轨迹跟着换人
             if run >= CFG.spk_freeze_after:
@@ -575,6 +621,23 @@ def spk_similarity(key, emb):
         if prev_n < SPK_MIN_HISTORY:
             return None, prev_n
         return sim, prev_n
+
+
+def spk_device_thr(key, default=None):
+    """第一层: 该采集端的自适应归属阈值(推导见 Cfg 里 spk_adapt_* 的注释块)。
+
+    统计量只取"被本人基线接纳、且不低于该设备当前自适应阈值"的 self 分数
+    (接纳规则见 spk_similarity 里的 gate; 低于线的段可能是别人, 让它们进统计
+    等于让别人的分布来定自己的阈值)。
+
+    轨迹不存在 / 可信样本不足 / 总开关关闭 -> 原样返回全局 DIAR_MATCH_THR。
+    """
+    base = CFG.diar_match_thr if default is None else default
+    with _spk_lock:
+        traj = _spk_traj.get(key)
+        if traj is None:
+            return base
+        return _adapt_thr_from(traj["scores"], base)
 
 
 def spk_prune(now=None):
@@ -633,11 +696,14 @@ def diarize_key(room, epoch):
     return (room or "", str(epoch) if epoch not in (None, "") else "")
 
 
-def diarize_assign(key, label, emb):
+def diarize_assign(key, label, emb, thr=None):
     """段向量归属到该场次内的某个说话人; 返回 (展示标签, 是否疑似重叠)。
 
     key 是 diarize_key(room, epoch) 的返回值, 不是房间名 —— 传房间名就等于把历次
     会议并成一张表(见 _room_speakers 注释里的事故)。
+
+    thr 是本段可用的归属阈值, 由调用方经第一层设备校准(spk_device_thr)给出;
+    不传则用全局 DIAR_MATCH_THR。函数内部还可能做第二层放宽(z 归一, 见下)。
 
     两个已知失效面, 都选"承认不确定"而不是硬判:
       重叠: 两人同时说话的段向量是混合体, 与两个质心都不远不近。判给谁都是 50%
@@ -655,7 +721,8 @@ def diarize_assign(key, label, emb):
     与真值吻合) —— 此前"必须把 SV_SILENCE_THRESHOLD 调到 0.040 才出 3 人"其实是在
     用切分参数掩盖质心污染。污染才是根因。
     """
-    thr = CFG.diar_match_thr
+    if thr is None:
+        thr = CFG.diar_match_thr
     now = time.time()
     with _spk_lock:
         reg = _room_speakers.get(key)
@@ -675,6 +742,21 @@ def diarize_assign(key, label, emb):
             sims.append(float(np.dot(c / max(nc, 1e-9), emb)) if nc > 0 else -1.0)
         order = sorted(range(len(sims)), key=lambda i: -sims[i])
         best = order[0] if order else None
+        # 第二层: 在册 >= 3 时做 z 归一(推导见 Cfg 里 diar_z_* 的注释块)。用"其余质心"
+        # 的分数分布当参照系: best 只要比"这个人在本段里对陌生人的 typical 分数"高出
+        # z_min 个 σ, 就允许归入 —— 免疫远讲/噪声造成的整体分数下沉。
+        # 刻意**只放宽不收紧**: 分数被整体抬高(好麦 + 相似音色)的情况交给第一层的
+        # 设备校准去抬阈值, 两层各管一个失效方向, 不在此互相打架。
+        # 其余质心几乎同分(std 过小)说明参照系没有区分度, 分布本身说了不算 -> 不动。
+        if CFG.diar_z_norm and best is not None and len(sims) >= 3:
+            others = np.delete(np.asarray(sims, dtype=np.float64), best)
+            mean_o, std_o = float(others.mean()), float(others.std())
+            if std_o >= 0.02:
+                relaxed = mean_o + CFG.diar_z_min * std_o
+                if relaxed < thr:
+                    thr = relaxed
+                    log.info(f"[spk-z] {label}: cohort={len(sims)} 阈值放宽至 {thr:.3f} "
+                             f"(其余质心 mean={mean_o:.3f} std={std_o:.3f})")
         overlap = bool(
             len(order) >= 2 and sims[order[0]] >= thr and sims[order[1]] >= thr - CFG.diar_ambiguous_margin
         )
@@ -1156,12 +1238,15 @@ async def attach_spk_self(sess, seg):
             # 注册表键用 sess["diar_key"] = (房间, 场次), 不是 spk_key: 后者按
             # (房间, 参会者) 归并本人基线, 是**跨会议延续**的(同一人下次开会还能被认成
             # 本人), 而说话人编号只在会议内有意义。两者混用会连带改掉第一档的行为。
-            name, overlap = diarize_assign(sess["diar_key"], sess.get("label") or "", emb)
+            # 归属阈值先过第一层设备校准(该采集端自己的 self 分数分布), 函数内部
+            # 还可能再过第二层 z 归一按段放宽; 两者都不满足条件时退回全局 DIAR_MATCH_THR。
+            thr = spk_device_thr(key)
+            name, overlap = diarize_assign(sess["diar_key"], sess.get("label") or "", emb, thr)
             if name:
                 seg["spk_label"] = name
                 if overlap:
                     seg["spk_overlap"] = True
-                log.info(f"[spk-diar] {sess.get('label')} -> {name}"
+                log.info(f"[spk-diar] {sess.get('label')} -> {name} thr={thr:.3f}"
                          f"{' (疑似重叠)' if overlap else ''} '{seg.get('text', '')[:30]}'")
             # 说话人数只在**变化**时下发(前端拿它做"目前识别出 N 人"的提示)。
             # 刻意不推断"能不能分开发言人" —— 见 spk_count 注释里那三条实测数据。
