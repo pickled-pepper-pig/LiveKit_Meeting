@@ -1279,7 +1279,7 @@ export default function MeetingHistory({ identity, onBack }) {
                     <th title="会议开始到结束的时长；未结束的会议不显示">时长</th>
                     {/* 计数列的数字是右对齐的(.num), 表头必须同侧: 列宽拉宽后
                         "表头靠左、数字靠右"会错开得很难看 */}
-                    <th className="num" title="曾加入过本场的人数（含中途离开）">人数</th>
+                    <th className="num" title="加入过本场的设备数（按入会连接计，一人多设备会重复计；含中途离开）">设备数</th>
                     <th className="num" title="AI 转写句数">转写</th>
                     <th className="num" title="录音段数">录音</th>
                   </tr>
@@ -1352,7 +1352,7 @@ export default function MeetingHistory({ identity, onBack }) {
               <div className="hist-drawer-meta">
                 <span>{fmtDateTime(detailRow.startedAt)}</span>
                 {rowDur(detailRow) && <span>· {rowDur(detailRow)}</span>}
-                {detailRow.participantCount != null && <span>· {detailRow.participantCount} 人</span>}
+                {detailRow.participantCount != null && <span title="加入过本场的设备数（按入会连接计，一人多设备会重复计）">· {detailRow.participantCount} 台设备</span>}
                 <span>· {detailRow.segmentCount} 条转写</span>
                 <span>· {detailRow.recCount} 段录音</span>
               </div>
