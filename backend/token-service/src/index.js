@@ -1672,6 +1672,10 @@ async function handleRequest(req, res) {
     const meetingId = String(payload.meetingId ?? "").trim();
     // stream 决定流式(SSE)还是非流式(JSON); 前端恒为 true, 不传时默认流式(保持旧行为)
     const stream = payload.stream !== false;
+    // persist=false 时问答正文不落 MeetingQa(历史抽屉的当场提问是"回看这场的会话态
+    // 内容", 关抽屉即弃, 不必永久存档)。默认 true —— 会中问答与外部脚本行为不变。
+    // 刻意不影响 qa.ask 审计: 提问把整场转写送出系统边界, 谁问的必须照常留痕。
+    const persist = payload.persist !== false;
     // model 只在客户端与配置一致时被采纳: 本端点零鉴权, 不能被拿去当"任意模型代理"
     const requestedModel = String(payload.model ?? "").trim();
     if (requestedModel && requestedModel !== LLM_MODEL) {
@@ -1821,18 +1825,20 @@ async function handleRequest(req, res) {
           coverage: coverageIn,
           onDelta: () => {},
         });
-        saveQa({
-          room: ctx.room || room || who?.room || null,
-          meetingId: ctx.meetingId ?? (meetingId || null),
-          question,
-          answer: answer.text,
-          actor: who?.identity ?? null,
-          actorKnown: Boolean(who),
-          speakerFilter: speaker || null,
-          contextSegs: answer.coverage.coveredSegs,
-          totalSegs: answer.coverage.totalSegs,
-          coveredFromMs: answer.coverage.coveredFromMs,
-        });
+        if (persist) {
+          saveQa({
+            room: ctx.room || room || who?.room || null,
+            meetingId: ctx.meetingId ?? (meetingId || null),
+            question,
+            answer: answer.text,
+            actor: who?.identity ?? null,
+            actorKnown: Boolean(who),
+            speakerFilter: speaker || null,
+            contextSegs: answer.coverage.coveredSegs,
+            totalSegs: answer.coverage.totalSegs,
+            coveredFromMs: answer.coverage.coveredFromMs,
+          });
+        }
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(completionObject({ id: streamId, created, model, text: answer.text, coverage: answer.coverage })));
       } catch (e) {
@@ -1858,18 +1864,20 @@ async function handleRequest(req, res) {
       // 留档在答案生成后、流结束前(不阻塞返回): 只持久化真正产出正文的问答。
       // coverage 一并落库: 翻记录的人必须能看出"这个答案不是全场的" —— 只有已用条数
       // 没有分母, 120 条既可能是"整场就 120 条"也可能是"3 小时会议的最后 120 条"。
-      saveQa({
-        room: ctx.room || room || who?.room || null,
-        meetingId: ctx.meetingId ?? (meetingId || null),
-        question,
-        answer: answer.text,
-        actor: who?.identity ?? null,
-        actorKnown: Boolean(who),
-        speakerFilter: speaker || null,
-        contextSegs: answer.coverage.coveredSegs,
-        totalSegs: answer.coverage.totalSegs,
-        coveredFromMs: answer.coverage.coveredFromMs,
-      });
+      if (persist) {
+        saveQa({
+          room: ctx.room || room || who?.room || null,
+          meetingId: ctx.meetingId ?? (meetingId || null),
+          question,
+          answer: answer.text,
+          actor: who?.identity ?? null,
+          actorKnown: Boolean(who),
+          speakerFilter: speaker || null,
+          contextSegs: answer.coverage.coveredSegs,
+          totalSegs: answer.coverage.totalSegs,
+          coveredFromMs: answer.coverage.coveredFromMs,
+        });
+      }
       sseFinish(answer.coverage);
     } catch (e) {
       // 流开始后的失败只能发 error 事件就地终止(见 sseAbort 注释)

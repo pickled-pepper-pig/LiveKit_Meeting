@@ -11,8 +11,10 @@ import { authedFetch } from "./joinToken.js";
 /**
  * 提一个问题并消费流式应答。
  *
- * @param {object} req { meetingId? | room?, question, speaker? } —— 二者至少给一个;
- *   有权威场次 id 时优先 meetingId(同名房间复用时按 room 可能命中错误的场次)
+ * @param {object} req { meetingId? | room?, question, speaker?, persist? } —— 场次
+ *   二者至少给一个; 有权威场次 id 时优先 meetingId(同名房间复用时按 room 可能命中错误的场次)。
+ *   persist=false 时服务端只答不落 MeetingQa(历史抽屉的会话态提问, 关抽屉即弃);
+ *   不传默认落库, 会中问答不要传这个字段。
  * @param {object} [handlers]
  * @param {(delta:string)=>void} [handlers.onDelta] 答案内容增量(仅流式路径)
  * @param {(coverage:object)=>void} [handlers.onCoverage] 覆盖范围扩展字段(收尾 chunk)
