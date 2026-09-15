@@ -4,7 +4,7 @@
 // (斜杠菜单 / 发言人胶囊 / 光标重设)是纯 UI 状态机, 不依赖任何一方特有数据。双份实现
 // 意味着每次交互调整都要记得改两处, 且很可能只改了一处 —— 问答是最常被打扰的功能,
 // 界面行为不一致比没有更糟。
-import React, { useCallback, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { avColor } from "./avatarColor.js";
 
 /**
@@ -25,6 +25,15 @@ export function QaComposer({ speakers = [], busy = false, onAsk }) {
   const [slashIdx, setSlashIdx] = useState(0);
   const [slashFilter, setSlashFilter] = useState("");
   const inputRef = useRef(null); // 斜杠菜单插入 @姓名 后要重设光标
+  const slashItemsRef = useRef(null); // 滚动窗(.qa-slash-items 有 max-height)
+
+  // 键盘导航要把高亮项保持在滚动窗内: 列表有 max-height, 高亮移出可见区后
+  // 用户看不到选中在动, "按到末尾再按回第一行"看起来像乱跳。
+  // block:"nearest" 让已在窗内的项(含鼠标悬停改 idx)完全不产生滚动。
+  useEffect(() => {
+    if (!slashOpen) return;
+    slashItemsRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
+  }, [slashIdx, slashOpen]);
 
   // 候选: 按 / 后输入的子串过滤(不区分大小写)
   const slashList = useMemo(() => {
@@ -66,7 +75,7 @@ export function QaComposer({ speakers = [], busy = false, onAsk }) {
         <div className="qa-slash" role="listbox" aria-label="选择发言人">
           <div className="qa-slash-title">🙋 选择发言人{slashFilter ? `（匹配“${slashFilter}”）` : ""}</div>
           {slashList.length ? (
-            <div className="qa-slash-items">
+            <div className="qa-slash-items" ref={slashItemsRef}>
               {slashList.map((s, i) => (
                 <button
                   key={s}

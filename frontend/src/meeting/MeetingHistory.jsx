@@ -275,12 +275,12 @@ const SHOW_NOTES_ENTRY = false;
 
 function MeetingBody({ meeting, recordings, chatCount, onDelete }) {
   const [tab, setTab] = useState("transcript");
-  // 本次抽屉会话内在「问答」页签问出的轮次: 不落库(persist=false), 并进取「问答记录」
-  // 展示, 关抽屉即弃。提升到这一层有两个理由: 切页签(问答→转写→问答)不丢,
-  // 以及「问答记录」页签/角标要用同一份数据。
-  const [liveTurns, setLiveTurns] = useState([]);
-  // 「问答记录」只看当场(主持人创建会议到结束期间落在该 MeetingId 下的已存档问答)。
-  // 数据同时喂给 AllQaTab: 切页签不再重复请求, 抽屉生命周期内"一次打开, 一次查询"。
+  // 「问答记录」只看当场存档(主持人创建会议到结束期间落在该 MeetingId 下的已落库问答)。
+  // 本次抽屉内在「问答」页签问出的轮次刻意**不**并进来 —— 记录页回答的是"这场会上
+  // 发生过什么", 而浏览式的临时提问是这次会话的私产(不落库), 混入会让回看者把
+  // 后来者的随手提问当成会议内容。会话轮只在「问答」页签自身保留(切页签不丢)。
+  // 数据同时喂给页签角标: 抽屉生命周期内"一次打开, 一次查询", 不会出现
+  // "角标 3 条、点进去 2 条"的对不上。
   const [meetingQa, setMeetingQa] = useState({ loading: true, error: null, items: [] });
 
   useEffect(() => {
@@ -292,8 +292,7 @@ function MeetingBody({ meeting, recordings, chatCount, onDelete }) {
     return () => { alive = false; };
   }, [meeting.id]);
 
-  const meetingQaTotal = meetingQa.items.length + liveTurns.length;
-  const pushTurn = useCallback((t) => setLiveTurns((prev) => [...prev, t]), []);
+  const meetingQaTotal = meetingQa.items.length;
 
   return (
     <>
@@ -349,9 +348,9 @@ function MeetingBody({ meeting, recordings, chatCount, onDelete }) {
           都不能因切页签而丢。display:contents 让外层 div 在可见时不产生盒子,
           不破坏抽屉的 flex 高度链。 */}
       <div style={{ display: tab === "qa" ? "contents" : "none" }}>
-        <QaTab meetingId={meeting.id} onTurn={pushTurn} />
+        <QaTab meetingId={meeting.id} />
       </div>
-      {tab === "allqa" && <AllQaTab state={meetingQa} liveTurns={liveTurns} />}
+      {tab === "allqa" && <AllQaTab state={meetingQa} />}
       {tab === "chat" && <ChatTab meetingId={meeting.id} />}
       {tab === "notes" && <NotesTab meetingId={meeting.id} />}
     </>
@@ -362,8 +361,9 @@ function MeetingBody({ meeting, recordings, chatCount, onDelete }) {
  * 当场提问(与会中问答同一后端 /api/qa, 服务端组装上下文)。
  *
  * 历史页的提问**不落库**(persist=false): 回看一场已结束的会议时, 问答是这次浏览的
- * 会话态内容 —— 完成的轮次经 onTurn 上抛, 并进取「问答记录」页签展示, 关抽屉即弃。
- * 本页签自己只显示本次会话问出的轮次(刚问完总得看到答案), 不回显已存档的历史。
+ * 会话态内容 —— 只在「问答」页签自身展示(切页签不丢, 关抽屉即弃), **不**进取
+ * 「问答记录」(理由见 MeetingBody)。本页签只显示本次会话问出的轮次
+ * (刚问完总得看到答案), 不回显已存档的历史。
  *
  * 会议结束后提问仍然全量可用: 上下文走 /qa-context?meetingId(滚动摘要 + 最近原文 +
  * 超长分块压缩)。这让"结束会议后突然想起要问什么"不必重新入会。
@@ -371,7 +371,7 @@ function MeetingBody({ meeting, recordings, chatCount, onDelete }) {
  * 组件常驻挂载(切页签只藏不卸, 见 MeetingBody): asked/asking 与会中在飞的流式请求
  * 因此都能活过页签切换, 只在抽屉关闭时随 MeetingBody 卸载。
  */
-function QaTab({ meetingId, onTurn }) {
+function QaTab({ meetingId }) {
   // 本次打开期间完成的轮次(只存本地, 不拉历史 —— 理由见上方注释)
   const [asked, setAsked] = useState([]);
   // 进行中的一轮: null = 没有提问在飞。流式期间不进 asked(避免每帧重渲染列表),
@@ -426,7 +426,7 @@ function QaTab({ meetingId, onTurn }) {
         setAsking((cur) => (cur ? { ...cur, a: r.text, pending: false, failed: true } : cur));
         return;
       }
-      // 完成: 留在本页签展示 + 上抛一份给「问答记录」(不落库, 随抽屉存亡)
+      // 完成: 只留在本页签展示(不落库、不进取「问答记录」, 随抽屉存亡)
       const turn = {
         id: `justasked-${Date.now()}`,
         question: q,
@@ -440,13 +440,12 @@ function QaTab({ meetingId, onTurn }) {
       };
       setAsked((prev) => [...prev, turn]);
       setAsking(null);
-      onTurn?.(turn);
     } catch (e) {
       setAsking((cur) => (cur ? { ...cur, a: `网络错误: ${e.message}`, pending: false, failed: true } : cur));
     } finally {
       scroll();
     }
-  }, [meetingId, onTurn]);
+  }, [meetingId]);
 
   // 历史轮与进行中轮共用同一套气泡结构(QaTurn; isLive 区分数据来源与"署名=本人")
   const turnNode = (it, isLive) => <QaTurn it={it} isLive={isLive} />;
@@ -546,28 +545,27 @@ function QaTurn({ it, isLive }) {
 
 /**
  * 某一场的「问答记录」: 已存档的当场问答(主持人创建会议到结束期间落在该 MeetingId
- * 下的, 只读) + 本次抽屉会话内刚问出的轮次(liveTurns, 不落库、关抽屉即弃)。
+ * 下的, 只读)。本次会话在「问答」页签的临时提问刻意不混入 —— 这里只回答
+ * "这场会上发生过什么", 见 MeetingBody 的同款注释。
  *
  * 刻意不放提问框: 提问在「问答」页签对着当场问, 这里只读。
  *
  * 存档数据由 MeetingBody 在抽屉打开时拉好并透传(state): 页签角标要用同一份条数,
  * 各自拉一次会出现"角标 3 条、点进去 2 条"的对不上。
  */
-function AllQaTab({ state, liveTurns = [] }) {
+function AllQaTab({ state }) {
   if (state.loading) return drawerHint("问答记录加载中…");
   if (state.error) return drawerHint(`问答记录加载失败：${state.error}`, true);
-  if (state.items.length === 0 && liveTurns.length === 0) {
+  if (state.items.length === 0) {
     return drawerHint("本场会议还没有问答记录。可以在「问答」页签里提问。");
   }
 
-  // 服务端升序 + 会话内轮次必然最新 → 拼接后整体反转 = 全部倒序(最近的在最前,
-  // 与聊天记录直觉一致)。liveTurns 的行 id 是 justasked-* 字符串, 不会与存档行撞 key。
-  const items = [...state.items, ...liveTurns].reverse();
+  // 服务端升序 → 反转 = 全部倒序(最近的在最前, 与聊天记录直觉一致)。
+  const items = [...state.items].reverse();
   return (
     <div className="hist-scroll">
       <div className="hist-hint">
         本场会议 {items.length} 条问答
-        {liveTurns.length > 0 ? `（含本次会话提问 ${liveTurns.length} 条，关闭后不再保留）` : ""}
         （最近的在最前）
       </div>
       <div className="qa-msgs hist-qa">
@@ -1274,7 +1272,7 @@ export default function MeetingHistory({ identity, onBack }) {
                       />
                     </th>
                     <th title="会议标题（AI 纪要生成后填充，未生成时显示房间名）；括号内为 LiveKit 房间名">会议/房间</th>
-                    <th title="召集人：首位入会并被认定为主持人的人（先到先得）；旧会议未记录">召集人</th>
+                    <th title="创建人：首位入会并被认定为主持人的人（先到先得）；旧会议未记录">创建人</th>
                     <th title="会议开始时间">开始时间</th>
                     <th title="会议结束时间；未结束的会议不显示">结束时间</th>
                     <th title="会议开始到结束的时长；未结束的会议不显示">时长</th>
