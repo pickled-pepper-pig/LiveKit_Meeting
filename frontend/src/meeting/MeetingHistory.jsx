@@ -23,7 +23,7 @@ import {
   fmtShortTime,
   fmtSize,
   getMeetingTranscript,
-  getRoomQa,
+  getMeetingQa,
   getMeetingChat,
   getMeetingAi,
   updateMeetingAiItem,
@@ -275,23 +275,25 @@ const SHOW_NOTES_ENTRY = false;
 
 function MeetingBody({ meeting, recordings, chatCount, onDelete }) {
   const [tab, setTab] = useState("transcript");
-  // 本页签打开时把 room 带进 state: 提问完成后 +1, 角标与会中问答一样即时增长
-  const [localQaCount, setLocalQaCount] = useState(0);
-  // 「问答记录」是跨场次聚合, 行集只带当场条数(qaCount)不够挂角标 —— 抽屉打开时
-  // 按房间拉一次(服务端 TOP 500 截断)。数据同时喂给 AllQaTab: 切页签不再重复请求,
-  // 抽屉生命周期内就是"一次打开, 一次跨服务查询"。
-  const [roomQa, setRoomQa] = useState({ loading: true, error: null, items: [] });
+  // 本次抽屉会话内在「问答」页签问出的轮次: 不落库(persist=false), 并进取「问答记录」
+  // 展示, 关抽屉即弃。提升到这一层有两个理由: 切页签(问答→转写→问答)不丢,
+  // 以及「问答记录」页签/角标要用同一份数据。
+  const [liveTurns, setLiveTurns] = useState([]);
+  // 「问答记录」只看当场(主持人创建会议到结束期间落在该 MeetingId 下的已存档问答)。
+  // 数据同时喂给 AllQaTab: 切页签不再重复请求, 抽屉生命周期内"一次打开, 一次查询"。
+  const [meetingQa, setMeetingQa] = useState({ loading: true, error: null, items: [] });
 
   useEffect(() => {
     let alive = true;
-    setRoomQa({ loading: true, error: null, items: [] });
-    getRoomQa(meeting.roomName)
-      .then((d) => alive && setRoomQa({ loading: false, error: null, items: d.items ?? [] }))
-      .catch((e) => alive && setRoomQa({ loading: false, error: e.message, items: [] }));
+    setMeetingQa({ loading: true, error: null, items: [] });
+    getMeetingQa(meeting.id)
+      .then((d) => alive && setMeetingQa({ loading: false, error: null, items: d.items ?? [] }))
+      .catch((e) => alive && setMeetingQa({ loading: false, error: e.message, items: [] }));
     return () => { alive = false; };
-  }, [meeting.roomName]);
+  }, [meeting.id]);
 
-  const roomQaTotal = roomQa.items.length + localQaCount;
+  const meetingQaTotal = meetingQa.items.length + liveTurns.length;
+  const pushTurn = useCallback((t) => setLiveTurns((prev) => [...prev, t]), []);
 
   return (
     <>
@@ -304,9 +306,7 @@ function MeetingBody({ meeting, recordings, chatCount, onDelete }) {
         >
           转写
         </button>
-        {/* 页签命名: 「问答」= 对着当场问(不回流显), 「问答记录」= 回看本房间全部
-            历史问答。曾叫「问答 / 历史问答」, 但在历史抽屉里这对名字像"当前 vs 归档"
-            的两份同类数据, 看不出一个是入口一个是存档。 */}
+        {/* 页签命名: 「问答」= 对着当场问(不回流显), 「问答记录」= 回看当场的历史问答。 */}
         <button
           role="tab"
           aria-selected={tab === "qa"}
@@ -321,7 +321,7 @@ function MeetingBody({ meeting, recordings, chatCount, onDelete }) {
           className={`hist-tab${tab === "allqa" ? " on" : ""}`}
           onClick={() => setTab("allqa")}
         >
-          问答记录{roomQaTotal > 0 ? <span className="hist-tab-n">{roomQaTotal}</span> : null}
+          问答记录{meetingQaTotal > 0 ? <span className="hist-tab-n">{meetingQaTotal}</span> : null}
         </button>
         <button
           role="tab"
@@ -342,17 +342,18 @@ function MeetingBody({ meeting, recordings, chatCount, onDelete }) {
           </button>
         )}
       </div>
-      {tab === "transcript" ? (
+      {tab === "transcript" && (
         <TranscriptTab meeting={meeting} recordings={recordings} onDelete={onDelete} />
-      ) : tab === "qa" ? (
-        <QaTab meetingId={meeting.id} onAskDone={() => setLocalQaCount((n) => n + 1)} />
-      ) : tab === "allqa" ? (
-        <AllQaTab room={meeting.roomName} state={roomQa} extraCount={localQaCount} />
-      ) : tab === "chat" ? (
-        <ChatTab meetingId={meeting.id} />
-      ) : (
-        <NotesTab meetingId={meeting.id} />
       )}
+      {/* QaTab 刻意常驻挂载(display 切换而非条件渲染): 会话内轮次与**在飞的流式轮次**
+          都不能因切页签而丢。display:contents 让外层 div 在可见时不产生盒子,
+          不破坏抽屉的 flex 高度链。 */}
+      <div style={{ display: tab === "qa" ? "contents" : "none" }}>
+        <QaTab meetingId={meeting.id} onTurn={pushTurn} />
+      </div>
+      {tab === "allqa" && <AllQaTab state={meetingQa} liveTurns={liveTurns} />}
+      {tab === "chat" && <ChatTab meetingId={meeting.id} />}
+      {tab === "notes" && <NotesTab meetingId={meeting.id} />}
     </>
   );
 }
@@ -360,15 +361,17 @@ function MeetingBody({ meeting, recordings, chatCount, onDelete }) {
 /**
  * 当场提问(与会中问答同一后端 /api/qa, 服务端组装上下文)。
  *
- * 刻意**不回显该场的历史问答记录**: 回看统一在「问答记录」页签(当场记录本来就
- * 包含在房间聚合里, 两处各列一份只会让两个页签长得一样)。本页签只保留"本次打开
- * 抽屉期间问出的轮次"—— 刚问完总得看到答案; 关掉抽屉再回来, 它们就去「问答记录」里找。
+ * 历史页的提问**不落库**(persist=false): 回看一场已结束的会议时, 问答是这次浏览的
+ * 会话态内容 —— 完成的轮次经 onTurn 上抛, 并进取「问答记录」页签展示, 关抽屉即弃。
+ * 本页签自己只显示本次会话问出的轮次(刚问完总得看到答案), 不回显已存档的历史。
  *
  * 会议结束后提问仍然全量可用: 上下文走 /qa-context?meetingId(滚动摘要 + 最近原文 +
- * 超长分块压缩), 答案照常落 MeetingQa —— 与"会中问答"的唯一区别是场次已结束、转写
- * 不再增长。这让"结束会议后突然想起要问什么"不必重新入会。
+ * 超长分块压缩)。这让"结束会议后突然想起要问什么"不必重新入会。
+ *
+ * 组件常驻挂载(切页签只藏不卸, 见 MeetingBody): asked/asking 与会中在飞的流式请求
+ * 因此都能活过页签切换, 只在抽屉关闭时随 MeetingBody 卸载。
  */
-function QaTab({ meetingId, onAskDone }) {
+function QaTab({ meetingId, onTurn }) {
   // 本次打开期间完成的轮次(只存本地, 不拉历史 —— 理由见上方注释)
   const [asked, setAsked] = useState([]);
   // 进行中的一轮: null = 没有提问在飞。流式期间不进 asked(避免每帧重渲染列表),
@@ -415,7 +418,7 @@ function QaTab({ meetingId, onAskDone }) {
     scroll();
     try {
       let answer = "";
-      const r = await askQaStream({ meetingId, question: q, speaker }, {
+      const r = await askQaStream({ meetingId, question: q, speaker, persist: false }, {
         onDelta: (d) => { answer += d; setAsking((cur) => (cur ? { ...cur, a: answer } : cur)); scroll(); },
         onCoverage: (c) => setAsking((cur) => (cur ? { ...cur, coverage: c } : cur)),
       });
@@ -423,8 +426,8 @@ function QaTab({ meetingId, onAskDone }) {
         setAsking((cur) => (cur ? { ...cur, a: r.text, pending: false, failed: true } : cur));
         return;
       }
-      // 完成: 留在本页签展示(actor 是本人 —— 刚验签发出的提问, 与会中同款署名口径)
-      setAsked((prev) => [...prev, {
+      // 完成: 留在本页签展示 + 上抛一份给「问答记录」(不落库, 随抽屉存亡)
+      const turn = {
         id: `justasked-${Date.now()}`,
         question: q,
         answer: r.text,
@@ -434,15 +437,16 @@ function QaTab({ meetingId, onAskDone }) {
         contextSegs: r.coverage?.coveredSegs ?? null,
         totalSegs: r.coverage?.totalSegs ?? null,
         coveredFromMs: r.coverage?.coveredFromMs ?? null,
-      }]);
+      };
+      setAsked((prev) => [...prev, turn]);
       setAsking(null);
-      onAskDone?.();
+      onTurn?.(turn);
     } catch (e) {
       setAsking((cur) => (cur ? { ...cur, a: `网络错误: ${e.message}`, pending: false, failed: true } : cur));
     } finally {
       scroll();
     }
-  }, [meetingId, onAskDone]);
+  }, [meetingId, onTurn]);
 
   // 历史轮与进行中轮共用同一套气泡结构(QaTurn; isLive 区分数据来源与"署名=本人")
   const turnNode = (it, isLive) => <QaTurn it={it} isLive={isLive} />;
@@ -480,16 +484,14 @@ function QaTab({ meetingId, onAskDone }) {
 
 /**
  * 一轮问答的气泡(时间行 + 提问人 + 问题 + 答案)。
- * 抽屉里三个只读视图(当场问答/历史问答)与进行中轮共用 —— 归属、发言人标签、
+ * 抽屉里三个只读视图(当场问答/问答记录)与进行中轮共用 —— 归属、发言人标签、
  * 覆盖范围警示这些细节一处维护, 别处抄一份就会漏掉"未验签"这类边界口径。
- * 额外字段: sessionLabel(跨会议视图标记这条来自哪一场)。
  */
 function QaTurn({ it, isLive }) {
   return (
     <div className="qa-turn" key={isLive ? "live" : it.id}>
       <div className="hist-qa-meta">
         {isLive ? "刚刚" : fmtDateTime(it.createdAt)}
-        {it.sessionLabel ? ` · ${it.sessionLabel}` : ""}
         {it.speakerFilter ? ` · 仅 ${it.speakerFilter}` : ""}
         {(isLive ? it.coverage?.coveredSegs : it.contextSegs)
           ? ` · 基于 ${isLive ? it.coverage.coveredSegs : it.contextSegs} 条转写` : ""}
@@ -543,40 +545,34 @@ function QaTurn({ it, isLive }) {
 }
 
 /**
- * 某房间的「问答记录」: 跨场次聚合该房间历次会议的全部问答(只读)。
+ * 某一场的「问答记录」: 已存档的当场问答(主持人创建会议到结束期间落在该 MeetingId
+ * 下的, 只读) + 本次抽屉会话内刚问出的轮次(liveTurns, 不落库、关抽屉即弃)。
  *
- * 为什么需要: 同名房间每开一场是一行新 Meeting, 而「问答」页签只负责当场提问、
- * 不再回显记录 —— 房间反复开会时"上次那个结论"落在另一场的行里, 只能靠翻会议逐场
- * 点开。本页签按房间一次拉全(服务端 TOP 500 截断), 每条标出来自哪一场。
- * 刻意不放提问框: 提问总得先选定"问哪一场"(上下文按 meetingId 组装), 跨场提问
- * 语义不成立 —— 要问就在「问答」页签对着当场问。
+ * 刻意不放提问框: 提问在「问答」页签对着当场问, 这里只读。
  *
- * 数据由 MeetingBody 在抽屉打开时拉好并透传(state): 页签角标要用同一份条数,
+ * 存档数据由 MeetingBody 在抽屉打开时拉好并透传(state): 页签角标要用同一份条数,
  * 各自拉一次会出现"角标 3 条、点进去 2 条"的对不上。
- * extraCount: 抽屉打开之后新问出的条数(那些行还没进本次结果, 只补进提示文案)。
  */
-function AllQaTab({ room, state, extraCount = 0 }) {
+function AllQaTab({ state, liveTurns = [] }) {
   if (state.loading) return drawerHint("问答记录加载中…");
   if (state.error) return drawerHint(`问答记录加载失败：${state.error}`, true);
-  if (state.items.length === 0 && extraCount === 0) {
-    return drawerHint(`房间「${room}」的全部会议还没有问答记录。可以在「问答」页签里提问。`);
+  if (state.items.length === 0 && liveTurns.length === 0) {
+    return drawerHint("本场会议还没有问答记录。可以在「问答」页签里提问。");
   }
 
-  // 服务端按发生顺序升序返回, 回看场景"最近的在最上面"更顺手(与聊天记录直觉一致)
-  const items = [...state.items].reverse();
+  // 服务端升序 + 会话内轮次必然最新 → 拼接后整体反转 = 全部倒序(最近的在最前,
+  // 与聊天记录直觉一致)。liveTurns 的行 id 是 justasked-* 字符串, 不会与存档行撞 key。
+  const items = [...state.items, ...liveTurns].reverse();
   return (
     <div className="hist-scroll">
       <div className="hist-hint">
-        房间「{room}」全部 {new Set(state.items.map((i) => i.meetingId)).size} 场会议的 {state.items.length + extraCount} 条问答
-        {extraCount > 0 ? `（含本次刚提问 ${extraCount} 条）` : ""}
-        （最近的在最前；最多展示 500 条）
+        本场会议 {items.length} 条问答
+        {liveTurns.length > 0 ? `（含本次会话提问 ${liveTurns.length} 条，关闭后不再保留）` : ""}
+        （最近的在最前）
       </div>
       <div className="qa-msgs hist-qa">
         {items.map((it) => (
-          <QaTurn
-            key={it.id}
-            it={{ ...it, sessionLabel: `会议 ${fmtDateTime(it.meetingStartedAt)}` }}
-          />
+          <QaTurn key={it.id} it={it} />
         ))}
       </div>
     </div>
@@ -942,6 +938,9 @@ const rowTitle = (r) => r.title || r.roomName;
 const rowHasTitle = (r) => !!r.title && r.title !== r.roomName;
 // 仅录音房间没有场次记录, 不知道会议起止 -> 时长留空, 而不是拿录音时间冒充
 const rowDur = (r) => (r.kind === "orphan" ? null : fmtDuration(r.startedAt, r.endedAt));
+// 列表两个时间列专用: 去掉 fmtDateTime 的秒 —— 19 字符在 13% 列宽里放不下,
+// 而 .num 是 nowrap, 放不下会直接把列撑爆。null(未结束/孤儿行)沿用 "—" 占位。
+const fmtCellTime = (iso) => (iso ? fmtDateTime(iso).replace(/:\d\d$/, "") : "—");
 const rowStatus = (r) =>
   r.kind === "orphan" ? { label: "仅录音", cls: " orphan" }
     : r.status === "active" ? { label: "进行中", cls: " active" }
@@ -1254,9 +1253,10 @@ export default function MeetingHistory({ identity, onBack }) {
               <table className="hist-table">
                 <colgroup>
                   <col className="w-select" />
-                  <col className="w-time" />
                   <col className="w-title" />
                   <col className="w-host" />
+                  <col className="w-time" />
+                  <col className="w-time" />
                   <col className="w-dur" />
                   <col className="w-num" />
                   <col className="w-num" />
@@ -1273,9 +1273,10 @@ export default function MeetingHistory({ identity, onBack }) {
                         title={bulkRows.length ? "全选/取消本页会议与录音" : "本页无可多选删除的项"}
                       />
                     </th>
-                    <th>时间</th>
                     <th title="会议标题（AI 纪要生成后填充，未生成时显示房间名）；括号内为 LiveKit 房间名">会议/房间</th>
                     <th title="召集人：首位入会并被认定为主持人的人（先到先得）；旧会议未记录">召集人</th>
+                    <th title="会议开始时间">开始时间</th>
+                    <th title="会议结束时间；未结束的会议不显示">结束时间</th>
                     <th title="会议开始到结束的时长；未结束的会议不显示">时长</th>
                     {/* 计数列的数字是右对齐的(.num), 表头必须同侧: 列宽拉宽后
                         "表头靠左、数字靠右"会错开得很难看 */}
@@ -1306,7 +1307,6 @@ export default function MeetingHistory({ identity, onBack }) {
                             <span className="sel-disabled" title="仅录音房间无场次可删，录音请在抽屉内删除">–</span>
                           )}
                         </td>
-                        <td className="num">{fmtDateTime(r.startedAt)}</td>
                         <td>
                           <span className="cell-ell" title={rowHasTitle(r) ? `${r.title} (${r.roomName})` : r.roomName}>
                             {rowTitle(r)}
@@ -1318,6 +1318,8 @@ export default function MeetingHistory({ identity, onBack }) {
                               旧场次与该列无值(仅录音行)显示占位符, 不猜一个人 */}
                           <span className="cell-ell">{r.host || "—"}</span>
                         </td>
+                        <td className="num">{fmtCellTime(r.startedAt)}</td>
+                        <td className="num">{fmtCellTime(r.endedAt)}</td>
                         <td className="dur">{rowDur(r) ?? "—"}</td>
                         <td className="num">{r.participantCount ?? "—"}</td>
                         <td className="num">{r.segmentCount}</td>

@@ -2010,15 +2010,16 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
 .hist-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 12.5px; }
 /* 全部用百分比: table-layout: fixed 下, 只要有一列是 auto, 它就会吞掉容器的全部剩余
    宽度 —— 之前只有「会议/房间」是 auto, 结果它撑到一千多像素, 右边四个数字列全被顶到
-   最右贴边, 中间一大片空白。六列按比例分配才能均摊。 */
+   最右贴边, 中间一大片空白。各列按比例分配才能均摊。 */
+/* 开始/结束时间: "2026-09-15 08:06" 配等宽数字不换行, 13% 是实测下限 */
 .hist-table .w-time { width: 13%; }
-.hist-table .w-title { width: 32%; }
-/* 召集人(主持人)列: 内容为人名, 与时长同量级; 超长由 .cell-ell 截断 */
-.hist-table .w-host { width: 11%; }
+.hist-table .w-title { width: 27%; }
+/* 召集人(主持人)列: 内容为人名, 超长由 .cell-ell 截断 */
+.hist-table .w-host { width: 9%; }
 /* 时长最坏内容是"不足 1 分钟", 配 .dur 的 nowrap 保证不折行(折行会让行高忽高忽低) */
 .hist-table .w-dur { width: 11%; }
 .hist-table .dur { white-space: nowrap; }
-.hist-table .w-num { width: 11%; }
+.hist-table .w-num { width: 9%; }
 .hist-table th,
 .hist-table td { padding: 9px 12px; text-align: center; border-bottom: 1px solid var(--border); }
 .hist-table th {
