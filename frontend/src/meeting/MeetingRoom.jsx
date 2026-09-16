@@ -135,8 +135,6 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   const [localVideo, setLocalVideo] = useState(null);
   const [camOn, setCamOn] = useState(camOnInit); // 创建页可选择入会时不带摄像头
   const [sharing, setSharing] = useState(false);
-  // 本次共享的是哪种源: "monitor"=整个屏幕 / "window" / "browser" / ""=浏览器没给
-  const [shareSurface, setShareSurface] = useState("");
   // 本地共享开始时间(通过 attributes 广播, 全员按同一规则选出同一个焦点)
   const sharingAtRef = useRef(0);
   const [state, setState] = useState("");
@@ -1460,7 +1458,6 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     screenPubRef.current = null;
     sharingAtRef.current = 0;
     setSharing(false);
-    setShareSurface("");
     try {
       await room.localParticipant.setAttributes({ sharingAt: "" });
     } catch {}
@@ -1498,9 +1495,6 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       });
       screenPubRef.current = pub;
       setSharing(true);
-      // displaySurface 决定本端要不要降级预览: 只有整屏("monitor")必然把本页面一起
-      // 采进来, 窗口/标签页共享时 Chrome 会把本页面剔除或提供「隐藏」
-      setShareSurface(String(vt.mediaStreamTrack?.getSettings?.().displaySurface || ""));
       // 广播开始时间, 供全员(含自己)按"最新共享"统一选焦点
       sharingAtRef.current = Date.now();
       try {
@@ -1897,17 +1891,17 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   // 本端电平来自链路A的 worklet, 远端电平来自浏览器侧 AnalyserNode(见上方远端检测)。
   const selfSpeaking = speakingIds.has(identity) || selfSpeakingByLevel;
   // 共享源若包含本会议页, 本端渲染它就会无限镜像(钉钉之所以没有, 是原生客户端能把自家窗口
-  // 从采集里抠掉; Web 做不到)。所以:
-  //   - "monitor"/"window"/""(无法判断): 按"可能包含本页面"处理, 本端**不渲染**自己的共享内容
-  //     —— 自己那格退回摄像头/头像 + 「共享中」标记(他人视角照常看到共享画面);
-  //   - "browser"(标签页): Chrome 因 selfBrowserSurface:"exclude" 不会让选当前页, 选的是别的
-  //     标签页, 不含本页面, 放心渲染。
+  // 从采集里抠掉; Web 做不到)。判断"共享源是否包含本页面"唯一可用的线索是
+  // displaySurface, 但它并不可靠 —— 实测共享窗口时也会上报 "browser"(浏览器上报的是
+  // 约束值而非真实源类型), 于是本端把自家共享当标签页渲染, 既套娃又裁切。
+  // 结论: 本端**一律不渲染**自己的共享画面 —— 自己那格退回摄像头/头像 + 「共享中」标记,
+  // 和钉钉一致(他人视角照常看到共享画面, 不受影响)。
   const selfScreenTrack = screenPubRef.current?.track ?? null;
-  const selfShareMirrored = Boolean(selfScreenTrack) && shareSurface !== "browser";
+  const selfShareMirrored = Boolean(selfScreenTrack);
   entries.push({
     key: identity, identity, self: true,
-    track: camOn && localVideo ? localVideo : (selfShareMirrored ? null : selfScreenTrack),
-    screen: Boolean(selfScreenTrack) && !selfShareMirrored,
+    track: camOn && localVideo ? localVideo : null,
+    screen: false,
     hand: handRaised, micMuted: muted, sharing, sharingAt: sharingAtRef.current || 0, speaking: selfSpeaking,
   });
   for (const r of remotes) {
