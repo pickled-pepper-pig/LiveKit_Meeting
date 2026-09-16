@@ -1945,8 +1945,13 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   const dominantEntry = dominantIdentity
     ? entries.find((e) => e.identity === dominantIdentity && !e.screen)
     : null;
+  // 本端正在共享、且共享画面被镜像屏蔽时(见建条目处): 焦点留在"自己"这一格, 不跳到别人的
+  // 共享上 —— 否则 B 一边共享一边满屏看着 A 的共享, 观感就是"没顶掉 A"。
+  // (共享标签页时自己的共享格正常渲染, 已在 sharers 里按 sharingAt 取胜, 无需特殊处理)
+  const selfEntry = entries.find((e) => e.self) ?? null;
   const focus =
     entries.find((e) => e.key === pinnedKey) ??
+    (selfShareMirrored ? selfEntry : null) ??
     latestSharer ??
     dominantEntry ??
     entries.find((e) => !e.self && e.track) ??

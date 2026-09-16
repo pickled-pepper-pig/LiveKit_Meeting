@@ -826,9 +826,12 @@ button.pj-join-btn.primary:active { transform: translateY(1px); box-shadow: 0 4p
 
 /* 顶部缩略条存在时(舞台挂 has-strip): 清晰前景/头像整体下移为其让位,
    共享/演讲内容不被缩略条盖住; 模糊背景仍全屏铺底, 观感无缝。
-   166px = 缩略条 top(60) + 瓦片高(168*9/16≈95) + 上下留白 */
+   166px = 缩略条 top(60) + 瓦片高(168*9/16≈95) + 上下留白。
+   必须把 width/height 归 auto: .spot-fg 原本是 width/height:100%, 与 inset 同时存在
+   属过约束(right/bottom 会被忽略), 结果是"整体下移但仍是整屏高", 底边超出舞台被裁掉
+   —— 表现为共享画面只显示了一半。 */
 .stage.speaker.has-strip .spot-fg,
-.stage.speaker.has-strip .spot-avatar { inset: 166px 12px 0; }
+.stage.speaker.has-strip .spot-avatar { inset: 166px 12px 0; width: auto; height: auto; }
 
 /* ---------- 底部悬浮工具栏 ---------- */
 .toolbar {
