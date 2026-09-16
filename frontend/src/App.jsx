@@ -8,6 +8,11 @@ import MeetingHistory from "./meeting/MeetingHistory.jsx";
 import AuditLogView from "./meeting/AuditLogView.jsx";
 import { startUpdateCheck } from "./core/updateCheck.js";
 import silanLogo from "./assets/silan.png";
+// 页面右下角常显的构建版本: 唯一来源是 frontend/package.json 的 "version"(构建期内联),
+// 不手写、不另立一处 —— 容器内构建同样能读到(见 infra/app/Dockerfile.app), 不会两处对不上。
+// 排查"改完却不生效"时先看这一行: 版本没变就是浏览器跑了旧包, 不必怀疑代码。
+// 发版时如何确定下一个版本号, 见 skill: livikit-release。
+import { version as APP_VERSION } from "../package.json";
 
 // 随机生成 10 位小写字母+数字组合的房间名
 function generateRoomName() {
@@ -22,14 +27,9 @@ function generateRoomName() {
 // 恢复时把此开关改回 true 重新构建即可。
 const SHOW_AUDIT_ENTRY = false;
 
-// 构建版本(页面右下角常显): 排查"改完却不生效"时, 第一件要确认的就是浏览器跑的是哪一版 ——
-// 前端产物在容器内构建(镜像内没有 .git, 拿不到 commit), 所以这里手工维护。
-// **每次发布时把它更新为本次发布的 commit 短 hash**(与 docs/服务器更新流程.md 的发布步骤配套)。
-const BUILD_VERSION = "6d81ec8";
-
 /** 右下角常显的构建版本标记。刻意做成 pointer-events:none, 不挡任何操作。 */
 function BuildStamp() {
-  return <div className="build-stamp" title="当前前端构建版本(commit)">build {BUILD_VERSION}</div>;
+  return <div className="build-stamp" title="当前前端构建版本">v{APP_VERSION}</div>;
 }
 
 export default function App() {
