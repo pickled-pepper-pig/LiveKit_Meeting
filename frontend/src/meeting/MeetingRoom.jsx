@@ -135,6 +135,10 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   const [localVideo, setLocalVideo] = useState(null);
   const [camOn, setCamOn] = useState(camOnInit); // 创建页可选择入会时不带摄像头
   const [sharing, setSharing] = useState(false);
+  // 共享引导条是否已被关掉(每次开始共享时重新出现, 见 stopShare)
+  const [shareHintOff, setShareHintOff] = useState(false);
+  // 本次共享的是哪种源: "monitor"=整个屏幕 / "window" / "browser" / ""=浏览器没给
+  const [shareSurface, setShareSurface] = useState("");
   // 本地共享开始时间(通过 attributes 广播, 全员按同一规则选出同一个焦点)
   const sharingAtRef = useRef(0);
   const [state, setState] = useState("");
@@ -1458,6 +1462,8 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     screenPubRef.current = null;
     sharingAtRef.current = 0;
     setSharing(false);
+    setShareHintOff(false);
+    setShareSurface("");
     try {
       await room.localParticipant.setAttributes({ sharingAt: "" });
     } catch {}
@@ -1470,8 +1476,12 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     let tracks;
     try {
       // 共享不带系统音频(会议声音走麦克风链路, 避免回声路径复杂化)
+      // selfBrowserSurface:"exclude": 让 Chrome 不把"发起共享的本标签页"采进画面
+      // (选了含本页面的窗口/整屏时, 该标签页在流里被替换成占位)。不加的话, 本页面
+      // 被采集、又被本页面渲染, 就成了无限镜像 —— 共享单个标签页时 Chrome 天然剔除,
+      // 所以只有共享窗口/整屏才复现。不支持此选项的浏览器会按 IDL 字典忽略未知成员。
       // 注意: livekit-client 2.22.x 的 createLocalScreenTracks 直接返回 Array<LocalTrack>
-      const res = await createLocalScreenTracks({ audio: false });
+      const res = await createLocalScreenTracks({ audio: false, selfBrowserSurface: "exclude" });
       tracks = Array.isArray(res) ? res : (res?.videoTracks ?? []);
     } catch (err) {
       console.warn("[share] capture cancelled/failed", err);
@@ -1491,6 +1501,9 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       });
       screenPubRef.current = pub;
       setSharing(true);
+      // displaySurface 决定本端要不要降级预览: 只有整屏("monitor")必然把本页面一起
+      // 采进来, 窗口/标签页共享时 Chrome 会把本页面剔除或提供「隐藏」
+      setShareSurface(String(vt.mediaStreamTrack?.getSettings?.().displaySurface || ""));
       // 广播开始时间, 供全员(含自己)按"最新共享"统一选焦点
       sharingAtRef.current = Date.now();
       try {
@@ -1912,8 +1925,17 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     if (speakingIds.has(r.identity) || remoteSpeakingIds.has(r.identity)) speakingNow.push(r.identity);
   }
 
+  // 共享源若包含本会议页, 本端渲染它就会无限镜像(钉钉之所以没有, 是原生客户端能把自家窗口
+  // 从采集里抠掉; Web 做不到)。所以:
+  //   - "monitor"/"window"/""(无法判断): 按"可能包含本页面"处理, 本端**不渲染**共享内容 ——
+  //     主画面给参会人/主说话人, 顶部只留自己带「共享中」标记的参会格, 和钉钉一致;
+  //   - "browser"(标签页): Chrome 因 selfBrowserSurface:"exclude" 不会让选当前页, 选的是别的
+  //     标签页, 不含本页面, 放心走主画面大图。
+  const selfShare = entries.find((e) => e.self && e.screen) ?? null;
+  const selfShareMirrored = Boolean(selfShare) && shareSurface !== "browser";
+
   // 焦点优先级: 钉选 > 共享中(Jitsi 语义, 全员一致) > 主说话人(自动) > 首个远端 > 自己
-  const sharers = entries.filter((e) => e.screen);
+  const sharers = entries.filter((e) => e.screen && !(selfShareMirrored && e.self));
   const latestSharer = sharers.length
     ? sharers.reduce((a, b) =>
         b.sharingAt > a.sharingAt || (b.sharingAt === a.sharingAt && b.identity > a.identity) ? b : a
@@ -1944,9 +1966,12 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     setPinnedKey((cur) => (cur === key ? null : key));
   }, []);
 
-  const galleryItems = entries;
+  // 降级为小窗时, 把自己的共享条目从缩略条/画廊里去掉(它已在右下角小窗里预览, 顶部再放一个
+  // 只会多一层小镜像)。自己的摄像头格保留。
+  const hiddenSelfShare = selfShareMirrored && selfShare ? selfShare.key : null;
+  const galleryItems = hiddenSelfShare ? entries.filter((e) => e.key !== hiddenSelfShare) : entries;
   // 钉钉式: 顶部一排展示全员(含大画面成员)
-  const stripItems = entries;
+  const stripItems = galleryItems;
 
   return (
     <div
@@ -2104,6 +2129,21 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
             <Tile key={e.key} entry={e} strip pinned={pinnedKey === e.key} onPin={() => togglePin(e.key)} />
           ))}
         </aside>
+      )}
+
+      {/* 共享引导: 仅在本端不渲染共享画面(钉钉同款)时出现, 解释"为什么看不到自己的共享"
+          并给出"让参会人也干净"的办法; 共享标签页时全屏大图无镜像, 无需解释。
+          关掉后本次共享不再出现, 下次共享重新提示。 */}
+      {selfShareMirrored && !shareHintOff && (
+        <div className="share-hint">
+          <ScreenIcon size={14} />
+          <span>
+            共享的<b>{shareSurface === "monitor" ? "整个屏幕" : shareSurface === "window" ? "这个窗口" : "画面"}</b>里包含本页面，
+            本端显示就必然屏幕套屏幕，故本端<b>不显示</b>共享画面（和钉钉一致，他人正常可见）；想让参会人也看不到本页面：
+            点浏览器提示条的<b>隐藏</b>（共享窗口时可用），或改选<b>不含本页面的窗口 / 标签页</b>、接第二块显示器。
+          </span>
+          <button className="share-hint-x" title="知道了" onClick={() => setShareHintOff(true)}>✕</button>
+        </div>
       )}
 
       {/* 底部悬浮工具栏 */}
@@ -2552,12 +2592,9 @@ function Spotlight({ entry, hasStrip, pinned, onUnpin }) {
         {entry.screen ? <><ScreenIcon size={13} /> {entry.identity} 正在共享屏幕</> :
           <>
             {entry.micMuted ? <MicOffIcon size={13} /> : <MicIcon size={13} />}
-            {entry.identity}{entry.self ? "（我）" : ""}
+            {entry.identity}{entry.self ? "（我）" : ""}{entry.self && entry.sharing ? " · 共享中" : ""}
           </>}
       </span>
-      {entry.screen && entry.self && (
-        <span className="tag warn">若画面发黑: Chrome 会隐藏"正在共享的本标签页", 请改共享其他窗口/整个屏幕</span>
-      )}
       {entry.hand && <span className="hand-badge">✋</span>}
       {pinned && (
         <button className="pin-btn pinned-on" style={{ opacity: 1, top: hasStrip ? 170 : 66, right: 10 }} title="取消钉选" onClick={onUnpin}>
@@ -2611,7 +2648,7 @@ function Tile({ entry, strip, pinned, onPin }) {
       {entry.hand && <span className="hand-badge">✋</span>}
       <span className="tag">
         {entry.screen ? <ScreenIcon size={12} /> : entry.micMuted ? <MicOffIcon size={12} /> : <MicIcon size={12} />}
-        {entry.identity}{entry.self ? "（我）" : ""}
+        {entry.identity}{entry.self ? "（我）" : ""}{entry.self && entry.sharing ? " · 共享中" : ""}
       </span>
     </div>
   );
