@@ -227,6 +227,20 @@ input:focus { border-color: var(--accent); }
 
 .pj-room-group { display: flex; gap: 8px; }
 .pj-room-group input { flex: 1; }
+/* 受邀进入(URL 带 ?room=): 房间名/骰子禁用态 + 一行说明 */
+.pj-room-group input:disabled { opacity: .65; cursor: not-allowed; }
+.pj-dice:disabled { opacity: .35; cursor: not-allowed; pointer-events: none; }
+.pj-room-lock { margin-top: 8px; font-size: 12.5px; color: #8fa3b8; }
+/* 房间正在开会的提示(配合按钮「加入会议」文案): 绿点 + 一行小字 */
+.pj-room-live {
+  display: flex; align-items: center; gap: 6px;
+  margin-top: 8px; font-size: 12.5px; color: #7fd6a2;
+}
+.pj-room-live .dot {
+  width: 7px; height: 7px; border-radius: 50%;
+  background: #34c56a; box-shadow: 0 0 0 3px rgba(52, 197, 106, .18);
+  flex: none;
+}
 .pj-dice {
   width: 44px;
   flex-shrink: 0;
@@ -809,6 +823,27 @@ button.pj-join-btn.primary:active { transform: translateY(1px); box-shadow: 0 4p
 .fs-tile .tag { font-size: 11px; padding: 2px 6px; }
 .fs-tile .hand-badge { width: 20px; height: 20px; font-size: 11px; }
 .fs-tile .pin-btn { width: 24px; height: 24px; }
+
+/* 共享引导条：贴在工具栏上方居中。去掉"屏幕套屏幕"的「隐藏」开关在 Chrome 手里
+   (页面没有 API 能代点), 所以这里只把位置说明白。z-index 低于 .toolbar, 不抢会控点击。 */
+.share-hint {
+  position: absolute; left: 50%; bottom: 92px; transform: translateX(-50%);
+  z-index: 9;
+  display: flex; align-items: center; gap: 9px;
+  max-width: min(700px, calc(100% - 32px));
+  padding: 9px 8px 9px 12px;
+  border: 1px solid var(--border); border-radius: 12px;
+  background: rgba(16, 18, 24, .92); backdrop-filter: blur(6px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .45);
+  font-size: 12.5px; line-height: 1.5; color: #dfe3e8;
+}
+.share-hint svg { flex: none; color: var(--warn); }
+.share-hint b { color: var(--warn); font-weight: 600; }
+.share-hint-x {
+  flex: none; width: 24px; height: 24px; border: 0; border-radius: 7px;
+  background: transparent; color: #9aa3ad; cursor: pointer; font-size: 13px;
+}
+.share-hint-x:hover { background: rgba(255, 255, 255, .09); color: #fff; }
 
 /* ---------- 底部悬浮工具栏 ---------- */
 .toolbar {

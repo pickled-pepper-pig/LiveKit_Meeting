@@ -186,6 +186,7 @@ function renderCounters(out) {
 // 集合恒定(见上面第 3 条)。新增路由时在这里补一行, 漏了也只是并进 other 不会失控。
 const ENDPOINT_OF = {
   "/api/token": "token",
+  "/api/room-status": "room_status",
   "/api/room-state": "room_state",
   "/api/moderate": "moderate",
   "/api/recording/start": "recording_start",
@@ -775,6 +776,32 @@ async function handleRequest(req, res) {
     // 为准 —— 那才是本轮会议的最终仲裁。签发时的 admin 授予存在并发窗口, 若直接据此
     // 渲染 UI, 会出现"两个客户端都显示自己是主持人、但其中一个操作全被 403"的错觉。
     res.end(JSON.stringify({ token, serverUrl, identity, room }));
+    return;
+  }
+
+  // ---- 创建页预探测: 房间是否正在开会(GET /api/room-status?room=xxx) ----
+  // 前端据此把按钮从「创建会议」切成「加入会议」并显示在场人数, 避免第二、三个
+  // 用户对着"创建会议"发懵。无需令牌: 只暴露"是否在开 + 人数", 与视频会议软件的
+  // 入会前预检同等量级。人数用 listParticipants 而非 listRooms.numParticipants
+  // (v1.9 按房间名过滤查询时该字段虚高, 见下方 room-state 的同款注释)。
+  if (url.pathname === "/api/room-status" && req.method === "GET") {
+    const room = String(url.searchParams.get("room") ?? "").trim();
+    let active = false;
+    let participants = 0;
+    if (room) {
+      try {
+        const rsc = new RoomServiceClient(LIVEKIT_API_URL, API_KEY, API_SECRET);
+        if ((await rsc.listRooms([room])).length) {
+          participants = (await rsc.listParticipants(room)).length;
+          active = participants > 0;
+        }
+      } catch (e) {
+        // 查不到按"没在开"处理: 最坏情况只是按钮文案没切换, 不阻塞入会
+        console.warn(`[room-status] 查询失败 room=${room}: ${e.message}`);
+      }
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ active, participants }));
     return;
   }
 

@@ -1224,7 +1224,7 @@ export default function MeetingHistory({ identity, onBack }) {
               </button>
             )}
             <button onClick={load}>刷新</button>
-            <button className="primary" onClick={onBack}>返回创建会议</button>
+            <button className="primary" onClick={onBack}>返回首页</button>
           </div>
         </div>
 

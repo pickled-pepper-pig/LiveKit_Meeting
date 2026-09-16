@@ -52,6 +52,53 @@ export default function App() {
   const [micOn, setMicOn] = useState(() => localStorage.getItem("lm_join_mic") !== "0");
   const [camOn, setCamOn] = useState(() => localStorage.getItem("lm_join_cam") !== "0");
 
+  // 邀请链接模式: URL 带 ?room= 即视为"受邀进入" —— 房间名与 🎲 锁定, 只能进那个房间。
+  // 锁定与否在进页一刻判定(此时 URL 还没被本端改写过): 主持人自己开场用的干净 URL 不受影响。
+  const [roomLocked] = useState(() => {
+    try {
+      return !!new URLSearchParams(location.search).get("room");
+    } catch {
+      return false;
+    }
+  });
+
+  // 会中把房间号同步进 URL(?room=), 地址栏即邀请链接, 复制就能喊人;
+  // 回到首页(非邀请模式)再把参数摘掉, 刷新页面仍是"随机开新会"而不是被锁进旧房间。
+  useEffect(() => {
+    try {
+      const u = new URL(location.href);
+      if (view === "meeting") u.searchParams.set("room", roomName);
+      else if (!roomLocked) u.searchParams.delete("room");
+      history.replaceState(null, "", u);
+    } catch { /* 隐私模式等异常环境: 放弃同步, 不影响入会 */ }
+  }, [view, roomName, roomLocked]);
+
+  // ---- 入会预探测: 该房间是否正在开会(第二、三个用户看到的是「加入会议」而非「创建会议」) ----
+  // 只在创建页探测: 输入防抖 + 5s 轮询(同事可能刚开场, 按钮要自己会变)。
+  // 查询失败静默按"没在开"处理 —— 最坏只是文案没切换, 不阻塞入会。
+  const [roomStatus, setRoomStatus] = useState(null); // null=未知 | { active, participants }
+  useEffect(() => {
+    if (view !== "join") return undefined;
+    const room = roomName.trim();
+    if (!room) { setRoomStatus(null); return undefined; }
+    let alive = true;
+    let seq = 0;
+    const probe = async () => {
+      const q = ++seq;
+      try {
+        const r = await fetch(`/api/room-status?room=${encodeURIComponent(room)}`);
+        const j = await r.json();
+        if (alive && q === seq) setRoomStatus({ active: !!j.active, participants: Number(j.participants) || 0 });
+      } catch {
+        if (alive && q === seq) setRoomStatus(null);
+      }
+    };
+    setRoomStatus(null);
+    const t = setTimeout(probe, 350);
+    const iv = setInterval(probe, 5000);
+    return () => { alive = false; clearTimeout(t); clearInterval(iv); };
+  }, [view, roomName]);
+
   // ---- 发版后自动换新代码 ----
   // 会议进行中绝不自动刷新(会打断发言、丢未保存状态), 只挂一条提示;
   // 回到创建页/历史页(空闲)才真正刷新 —— 用户感知为"下次进去就是新版"。
@@ -107,6 +154,8 @@ export default function App() {
     return <AuditLogView onBack={() => setView("join")} />;
   }
 
+  const meetingActive = roomStatus?.active ?? false;
+
   return (
     <div className="pj-wrap">
       {/* 右上角常驻图标入口: 历史会议 / 审计日志(暂隐藏, 见 SHOW_AUDIT_ENTRY)
@@ -155,18 +204,31 @@ export default function App() {
             <input
               value={roomName}
               onChange={(e) => setRoomName(e.target.value.toLowerCase())}
+              disabled={roomLocked}
               placeholder="请输入房间名，或点击右侧 🎲 随机生成"
             />
             <button
               type="button"
               className="pj-dice"
-              title="随机生成房间名"
+              title={roomLocked ? "通过邀请链接进入，房间已固定" : "随机生成房间名"}
               aria-label="随机生成房间名"
+              disabled={roomLocked}
               onClick={() => setRoomName(generateRoomName())}
             >
               🎲
             </button>
           </div>
+          {/* 受邀进入: 说明为什么房间名不能改 */}
+          {roomLocked && (
+            <div className="pj-room-lock">已通过邀请链接进入，房间已固定，直接入会即可</div>
+          )}
+          {/* 该房间已在开会: 明确告诉后来者这不是"创建", 直接进就行 */}
+          {meetingActive && (
+            <div className="pj-room-live">
+              <span className="dot" />
+              该会议正在进行中 · 已有 {roomStatus.participants} 人加入，直接入会即可
+            </div>
+          )}
         </div>
 
         <div className="pj-field">
@@ -216,13 +278,15 @@ export default function App() {
           </button>
         </div>
 
-        <button className="primary pj-join-btn" type="submit">创建会议</button>
+        <button className="primary pj-join-btn" type="submit">{meetingActive ? "加入会议" : "创建会议"}</button>
 
         <div className="pj-tips">
           <div className="pj-tips-title">使用说明</div>
           <ul>
             {/* <li>填好房间名和用户名，点「创建会议」即可入会</li> */}
-            <li>房间名相同即为同一场会议；先加入的人是主持人，可管控他人麦克风/摄像头</li>
+            <li>{meetingActive
+              ? "本场会议已由他人开场，点「加入会议」即可进入"
+              : "房间名相同即为同一场会议；先加入的人是主持人，可管控他人麦克风/摄像头"}</li>
             {/* <li>语音转写：入会后在顶栏开启，实时字幕可在「字幕」面板查看</li> */}
             <li>请勿开 VPN，否则页面可能会无法加载</li>
           </ul>
