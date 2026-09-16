@@ -829,18 +829,25 @@ button.pj-join-btn.primary:active { transform: translateY(1px); box-shadow: 0 4p
    模糊背景(.spot-bg)仍全屏铺底, 所以留出来的空隙是柔光而不是黑边, 观感无缝。
 
    顶部 166px = 缩略条 top(60) + 瓦片高(168*9/16≈95) + 上下留白。
-   底部 85px = 工具条 bottom(16) + 工具条高(~57) + 留白。工具条是绝对定位悬浮在舞台
-   之上的, 舞台本身 inset:0 一直铺到视口底; 这里若留 0, 内容下沿就钻进工具条底下,
-   表现为"共享画面只露了一部分"(共享的是别人的整个桌面, 少一行任务栏都算没显示全)。
+   底部 85px  = 工具条 bottom(16) + 工具条高(60) + 留白 9。(工具条高固定, 与视口无关)
 
-   两个易踩的坑:
-   - 必须写 width/height: auto。基础样式 .spot-fg 是 width/height:100%, 与 inset 同时
-     存在属过约束(right/bottom 被忽略), 变成"整体下移但仍是整屏高"。
-   - 不要为此改成 object-fit: cover。cover 会按宽铺满并裁掉上下 —— 正是用户明确不要的
-     (「宽度不一定铺满, 但高度一定要跟共享屏幕一致」)。contain 在收窄后的盒子里按高度
-     等比缩放, 画面完整、居中、左右留柔光, 就是想要的效果。 */
-.stage.speaker.has-strip .spot-fg,
-.stage.speaker.has-strip .spot-avatar { inset: 166px 12px 85px; width: auto; height: auto; }
+   ⚠️ 这里必须用 calc 显式给宽高, 不能写 width/height: auto —— 这是本项目踩了最久的坑:
+   `.spot-fg` 是 <video>, 属于**替换元素(replaced element)**。按 CSS 规范, 绝对定位的替换
+   元素在 width/height 为 auto 时取**固有尺寸**(视频原始的 1920x1080), inset 的 left/right
+   完全不参与计算。于是元素恒定 1920x1080 挂在 top:166 上, 一路超出视口, 用户只看到画面
+   的上半截 —— 症状就是"只展示了对方屏幕的一部分"。用 Playwright 量过: 视口 660 高时
+   `.spot-fg` 的 rect 是 top:166 / bottom:1246, 而缩略条底 162.5、工具条顶 584, 全被压。
+   改成 calc 后 rect 为 166..575, 与两条均无重叠。
+
+   object-fit 保持 contain: 盒子按可用高度撑满, 画面按高度等比缩放 → 整屏完整、居中,
+   左右空出的部分由全屏模糊背景补成柔光。刻意不用 cover —— cover 会铺满宽度并裁掉上下,
+   与需求正相反(「宽度不一定铺满, 但高度一定要跟共享屏幕一致」)。 */
+.stage.speaker.has-strip .spot-avatar { inset: 166px 12px 85px; }
+.stage.speaker.has-strip .spot-fg {
+  top: 166px; right: 12px; bottom: 85px; left: 12px;
+  width: calc(100% - 24px);     /* 100% 减去 left+right */
+  height: calc(100% - 251px);   /* 100% 减去 top(166) + bottom(85) */
+}
 
 /* 右下角常显的构建版本号(取自 frontend/version.json): 用来确认"浏览器跑的是哪一版"。
    刻意做得很淡且 pointer-events:none —— 只是排障线索, 不参与任何交互、不挡按钮。 */
