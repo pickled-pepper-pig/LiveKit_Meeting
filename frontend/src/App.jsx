@@ -22,6 +22,16 @@ function generateRoomName() {
 // 恢复时把此开关改回 true 重新构建即可。
 const SHOW_AUDIT_ENTRY = false;
 
+// 构建版本(页面右下角常显): 排查"改完却不生效"时, 第一件要确认的就是浏览器跑的是哪一版 ——
+// 前端产物在容器内构建(镜像内没有 .git, 拿不到 commit), 所以这里手工维护。
+// **每次发布时把它更新为本次发布的 commit 短 hash**(与 docs/服务器更新流程.md 的发布步骤配套)。
+const BUILD_VERSION = "6d81ec8";
+
+/** 右下角常显的构建版本标记。刻意做成 pointer-events:none, 不挡任何操作。 */
+function BuildStamp() {
+  return <div className="build-stamp" title="当前前端构建版本(commit)">build {BUILD_VERSION}</div>;
+}
+
 export default function App() {
   // 支持邀请链接 ?room=xxx 直达指定会议室; 否则默认就是随机房间名
   // (等价于进页即点一次 🎲 —— 固定默认房名会让不同会议的人撞进同一房间)
@@ -142,16 +152,27 @@ export default function App() {
             <button type="button" onClick={() => location.reload()}>立即更新</button>
           </div>
         )}
+        <BuildStamp />
       </>
     );
   }
 
   if (view === "history") {
-    return <MeetingHistory identity={identity} onBack={() => setView("join")} />;
+    return (
+      <>
+        <MeetingHistory identity={identity} onBack={() => setView("join")} />
+        <BuildStamp />
+      </>
+    );
   }
 
   if (view === "audit") {
-    return <AuditLogView onBack={() => setView("join")} />;
+    return (
+      <>
+        <AuditLogView onBack={() => setView("join")} />
+        <BuildStamp />
+      </>
+    );
   }
 
   const meetingActive = roomStatus?.active ?? false;
@@ -290,6 +311,7 @@ export default function App() {
           </ul>
         </div>
       </form>
+      <BuildStamp />
     </div>
   );
 }

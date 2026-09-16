@@ -833,6 +833,15 @@ button.pj-join-btn.primary:active { transform: translateY(1px); box-shadow: 0 4p
 .stage.speaker.has-strip .spot-fg,
 .stage.speaker.has-strip .spot-avatar { inset: 166px 12px 0; width: auto; height: auto; }
 
+/* 右下角常显的构建版本标记(commit 短 hash): 用来确认"浏览器跑的是哪一版"。
+   刻意做得很淡且 pointer-events:none —— 只是排障线索, 不参与任何交互、不挡按钮。 */
+.build-stamp {
+  position: fixed; right: 8px; bottom: 6px; z-index: 4;
+  font-size: 11px; line-height: 1;
+  color: rgba(255, 255, 255, .3);
+  pointer-events: none; user-select: none;
+}
+
 /* ---------- 底部悬浮工具栏 ---------- */
 .toolbar {
   position: absolute;
