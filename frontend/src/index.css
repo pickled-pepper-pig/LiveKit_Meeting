@@ -824,16 +824,25 @@ button.pj-join-btn.primary:active { transform: translateY(1px); box-shadow: 0 4p
 .fs-tile .hand-badge { width: 20px; height: 20px; font-size: 11px; }
 .fs-tile .pin-btn { width: 24px; height: 24px; }
 
-/* 顶部缩略条存在时(舞台挂 has-strip): 清晰前景/头像整体下移为其让位,
-   共享/演讲内容不被缩略条盖住; 模糊背景仍全屏铺底, 观感无缝。
-   166px = 缩略条 top(60) + 瓦片高(168*9/16≈95) + 上下留白。
-   必须把 width/height 归 auto: .spot-fg 原本是 width/height:100%, 与 inset 同时存在
-   属过约束(right/bottom 会被忽略), 结果是"整体下移但仍是整屏高", 底边超出舞台被裁掉
-   —— 表现为共享画面只显示了一半。 */
-.stage.speaker.has-strip .spot-fg,
-.stage.speaker.has-strip .spot-avatar { inset: 166px 12px 0; width: auto; height: auto; }
+/* 顶部缩略条 / 底部工具条存在时(舞台挂 has-strip): 清晰前景/头像被关进这两条之间
+   的可视区, 共享/演讲内容必须**整屏完整可见** —— 上下都不许被悬浮条压住。
+   模糊背景(.spot-bg)仍全屏铺底, 所以留出来的空隙是柔光而不是黑边, 观感无缝。
 
-/* 右下角常显的构建版本标记(commit 短 hash): 用来确认"浏览器跑的是哪一版"。
+   顶部 166px = 缩略条 top(60) + 瓦片高(168*9/16≈95) + 上下留白。
+   底部 85px = 工具条 bottom(16) + 工具条高(~57) + 留白。工具条是绝对定位悬浮在舞台
+   之上的, 舞台本身 inset:0 一直铺到视口底; 这里若留 0, 内容下沿就钻进工具条底下,
+   表现为"共享画面只露了一部分"(共享的是别人的整个桌面, 少一行任务栏都算没显示全)。
+
+   两个易踩的坑:
+   - 必须写 width/height: auto。基础样式 .spot-fg 是 width/height:100%, 与 inset 同时
+     存在属过约束(right/bottom 被忽略), 变成"整体下移但仍是整屏高"。
+   - 不要为此改成 object-fit: cover。cover 会按宽铺满并裁掉上下 —— 正是用户明确不要的
+     (「宽度不一定铺满, 但高度一定要跟共享屏幕一致」)。contain 在收窄后的盒子里按高度
+     等比缩放, 画面完整、居中、左右留柔光, 就是想要的效果。 */
+.stage.speaker.has-strip .spot-fg,
+.stage.speaker.has-strip .spot-avatar { inset: 166px 12px 85px; width: auto; height: auto; }
+
+/* 右下角常显的构建版本号(取自 frontend/version.json): 用来确认"浏览器跑的是哪一版"。
    刻意做得很淡且 pointer-events:none —— 只是排障线索, 不参与任何交互、不挡按钮。 */
 .build-stamp {
   position: fixed; right: 8px; bottom: 6px; z-index: 4;
