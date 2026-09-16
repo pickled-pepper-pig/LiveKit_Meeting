@@ -218,15 +218,13 @@ export default function App() {
               🎲
             </button>
           </div>
-          {/* 受邀进入: 说明为什么房间名不能改 */}
-          {roomLocked && (
-            <div className="pj-room-lock">已通过邀请链接进入，房间已固定，直接入会即可</div>
-          )}
-          {/* 该房间已在开会: 明确告诉后来者这不是"创建", 直接进就行 */}
-          {meetingActive && (
-            <div className="pj-room-live">
-              <span className="dot" />
-              该会议正在进行中 · 已有 {roomStatus.participants} 人加入，直接入会即可
+          {/* 状态一行说完: 🔒受邀锁定 / ● 进行中新(替代原两行长文提示) */}
+          {(roomLocked || meetingActive) && (
+            <div className="pj-room-status">
+              {roomLocked && <span title="通过邀请链接进入，房间已固定">🔒 房间已固定</span>}
+              {meetingActive && (
+                <span className="live"><span className="dot" />进行中 · {roomStatus.participants} 人</span>
+              )}
             </div>
           )}
         </div>

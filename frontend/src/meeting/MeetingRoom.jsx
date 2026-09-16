@@ -135,8 +135,6 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   const [localVideo, setLocalVideo] = useState(null);
   const [camOn, setCamOn] = useState(camOnInit); // 创建页可选择入会时不带摄像头
   const [sharing, setSharing] = useState(false);
-  // 共享引导条是否已被关掉(每次开始共享时重新出现, 见 stopShare)
-  const [shareHintOff, setShareHintOff] = useState(false);
   // 本次共享的是哪种源: "monitor"=整个屏幕 / "window" / "browser" / ""=浏览器没给
   const [shareSurface, setShareSurface] = useState("");
   // 本地共享开始时间(通过 attributes 广播, 全员按同一规则选出同一个焦点)
@@ -1462,7 +1460,6 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     screenPubRef.current = null;
     sharingAtRef.current = 0;
     setSharing(false);
-    setShareHintOff(false);
     setShareSurface("");
     try {
       await room.localParticipant.setAttributes({ sharingAt: "" });
@@ -1887,35 +1884,47 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     ...remotes.filter((r) => r.handRaised).map((r) => ({ identity: r.identity, color: avColor(r.identity) })),
   ];
 
-  // ---- 视觉流条目(画廊/filmstrip/焦点 统一数据源) ----
+  // ---- 视觉流条目(画廊/filmstrip/焦点 统一数据源): 一人一格 ----
+  // 屏幕共享并入本人瓦片(共享时该格直接显示共享画面), 不再产生"同一人两个方框"。
   const isScreen = (t) => t.kind === "video" && t.source === SRC_SCREEN && t.isSubscribed && t.track;
   const camOf = (r) =>
     r.tracks.find((t) => t.kind === "video" && t.source !== SRC_SCREEN && t.isSubscribed && t.track && !t.track.isMuted);
   const micMutedOf = (r) => !!r.tracks.find((t) => t.kind === "audio" && t.isSubscribed && t.track?.isMuted);
 
   const entries = [];
-  // 自己: 摄像头 + 共享
   // 说话状态一律取「服务端判定 ∪ 本地电平判定」的并集: 服务端判定(ActiveSpeakersChanged)
   // 按固定上行音量算, 对低增益设备失灵; 本地电平判定覆盖不到对端发错设备之类的情况。
   // 本端电平来自链路A的 worklet, 远端电平来自浏览器侧 AnalyserNode(见上方远端检测)。
   const selfSpeaking = speakingIds.has(identity) || selfSpeakingByLevel;
+  // 共享源若包含本会议页, 本端渲染它就会无限镜像(钉钉之所以没有, 是原生客户端能把自家窗口
+  // 从采集里抠掉; Web 做不到)。所以:
+  //   - "monitor"/"window"/""(无法判断): 按"可能包含本页面"处理, 本端**不渲染**自己的共享内容
+  //     —— 自己那格退回摄像头/头像 + 「共享中」标记(他人视角照常看到共享画面);
+  //   - "browser"(标签页): Chrome 因 selfBrowserSurface:"exclude" 不会让选当前页, 选的是别的
+  //     标签页, 不含本页面, 放心渲染。
+  const selfScreenTrack = screenPubRef.current?.track ?? null;
+  const selfShareMirrored = Boolean(selfScreenTrack) && shareSurface !== "browser";
   entries.push({
-    key: `${identity}:c`, identity, self: true,
-    track: camOn && localVideo ? localVideo : null,
-    hand: handRaised, micMuted: muted, sharing, speaking: selfSpeaking,
+    key: identity, identity, self: true,
+    track: camOn && localVideo ? localVideo : (selfShareMirrored ? null : selfScreenTrack),
+    screen: Boolean(selfScreenTrack) && !selfShareMirrored,
+    hand: handRaised, micMuted: muted, sharing, sharingAt: sharingAtRef.current || 0, speaking: selfSpeaking,
   });
-  if (screenPubRef.current?.track) {
-    entries.push({ key: `${identity}:s`, identity, self: true, screen: true, track: screenPubRef.current.track, hand: handRaised, micMuted: muted, sharing: true, sharingAt: sharingAtRef.current || 0, speaking: selfSpeaking });
-  }
   for (const r of remotes) {
     const cam = camOf(r);
     // 服务端判定 ∪ 本地电平判定; 焦点(dominantIdentity)另有防抖, 不受这里影响
     const speaking = speakingIds.has(r.identity) || remoteSpeakingIds.has(r.identity);
     // 远端音轨需显式挂到 <audio> 才会发声(livekit-client 不自动挂载) -> RemoteAudioSink 消费
     const audioPub = r.tracks.find((t) => t.kind === "audio" && t.isSubscribed && t.track);
-    entries.push({ key: `${r.identity}:c`, identity: r.identity, track: cam ? cam.track : null, audioTrack: audioPub?.track ?? null, hand: r.handRaised, micMuted: micMutedOf(r), sharing: false, speaking });
     const st = r.tracks.find(isScreen);
-    if (st) entries.push({ key: `${r.identity}:s`, identity: r.identity, screen: true, track: st.track, hand: r.handRaised, micMuted: micMutedOf(r), sharing: true, sharingAt: r.sharingAt || 0, speaking });
+    // 共享中: 这一格直接显示共享画面(一人一格, 不再另立"屏幕共享格")
+    entries.push({
+      key: r.identity, identity: r.identity,
+      track: st ? st.track : (cam ? cam.track : null),
+      audioTrack: audioPub?.track ?? null,
+      screen: Boolean(st),
+      hand: r.handRaised, micMuted: micMutedOf(r), sharing: Boolean(st), sharingAt: r.sharingAt || 0, speaking,
+    });
   }
   // 字幕面板「正在说话…」提示条的数据源: 与瓦片描边完全同口径的并集(服务端 ∪ 本地电平)。
   // 独立于 entries 计算, 避免自/共享两条重复条目混进提示条。
@@ -1925,17 +1934,9 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     if (speakingIds.has(r.identity) || remoteSpeakingIds.has(r.identity)) speakingNow.push(r.identity);
   }
 
-  // 共享源若包含本会议页, 本端渲染它就会无限镜像(钉钉之所以没有, 是原生客户端能把自家窗口
-  // 从采集里抠掉; Web 做不到)。所以:
-  //   - "monitor"/"window"/""(无法判断): 按"可能包含本页面"处理, 本端**不渲染**共享内容 ——
-  //     主画面给参会人/主说话人, 顶部只留自己带「共享中」标记的参会格, 和钉钉一致;
-  //   - "browser"(标签页): Chrome 因 selfBrowserSurface:"exclude" 不会让选当前页, 选的是别的
-  //     标签页, 不含本页面, 放心走主画面大图。
-  const selfShare = entries.find((e) => e.self && e.screen) ?? null;
-  const selfShareMirrored = Boolean(selfShare) && shareSurface !== "browser";
-
   // 焦点优先级: 钉选 > 共享中(Jitsi 语义, 全员一致) > 主说话人(自动) > 首个远端 > 自己
-  const sharers = entries.filter((e) => e.screen && !(selfShareMirrored && e.self));
+  // (一人一格后 screen=true 的条目即"正在共享的那个人"; 本端镜像屏蔽已在建条目时处理)
+  const sharers = entries.filter((e) => e.screen);
   const latestSharer = sharers.length
     ? sharers.reduce((a, b) =>
         b.sharingAt > a.sharingAt || (b.sharingAt === a.sharingAt && b.identity > a.identity) ? b : a
@@ -1966,10 +1967,8 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     setPinnedKey((cur) => (cur === key ? null : key));
   }, []);
 
-  // 降级为小窗时, 把自己的共享条目从缩略条/画廊里去掉(它已在右下角小窗里预览, 顶部再放一个
-  // 只会多一层小镜像)。自己的摄像头格保留。
-  const hiddenSelfShare = selfShareMirrored && selfShare ? selfShare.key : null;
-  const galleryItems = hiddenSelfShare ? entries.filter((e) => e.key !== hiddenSelfShare) : entries;
+  // 一人一格后无需再剔除条目
+  const galleryItems = entries;
   // 钉钉式: 顶部一排展示全员(含大画面成员)
   const stripItems = galleryItems;
 
@@ -2078,8 +2077,8 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
         </div>
       </header>
 
-      {/* 舞台 */}
-      <main className={`stage ${layout}`}>
+      {/* 舞台(有顶部缩略条时挂 has-strip: 清晰前景/头像为其让位, 共享内容不被盖住) */}
+      <main className={`stage ${layout}${stripItems.length > 0 && layout === "speaker" ? " has-strip" : ""}`}>
         {layout === "speaker" && focus && (
           <Spotlight
             entry={focus}
@@ -2129,21 +2128,6 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
             <Tile key={e.key} entry={e} strip pinned={pinnedKey === e.key} onPin={() => togglePin(e.key)} />
           ))}
         </aside>
-      )}
-
-      {/* 共享引导: 仅在本端不渲染共享画面(钉钉同款)时出现, 解释"为什么看不到自己的共享"
-          并给出"让参会人也干净"的办法; 共享标签页时全屏大图无镜像, 无需解释。
-          关掉后本次共享不再出现, 下次共享重新提示。 */}
-      {selfShareMirrored && !shareHintOff && (
-        <div className="share-hint">
-          <ScreenIcon size={14} />
-          <span>
-            共享的<b>{shareSurface === "monitor" ? "整个屏幕" : shareSurface === "window" ? "这个窗口" : "画面"}</b>里包含本页面，
-            本端显示就必然屏幕套屏幕，故本端<b>不显示</b>共享画面（和钉钉一致，他人正常可见）；想让参会人也看不到本页面：
-            点浏览器提示条的<b>隐藏</b>（共享窗口时可用），或改选<b>不含本页面的窗口 / 标签页</b>、接第二块显示器。
-          </span>
-          <button className="share-hint-x" title="知道了" onClick={() => setShareHintOff(true)}>✕</button>
-        </div>
       )}
 
       {/* 底部悬浮工具栏 */}
