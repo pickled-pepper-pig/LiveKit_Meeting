@@ -10,12 +10,21 @@ description: "确定并推进思澜智能会议(livikit_meeting)的版本号并�
 
 ## 版本号的唯一来源
 
-`frontend/package.json` 的 `version` 字段 —— **只此一处**，不要在别处再写版本号：
+`frontend/version.json` 的 `version` 字段 —— **只此一处**，不要在别处再写版本号：
+
+```json
+{ "version": "2.2.0" }
+```
 
 - 前端页面右下角常显的 `v2.2.0` 就是它（[App.jsx](../../../frontend/src/App.jsx) 里
-  `import { version as APP_VERSION } from "../package.json"`，vite 构建期内联）。
-- 容器内构建也能读到（`Dockerfile.app` 已 `COPY frontend/`），不存在"镜像里读不到"的问题。
-- `package.json` 的 `version` 与 git tag `v<version>` 必须一致。
+  `import { version as APP_VERSION } from "../version.json"`，vite 构建期内联）。
+- `version.json` 的 `version` 与 git tag `v<version>` 必须一致。
+
+> **为什么不用 `frontend/package.json` 的 version**：`infra/app/Dockerfile.app` 在
+> **装依赖之前**就 `COPY frontend/package.json`，改它会让 `npm ci` 那层缓存失效 ——
+> 于是**每次发版都要重新联网拉全部依赖**，而服务器容器内访问 npm registry 常超时
+> （实测两次 `exit code: 146 / ETIMEDOUT`，发版直接失败）。
+> `version.json` 落在 `COPY frontend/`（在 `npm ci` 之后）里，改它不触发重装依赖。
 
 > 为什么不用 commit hash：hash 无法表达"这次改动有多大"，也不便对外沟通。
 > 为什么不用后端各服务的 package.json：那四个恒为 `0.1.0`，不随发布变动，不参与发版。
@@ -66,11 +75,11 @@ description: "确定并推进思澜智能会议(livikit_meeting)的版本号并�
    ```
    注意：看的是**提交的语义**，不是文件改了多少行。
 
-3. **写入唯一来源**：改 `frontend/package.json` 的 `version` 为新版本号。
+3. **写入唯一来源**：改 `frontend/version.json` 的 `version` 为新版本号。
 
 4. **提交**（版本号单独一个 commit，便于回溯）：
    ```bash
-   git add frontend/package.json
+   git add frontend/version.json
    git commit -m "chore(release): v2.3.0"
    ```
 
@@ -99,7 +108,7 @@ description: "确定并推进思澜智能会议(livikit_meeting)的版本号并�
 ## 硬性约束
 
 - **不猜版本号**：永远从上表规则 + 提交历史推出来；推不出来就先看 `git describe --tags`。
-- **只改一处**：`frontend/package.json`。别在 App.jsx、README、后端 package.json 里各写一份。
+- **只改一处**：`frontend/version.json`。别在 App.jsx、README、后端 package.json 里各写一份。
 - **tag 与 version 一致**，且都推 `gitlab`（`origin` 是 GitHub 备份，服务器拉不到）。
 - 版本号 commit 用 `chore(release):` 前缀 —— 它本身不该触发升位（否则每次发版又推高一位）。
 - 已经推出去的版本号**不重写**，发错了就再发一个更高版本。

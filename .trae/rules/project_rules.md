@@ -43,8 +43,9 @@
 - 凡是要**发布/部署到服务器**、**改版本号**、**打 tag**，动手前必须先读
   `.trae/skills/livikit-release/SKILL.md`，按它从提交历史推出正确的 SemVer —— 版本号
   必须是推导出来的，不能随手取。
-- 版本号唯一来源是 `frontend/package.json` 的 `"version"`（页面右下角常显 `vX.Y.Z`），
-  **只改这一处**，并打同名的 `v<版本>` tag。
+- 版本号唯一来源是 `frontend/version.json` 的 `"version"`（页面右下角常显 `vX.Y.Z`），
+  **只改这一处**，并打同名的 `v<版本>` tag。刻意不放 `frontend/package.json`：那是 `npm ci`
+  的缓存键，改它会让每次发版都重新联网拉全量依赖，服务器容器内 npm 常超时。
 
 ## 6. 改完前端"不生效"时先看右下角版本号
 

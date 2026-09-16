@@ -8,11 +8,13 @@ import MeetingHistory from "./meeting/MeetingHistory.jsx";
 import AuditLogView from "./meeting/AuditLogView.jsx";
 import { startUpdateCheck } from "./core/updateCheck.js";
 import silanLogo from "./assets/silan.png";
-// 页面右下角常显的构建版本: 唯一来源是 frontend/package.json 的 "version"(构建期内联),
-// 不手写、不另立一处 —— 容器内构建同样能读到(见 infra/app/Dockerfile.app), 不会两处对不上。
+// 页面右下角常显的构建版本: 唯一来源是 frontend/version.json(构建期内联), 不手写、不另立一处。
+// 刻意不放 package.json: Dockerfile.app 在装依赖**之前**就 COPY 了 package.json,
+// 改它会让 `npm ci` 那层缓存失效、每次发版都要重新联网拉依赖(服务器容器内 npm 常超时失败);
+// version.json 落在 `COPY frontend/` 之后, 改它不会带出重装依赖。
 // 排查"改完却不生效"时先看这一行: 版本没变就是浏览器跑了旧包, 不必怀疑代码。
 // 发版时如何确定下一个版本号, 见 skill: livikit-release。
-import { version as APP_VERSION } from "../package.json";
+import { version as APP_VERSION } from "../version.json";
 
 // 随机生成 10 位小写字母+数字组合的房间名
 function generateRoomName() {
