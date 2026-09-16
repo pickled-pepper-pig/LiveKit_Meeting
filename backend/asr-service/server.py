@@ -146,12 +146,23 @@ class Cfg:
     #   (远讲/噪声)的情况; 分布本身没有区分度(std 过小)时不动。
     # 两层都只作用于**归属判决**; 第一档的冻结门控仍用 SPK_SIM_THRESHOLD, 不在此动。
     # 换声纹模型(SPK_MODEL_ID)后 μ/σ 会重攒, 头几段自动退回全局阈值, 无需重标自适应参数。
+    # 双峰自适应(2026-09-16): 单峰 μ−kσ 的失效面是"多人共用同一采集端" —— 陌生人
+    # self 分数(实测 0.5x)被过低阈值接纳进统计, 把 μ 拉低、阈值跌破全局线, 所有段
+    # 并入首个说话人(线上「全场说话人1」事故)。该场景窗口内分数是清晰双峰(本人 0.8x
+    # / 他人 0.5x), 在线 2-means 检出簇间分界后直接用它做归属阈值即天然切人; 未检出
+    # (单人连续分布)退回 μ−kσ 原方案。检出条件刻意收紧(每簇 >= bimodal_min、簇均值差
+    # >= bimodal_gap), 单人设备正常波动(σ≈0.03~0.06)到不了这个量级, 不会误触发。
     spk_adapt_self: bool = os.getenv("SPK_ADAPT_SELF", "true") == "true"
     spk_adapt_min: int = int(os.getenv("SPK_ADAPT_MIN", "8"))        # 可信 self 分数少于该数不启用第一层
     spk_adapt_max: int = int(os.getenv("SPK_ADAPT_MAX", "30"))       # 参与统计的最近可信 self 分数条数
     spk_adapt_k: float = float(os.getenv("SPK_ADAPT_K", "2.5"))      # 阈值 = μ - k·σ
     spk_adapt_floor: float = float(os.getenv("SPK_ADAPT_FLOOR", "0.35"))  # 安全钳位: 再差也不低于
     spk_adapt_ceil: float = float(os.getenv("SPK_ADAPT_CEIL", "0.60"))    # 安全钳位: 再好也不高于
+    # 双峰分支(检出双峰时)的钳位放宽到 0.80: 实测分界在 0.73~0.78, 旧 0.60 上限会把它
+    # 压回去, 等于没修。
+    spk_adapt_bimodal_ceil: float = float(os.getenv("SPK_ADAPT_BIMODAL_CEIL", "0.80"))  # 双峰分支钳位上限
+    spk_adapt_bimodal_min: int = int(os.getenv("SPK_ADAPT_BIMODAL_MIN", "5"))           # 每簇最少段数
+    spk_adapt_bimodal_gap: float = float(os.getenv("SPK_ADAPT_BIMODAL_GAP", "0.10"))    # 簇均值最小间距
     diar_z_norm: bool = os.getenv("DIAR_Z_NORM", "true") == "true"   # 第二层总开关
     diar_z_min: float = float(os.getenv("DIAR_Z_MIN", "1.0"))        # best 须超出其余质心均值多少个 σ
 
@@ -536,14 +547,63 @@ def spk_key(room, participant):
     return (room or "", participant or "")
 
 
-def _adapt_thr_from(scores, base):
-    """μ − k·σ 及设备钳位(见 Cfg 里 spk_adapt_* 注释块)。调用方须已持 _spk_lock。
+def _bimodal_boundary(arr):
+    """一维在线 2-means 双峰检测 -> 返回两簇分界(簇均值中点), 未检出双峰返回 None。
 
+    用多个初始化起点各收敛一轮, 取簇内平方和最小的结果(避免单起点陷入坏局部最优)。
+    判据(全部满足才算"确实双峰", 见 Cfg 里 spk_adapt_bimodal_* 注释):
+      * 每簇样本数 >= spk_adapt_bimodal_min(默认 5)  —— 段太少只是噪声, 不是第二人
+      * 簇均值差 >= spk_adapt_bimodal_gap(默认 0.10) —— 两簇必须真的分开,
+        单人设备正常波动(σ≈0.03~0.06)到不了这个量级
+    """
+    n = arr.size
+    if n < CFG.spk_adapt_bimodal_min * 2:
+        return None
+    lo, hi = float(arr.min()), float(arr.max())
+    if hi - lo < CFG.spk_adapt_bimodal_gap * 1.5:
+        return None
+    best = None  # (簇内平方和, 分界)
+    for f_lo, f_hi in ((0.25, 0.75), (0.35, 0.80), (0.45, 0.90)):
+        a, b = lo + (hi - lo) * f_lo, lo + (hi - lo) * f_hi
+        ga = gb = None
+        for _ in range(50):
+            mid = (a + b) / 2
+            ga = arr[arr <= mid]
+            gb = arr[arr > mid]
+            if ga.size == 0 or gb.size == 0:
+                break
+            na, nb = float(ga.mean()), float(gb.mean())
+            if abs(na - a) < 1e-7 and abs(nb - b) < 1e-7:
+                break
+            a, b = na, nb
+        if ga is None or gb is None or \
+           ga.size < CFG.spk_adapt_bimodal_min or gb.size < CFG.spk_adapt_bimodal_min:
+            continue
+        if abs(float(ga.mean()) - float(gb.mean())) < CFG.spk_adapt_bimodal_gap:
+            continue
+        inertia = float(np.sum((ga - float(ga.mean())) ** 2) + np.sum((gb - float(gb.mean())) ** 2))
+        if best is None or inertia < best[0]:
+            best = (inertia, (float(ga.mean()) + float(gb.mean())) / 2)
+    return best[1] if best else None
+
+
+def _adapt_thr_from(scores, base):
+    """双峰自适应归属阈值(见 Cfg 里 spk_adapt_* 注释块)。调用方须已持 _spk_lock。
+
+    先对窗口内可信 self 分数做双峰检测(_bimodal_boundary):
+      * 检出双峰(两簇各 >= bimodal_min、簇均值差 >= bimodal_gap) -> 用簇间分界做
+        归属阈值, 钳位放宽到 SPK_ADAPT_BIMODAL_CEIL。这是"多人共用同一采集端"的
+        形态(实测 0.5x 与 0.8x 两簇): 陌生人段不再"够像本人就并入", 而是另立新册
+        —— 正是「全场都识别成说话人1」事故的切分修复。
+      * 未检出(单人连续分布) -> 退回 μ − k·σ 与设备钳位(原方案, 行为不变)。
     总开关关闭或可信样本不足 -> 原样返回 base, 行为与自适应引入前逐字节相同。
     """
     if not CFG.spk_adapt_self or len(scores) < CFG.spk_adapt_min:
         return base
     arr = np.array(scores, dtype=np.float64)
+    boundary = _bimodal_boundary(arr)
+    if boundary is not None:
+        return min(max(boundary, CFG.spk_adapt_floor), CFG.spk_adapt_bimodal_ceil)
     return min(max(float(arr.mean()) - CFG.spk_adapt_k * float(arr.std()),
                    CFG.spk_adapt_floor), CFG.spk_adapt_ceil)
 

@@ -483,6 +483,88 @@ q_low = unit(0) * 0.3 + unit(1) * 0.1 + unit(3) * np.sqrt(1 - 0.09 - 0.01)
 ok("在册不足 3 册 -> 没有参照系, 不启用 z 归一(前两个人冷启动行为不变)",
    server.diarize_assign(k("z4"), "A", q_low)[0] == "A·说话人3")
 
+# ============ [12] 第一层增强: 双峰自适应(多人共用同一采集端) ============
+# 单峰 μ−kσ 方案的失效面(线上「全场说话人1」事故, 2026-09-16 ublzdlbtap 实测 91 分):
+# 陌生人 self 分数(0.5x)被过低阈值接纳进统计 -> μ 被拉低 -> 阈值跌破全局线 -> 所有段
+# 并入首个说话人。该场景窗口内分数是清晰双峰(本人 0.8x / 他人 0.5x), 2-means 直接检出
+# 簇间分界做归属阈值 —— 陌生人段从此够不到阈值, 另立新册。
+print("\n[12] 第一层增强: 双峰自适应")
+reset()
+dev = server.spk_key("bm", "A")
+
+bimodal_scores = [0.90, 0.93, 0.55, 0.88, 0.52, 0.86, 0.58, 0.91, 0.53, 0.57]
+server._spk_traj[dev] = mk_traj(bimodal_scores)
+lo_m = sum(sorted(bimodal_scores)[:5]) / 5
+hi_m = sum(sorted(bimodal_scores)[5:]) / 5
+thr = server.spk_device_thr(dev)
+ok("双峰检出 -> 阈值取簇间分界(两簇均值中点)",
+   abs(thr - (lo_m + hi_m) / 2) < 1e-9, f"{thr:.3f} vs {(lo_m+hi_m)/2:.3f}")
+ok("双峰分界突破旧钳位上限 0.60(放宽到 SPK_ADAPT_BIMODAL_CEIL)",
+   thr > server.CFG.spk_adapt_ceil and thr <= server.CFG.spk_adapt_bimodal_ceil,
+   f"{thr:.3f}")
+
+# 分界超出钳位上限 -> 钳到 BIMODAL_CEIL(不无脑跟着两簇走)
+high_b = [0.63, 0.98, 0.64, 0.97, 0.65, 0.96, 0.66, 0.99, 0.67, 0.95]  # 低簇~0.65 / 高簇~0.97
+server._spk_traj[dev] = mk_traj(high_b)
+ok("双峰分界高于 BIMODAL_CEIL -> 钳到上限",
+   server.spk_device_thr(dev) == server.CFG.spk_adapt_bimodal_ceil,
+   f"{server.spk_device_thr(dev):.3f}")
+
+# 单人窄分布(正常设备 σ≈0.03~0.06) -> 双峰不触发, 退回原方案 μ−kσ(行为不变)
+tight = [0.72, 0.75, 0.70, 0.74, 0.76, 0.71, 0.73, 0.77, 0.72, 0.75]
+server._spk_traj[dev] = mk_traj(tight)
+arr = np.array(tight, dtype=np.float64)
+expect = min(max(arr.mean() - server.CFG.spk_adapt_k * arr.std(),
+                 server.CFG.spk_adapt_floor), server.CFG.spk_adapt_ceil)
+ok("单人窄分布 -> 不判双峰, 退回 μ−kσ 原方案",
+   abs(server.spk_device_thr(dev) - expect) < 1e-9,
+   f"{server.spk_device_thr(dev):.3f} vs {expect:.3f}")
+
+# 一簇样本不足(8 本人 + 2 路人) -> 不判双峰: 零星几句不像本人, 只是噪声不是第二人
+sparse = [0.90, 0.92, 0.55, 0.88, 0.91, 0.87, 0.56, 0.89, 0.93, 0.86]
+server._spk_traj[dev] = mk_traj(sparse)
+arr = np.array(sparse, dtype=np.float64)
+expect = min(max(arr.mean() - server.CFG.spk_adapt_k * arr.std(),
+                 server.CFG.spk_adapt_floor), server.CFG.spk_adapt_ceil)
+ok("单簇不足 bimodal_min -> 不判双峰(防把零星低分当第二人)",
+   abs(server.spk_device_thr(dev) - expect) < 1e-9, f"{server.spk_device_thr(dev):.3f}")
+
+# ============ [13] 双峰自适应端到端: 「全场说话人1」事故的切分回归 ============
+# 与 [10] 同一条 cos=0.5 的路人段: 单峰方案靠"好麦阈值抬到 0.60"挡; 双峰方案面对
+# 真实事故形态(两簇分数已混在一条轨迹里)直接切人 —— 低簇段另立新册, 不再并入
+# 说话人1。这正好是用户线上会议 ublzdlbtap 的实际场景。
+print("\n[13] 双峰自适应端到端: 混流轨迹不再全归说话人1")
+reset()
+_M3 = {0.1: _owner, 0.4: _stranger}
+
+
+def fake3(seg):
+    for mk, vv in _M3.items():
+        if abs(float(seg[0]) - mk) < 1e-6:
+            return vv
+    return None
+
+
+_原嵌入3 = server.compute_spk_embedding
+server.compute_spk_embedding = fake3
+server._spk_traj[server.spk_key("mix", "A")] = mk_traj(bimodal_scores)  # 事故形态: 两簇已混入轨迹
+s3 = {"spk_key": server.spk_key("mix", "A"), "diar_key": k("mix", "M"),
+      "spk_mode": "diarize", "label": "A"}
+out = []
+for audio in (a_own, a_own, a_str):
+    sg = {"text": "x", "audio": audio}
+    asyncio.run(server.attach_spk_self(s3, sg))
+    out.append(sg)
+ok("本人段不受双峰阈值影响(归回说话人1)",
+   out[0].get("spk_label") == "A·说话人1" and out[1].get("spk_label") == "A·说话人1",
+   f"{out[0].get('spk_label')} / {out[1].get('spk_label')}")
+ok("陌生人段在混流轨迹上另立说话人2(不再并入说话人1)",
+   out[2].get("spk_label") == "A·说话人2", str(out[2].get("spk_label")))
+ok("路人段(0.5)不进入双峰统计(接纳线=双峰分界)",
+   0.5 not in list(server._spk_traj[server.spk_key("mix", "A")]["scores"]),
+   str(list(server._spk_traj[server.spk_key("mix", "A")]["scores"])))
+server.compute_spk_embedding = _原嵌入3
+
 reset()
 print(f"\n===== {PASS}/{PASS + FAIL} 通过 =====")
 sys.exit(1 if FAIL else 0)
