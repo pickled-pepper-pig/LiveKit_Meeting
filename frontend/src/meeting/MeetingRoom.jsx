@@ -1972,6 +1972,22 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     setPinnedKey((cur) => (cur === key ? null : key));
   }, []);
 
+  // 同一时刻只允许一人共享: 有人比我更晚开始共享 -> 自动停掉我的共享(后开者胜, 与钉钉一致)。
+  // 判定口径与焦点完全同源(sharingAt 由 participant attributes 广播, 全员算出同一结果):
+  // 每个客户端各自收敛到"最新那个共享"—— A 本地把自己下架、B 保留, 两端自然看到同一画面,
+  // 不需要额外加"抢占"信令。并列(同一毫秒)时用 identity 比大小, 与焦点排序的 tie-break 一致,
+  // 否则两边都可能判自己该停, 互相把对方顶掉。
+  useEffect(() => {
+    if (!sharing) return;
+    const mine = sharingAtRef.current || 0;
+    const newer = sharers.find(
+      (s) => !s.self && (s.sharingAt > mine || (s.sharingAt === mine && s.identity > identity))
+    );
+    if (!newer) return;
+    stopShare();
+    showState(`${newer.identity} 开始了共享，已自动停止你的屏幕共享`, 4000);
+  }, [sharing, sharers.map((s) => `${s.key}:${s.sharingAt}`).join(","), identity, stopShare, showState]);
+
   // 一人一格后无需再剔除条目
   const galleryItems = entries;
   // 钉钉式: 顶部一排展示全员(含大画面成员)
@@ -2090,8 +2106,6 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
             hasStrip={stripItems.length > 0}
             pinned={pinnedKey === focus.key}
             onUnpin={() => setPinnedKey(null)}
-            selfSharing={sharing}
-            onStopShare={stopShare}
           />
         )}
 
@@ -2563,9 +2577,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
 
 // 演讲者大画面: 轨道自身模糊铺底 + 清晰前景(Jitsi 式无黑边体验)
 // hasStrip: 顶部有 filmstrip 时, 右上角按钮下移避开缩略条
-// selfSharing: 本端正在共享。当大画面是**别人**时额外给一个"停止共享"按钮 ——
-//   否则 A 自己还在共享、画面已切到 B 的共享, 想停掉自己的共享得去底部工具栏找。
-function Spotlight({ entry, hasStrip, pinned, onUnpin, selfSharing, onStopShare }) {
+function Spotlight({ entry, hasStrip, pinned, onUnpin }) {
   const isOff = !entry.track || (entry.track.isMuted && !entry.screen);
   const wrapRef = useRef(null);
   const [isFs, setIsFs] = useState(false);
@@ -2624,17 +2636,6 @@ function Spotlight({ entry, hasStrip, pinned, onUnpin, selfSharing, onStopShare 
           onClick={toggleFs}
         >
           {isFs ? <FullExitIcon size={15} /> : <FullIcon size={15} />}
-        </button>
-      )}
-      {/* 我正在共享, 但大画面是别人 -> 给一个直接停掉自己共享的入口 */}
-      {selfSharing && !entry.self && (
-        <button
-          className="spot-stop-btn"
-          style={{ top: actionTop + 38 }}
-          title="停止共享我的屏幕"
-          onClick={onStopShare}
-        >
-          <ScreenIcon size={14} /> 停止我的共享
         </button>
       )}
     </div>

@@ -732,22 +732,6 @@ button.pj-join-btn.primary:active { transform: translateY(1px); box-shadow: 0 4p
 .tile:hover .pin-btn { opacity: 1; }
 .pin-btn.pinned-on { opacity: 1; color: var(--pin); background: rgba(0, 0, 0, .7); }
 
-/* 「停止我的共享」(大画面正被别人的共享占据, 但自己还在共享时的直达入口)。
-   刻意用警示色而不是普通悬浮按钮的灰: 它是一个"会造成状态变更"的动作, 且此时
-   用户的注意力都在别人的画面上, 需要一眼可见。 */
-.spot-stop-btn {
-  position: absolute; right: 10px;
-  z-index: 3;
-  display: flex; align-items: center; gap: 6px;
-  padding: 6px 11px;
-  border-radius: 8px;
-  background: rgba(0, 0, 0, .62);
-  color: #fff;
-  font-size: 12.5px;
-  border: 0;
-}
-.spot-stop-btn:hover { background: var(--danger); }
-
 .avatar-box {
   width: 100%; height: 100%;
   display: grid; place-items: center;
