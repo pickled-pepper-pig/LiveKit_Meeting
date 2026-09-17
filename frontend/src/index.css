@@ -732,6 +732,22 @@ button.pj-join-btn.primary:active { transform: translateY(1px); box-shadow: 0 4p
 .tile:hover .pin-btn { opacity: 1; }
 .pin-btn.pinned-on { opacity: 1; color: var(--pin); background: rgba(0, 0, 0, .7); }
 
+/* 「停止我的共享」(大画面正被别人的共享占据, 但自己还在共享时的直达入口)。
+   刻意用警示色而不是普通悬浮按钮的灰: 它是一个"会造成状态变更"的动作, 且此时
+   用户的注意力都在别人的画面上, 需要一眼可见。 */
+.spot-stop-btn {
+  position: absolute; right: 10px;
+  z-index: 3;
+  display: flex; align-items: center; gap: 6px;
+  padding: 6px 11px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, .62);
+  color: #fff;
+  font-size: 12.5px;
+  border: 0;
+}
+.spot-stop-btn:hover { background: var(--danger); }
+
 .avatar-box {
   width: 100%; height: 100%;
   display: grid; place-items: center;
@@ -771,13 +787,23 @@ button.pj-join-btn.primary:active { transform: translateY(1px); box-shadow: 0 4p
   transform: scale(1.18);
 }
 .spot-fg {
-  position: absolute; inset: 0;
-  width: 100%; height: 100%;
+  position: absolute;
+  /* 可视区由变量给出, 默认铺满。用变量而非直接写 inset, 是为了让"大画面全屏"能一键归零 ——
+     全屏元素(.spot-wrap.is-fs)离 .spot-fg 更近, 它设的值按 CSS 变量就近继承规则胜出,
+     不需要去比特异性(直接写 inset 就得用更长的选择器, 实测 3 个类压不过 4 个类)。 */
+  top: var(--spot-top, 0px); right: var(--spot-right, 0px);
+  bottom: var(--spot-bottom, 0px); left: var(--spot-left, 0px);
+  /* 必须显式给宽高: <video> 是替换元素, auto 会退回固有尺寸(视频原始的 1920x1080),
+     inset 的 left/right 完全不参与计算 —— 表现就是画面只露出上半截。 */
+  width: calc(100% - var(--spot-right, 0px) - var(--spot-left, 0px));
+  height: calc(100% - var(--spot-top, 0px) - var(--spot-bottom, 0px));
   object-fit: contain;
   background: transparent;
 }
 .spot-avatar {
-  position: absolute; inset: 0;
+  position: absolute;
+  top: var(--spot-top, 0px); right: var(--spot-right, 0px);
+  bottom: var(--spot-bottom, 0px); left: var(--spot-left, 0px);
   display: grid; place-items: center;
 }
 .spot-wrap > .tag {
@@ -831,22 +857,33 @@ button.pj-join-btn.primary:active { transform: translateY(1px); box-shadow: 0 4p
    顶部 166px = 缩略条 top(60) + 瓦片高(168*9/16≈95) + 上下留白。
    底部 85px  = 工具条 bottom(16) + 工具条高(60) + 留白 9。(工具条高固定, 与视口无关)
 
-   ⚠️ 这里必须用 calc 显式给宽高, 不能写 width/height: auto —— 这是本项目踩了最久的坑:
-   `.spot-fg` 是 <video>, 属于**替换元素(replaced element)**。按 CSS 规范, 绝对定位的替换
-   元素在 width/height 为 auto 时取**固有尺寸**(视频原始的 1920x1080), inset 的 left/right
-   完全不参与计算。于是元素恒定 1920x1080 挂在 top:166 上, 一路超出视口, 用户只看到画面
-   的上半截 —— 症状就是"只展示了对方屏幕的一部分"。用 Playwright 量过: 视口 660 高时
-   `.spot-fg` 的 rect 是 top:166 / bottom:1246, 而缩略条底 162.5、工具条顶 584, 全被压。
-   改成 calc 后 rect 为 166..575, 与两条均无重叠。
+   ⚠️ 两个坑(都真踩过, 用 Playwright 量出来的):
+   1. 必须给 .spot-fg 显式宽高(见上面 .spot-fg 里的 calc), 不能写 auto —— 它是 <video>,
+      属**替换元素**, auto 会退回固有尺寸(视频原始的 1920x1080), 于是恒定挂在 top:166 上
+      一路超出视口, 用户只看到画面**上半截**。实测视口 660 高时 rect 是 166..1246。
+   2. 覆盖这类规则要注意特异性: `.stage.speaker.has-strip .spot-fg` 有 4 个类,
+      写 3 个类的选择器压不过。所以全屏态改用 CSS 变量覆盖(见下), 不比特异性。
+
+   实测: 视口 660 高时 .spot-fg 的 rect 为 166..575, 缩略条底 162.5、工具条顶 584, 无重叠。
 
    object-fit 保持 contain: 盒子按可用高度撑满, 画面按高度等比缩放 → 整屏完整、居中,
    左右空出的部分由全屏模糊背景补成柔光。刻意不用 cover —— cover 会铺满宽度并裁掉上下,
    与需求正相反(「宽度不一定铺满, 但高度一定要跟共享屏幕一致」)。 */
-.stage.speaker.has-strip .spot-avatar { inset: 166px 12px 85px; }
-.stage.speaker.has-strip .spot-fg {
-  top: 166px; right: 12px; bottom: 85px; left: 12px;
-  width: calc(100% - 24px);     /* 100% 减去 left+right */
-  height: calc(100% - 251px);   /* 100% 减去 top(166) + bottom(85) */
+.stage.speaker.has-strip {
+  --spot-top: 166px;
+  --spot-right: 12px;
+  --spot-bottom: 85px;
+  --spot-left: 12px;
+}
+
+/* 大画面全屏观看(点右上角 ⛶): 全屏元素就是 .spot-wrap 本身。
+   全屏后缩略条/工具条都是 .meet 的兄弟节点、不会进全屏, 所以留位必须归零, 否则
+   画面会缩在全屏区域中间、四周一片空白。
+   靠变量就近继承覆盖: .is-fs 直接挂在 .spot-wrap 上, 比 .stage 更靠近 .spot-fg,
+   于是它的值胜出 —— 不必去比特异性。 */
+.spot-wrap.is-fs {
+  --spot-top: 0px; --spot-right: 0px; --spot-bottom: 0px; --spot-left: 0px;
+  background: #000;
 }
 
 /* 右下角常显的构建版本号(取自 frontend/version.json): 用来确认"浏览器跑的是哪一版"。

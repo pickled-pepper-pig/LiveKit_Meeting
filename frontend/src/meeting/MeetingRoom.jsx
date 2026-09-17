@@ -1939,13 +1939,19 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   const dominantEntry = dominantIdentity
     ? entries.find((e) => e.identity === dominantIdentity && !e.screen)
     : null;
-  // 本端正在共享、且共享画面被镜像屏蔽时(见建条目处): 焦点留在"自己"这一格, 不跳到别人的
-  // 共享上 —— 否则 B 一边共享一边满屏看着 A 的共享, 观感就是"没顶掉 A"。
-  // (共享标签页时自己的共享格正常渲染, 已在 sharers 里按 sharingAt 取胜, 无需特殊处理)
+  // 本端自己的共享画面被屏蔽不渲染(见建条目处), 所以"自己"这一格只是个占位。
+  // 焦点该不该落在自己格, 与远端 sharer 用**同一把尺子** —— 共享开始时间:
+  //   - 只有自己在共享, 或自己比所有人都晚开始 -> 焦点在自己格;
+  //     否则 B 一边共享一边满屏看着 A 的共享, 观感就是"没顶掉 A";
+  //   - 有人比自己更晚开始共享 -> 焦点让给那个人(A 共享中也能立刻看到 B 刚开的共享)。
+  // 旧实现把"自己在共享"无条件排在 latestSharer 之前, 于是 A 共享后焦点被永久钉在自己格,
+  // B 再开共享也顶不上来 —— 这正是"A 看不到 B 的共享"的原因。
   const selfEntry = entries.find((e) => e.self) ?? null;
+  const selfSharingAt = selfShareMirrored ? (sharingAtRef.current || 0) : 0;
+  const selfIsLatestSharer = selfShareMirrored && selfSharingAt >= (latestSharer?.sharingAt ?? 0);
   const focus =
     entries.find((e) => e.key === pinnedKey) ??
-    (selfShareMirrored ? selfEntry : null) ??
+    (selfIsLatestSharer ? selfEntry : null) ??
     latestSharer ??
     dominantEntry ??
     entries.find((e) => !e.self && e.track) ??
@@ -2084,6 +2090,8 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
             hasStrip={stripItems.length > 0}
             pinned={pinnedKey === focus.key}
             onUnpin={() => setPinnedKey(null)}
+            selfSharing={sharing}
+            onStopShare={stopShare}
           />
         )}
 
@@ -2554,11 +2562,35 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
 /* ---------------- 舞台组件 ---------------- */
 
 // 演讲者大画面: 轨道自身模糊铺底 + 清晰前景(Jitsi 式无黑边体验)
-// hasStrip: 顶部有 filmstrip 时, 钉选按钮下移避开缩略条
-function Spotlight({ entry, hasStrip, pinned, onUnpin }) {
+// hasStrip: 顶部有 filmstrip 时, 右上角按钮下移避开缩略条
+// selfSharing: 本端正在共享。当大画面是**别人**时额外给一个"停止共享"按钮 ——
+//   否则 A 自己还在共享、画面已切到 B 的共享, 想停掉自己的共享得去底部工具栏找。
+function Spotlight({ entry, hasStrip, pinned, onUnpin, selfSharing, onStopShare }) {
   const isOff = !entry.track || (entry.track.isMuted && !entry.screen);
+  const wrapRef = useRef(null);
+  const [isFs, setIsFs] = useState(false);
+
+  // 全屏态只认"全屏的是本大画面"这一种 —— 卡片里还有个整页全屏(⋯ 菜单), 别混淆。
+  useEffect(() => {
+    const onFs = () => setIsFs(document.fullscreenElement === wrapRef.current);
+    document.addEventListener("fullscreenchange", onFs);
+    return () => document.removeEventListener("fullscreenchange", onFs);
+  }, []);
+  const toggleFs = useCallback(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    // 已在全屏(不论全屏的是谁) -> 先退出, 避免叠两层
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    else el.requestFullscreen().catch(() => {});
+  }, []);
+
+  // 按钮纵向起点: 全屏时没有缩略条, 贴回顶部
+  const actionTop = isFs ? 12 : (hasStrip ? 170 : 66);
+  // 只有远端大画面才谈得上全屏 / 停自己的共享(自己那格本是占位, 全屏无意义)
+  const showFs = !entry.self;
+
   return (
-    <div className="spot-wrap">
+    <div className={`spot-wrap${isFs ? " is-fs" : ""}`} ref={wrapRef}>
       {!isOff && (
         <>
           <video className="spot-bg" autoPlay playsInline muted />
@@ -2580,8 +2612,29 @@ function Spotlight({ entry, hasStrip, pinned, onUnpin }) {
       </span>
       {entry.hand && <span className="hand-badge">✋</span>}
       {pinned && (
-        <button className="pin-btn pinned-on" style={{ opacity: 1, top: hasStrip ? 170 : 66, right: 10 }} title="取消钉选" onClick={onUnpin}>
+        <button className="pin-btn pinned-on" style={{ opacity: 1, top: actionTop, right: 10 }} title="取消钉选" onClick={onUnpin}>
           <PinIcon size={15} />
+        </button>
+      )}
+      {showFs && (
+        <button
+          className="pin-btn"
+          style={{ opacity: 1, top: actionTop, right: pinned ? 48 : 10 }}
+          title={isFs ? "退出全屏 (Esc)" : "全屏观看"}
+          onClick={toggleFs}
+        >
+          {isFs ? <FullExitIcon size={15} /> : <FullIcon size={15} />}
+        </button>
+      )}
+      {/* 我正在共享, 但大画面是别人 -> 给一个直接停掉自己共享的入口 */}
+      {selfSharing && !entry.self && (
+        <button
+          className="spot-stop-btn"
+          style={{ top: actionTop + 38 }}
+          title="停止共享我的屏幕"
+          onClick={onStopShare}
+        >
+          <ScreenIcon size={14} /> 停止我的共享
         </button>
       )}
     </div>
@@ -2918,6 +2971,8 @@ const MoreIcon = ({ size = 20 }) => svg(size, <><circle cx="5" cy="12" r="1.4" f
 const LayoutIcon = ({ size = 20 }) => svg(size, <><rect x="3" y="4" width="8" height="7" rx="1.5" /><rect x="13" y="4" width="8" height="7" rx="1.5" /><rect x="3" y="13" width="8" height="7" rx="1.5" /><rect x="13" y="13" width="8" height="7" rx="1.5" /></>);
 const PinIcon = ({ size = 16 }) => svg(size, <><path d="M12 16v6" /><path d="M8 4h8l-1 6 3 2H6l3-2-1-6z" /></>);
 const FullIcon = ({ size = 17 }) => svg(size, <><path d="M4 9V4h5" /><path d="M20 9V4h-5" /><path d="M4 15v5h5" /><path d="M20 15v5h-5" /></>);
+// "退出全屏": 四角箭头朝内(与 FullIcon 特意反相, 一眼区分当前状态)
+const FullExitIcon = ({ size = 17 }) => svg(size, <><path d="M9 4v5H4" /><path d="M15 4v5h5" /><path d="M9 20v-5H4" /><path d="M15 20v-5h5" /></>);
 const KbdIcon = ({ size = 17 }) => svg(size, <><rect x="2" y="6" width="20" height="12" rx="2" /><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8" /></>);
 const PowerIcon = ({ size = 17 }) => svg(size, <><path d="M12 3v9" /><path d="M18.4 6.6a9 9 0 1 1-12.8 0" /></>);
 const CaretUpIcon = ({ size = 14 }) => svg(size, <polyline points="5 14 12 8 19 14" />);
