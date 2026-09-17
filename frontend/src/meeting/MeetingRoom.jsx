@@ -2598,7 +2598,7 @@ function Spotlight({ entry, hasStrip, pinned, onUnpin }) {
 
   // 按钮纵向起点: 全屏时没有缩略条, 贴回顶部
   const actionTop = isFs ? 12 : (hasStrip ? 170 : 66);
-  // 只有远端大画面才谈得上全屏 / 停自己的共享(自己那格本是占位, 全屏无意义)
+  // 自己的画面是占位格(本端不渲染自家共享), 全屏无意义 -> 只在看别人的画面时给全屏按钮
   const showFs = !entry.self;
 
   return (
@@ -2623,21 +2623,26 @@ function Spotlight({ entry, hasStrip, pinned, onUnpin }) {
           </>}
       </span>
       {entry.hand && <span className="hand-badge">✋</span>}
-      {pinned && (
-        <button className="pin-btn pinned-on" style={{ opacity: 1, top: actionTop, right: 10 }} title="取消钉选" onClick={onUnpin}>
-          <PinIcon size={15} />
-        </button>
-      )}
-      {showFs && (
-        <button
-          className="pin-btn"
-          style={{ opacity: 1, top: actionTop, right: pinned ? 48 : 10 }}
-          title={isFs ? "退出全屏 (Esc)" : "全屏观看"}
-          onClick={toggleFs}
-        >
-          {isFs ? <FullExitIcon size={15} /> : <FullIcon size={15} />}
-        </button>
-      )}
+      {/* 右上角操作区: 用 flex 排一行, 免得靠 right 像素猜宽度(带文字的按钮宽度是变的) */}
+      <div className="spot-actions" style={{ top: actionTop }}>
+        {pinned && (
+          <button className="pin-btn pinned-on" title="取消钉选" onClick={onUnpin}>
+            <PinIcon size={15} />
+          </button>
+        )}
+        {/* 全屏观看常显且带文字: 图标太隐晦, 用户压根不知道能全屏(见问题反馈)。
+            自己的画面是占位格, 全屏无意义, 故只在看别人的画面时出现。 */}
+        {showFs && (
+          <button
+            className="fs-btn"
+            title={isFs ? "退出全屏 (Esc)" : "全屏观看"}
+            onClick={toggleFs}
+          >
+            {isFs ? <FullExitIcon size={15} /> : <FullIcon size={15} />}
+            <span>{isFs ? "退出全屏" : "全屏观看"}</span>
+          </button>
+        )}
+      </div>
     </div>
   );
 }

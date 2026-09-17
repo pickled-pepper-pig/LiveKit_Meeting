@@ -732,6 +732,35 @@ button.pj-join-btn.primary:active { transform: translateY(1px); box-shadow: 0 4p
 .tile:hover .pin-btn { opacity: 1; }
 .pin-btn.pinned-on { opacity: 1; color: var(--pin); background: rgba(0, 0, 0, .7); }
 
+/* 大画面右上角操作区(钉选 / 全屏观看)。
+   放 flex 行而不是各自绝对定位: 带文字的按钮宽度随文案变(全屏观看/退出全屏),
+   用 right 像素去错开必然对不齐。 */
+.spot-actions {
+  position: absolute; right: 10px;
+  z-index: 3;
+  display: flex; align-items: center; gap: 8px;
+}
+/* 进了 flex 行就不该再绝对定位(否则会飞出容器) */
+.spot-actions .pin-btn { position: static; opacity: 1; }
+
+/* 全屏观看按钮: 常显 + 带文字。纯图标太隐晦 —— 反馈里用户根本没发现能全屏。
+   用主题青色 + 半透明底: 在黑视频上足够醒目, 又不至于像告警那样抢戏。 */
+.fs-btn {
+  display: flex; align-items: center; gap: 6px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, .22);
+  background: rgba(0, 0, 0, .6);
+  color: #fff;
+  font-size: 12.5px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background .15s, border-color .15s;
+}
+.fs-btn:hover { background: var(--accent); border-color: var(--accent); }
+/* 全屏时按钮自身别被全屏的纯黑背景吞掉, 保持可点可见 */
+.spot-wrap.is-fs .spot-actions { z-index: 5; }
+
 .avatar-box {
   width: 100%; height: 100%;
   display: grid; place-items: center;
