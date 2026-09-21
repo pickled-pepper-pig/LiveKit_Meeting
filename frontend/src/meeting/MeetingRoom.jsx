@@ -1475,7 +1475,14 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       // 被采集、又被本页面渲染, 就成了无限镜像 —— 共享单个标签页时 Chrome 天然剔除,
       // 所以只有共享窗口/整屏才复现。不支持此选项的浏览器会按 IDL 字典忽略未知成员。
       // 注意: livekit-client 2.22.x 的 createLocalScreenTracks 直接返回 Array<LocalTrack>
-      const res = await createLocalScreenTracks({ audio: false, selfBrowserSurface: "exclude" });
+      // contentHint:"text" —— 共享的内容几乎全是审批表单/文档(静态高密度小字), 这个取值让
+      // Chrome 优先保文字锐利度、主动降帧(规范里比 "detail" 更强的取向, 与 maxFramerate 取小)。
+      // 若以后出现"共享视频/动画演示"变卡, 把它退回 "detail" 即可(其余参数不用动)。
+      const res = await createLocalScreenTracks({
+        audio: false,
+        selfBrowserSurface: "exclude",
+        contentHint: "text",
+      });
       tracks = Array.isArray(res) ? res : (res?.videoTracks ?? []);
     } catch (err) {
       console.warn("[share] capture cancelled/failed", err);
@@ -1489,9 +1496,23 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
       return;
     }
     try {
+      // 画质关键三项, 都不用 SDK 默认值(默认是给"视频会议画面"调的, 共享文档会糊):
+      //  - simulcast:false        默认 true 会同时推 q/h/f 三层, 上行码率被摊薄; 关成单层全分辨率。
+      //  - maxBitrate             默认走 ScreenSharePresets.h1080fps15 = **2.5Mbps**(每帧不到 20KB),
+      //                           整屏小字表单最先丢的就是文字边缘高频细节 —— 这是"共享发虚"的主因。
+      //                           注意 preset 名里的 1080 并不做下采样(encoding 只含码率/帧率/优先级),
+      //                           所以 2K/4K 屏同样只给 2.5Mbps, 屏越高分糊得越明显。
+      //  - priority:"high"        默认 medium, 与摄像头轨同级抢上行带宽; 共享是当下主内容, 应优先保它。
+      // ⚠ 必须用 screenShareEncoding 而不是 videoEncoding: computeVideoEncodings 里对共享轨是
+      //   `if (isScreenShare) videoEncoding = options.screenShareEncoding` —— 无条件覆盖,
+      //   写 videoEncoding 会被静默忽略(不报错, 只是参数根本没生效)。
+      // 刻意不换 VP9/AV1: SDK 对「screenshare + SVC 编码器」会强制把 contentHint 改成
+      // 'motion'(源码自陈是 untested 的 workaround), 取向是牺牲细节换流畅, 对文字反而更糟。
       const pub = await room.localParticipant.publishTrack(vt, {
         source: SRC_SCREEN,
         name: "screen",
+        simulcast: false,
+        screenShareEncoding: { maxBitrate: 8_000_000, maxFramerate: 15, priority: "high" },
       });
       screenPubRef.current = pub;
       setSharing(true);
