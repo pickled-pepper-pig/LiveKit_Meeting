@@ -86,6 +86,7 @@ description: "确定并推进思澜智能会议(livikit_meeting)的版本号并�
 | v2.3.0 | MINOR | 新增全屏观看、焦点跟随最新共享者 | ✓ |
 | v2.4.0 | MINOR | 行为规则变更：同一时刻只允许一人共享 | ✓ |
 | v2.5.0 | ~~MINOR~~ | 全屏按钮改醒目+加文字 —— **实为 UI 打磨，应 PATCH** | ✗ 前缀误写 feat |
+| v2.5.1 | PATCH | 共享画面文字发糊：脱离 SDK 默认编码参数 | ✓ |
 
 > v2.5.0 升多了，但按硬性约束**不重写已推版本**，保留。它的教训已写进上面的判定标准。
 
@@ -150,6 +151,21 @@ description: "确定并推进思澜智能会议(livikit_meeting)的版本号并�
      | grep -oE 'index-[^"]*\.js' | head -1) | grep -o 'v2\.3\.0'
    ```
    或直接看页面右下角的 `v2.3.0`。
+
+   > ⚠ **验证命令必须打到服务器，别用本机 `localhost:18080`。**
+   > 开发机上通常也跑着一套同名栈（`infra/app/docker-compose.yml` + `scripts/start-all.sh`），
+   > 它的 18080 与服务器互不相干。用本机端口判"服务器发上去没有"，会得到完全相反的结论
+   > （实测踩过：本机查到 `active:false` 以为会议散了，其实那是本机的 LiveKit）。
+   > 正确写法：`ssh root@192.0.3.56 'curl -s http://localhost:18080/ ...'`。
+   > 更硬的核对是**比对产物 hash**：服务器上的 `index-*.js` 应与本地 `npm run build` 的一致。
+
+8. **发版前确认没有在跑的会议**（重启 plain-frontend 的代价）：
+   `plain-frontend` 同时代理 `/ws` → gateway，重启会掐断**链路A 的转写 WS**，正在说的话会丢
+   几秒且补不回来。媒体通话本身不受影响（WebRTC 直连 LiveKit）。
+   - 影响量级：客户端有退避重连 `[1s, 2s, 4s, 8s]`，且重连时带完整注册帧，**会自动恢复**；
+   - 判"有没有人在开会"要用**服务器**的 `GET /api/room-status?room=xxx`（它查的是真实 SFU），
+     并看网关 `[gate]` 日志最后一条的时间距现在多久 —— 别说"应该散了吧"。
+   - 构建可以先做（`docker compose build` 不动运行中的容器），只把最后那一下 `up -d` 留到空档。
 
 ## 硬性约束
 
