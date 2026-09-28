@@ -116,6 +116,17 @@ const HISTORY_MAX = Number(process.env.HISTORY_MAX ?? 500);
 
 const PORT = Number(process.env.TOKEN_SERVICE_PORT ?? 18890); // 18881 留给 LiveKit RTC TCP
 
+// ---- P1: 门户身份票(qiankun 嵌入模式)的兑换配置 ----
+// 门户(qiankun 主应用)把用户送进本系统的 iframe 时, 首载 URL 带 ?ticket=<一次性票>。
+// 前端把票转交本端点, 由本端点携 appSecret 找门户后端兑换成 PortalIdentity 快照回给前端
+// —— secret 只在本服务端, 前端/浏览器永远摸不到门户登录态(协议: qiankun 仓库
+// docs/subapp-identity.md; 接入指南: docs/subapp-integration-identity.md)。
+// 三项全配才启用; 缺任一项 = 端点 503(fail-closed), 与 AUDIT_VIEW_TOKEN 同一口径。
+// PORTAL_EXCHANGE_URL 是门户后端兑换端点的**完整 URL**(含 /prod-api 前缀)。
+const PORTAL_EXCHANGE_URL = (process.env.PORTAL_EXCHANGE_URL ?? "").trim();
+const PORTAL_APP_KEY = (process.env.PORTAL_APP_KEY ?? "meeting").trim();
+const PORTAL_APP_SECRET = (process.env.PORTAL_APP_SECRET ?? "").trim();
+
 // ---- Phase 5-A: 调用内部服务(:18882 / :18889)时附带的共享密钥 ----
 // 两端服务已改为"除 /health、/webhook 外必须带 x-internal-token"。
 // 本服务是它们的唯一合法调用方(代理 + 权限层), 故所有出站请求统一走 gwFetch。
@@ -197,6 +208,7 @@ const ENDPOINT_OF = {
   "/api/audit-logs": "audit_logs",
   "/api/capture-report": "capture_report",
   "/api/qa": "qa",
+  "/api/portal-identity": "portal_identity",
   "/api/qa-history": "qa_history",
   "/api/chat": "chat",
   "/api/chat-history": "chat_history",
@@ -1969,6 +1981,58 @@ async function handleRequest(req, res) {
       // 让 gateway 那边的日志区分得出来"是我们没配好"还是"这一轮该重试"
       console.error(`[summarize] #${meetingId} 抽取失败: ${e.message}`);
       return send(e.status ?? 502, { error: e.message });
+    }
+  }
+
+  // ---- P1: 门户身份票兑换(浏览器 → 本服务 → 门户后端) ----
+  // 前端从 URL 收到 ?ticket= 后转交这里; 本端点携 appSecret 找门户兑换。
+  // appKey/secret 错、票过期/已用、门户停用该应用……对前端一律 401 + portalCode,
+  // 不区分细节 —— 细节门户侧日志里有, 这里区分只会帮探测者画像。
+  if (url.pathname === "/api/portal-identity" && req.method === "POST") {
+    const send = (code, obj) => {
+      res.writeHead(code, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(obj));
+    };
+    // fail-closed: 三项配置缺一即拒。未配置的表现是前端拿不到身份、停在匿名态,
+    // 而不是拿假票也能换出档案 —— 与 AUDIT_VIEW_TOKEN 的开关语义一致。
+    if (!PORTAL_EXCHANGE_URL || !PORTAL_APP_KEY || !PORTAL_APP_SECRET) {
+      return send(503, { error: "门户身份未配置(PORTAL_EXCHANGE_URL/PORTAL_APP_KEY/PORTAL_APP_SECRET)" });
+    }
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    let payload = {};
+    try {
+      payload = JSON.parse(body || "{}");
+    } catch {
+      payload = {};
+    }
+    const ticket = String(payload.ticket ?? "").trim();
+    if (!ticket) return send(400, { error: "ticket is required" });
+    try {
+      const r = await fetch(PORTAL_EXCHANGE_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-App-Secret": PORTAL_APP_SECRET },
+        body: JSON.stringify({ appKey: PORTAL_APP_KEY, ticket }),
+        signal: AbortSignal.timeout(8000),
+      });
+      const j = await r.json().catch(() => ({}));
+      // 门户约定: HTTP 200 + body.code===200 才算成功, 档案在 data 里
+      if (r.ok && j.code === 200 && j.data) {
+        // 不记 ticket 本身(一次性凭证, 落日志等于留了一份可用副本)
+        console.log(`[portal-identity] 兑换成功 user=${j.data.userName} dept=${j.data.deptName ?? "-"}`);
+        return send(200, j.data);
+      }
+      // 业务拒绝(40101票无效/40102 key不匹配/40103停用/42901限流) → 401 + portalCode 原样透传;
+      // HTTP 层异常(5xx/网关页/解析不出 body) → 502: 那是门户侧故障, 不该和"票被拒"混为一谈
+      if (j.code && r.ok) {
+        console.warn(`[portal-identity] 兑换被拒 portalCode=${j.code}`);
+        return send(401, { error: "门户票据兑换失败", portalCode: j.code });
+      }
+      console.warn(`[portal-identity] 门户响应异常 http=${r.status} body.code=${j.code ?? "?"}`);
+      return send(502, { error: `门户响应异常(HTTP ${r.status})` });
+    } catch (e) {
+      console.error(`[portal-identity] 兑换异常: ${e.message}`);
+      return send(502, { error: `门户不可达: ${e.message}` });
     }
   }
 
