@@ -29,6 +29,10 @@ function generateRoomName() {
 // 恢复时把此开关改回 true 重新构建即可。
 const SHOW_AUDIT_ENTRY = false;
 
+// 门户身份票的防重复消费闸门(模块级, 跨 React 重挂载存活):
+// 票是一次性的, 同一张票换两次第二次必 401 —— StrictMode 双跑 / 组件重挂都靠它挡住。
+let portalTicketHandled = "";
+
 /** 右下角常显的构建版本标记。刻意做成 pointer-events:none, 不挡任何操作。 */
 function BuildStamp() {
   return <div className="build-stamp" title="当前前端构建版本">v{APP_VERSION}</div>;
@@ -45,9 +49,17 @@ export default function App() {
     }
   });
   const [identity, setIdentity] = useState(() => {
-    // 诊断/自动化用: ?identity=xxx 时跳过表单直接入房; 否则回填上次使用的用户名
+    // 诊断/自动化用: ?identity=xxx 时跳过表单直接入房; 否则回填上次使用的用户名。
+    // 门户(qiankun)嵌入预填走 ?name=xxx —— 只回填用户名、停在入会页,
+    // 与 ?identity= 的"直达入会"语义区分开(门户打开面板时不应立刻进会)。
     try {
-      return new URLSearchParams(location.search).get("identity") || localStorage.getItem("lm_identity") || "";
+      const q = new URLSearchParams(location.search);
+      return (
+        q.get("identity") ||
+        q.get("name") ||
+        localStorage.getItem("lm_identity") ||
+        ""
+      );
     } catch {
       return "";
     }
@@ -84,6 +96,40 @@ export default function App() {
       history.replaceState(null, "", u);
     } catch { /* 隐私模式等异常环境: 放弃同步, 不影响入会 */ }
   }, [view, roomName, roomLocked]);
+
+  // ---- P1: 门户身份票兑换(qiankun 嵌入模式首载) ----
+  // 门户在 iframe 首载/手动刷新前往 URL 注入一次性票(60s)。这里立刻经**自家后端**
+  // 兑换成 PortalIdentity 快照存 sessionStorage, 并 replaceState 清 URL —— 之后用户
+  // 复制地址、F5、截图都不会再泄漏票。快照无过期时间, 标签页开着就一直有效,
+  // 会议长会话因此与门户会话解耦(票换完即死, 不存在"开到一半票过期")。
+  // 兑换失败(票过期/门户没配)静默停在匿名态: 用户名照常走 ?name= 预填或手输。
+  useEffect(() => {
+    let cancelled = false;
+    try {
+      const ticket = new URLSearchParams(location.search).get("ticket");
+      if (!ticket || ticket === portalTicketHandled) return undefined;
+      portalTicketHandled = ticket;
+      // 先清 URL 再兑换: 兑换在途时用户复制/截图地址栏也不带票
+      const u = new URL(location.href);
+      u.searchParams.delete("ticket");
+      history.replaceState(null, "", u);
+      fetch("/api/portal-identity", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ticket }),
+      })
+        .then((r) => r.json())
+        .then((j) => {
+          if (cancelled || !j?.userName) return;
+          sessionStorage.setItem("portal_identity", JSON.stringify(j));
+          // 用户名已填(?name= 预填/手输)则不覆盖 —— 兑换只补空, 不抢用户的输入
+          setIdentity((prev) => prev || j.nickName || j.userName || "");
+        })
+        .catch(() => { /* 401(票过期/已用)或服务不可达: 保持匿名态即可 */ });
+    } catch { /* 隐私模式等: 放弃身份, 不影响入会 */ }
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // ---- 入会预探测: 该房间是否正在开会(第二、三个用户看到的是「加入会议」而非「创建会议」) ----
   // 只在创建页探测: 输入防抖 + 5s 轮询(同事可能刚开场, 按钮要自己会变)。
