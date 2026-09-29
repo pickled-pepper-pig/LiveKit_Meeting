@@ -124,8 +124,50 @@ const PORT = Number(process.env.TOKEN_SERVICE_PORT ?? 18890); // 18881 留给 Li
 // 三项全配才启用; 缺任一项 = 端点 503(fail-closed), 与 AUDIT_VIEW_TOKEN 同一口径。
 // PORTAL_EXCHANGE_URL 是门户后端兑换端点的**完整 URL**(含 /prod-api 前缀)。
 const PORTAL_EXCHANGE_URL = (process.env.PORTAL_EXCHANGE_URL ?? "").trim();
-const PORTAL_APP_KEY = (process.env.PORTAL_APP_KEY ?? "meeting").trim();
+// PORTAL_APP_KEY 取的是门户那一侧的**入口标识**(portal_menu 分组行的 entry_id, 门户按它签票),
+// 不是应用标识 meeting —— 门户 2026-09-29 把会议纪要的入口号从 meeting-sys 改成了 meeting_summary,
+// 两边必须逐字相同, 否则兑换一律被拒("应用未注册或未启用"), 嵌入模式静默退化成匿名态。
+// 故意**不给默认值**: 配了错号的表现是 401「未注册」, 没配的表现是下面那句 503「未配置」——
+// 让报错和真实原因对齐, 比兜一个可能过期的号更好排查。
+// 值写在 backend/token-service/.env（compose 的 env_file 会先读仓库根 .env 再读这份, 后者优先）。
+const PORTAL_APP_KEY = (process.env.PORTAL_APP_KEY ?? "").trim();
 const PORTAL_APP_SECRET = (process.env.PORTAL_APP_SECRET ?? "").trim();
+// ---- 兑换端点的来源校验白名单(接入方硬约束, 门户文档 §5) ----
+// 门户 2026-09-28 起把各家入口登记为**免凭证**: 兑换只认 appKey + 票, 多带的
+// X-App-Secret 被忽略。于是本端点唯一还能区分"自家前端 vs 内网任意调用方"的信号,
+// 只剩浏览器必然携带的 Origin(缺失时退到 Referer 的源)。漏了这道校验的后果是
+// "谁捡到一张泄漏的票, POST 到本端口就能换出那个用户的身份档案" —— 而票会出现在
+// iframe 首载 URL 里, 泄漏面比想象中大(日志、误粘贴、第三方脚本读 location.search)。
+// 取值 = 用户实际访问本系统用的 scheme://host(页面与 /api 同源, 经 plain-frontend 反代):
+//   9444 是门户 iframe 用的地址, 18443 是直连生产入口, 18080 是本机/服务器自测。
+// 换对外域名改这个环境变量即可, 不必动代码。
+// 刻意不拿 Host 头比对: 反代把 host 改写成了 localhost:18890(见 plain-frontend.cjs), 比了恒假。
+// 用 `||` 而非 `??`: 把变量配成空串= 用内置默认, 不是"关掉校验"—— 白名单为空会让
+// 每一次兑换都静默 403, 而症状只是"用户名没自动填", 极难归因到配置。
+const PORTAL_IDENTITY_ORIGINS = (
+  (process.env.PORTAL_IDENTITY_ORIGINS ?? "").trim()
+  || "https://192.168.65.25:9444,https://dify.silan.com:18443,http://localhost:18080,http://127.0.0.1:18080"
+)
+  .split(",")
+  .map((s) => s.trim().toLowerCase())
+  .filter(Boolean);
+
+/**
+ * 从请求头取"发起页的源"(scheme://host, 小写)。取不到返回空串。
+ * 只回源、绝不回原样的 Referer —— 那是完整 URL, 可能带着用户没清干净的 ?ticket=,
+ * 一旦进日志就等于留了一份可用副本。
+ */
+function requestOrigin(req) {
+  const o = String(req.headers.origin ?? "").trim().toLowerCase();
+  if (o) return o;
+  const ref = String(req.headers.referer ?? "").trim();
+  if (!ref) return "";
+  try {
+    return new URL(ref).origin.toLowerCase();
+  } catch {
+    return ""; // 畸形 Referer 按"无来源"处理
+  }
+}
 
 // ---- Phase 5-A: 调用内部服务(:18882 / :18889)时附带的共享密钥 ----
 // 两端服务已改为"除 /health、/webhook 外必须带 x-internal-token"。
@@ -1997,6 +2039,14 @@ async function handleRequest(req, res) {
     // 而不是拿假票也能换出档案 —— 与 AUDIT_VIEW_TOKEN 的开关语义一致。
     if (!PORTAL_EXCHANGE_URL || !PORTAL_APP_KEY || !PORTAL_APP_SECRET) {
       return send(503, { error: "门户身份未配置(PORTAL_EXCHANGE_URL/PORTAL_APP_KEY/PORTAL_APP_SECRET)" });
+    }
+    // 来源校验排在读 body 之前: 非自家前端的调用连"这张票有效吗"都不该被告知。
+    // 门户把本入口登记为免凭证后, 这道校验是本端点唯一的一次防线(见上面白名单注释)。
+    // 服务器上的自测要模拟它: curl -H 'Origin: http://localhost:18080' ...
+    const src = requestOrigin(req);
+    if (!PORTAL_IDENTITY_ORIGINS.includes(src)) {
+      console.warn(`[portal-identity] 拒绝来源不明的兑换请求 src=${src || "(无 Origin/Referer)"}`);
+      return send(403, { error: "forbidden" });
     }
     let body = "";
     for await (const chunk of req) body += chunk;
