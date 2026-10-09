@@ -1,4 +1,4 @@
-// livikit_meeting Phase 0 - Audio Normalizer
+// livekit_meeting Phase 0 - Audio Normalizer
 // 解耦采集端采样率: 无论 链路A(浏览器 48k/44.1k) 还是 链路B(Egress 48k),
 // 都统一归一为 ASR 需要的 16kHz mono PCM s16le。
 //

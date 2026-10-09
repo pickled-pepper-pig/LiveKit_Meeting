@@ -16,7 +16,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-/** 仓库根 livikit_meeting/ */
+/** 仓库根 livekit_meeting/ */
 export const REPO_ROOT = path.resolve(HERE, "..", "..");
 
 if (!process.env.INTERNAL_TOKEN) {

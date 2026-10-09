@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# livikit_meeting - 查看后台服务状态
+# livekit_meeting - 查看后台服务状态
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

@@ -38,10 +38,10 @@
 - Docker Hub 在本机不可达时，用 `--pull never` 以本地镜像启动。
 - 容器重启后若连不上 `livekit-redis`，多为 DNS 缓存失效，重启该依赖容器即可。
 
-## 5. 发版必须先读 skill: livikit-release
+## 5. 发版必须先读 skill: livekit-release
 
 - 凡是要**发布/部署到服务器**、**改版本号**、**打 tag**，动手前必须先读
-  `.trae/skills/livikit-release/SKILL.md`，按它从提交历史推出正确的 SemVer —— 版本号
+  `.trae/skills/livekit-release/SKILL.md`，按它从提交历史推出正确的 SemVer —— 版本号
   必须是推导出来的，不能随手取。
 - 版本号唯一来源是 `frontend/version.json` 的 `"version"`（页面右下角常显 `vX.Y.Z`），
   **只改这一处**，并打同名的 `v<版本>` tag。刻意不放 `frontend/package.json`：那是 `npm ci`

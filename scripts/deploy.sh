@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# livikit_meeting - 服务器端一键部署（在**服务器上**跑，不依赖 ssh 免密）
+# livekit_meeting - 服务器端一键部署（在**服务器上**跑，不依赖 ssh 免密）
 #
 # 用法:
 #   scripts/deploy.sh              # 预检 + 起基础设施栈 + 构建并起应用栈 + 验收

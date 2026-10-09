@@ -1,4 +1,4 @@
-// livikit_meeting Phase 0 - 链路B发起端 (事件驱动 / Webhook 版)
+// livekit_meeting Phase 0 - 链路B发起端 (事件驱动 / Webhook 版)
 //
 // 生产方向(文档 §六): 用 LiveKit Webhook 事件驱动 Track Egress,
 //   而不是管理员手动 `--room` 轮询。

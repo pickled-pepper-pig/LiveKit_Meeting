@@ -1,5 +1,5 @@
 -- ============================================================================
--- livikit_meeting - Track 1 转写持久化表结构 (SQL Server / T-SQL)
+-- livekit_meeting - Track 1 转写持久化表结构 (SQL Server / T-SQL)
 -- 目标库: 公司 SQL Server (Framework_Silan, 生产最终落库)
 -- 说明: 本 DDL 与 gateway 侧 MemoryTranscriptStore 字段一一对应,
 --       后续把内存实现替换为 SQL Server 实现时无需改表结构/调用方。

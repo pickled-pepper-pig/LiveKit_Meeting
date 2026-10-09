@@ -1,4 +1,4 @@
-// livikit_meeting Phase 0 - AEC 对照实验实时监控
+// livekit_meeting Phase 0 - AEC 对照实验实时监控
 // 用途:
 //   1) 订阅 /ws/audio?subscribe=1 实时打印每条 transcript(谁在说, 电平多少)
 //   2) 每 2s 轮询 /stats 显示链路A/B 的 bytes/active

@@ -1,5 +1,5 @@
 #!/bin/sh
-# livikit_meeting - 容器入口
+# livekit_meeting - 容器入口
 #
 # 唯一职责是 exec node。看着多余，但少了它会丢一件重要的事：
 # Docker 的 SIGTERM 只发给 PID 1。若这里是 sh 而 node 是它的子进程，容器被 stop 时

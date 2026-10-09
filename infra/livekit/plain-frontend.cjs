@@ -1,4 +1,4 @@
-// livikit_meeting - 免 CA 跨设备验证用纯 HTTP 前端服务 (配合 SSH 隧道)
+// livekit_meeting - 免 CA 跨设备验证用纯 HTTP 前端服务 (配合 SSH 隧道)
 // 背景: 第二台设备(尤其 Windows)给每个用户装 CA 不可行; 且浏览器只对 localhost 放行麦克风
 //       (安全上下文), http://IP 会拒绝 getUserMedia。
 // 方案: 第二台设备用 SSH 端口转发把本机 localhost:<port> 指到这台 Mac 的该服务,
@@ -12,7 +12,7 @@
 //                  使信令与页面同源, 远端设备只需一条隧道
 //   4) /ws/audio -> WebSocket 转发到 audio-gateway(18882), 支撑链路A PCM 直推 + 字幕订阅
 // 运行:
-//   NODE_PATH=/Users/apple/Projects/silan/meeting/livikit_meeting/backend/audio-gateway/node_modules \
+//   NODE_PATH=/Users/apple/Projects/silan/meeting/livekit_meeting/backend/audio-gateway/node_modules \
 //     node infra/livekit/plain-frontend.cjs
 const http = require("node:http");
 const net = require("node:net");

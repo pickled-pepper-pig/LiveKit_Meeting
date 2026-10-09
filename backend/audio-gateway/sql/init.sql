@@ -1,5 +1,5 @@
 -- ============================================================================
--- livikit_meeting - Phase 1-D 转写持久化初始化脚本 (SQL Server / Azure SQL Edge)
+-- livekit_meeting - Phase 1-D 转写持久化初始化脚本 (SQL Server / Azure SQL Edge)
 -- 目标库: 公司 SQL Server (生产) / Azure SQL Edge (本地 arm64 开发)
 --
 -- 执行方式:

@@ -1,4 +1,4 @@
-# livikit_meeting - infra/livekit 编排
+# livekit_meeting - infra/livekit 编排
 # 启动: docker compose -f infra/livekit/docker-compose.yml up -d
 # Phase 0 组件: LiveKit Server (SFU) + Redis + MinIO (Egress 落盘) + PostgreSQL
 # Egress 另行启停 (见下)，用于链路B的验证。
@@ -50,6 +50,8 @@ services:
       - "18500-18600:18500-18600/udp"   # RTC UDP(101 个端口; 防火墙需整段放行)
     volumes:
       - ./livekit.yaml:/etc/livekit.yaml:ro
+    # 现网(192.168.65.86)是生产机: 没有这条则宿主机重启后 SFU 不自启, 会议全体打不开。
+    restart: unless-stopped
 
   # ---- TLS 终结说明 ----
   # LiveKit v1.9 主服务器不支持原生 tls。
@@ -63,6 +65,7 @@ services:
       # redis 在容器内监听 6379(livekit/egress 都走服务名 livekit-redis:6379, 不经宿主机)。
       # 这里只是给宿主机留一条调试入口，故只改宿主侧。
       - "18380:6379"
+    restart: unless-stopped
 
   # ---- 链路B依赖：Egress 把音轨落盘/转发 ----
   # 按需启动: docker compose -f infra/livekit/docker-compose.yml up -d egress
@@ -109,6 +112,7 @@ services:
       - "18901:9001"
     volumes:
       - minio-data:/data
+    restart: unless-stopped
 
   # ---- PostgreSQL (会议/参会者/Transcript 元数据，Phase 1 起使用) ----
   postgres:

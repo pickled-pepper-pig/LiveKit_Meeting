@@ -164,12 +164,12 @@ let gwAuth = await start("gw-auth", GW, "src/index.js", GW_PORT, {
       return !m || !Number.isFinite(Number(m[1]));
     });
     ok("/metrics 每个样本行都是合法有限值", bad.length === 0, bad.slice(0, 3).join(" | "));
-    ok("/metrics 含 livikit_gateway_up 1", /^livikit_gateway_up 1$/m.test(body));
-    ok("/metrics 含链路A/B 两条带标签序列", /livikit_audio_link_active\{link="A"\}/.test(body) && /link="B"/.test(body));
-    ok("/metrics 含保留策略天数", /^livikit_audit_retention_days 365$/m.test(body));
+    ok("/metrics 含 livekit_gateway_up 1", /^livekit_gateway_up 1$/m.test(body));
+    ok("/metrics 含链路A/B 两条带标签序列", /livekit_audio_link_active\{link="A"\}/.test(body) && /link="B"/.test(body));
+    ok("/metrics 含保留策略天数", /^livekit_audit_retention_days 365$/m.test(body));
     // counter 必须单调: 累计值与"上一轮值"若混用同一个指标, 第二轮就会回退
     ok("/metrics counter 与上一轮值是不同指标",
-      /^livikit_audit_purge_deleted_total /m.test(body) && /^livikit_audit_purge_last_deleted /m.test(body));
+      /^livekit_audit_purge_deleted_total /m.test(body) && /^livekit_audit_purge_last_deleted /m.test(body));
     const dup = [...new Set(body.split("\n").filter((l) => l && !l.startsWith("#")).map((l) => l.split(" ")[0]))];
     ok("/metrics 无重复样本行", dup.length === body.split("\n").filter((l) => l && !l.startsWith("#")).length);
   }

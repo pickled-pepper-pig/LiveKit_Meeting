@@ -1,4 +1,4 @@
-# livikit_meeting - 应用服务编排 (Phase 5.5)
+# livekit_meeting - 应用服务编排 (Phase 5.5)
 #
 # 启动:
 #   cp infra/app/.env.example infra/app/.env    # 先按本机情况改
@@ -80,7 +80,7 @@ services:
 
   token-service:
     <<: *app-common
-    image: livikit-meeting/token-service:local
+    image: livekit-meeting/token-service:local
     build:
       <<: *node-build
       args:
@@ -133,7 +133,7 @@ services:
 
   gateway:
     <<: *app-common
-    image: livikit-meeting/audio-gateway:local
+    image: livekit-meeting/audio-gateway:local
     build:
       <<: *node-build
       args:
@@ -156,7 +156,7 @@ services:
       DB_PORT: ${DB_PORT:-18433}
       # 会中滚动摘要：本服务只负责判断"该摘一轮了"并把活派给 token-service(它才持有
       # LLM)。留空即整档关闭 —— 关闭不影响转写/字幕/落库，只让长会议问答退化成
-      # "只看最近若干条"。据此可用 /metrics 的 livikit_rolling_summary_enabled 自检。
+      # "只看最近若干条"。据此可用 /metrics 的 livekit_rolling_summary_enabled 自检。
       # 刻意不写 depends_on: token-service: gateway：二者会成环(token-service 已依赖
       # gateway)，而摘要派单失败本就是可重试的(游标不动，下一轮转写再触发)。
       TOKEN_SERVICE_HTTP: http://token-service:18890
@@ -175,7 +175,7 @@ services:
 
   egress-ctl:
     <<: *app-common
-    image: livikit-meeting/egress-ctl:local
+    image: livekit-meeting/egress-ctl:local
     build:
       <<: *node-build
       args:
@@ -235,7 +235,7 @@ services:
   # ============ ASR (Python / FunASR, CPU) ============
 
   asr-service:
-    image: livikit-meeting/asr-service:local
+    image: livekit-meeting/asr-service:local
     build:
       context: ../..
       dockerfile: infra/app/Dockerfile.asr
@@ -301,7 +301,7 @@ services:
 
   plain-frontend:
     <<: *app-common
-    image: livikit-meeting/plain-frontend:local
+    image: livekit-meeting/plain-frontend:local
     build:
       <<: *node-build
       args:
@@ -344,7 +344,7 @@ services:
   wss-proxy:
     <<: *app-common
     profiles: ["wss"]
-    image: livikit-meeting/wss-proxy:local
+    image: livekit-meeting/wss-proxy:local
     build:
       <<: *node-build
       args:

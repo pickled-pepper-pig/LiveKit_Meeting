@@ -1,4 +1,4 @@
-// livikit_meeting Phase 0 - Fake ASR
+// livekit_meeting Phase 0 - Fake ASR
 // 目的：验证媒体链路（participant -> track -> PCM -> transcript），
 //       不承担真实语音识别。真实 ASR (Paraformer-zh-streaming) Phase 1 接入。
 //

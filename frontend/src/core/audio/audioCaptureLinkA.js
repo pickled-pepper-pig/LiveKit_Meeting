@@ -1,4 +1,4 @@
-// livikit_meeting Phase 0 - 链路A: 客户端 WebSocket 直推 PCM
+// livekit_meeting Phase 0 - 链路A: 客户端 WebSocket 直推 PCM
 //
 // 关键设计(对应技术方案 §7.3 / 2.1):
 //   保证 ASR 消费的正是经过浏览器 AEC/NS/AGC 处理、且与 LiveKit 发布一致的

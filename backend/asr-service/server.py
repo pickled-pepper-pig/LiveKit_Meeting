@@ -1,4 +1,4 @@
-# livikit_meeting - ASR 服务 (从 jitsi/silan-asr-service 迁移)
+# livekit_meeting - ASR 服务 (从 jitsi/silan-asr-service 迁移)
 #
 # 双模型:
 #   - paraformer-zh-streaming: 本地 funasr 流式推理 (partial + 静音超时 final + ct-punc 标点)
@@ -365,7 +365,7 @@ def call_sensevoice_api(audio_np: np.ndarray):
     # 走到这里就是这次转写**丢了一段**: 本函数返回 None 时调用方直接不发 final,
     # 用户侧表现是"说了话但没字幕", 且现场不留任何可见痕迹(日志会被翻不到)。
     # 这是本服务唯一会静默丢内容的路径, 必须有一个能告警的计数器盯着。
-    metric_inc("livikit_asr_sv_api_errors_total",
+    metric_inc("livekit_asr_sv_api_errors_total",
                help_text="SenseVoice API calls that failed; each lost one transcript segment.")
     return None
 
@@ -376,6 +376,34 @@ _model_lock = threading.Lock()
 _streaming_model = None
 _punc_model = None
 
+# funasr 的简称 → ModelScope Hub id(抄自容器内 funasr/download/name_maps.py, 只列本服务用到的)
+_MS_HUB_IDS = {
+    "paraformer-zh-streaming": "iic/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-online",
+    "ct-punc": "iic/punc_ct-transformer_cn-en-common-vocab471067-large",
+}
+
+
+def model_kwargs(name: str) -> dict:
+    """离线优先: 权重已在 MODELSCOPE_CACHE 里就钉死本地目录, 否则按 Hub id 联网加载。
+
+    必须走 model_path 而不是把 model 换成路径, 两个原因:
+    1) model 是 funasr 的注册表键 —— 声纹模型的注册名就是 Hub id 本身(见容器内
+       funasr/models/eres2net/model.py 的 @tables.register("model_classes",
+       "iic/speech_eres2netv2_sv_zh-cn_16k-common")), 改成目录会报 not registered;
+    2) download_from_ms 的联网分支条件是 `not os.path.exists(model_or_path)
+       and "model_path" not in kwargs` —— 显式给了 model_path 就能整段跳过
+       snapshot_download, 一个网络包都不发。
+    无外网的机器(内网 192.168.65.86)少这一步会一直重试连 www.modelscope.cn 直到超时,
+    模型永远加载不出来(字幕全瞎)。目录不存在时行为与改动前完全一致。
+    """
+    hub_id = _MS_HUB_IDS.get(name, name)
+    local = os.path.join(os.environ.get("MODELSCOPE_CACHE", "/models"), "models", hub_id)
+    if os.path.isdir(local):
+        log.info(f"模型 {name} 钉住本地权重目录: {local}")
+        return {"model": name, "model_path": local}
+    log.info(f"模型 {name} 本地缓存缺失({local}), 按 Hub id 联网加载")
+    return {"model": name}
+
 
 def get_streaming_model():
     global _streaming_model
@@ -385,7 +413,7 @@ def get_streaming_model():
 
             log.info(f"加载流式模型 paraformer-zh-streaming (device={CFG.device})…")
             _streaming_model = AutoModel(
-                model="paraformer-zh-streaming",
+                **model_kwargs("paraformer-zh-streaming"),
                 disable_pbar=True,
                 disable_update=True,
                 device=CFG.device,
@@ -405,7 +433,10 @@ def get_punc_model():
 
                 log.info("加载标点模型 ct-punc…")
                 _punc_model = AutoModel(
-                    model="ct-punc", disable_pbar=True, disable_update=True, device=CFG.device
+                    **model_kwargs("ct-punc"),
+                    disable_pbar=True,
+                    disable_update=True,
+                    device=CFG.device,
                 )
                 log.info("ct-punc 加载完成")
             except Exception as e:
@@ -466,7 +497,10 @@ def get_spk_model():
 
                 log.info(f"加载声纹模型 {SPK_MODEL_ID} (device={CFG.device})…")
                 _spk_model = AutoModel(
-                    model=SPK_MODEL_ID, disable_pbar=True, disable_update=True, device=CFG.device
+                    **model_kwargs(SPK_MODEL_ID),
+                    disable_pbar=True,
+                    disable_update=True,
+                    device=CFG.device,
                 )
                 log.info("声纹模型加载完成")
             except Exception as e:
@@ -1205,7 +1239,7 @@ def metric_final(sess):
     # 的东西。取不到 kind 就归 unknown, 顶多这一条标签不准, 不该整段没了。
     kind = sess.get("kind")
     metric_inc(
-        "livikit_asr_final_segments_total",
+        "livekit_asr_final_segments_total",
         'model="sensevoice"' if kind == "sv" else 'model="paraformer"' if kind == "para" else 'model="unknown"',
         help_text=FINAL_HELP,
     )
@@ -1219,7 +1253,7 @@ async def run_infer(ex, fn, *args):
     try:
         return await asyncio.get_running_loop().run_in_executor(ex, fn, *args)
     finally:
-        metric_observe("livikit_asr_infer_duration_seconds", time.monotonic() - started, f'pool="{pool}"')
+        metric_observe("livekit_asr_infer_duration_seconds", time.monotonic() - started, f'pool="{pool}"')
 
 async def send(ws, obj):
     try:
@@ -1370,7 +1404,7 @@ async def handle_conn(ws):
                 # 拼错/新增取值都会让标签集合无界增长。真实模型名不一致的情况已有上面的
                 # "未知 asr_model" 告警覆盖, 不必靠指标标签留证据。
                 metric_inc(
-                    "livikit_asr_sessions_total",
+                    "livekit_asr_sessions_total",
                     f'model="{"sensevoice" if kind == "sv" else "paraformer"}"',
                     help_text="ASR sessions started, by engine kind.",
                 )
@@ -1586,22 +1620,22 @@ async def health_probe(connection, request):
     # 是给长期趋势与告警用的(rate 会话增速、推理耗时均值、SenseVoice 丢段率)。
     if request.path == "/metrics":
         gauges = [
-            ("livikit_asr_up", "Always 1 when this service serves metrics.", 1, ""),
-            ("livikit_asr_uptime_seconds", "Process uptime (includes model warm-up).",
+            ("livekit_asr_up", "Always 1 when this service serves metrics.", 1, ""),
+            ("livekit_asr_uptime_seconds", "Process uptime (includes model warm-up).",
              time.monotonic() - _STARTED_AT, ""),
-            ("livikit_asr_sessions_active", "Live ASR sessions right now.", active, ""),
-            ("livikit_asr_process_resident_bytes",
+            ("livekit_asr_sessions_active", "Live ASR sessions right now.", active, ""),
+            ("livekit_asr_process_resident_bytes",
              "Process RSS (cgroup usage where available); watch it approach the container limit.",
              _proc_rss_bytes(), ""),
-            ("livikit_asr_model_loaded", "1 once the model is resident (lazy-loaded on first use).",
+            ("livekit_asr_model_loaded", "1 once the model is resident (lazy-loaded on first use).",
              1 if _streaming_model is not None else 0, 'model="paraformer"'),
-            ("livikit_asr_model_loaded", "1 once the model is resident (lazy-loaded on first use).",
+            ("livekit_asr_model_loaded", "1 once the model is resident (lazy-loaded on first use).",
              1 if _punc_model is not None else 0, 'model="ct_punc"'),
-            ("livikit_asr_model_loaded", "1 once the model is resident (lazy-loaded on first use).",
+            ("livekit_asr_model_loaded", "1 once the model is resident (lazy-loaded on first use).",
              1 if _spk_model is not None else 0, 'model="campplus"'),
-            ("livikit_asr_spk_enabled", "1 when the SPK_ENABLED master switch is on.",
+            ("livekit_asr_spk_enabled", "1 when the SPK_ENABLED master switch is on.",
              1 if CFG.spk_enabled else 0, ""),
-            ("livikit_asr_sv_configured", "1 when a SenseVoice API key is configured.",
+            ("livekit_asr_sv_configured", "1 when a SenseVoice API key is configured.",
              1 if CFG.sv_api_key else 0, ""),
         ]
         return await _http_response(

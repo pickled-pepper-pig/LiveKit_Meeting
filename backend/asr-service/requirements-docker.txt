@@ -1,4 +1,4 @@
-# livikit_meeting - asr-service 容器专用依赖
+# livekit_meeting - asr-service 容器专用依赖
 #
 # ── 为什么单独一份，而不是复用 requirements.txt ──────────────────────────
 # requirements.txt 服务宿主机，那里注明「torch 由环境提供、不在此固定版本」—— 宿主机

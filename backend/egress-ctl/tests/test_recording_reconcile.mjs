@@ -44,7 +44,7 @@ loadDotenv(path.join(here, ".."));
 const pfx = process.env.DB_TABLE_PREFIX ?? "";
 
 const CTL = "http://localhost:18889";
-const ROOT3 = path.resolve(here, "..", "..", ".."); // livikit_meeting/
+const ROOT3 = path.resolve(here, "..", "..", ".."); // livekit_meeting/
 const SUF = Date.now();
 const ROOM = `room-rec-${SUF}`;
 const FAKE = `EG_fake_${SUF}`;

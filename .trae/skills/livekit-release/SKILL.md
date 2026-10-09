@@ -1,9 +1,9 @@
 ---
-name: "livikit-release"
-description: "确定并推进思澜智能会议(livikit_meeting)的版本号并发版。当用户要求发布/部署/上线到服务器、更新版本号、打 tag, 或说「发到服务器」「发布」「发版」时必须先读本 skill, 据提交历史定出正确的 semver 再执行。"
+name: "livekit-release"
+description: "确定并推进思澜智能会议(livekit_meeting)的版本号并发版。当用户要求发布/部署/上线到服务器、更新版本号、打 tag, 或说「发到服务器」「发布」「发版」时必须先读本 skill, 据提交历史定出正确的 semver 再执行。"
 ---
 
-# livikit 发版流程
+# livekit 发版流程
 
 本项目的版本号**必须有依据、可追溯**，不允许随手取。每次发版都按下面的规则从提交历史
 推导出下一个版本号，写进唯一来源文件，打 tag，再部署。
@@ -137,17 +137,20 @@ description: "确定并推进思澜智能会议(livikit_meeting)的版本号并�
    git push gitlab v2.3.0         # 标签（服务器据此可查发布点）
    ```
 
-6. **部署到服务器**（详细命令与验证见 `docs/服务器更新流程.md`）：
+6. **部署到服务器**（现网在 **`192.168.65.86:/home/livekit-meeting`**，2026-10-09 从 192.0.3.56
+   整体迁来；命令细节与四条硬约束见 `docs/服务器更新流程.md` §0）：
    ```bash
-   # 服务器拉取后重建受影响服务；不确定就全量 scripts/deploy.sh
-   ssh root@192.0.3.56 'cd /home/livekit-meeting && git pull && \
-     docker compose -f infra/app/docker-compose.yml up -d --build plain-frontend'
+   # .86 无外网、无 git：不能 git pull、不能 --build。
+   # 正确姿势 = 本机/能联网的机器构建 → docker save | ssh load → 在 .86 上 recreate。
+   rsync -a frontend/dist root@192.168.65.86:/home/livekit-meeting/frontend/   # 或整份改动文件
+   ssh root@192.168.65.86 'cd /home/livekit-meeting/infra/app && docker compose up -d plain-frontend'
+   #                          ^ 必须 cd 进 compose 目录：v2.27.1 从仓库根 -f 执行不加载 .env
    ```
 
 7. **验证版本号真的生效**（必做，别只看容器 healthy）：
    ```bash
-   # 产物里应能找到新版本号字符串
-   curl -sk https://dify.silan.com:18443/assets/$(curl -sk https://dify.silan.com:18443/ \
+   # 产物里应能找到新版本号字符串（入口 = 门户 nginx 的 9444）
+   curl -sk https://192.168.65.86:9444/assets/$(curl -sk https://192.168.65.86:9444/ \
      | grep -oE 'index-[^"]*\.js' | head -1) | grep -o 'v2\.3\.0'
    ```
    或直接看页面右下角的 `v2.3.0`。
@@ -156,7 +159,8 @@ description: "确定并推进思澜智能会议(livikit_meeting)的版本号并�
    > 开发机上通常也跑着一套同名栈（`infra/app/docker-compose.yml` + `scripts/start-all.sh`），
    > 它的 18080 与服务器互不相干。用本机端口判"服务器发上去没有"，会得到完全相反的结论
    > （实测踩过：本机查到 `active:false` 以为会议散了，其实那是本机的 LiveKit）。
-   > 正确写法：`ssh root@192.0.3.56 'curl -s http://localhost:18080/ ...'`。
+   > 正确写法：`ssh root@192.168.65.86 'curl -s http://localhost:18180/ ...'`
+   > （plain-frontend 在 .86 上发布到宿主 **18180**；容器内仍是 18080）。
    > 更硬的核对是**比对产物 hash**：服务器上的 `index-*.js` 应与本地 `npm run build` 的一致。
 
 8. **发版前确认没有在跑的会议**（重启 plain-frontend 的代价）：

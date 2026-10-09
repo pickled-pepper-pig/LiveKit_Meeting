@@ -1,7 +1,7 @@
 {
-  "name": "livikit-audio-gateway",
+  "name": "livekit-audio-gateway",
   "version": "0.1.0",
-  "description": "livikit_meeting Phase 0 - Audio Gateway: 接收链路A(客户端直推)与链路B(Egress) PCM, Fake ASR, Speaker Transcript",
+  "description": "livekit_meeting Phase 0 - Audio Gateway: 接收链路A(客户端直推)与链路B(Egress) PCM, Fake ASR, Speaker Transcript",
   "type": "module",
   "scripts": {
     "start": "node src/index.js"

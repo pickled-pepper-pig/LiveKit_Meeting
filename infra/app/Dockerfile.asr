@@ -1,7 +1,7 @@
-# livikit_meeting - ASR 服务镜像 (FunASR / paraformer-zh-streaming)
+# livekit_meeting - ASR 服务镜像 (FunASR / paraformer-zh-streaming)
 #
 # 构建(上下文是仓库根):
-#   docker build -f infra/app/Dockerfile.asr -t livikit/asr-service .
+#   docker build -f infra/app/Dockerfile.asr -t livekit/asr-service .
 #
 # ── 为什么单独一份 Dockerfile ───────────────────────────────────────────
 # 与五个 Node 服务(Dockerfile.app)唯一的共同点是「都要仓库布局」，其余全不同：

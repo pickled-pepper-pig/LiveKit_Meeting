@@ -1,8 +1,8 @@
 {
-  "name": "livikit-egress-ctl",
+  "name": "livekit-egress-ctl",
   "version": "0.1.0",
   "type": "module",
-  "description": "livikit_meeting Phase 0 - 链路B: 对 LiveKit 房间内每路音频 track 发起 Track Egress 到 audio-gateway",
+  "description": "livekit_meeting Phase 0 - 链路B: 对 LiveKit 房间内每路音频 track 发起 Track Egress 到 audio-gateway",
   "scripts": {
     "start": "node src/index.mjs"
   },

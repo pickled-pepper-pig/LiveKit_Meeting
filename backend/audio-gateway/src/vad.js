@@ -1,4 +1,4 @@
-// livikit_meeting Phase 0 - 极简能量 VAD (模拟)
+// livekit_meeting Phase 0 - 极简能量 VAD (模拟)
 // Phase 0 只验证媒体链路，不追求真实 VAD 精度。
 // 真实 VAD (FunASR/Silero) 在 Phase 1 接入。
 // 返回: 该帧是否有语音（基于短时能量阈值 + 简单噪声底）。

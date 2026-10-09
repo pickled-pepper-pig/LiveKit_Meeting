@@ -1,6 +1,6 @@
 import { WebSocketServer } from "ws";
 
-// livikit_meeting Phase 0 - 链路B: LiveKit Track Egress 接收端
+// livekit_meeting Phase 0 - 链路B: LiveKit Track Egress 接收端
 //
 // LiveKit 官方 Track Egress 可将单独 audio track 以 raw PCM (pcm_s16le)
 // 实时 WebSocket 推送到自建服务器。

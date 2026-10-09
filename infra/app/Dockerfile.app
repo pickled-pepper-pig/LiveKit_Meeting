@@ -1,4 +1,4 @@
-# livikit_meeting - 五个 Node 服务的统一镜像
+# livekit_meeting - 五个 Node 服务的统一镜像
 #
 # ── 为什么是一个 Dockerfile 而不是五个 ────────────────────────────────
 # token-service / audio-gateway / egress-ctl 除了入口与依赖清单之外没有任何差异；
@@ -9,7 +9,7 @@
 # 由 infra/app/docker-compose.yml 按服务传参。直接构建形如：
 #   docker build -f infra/app/Dockerfile.app \
 #     --build-arg SVC_DIR=backend/audio-gateway \
-#     --build-arg ENTRY=src/index.js -t livikit/gateway .
+#     --build-arg ENTRY=src/index.js -t livekit/gateway .
 #
 # ── 构建上下文必须是仓库根 ────────────────────────────────────────────
 # 源码里有大量跨目录引用：三个后端服务都 `import "../../../shared/shutdown.mjs"`，

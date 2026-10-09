@@ -1,4 +1,4 @@
-// livikit_meeting - MeetingRoom (Jitsi 式交互)
+// livekit_meeting - MeetingRoom (Jitsi 式交互)
 // 交互对齐 Jitsi:
 //   - 视频即主角: 全屏舞台; 演讲者模式(大画面模糊铺满 + 顶部横排缩略条) / 画廊模式
 //   - 顶栏与底部工具栏悬停浮现、空闲 3.5s 自动隐藏(连鼠标指针一起藏)

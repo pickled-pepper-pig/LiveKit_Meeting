@@ -1,4 +1,4 @@
-// livikit_meeting Phase 0 - PcmCapture Processor (AudioWorklet)
+// livekit_meeting Phase 0 - PcmCapture Processor (AudioWorklet)
 // 在 AudioWorklet 线程内把输入音频(Int16/Float32)收集为 Int16 PCM 帧,
 // 通过 port.postMessage 发回主线程 -> WebSocket 直推 audio-gateway(链路A)。
 //

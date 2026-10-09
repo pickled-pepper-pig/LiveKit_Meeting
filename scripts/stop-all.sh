@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# livikit_meeting - 停止后台服务 (按 .run/<服务名>.pid)
+# livekit_meeting - 停止后台服务 (按 .run/<服务名>.pid)
 # 用法:
 #   scripts/stop-all.sh                 # 停止全部
 #   scripts/stop-all.sh gateway         # 只停指定服务(可跟多个)

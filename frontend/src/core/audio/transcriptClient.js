@@ -1,4 +1,4 @@
-// livikit_meeting Phase 0 - Transcript 订阅
+// livekit_meeting Phase 0 - Transcript 订阅
 // 订阅 audio-gateway 的 transcript 事件(链路A/B通用), 驱动前端字幕面板。
 export class TranscriptClient {
   /**

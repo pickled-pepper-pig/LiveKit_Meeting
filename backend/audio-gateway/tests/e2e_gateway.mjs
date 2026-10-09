@@ -1,4 +1,4 @@
-// livikit_meeting Phase 0 - audio-gateway 自测脚本
+// livekit_meeting Phase 0 - audio-gateway 自测脚本
 // 模拟链路A：以 WebSocket 把合成的正弦波 PCM 推给 gateway，
 // 验证 Fake ASR 能正确归属 participant 并产出 transcript。
 // 用法: node tests/e2e_gateway.mjs

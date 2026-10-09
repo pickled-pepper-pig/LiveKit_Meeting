@@ -1,4 +1,4 @@
-// livikit_meeting Phase 0 - Token Service
+// livekit_meeting Phase 0 - Token Service
 // 作用：
 //   1) 为前端签发 LiveKit Access Token（用户名 + room）。
 //   2) /api/qa —— 会议纪要问答/总结：把前端传来的转写记录 + 问题发给 LLM
@@ -264,7 +264,7 @@ function gwFetch(url, opts = {}) {
   // 它在 /health 上完全看不出来, 只在用户侧表现为"历史/审计永远转圈"。
   const target = url.includes(":18889") ? "egress" : "gateway";
   return fetch(url, { ...opts, headers }).catch((err) => {
-    counter("livikit_token_upstream_errors_total", {
+    counter("livekit_token_upstream_errors_total", {
       help: "Outbound calls to internal services that failed at network level (unreachable/timeout).",
       labels: `target="${target}"`,
     });
@@ -695,7 +695,7 @@ async function handleRequest(req, res) {
   // token —— 见 internalOk 注释。抓取方必须配 x-internal-token, 这是有意的。
   //
   // 只收录**本服务自己**的指标。房间数/参与者/转写条数等属于 gateway 的事实, 那边已经
-  // 有 livikit_rooms / livikit_participants / livikit_store_segments_total; 在这里重复
+  // 有 livekit_rooms / livekit_participants / livekit_store_segments_total; 在这里重复
   // 导出等于同一事实两个来源, 二者对不上时没人知道该信哪个。
   if (url.pathname === "/metrics") {
     if (!internalOk(req)) {
@@ -710,29 +710,29 @@ async function handleRequest(req, res) {
       out.push(`${name}${labels ? `{${labels}}` : ""} ${num(value)}`);
     };
 
-    gauge("livikit_token_service_up", "Always 1 when this service serves metrics.", 1);
-    gauge("livikit_token_service_uptime_seconds", "Process uptime.", process.uptime());
-    gauge("livikit_token_service_process_resident_bytes", "Resident set size.", mem.rss);
-    gauge("livikit_token_service_heap_used_bytes", "V8 heap currently in use.", mem.heapUsed);
+    gauge("livekit_token_service_up", "Always 1 when this service serves metrics.", 1);
+    gauge("livekit_token_service_uptime_seconds", "Process uptime.", process.uptime());
+    gauge("livekit_token_service_process_resident_bytes", "Resident set size.", mem.rss);
+    gauge("livekit_token_service_heap_used_bytes", "V8 heap currently in use.", mem.heapUsed);
 
     // 配置开关(0/1): 部署后据此确认功能是否启用, 不必去翻日志或猜 .env。
     // 只报"有没有配", 永不报配了什么 —— 值本身是机密。
-    gauge("livikit_token_llm_configured", "1 when LLM_API_KEY is set (qa can run).", LLM_API_KEY ? 1 : 0);
-    gauge("livikit_token_audit_view_enabled", "1 when AUDIT_VIEW_TOKEN is set (audit query enabled).", AUDIT_VIEW_TOKEN ? 1 : 0);
-    gauge("livikit_token_internal_auth", "1 when INTERNAL_TOKEN is set (/metrics requires it).", INTERNAL_TOKEN ? 1 : 0);
-    gauge("livikit_token_cors_restricted", "1 when ALLOWED_ORIGINS is non-empty.", ALLOWED_ORIGINS.length > 0 ? 1 : 0);
+    gauge("livekit_token_llm_configured", "1 when LLM_API_KEY is set (qa can run).", LLM_API_KEY ? 1 : 0);
+    gauge("livekit_token_audit_view_enabled", "1 when AUDIT_VIEW_TOKEN is set (audit query enabled).", AUDIT_VIEW_TOKEN ? 1 : 0);
+    gauge("livekit_token_internal_auth", "1 when INTERNAL_TOKEN is set (/metrics requires it).", INTERNAL_TOKEN ? 1 : 0);
+    gauge("livekit_token_cors_restricted", "1 when ALLOWED_ORIGINS is non-empty.", ALLOWED_ORIGINS.length > 0 ? 1 : 0);
 
     // "最近一次入会"距今多久, 而不是"现在有几场会"。本服务是无状态的转发方,
     // 只有经手令牌签发时才看见会议 —— 用时间差表达活跃度, 既不需要维护房间集合
     // (那会是个无界 Map 且永远不知道什么时候该清), 又能直接写告警规则
     // (超过 N 小时无人入会 = 这套系统大概没在用)。从未发生过时是 0, 由看板自行判读。
     gauge(
-      "livikit_token_last_join_timestamp_seconds",
+      "livekit_token_last_join_timestamp_seconds",
       "Unix time of the most recent successful join-token issue (0 = never).",
       metrics.lastJoinAt ? metrics.lastJoinAt / 1000 : 0
     );
     gauge(
-      "livikit_token_last_llm_timestamp_seconds",
+      "livekit_token_last_llm_timestamp_seconds",
       "Unix time of the most recent LLM call (0 = never).",
       metrics.lastLlmAt ? metrics.lastLlmAt / 1000 : 0
     );
@@ -756,7 +756,7 @@ async function handleRequest(req, res) {
       res.end = ((chunk, ...rest) => {
         const cls = res.statusCode >= 500 ? "5xx" : res.statusCode >= 400 ? "4xx"
           : res.statusCode >= 300 ? "3xx" : "2xx";
-        counter("livikit_token_requests_total", {
+        counter("livekit_token_requests_total", {
           help: "Requests per API endpoint, by response class.",
           labels: `endpoint="${ep}",outcome="${cls}"`,
         });
@@ -1723,7 +1723,7 @@ async function handleRequest(req, res) {
     // 集中在哪个内核" —— 外放假字幕到底是 AEC 没生效还是网关门控在压, 看这条就够。
     // 标签取 browser(前端探测出的固定几种), 不取 deviceId/label(高基数, 见注册表注释)。
     if (p.echoCancellationRequested === true && p.echoCancellation === false) {
-      counter("livikit_token_capture_aec_ineffective_total", {
+      counter("livekit_token_capture_aec_ineffective_total", {
         help: "Reports where echoCancellation was requested but the browser did not apply it.",
         labels: `browser="${uaFamily(p.browser)}"`,
       });
@@ -2538,7 +2538,7 @@ async function callLlmRawOnce({ system, user }) {
     clearTimeout(timer);
     // 单次尝试(含失败/超时)都计入耗时: 网关 5xx 往往也是拖满超时的, 只记成功会把
     // "每次都卡 60s 然后失败"这种最该告警的形态显示成"平均耗时 0"。
-    observe("livikit_token_llm_call_duration_seconds",
+    observe("livekit_token_llm_call_duration_seconds",
       Number(process.hrtime.bigint() - startedAt) / 1e9,
       { help: "Duration of one LLM gateway attempt (any outcome)." });
   }
@@ -2557,7 +2557,7 @@ async function callLlmRaw({ system, user, task = "qa" }) {
     try {
       const out = await callLlmRawOnce({ system, user });
       metrics.lastLlmAt = Date.now();
-      counter("livikit_token_llm_results_total", {
+      counter("livekit_token_llm_results_total", {
         help: 'LLM calls by final outcome (after retries). Labels: qa|extract|compile.',
         labels: `outcome="ok",task="${task}"`,
       });
@@ -2573,7 +2573,7 @@ async function callLlmRaw({ system, user, task = "qa" }) {
   // 按**最终**结果计一次(不是每次尝试): 重试次数已经体现在耗时指标的样本数里,
   // 结果计数若跟着重试走, "ok 很多但 error 也不少"就分不清是网关抖了一下还是真持续坏了。
   metrics.lastLlmAt = Date.now();
-  counter("livikit_token_llm_results_total", {
+  counter("livekit_token_llm_results_total", {
     help: 'LLM calls by final outcome (after retries). Labels: qa|extract|compile.',
     labels: `outcome="error",task="${task}"`,
   });
@@ -2662,7 +2662,7 @@ async function callLlmRawStreamOnce({ system, user, onDelta }) {
     return full.trim() || "（模型未返回内容）";
   } finally {
     clearTimeout(timer);
-    observe("livikit_token_llm_call_duration_seconds",
+    observe("livekit_token_llm_call_duration_seconds",
       Number(process.hrtime.bigint() - startedAt) / 1e9,
       { help: "Duration of one LLM gateway attempt (any outcome)." });
   }
@@ -2691,7 +2691,7 @@ async function callLlmRawStream({ system, user, task = "qa", onDelta }) {
     try {
       const out = await callLlmRawStreamOnce({ system, user, onDelta: emit });
       metrics.lastLlmAt = Date.now();
-      counter("livikit_token_llm_results_total", {
+      counter("livekit_token_llm_results_total", {
         help: 'LLM calls by final outcome (after retries). Labels: qa|extract|compile.',
         labels: `outcome="ok",task="${task}"`,
       });
@@ -2708,7 +2708,7 @@ async function callLlmRawStream({ system, user, task = "qa", onDelta }) {
     }
   }
   metrics.lastLlmAt = Date.now();
-  counter("livikit_token_llm_results_total", {
+  counter("livekit_token_llm_results_total", {
     help: 'LLM calls by final outcome (after retries). Labels: qa|extract|compile.',
     labels: `outcome="error",task="${task}"`,
   });

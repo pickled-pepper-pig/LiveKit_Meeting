@@ -1,4 +1,4 @@
-// livikit_meeting Phase 0 - 链路B(egress sink) 自测
+// livekit_meeting Phase 0 - 链路B(egress sink) 自测
 // 模拟 LiveKit Track Egress 客户端:
 //   1) 连接 /ws/egress?room=&participant=&track=
 //   2) 发送文本帧 {muted:true/false} 与 二进制 PCM 帧(pcm_s16le 48k mono)

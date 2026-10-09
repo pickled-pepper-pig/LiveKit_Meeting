@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# livikit_meeting - 一键后台启动所有宿主机服务 (nohup + PID + 日志, 不占用终端)
+# livekit_meeting - 一键后台启动所有宿主机服务 (nohup + PID + 日志, 不占用终端)
 # 用法:
 #   scripts/start-all.sh              # 全部启动
 #   scripts/start-all.sh gateway      # 只启动指定服务(可跟多个)
@@ -36,7 +36,7 @@ port_listen() { lsof -ti "tcp:$1" -sTCP:LISTEN 2>/dev/null || true; }
 # 轮转单个服务的日志: gateway.log -> gateway.log.1 -> ... 最多保留 LOG_KEEP 份。
 # 只在「确实要启动该服务」时调用 —— 此刻没有进程持有该文件的 fd, 所以用 mv 就够了。
 # (若在服务运行中 mv, 老进程会继续往改名后的文件里写, 新文件永远是空的;
-#  需要"运行中轮转"的场景请用 logrotate 的 copytruncate, 见 scripts/logrotate.livikit.conf)
+#  需要"运行中轮转"的场景请用 logrotate 的 copytruncate, 见 scripts/logrotate.livekit.conf)
 rotate_log() {
   local f="$LOG_DIR/$1.log" size
   [ -f "$f" ] || return 0

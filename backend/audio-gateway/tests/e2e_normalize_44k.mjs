@@ -1,4 +1,4 @@
-// livikit_meeting Phase 0 - 采样率解耦验证
+// livekit_meeting Phase 0 - 采样率解耦验证
 // 目的: 证明 audio-gateway 的 Audio Normalizer 能把 44.1kHz 输入
 //       正确归一到 16k(ASR 目标), 而不仅仅是 48k。
 // 用法: node tests/e2e_normalize_44k.mjs

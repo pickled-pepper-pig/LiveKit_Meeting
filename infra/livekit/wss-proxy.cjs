@@ -1,8 +1,8 @@
-// livikit_meeting - 轻量 WSS -> WS 转发代理 (Phase 0 跨设备验证用)
+// livekit_meeting - 轻量 WSS -> WS 转发代理 (Phase 0 跨设备验证用)
 // 背景: LiveKit v1.9 主服务器不支持原生 TLS; https 页面连 ws:// 会被浏览器拦截(混合内容)。
 //       本代理在宿主机用 mkcert 证书对外提供 wss, 转发到 LiveKit 的明文 ws。
 // 依赖 ws 模块(与 audio-gateway 共用), 运行:
-//   NODE_PATH=/Users/apple/Projects/silan/meeting/livikit_meeting/backend/audio-gateway/node_modules \
+//   NODE_PATH=/Users/apple/Projects/silan/meeting/livekit_meeting/backend/audio-gateway/node_modules \
 //     node infra/livekit/wss-proxy.cjs
 // 对外: wss://<宿主机IP>:18443  ->  ws://127.0.0.1:18880 (LiveKit)
 // 证书: infra/livekit/certs (mkcert 生成, 客户端设备需信任同一 CA)

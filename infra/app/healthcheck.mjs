@@ -1,4 +1,4 @@
-// livikit_meeting - 容器健康探针
+// livekit_meeting - 容器健康探针
 //
 // 用法(由 infra/app/docker-compose.yml 的 healthcheck 调用):
 //   node /healthcheck.mjs 18890

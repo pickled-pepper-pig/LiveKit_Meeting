@@ -1,4 +1,4 @@
-// livikit_meeting - App 根
+// livekit_meeting - App 根
 // 视图(不引入路由库): join(创建/入会页) | meeting(会议室) | history(历史会议) | audit(审计日志)
 //   识别模型/AI转写 在会议室内控制(会议级同步); 历史会议列出各场次转写与录音;
 //   审计面向运维/合规, 需要独立的只读口令(见 core/api/audit.js)
@@ -13,7 +13,7 @@ import silanLogo from "./assets/silan.png";
 // 改它会让 `npm ci` 那层缓存失效、每次发版都要重新联网拉依赖(服务器容器内 npm 常超时失败);
 // version.json 落在 `COPY frontend/` 之后, 改它不会带出重装依赖。
 // 排查"改完却不生效"时先看这一行: 版本没变就是浏览器跑了旧包, 不必怀疑代码。
-// 发版时如何确定下一个版本号, 见 skill: livikit-release。
+// 发版时如何确定下一个版本号, 见 skill: livekit-release。
 import { version as APP_VERSION } from "../version.json";
 
 // 随机生成 10 位小写字母+数字组合的房间名

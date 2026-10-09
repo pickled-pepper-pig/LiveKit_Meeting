@@ -1,4 +1,4 @@
-// livikit_meeting Phase 0 - AEC 对照自动模拟
+// livekit_meeting Phase 0 - AEC 对照自动模拟
 // 说明:
 //   真实 AEC 回声消除必须用真实外放/麦克风才能测(见 README 验证清单)。
 //   本脚本用于验证"判断管线"可用:

@@ -1,4 +1,4 @@
-// livikit_meeting Phase 0 - Audio Gateway 主入口
+// livekit_meeting Phase 0 - Audio Gateway 主入口
 // 职责：
 //   1) 订阅两条 per-track PCM 链路：
 //       链路A: 浏览器 AudioWorklet 直接经 WebSocket 推 pcm_s16le
@@ -90,7 +90,7 @@ function internalOk(req, url) {
 const AUDIT_RETENTION_DAYS = Number(process.env.AUDIT_RETENTION_DAYS ?? 365);
 const AUDIT_PURGE_INTERVAL_MS = Number(process.env.AUDIT_PURGE_INTERVAL_MS ?? 6 * 3600_000);
 // lastDeleted = 上一轮删除数, totalDeleted = 自启动累计。两个都要:
-// 指标 livikit_audit_purge_deleted_total 是 counter(单调累计), 若拿 lastDeleted 去填,
+// 指标 livekit_audit_purge_deleted_total 是 counter(单调累计), 若拿 lastDeleted 去填,
 // 第二轮删得比第一轮少就会**倒退**, 而 Prometheus 遇到 counter 回退会判定目标重启过、
 // 直接丢弃该点并打出 counter-reset 告警 —— 一个假的重启信号。
 const auditPurge = { lastAt: 0, lastDeleted: 0, totalDeleted: 0, failed: 0, lastError: "", runs: 0 };
@@ -488,17 +488,17 @@ const httpServer = createServer(async (req, res) => {
       out.push(`${name}${labels ? `{${labels}}` : ""} ${m(value)}`);
     };
 
-    line("livikit_gateway_up", "Always 1 when the gateway serves metrics.", "gauge", "", 1);
-    line("livikit_gateway_uptime_seconds", "Process uptime.", "counter", "", process.uptime());
+    line("livekit_gateway_up", "Always 1 when the gateway serves metrics.", "gauge", "", 1);
+    line("livekit_gateway_uptime_seconds", "Process uptime.", "counter", "", process.uptime());
     line(
-      "livikit_gateway_process_resident_bytes",
+      "livekit_gateway_process_resident_bytes",
       "Resident set size of the gateway process.",
       "gauge",
       "",
       mem.rss
     );
     line(
-      "livikit_gateway_heap_used_bytes",
+      "livekit_gateway_heap_used_bytes",
       "V8 heap currently in use.",
       "gauge",
       "",
@@ -507,81 +507,81 @@ const httpServer = createServer(async (req, res) => {
 
     // 两条链路各自一份带 link 标签的序列(链路A=浏览器 Worklet, B=Egress)
     out.push(
-      "# HELP livikit_audio_link_bytes_total PCM bytes received per link.",
-      "# TYPE livikit_audio_link_bytes_total counter",
-      "# HELP livikit_audio_link_packets_total PCM frames received per link.",
-      "# TYPE livikit_audio_link_packets_total counter",
-      "# HELP livikit_audio_link_active Active connections per link.",
-      "# TYPE livikit_audio_link_active gauge"
+      "# HELP livekit_audio_link_bytes_total PCM bytes received per link.",
+      "# TYPE livekit_audio_link_bytes_total counter",
+      "# HELP livekit_audio_link_packets_total PCM frames received per link.",
+      "# TYPE livekit_audio_link_packets_total counter",
+      "# HELP livekit_audio_link_active Active connections per link.",
+      "# TYPE livekit_audio_link_active gauge"
     );
     for (const link of ["A", "B"]) {
       out.push(
-        `livikit_audio_link_bytes_total{link="${link}"} ${m(linkStats[link].bytes)}`,
-        `livikit_audio_link_packets_total{link="${link}"} ${m(linkStats[link].packets)}`,
-        `livikit_audio_link_active{link="${link}"} ${m(activeLinks[link].size)}`
+        `livekit_audio_link_bytes_total{link="${link}"} ${m(linkStats[link].bytes)}`,
+        `livekit_audio_link_packets_total{link="${link}"} ${m(linkStats[link].packets)}`,
+        `livekit_audio_link_active{link="${link}"} ${m(activeLinks[link].size)}`
       );
     }
 
-    line("livikit_participants", "Tracked participants across both links.", "gauge", "", participants.size);
-    line("livikit_rooms", "Rooms with at least one tracked participant.", "gauge", "", rooms.size);
-    line("livikit_transcript_watchers", "Subtitle subscribers (/ws/audio?subscribe).", "gauge", "", transcriptWatchers.size);
+    line("livekit_participants", "Tracked participants across both links.", "gauge", "", participants.size);
+    line("livekit_rooms", "Rooms with at least one tracked participant.", "gauge", "", rooms.size);
+    line("livekit_transcript_watchers", "Subtitle subscribers (/ws/audio?subscribe).", "gauge", "", transcriptWatchers.size);
 
-    line("livikit_asr_enabled", "1 when ASR forwarding is enabled.", "gauge", "", asr.enabled ? 1 : 0);
-    line("livikit_asr_sessions_active", "Live ASR sessions.", "gauge", "", asr.active ?? 0);
-    line("livikit_asr_sessions_capacity", "Max concurrent ASR sessions.", "gauge", "", asr.capacity ?? 0);
+    line("livekit_asr_enabled", "1 when ASR forwarding is enabled.", "gauge", "", asr.enabled ? 1 : 0);
+    line("livekit_asr_sessions_active", "Live ASR sessions.", "gauge", "", asr.active ?? 0);
+    line("livekit_asr_sessions_capacity", "Max concurrent ASR sessions.", "gauge", "", asr.capacity ?? 0);
 
-    line("livikit_store_meetings_total", "Meeting rows persisted.", "gauge", "", store.meetings);
-    line("livikit_store_segments_total", "Transcript segments persisted.", "gauge", "", store.segments);
-    line("livikit_store_audit_rows", "Rows currently in dbo.Meet_AuditLog.", "gauge", "", store.audit ?? -1);
+    line("livekit_store_meetings_total", "Meeting rows persisted.", "gauge", "", store.meetings);
+    line("livekit_store_segments_total", "Transcript segments persisted.", "gauge", "", store.segments);
+    line("livekit_store_audit_rows", "Rows currently in dbo.Meet_AuditLog.", "gauge", "", store.audit ?? -1);
     // 库不可用时 store.stats() 返回 -1: 直接把 -1 交给告警规则比伪装成 0 有用得多。
-    line("livikit_store_available", "1 when the transcript store answers.", "gauge", "", store.error ? 0 : 1);
+    line("livekit_store_available", "1 when the transcript store answers.", "gauge", "", store.error ? 0 : 1);
 
     // 滚动摘要: 只有 enabled / fired / failed 三个值得盯。
     // enabled=0 说明 TOKEN_SERVICE_HTTP 没配(功能整档关闭), 与"配了但一次都没触发"
     // 是两件必须能区分的事 —— 后者意味着长会议的问答又退化成只看最近几百条了。
-    line("livikit_rolling_summary_enabled", "1 when rolling summary triggering is configured.", "gauge", "", rollingSummary.enabled ? 1 : 0);
-    line("livikit_rolling_summary_fired_total", "Summary rounds dispatched since boot.", "counter", "", rollingSummary.stats.fired);
-    line("livikit_rolling_summary_failed_total", "Summary rounds that failed (cursor unchanged, retried next round).", "counter", "", rollingSummary.stats.failed);
-    line("livikit_rolling_summary_busy_total", "Checks skipped because a round was already in flight.", "counter", "", rollingSummary.stats.busy);
-    line("livikit_rolling_summary_last_timestamp_seconds", "Unix time of the last dispatched round (0 = never).", "gauge", "", rollingSummary.stats.lastAt ? Math.floor(rollingSummary.stats.lastAt / 1000) : 0);
+    line("livekit_rolling_summary_enabled", "1 when rolling summary triggering is configured.", "gauge", "", rollingSummary.enabled ? 1 : 0);
+    line("livekit_rolling_summary_fired_total", "Summary rounds dispatched since boot.", "counter", "", rollingSummary.stats.fired);
+    line("livekit_rolling_summary_failed_total", "Summary rounds that failed (cursor unchanged, retried next round).", "counter", "", rollingSummary.stats.failed);
+    line("livekit_rolling_summary_busy_total", "Checks skipped because a round was already in flight.", "counter", "", rollingSummary.stats.busy);
+    line("livekit_rolling_summary_last_timestamp_seconds", "Unix time of the last dispatched round (0 = never).", "gauge", "", rollingSummary.stats.lastAt ? Math.floor(rollingSummary.stats.lastAt / 1000) : 0);
 
     line(
-      "livikit_audit_purge_runs_total",
+      "livekit_audit_purge_runs_total",
       "Audit retention sweeps performed since boot.",
       "counter",
       "",
       auditPurge.runs
     );
     line(
-      "livikit_audit_purge_deleted_total",
+      "livekit_audit_purge_deleted_total",
       "Audit rows removed by the retention policy since boot.",
       "counter",
       "",
       auditPurge.totalDeleted
     );
     line(
-      "livikit_audit_purge_last_deleted",
+      "livekit_audit_purge_last_deleted",
       "Audit rows removed by the most recent retention sweep.",
       "gauge",
       "",
       auditPurge.lastDeleted
     );
     line(
-      "livikit_audit_purge_last_timestamp_seconds",
+      "livekit_audit_purge_last_timestamp_seconds",
       "Unix time of the last retention sweep (0 = never).",
       "gauge",
       "",
       auditPurge.lastAt ? auditPurge.lastAt / 1000 : 0
     );
     line(
-      "livikit_audit_purge_failures_total",
+      "livekit_audit_purge_failures_total",
       "Retention sweeps that could not run (store unavailable).",
       "counter",
       "",
       auditPurge.failed
     );
     line(
-      "livikit_audit_retention_days",
+      "livekit_audit_retention_days",
       "Configured audit retention window (0 = keep forever).",
       "gauge",
       "",

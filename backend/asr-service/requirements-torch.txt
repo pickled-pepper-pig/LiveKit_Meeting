@@ -1,4 +1,4 @@
-# livikit_meeting - asr-service 镜像的 torch 依赖层
+# livekit_meeting - asr-service 镜像的 torch 依赖层
 #
 # 单独一个文件只为一件事: 让 torch 这一层能被 Docker 缓存住。
 # Dockerfile.asr 先 COPY 本文件并安装，再 COPY requirements-docker.txt 安装其余依赖 ——

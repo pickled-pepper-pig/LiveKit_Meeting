@@ -1,4 +1,4 @@
-# 思澜智能会议（livikit_meeting）
+# 士兰智能会议（livekit_meeting）
 
 基于 LiveKit 的**企业私有化智能会议系统**：音视频会议 + 实时 AI 转写 + 会中/历史问答 + AI 纪要 + 录制回放，全部组件跑在自己的服务器上，数据不出内网。
 
@@ -102,7 +102,7 @@ cd frontend && npm run dev             # 前端热更新模式 http://localhost:
 ## 目录结构
 
 ```
-livikit_meeting/
+livekit_meeting/
 ├── frontend/            # React 会议应用（LiveKit SDK + AudioWorklet 推流）
 ├── backend/
 │   ├── token-service/   # :18890 令牌与权限 + LLM
