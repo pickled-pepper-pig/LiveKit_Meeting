@@ -18,6 +18,12 @@ SERVICES=(
   # 会话一结束就被杀 -> 问答/摘要全体 "fetch failed"(排查很绕)。纳入服务清单后,
   # start-all 拉起、stop-all 收尾、status 可见, 不会再悄悄掉线。
   "llm-proxy|18899|$ROOT/infra/app|node llm-proxy.mjs"
+  # 宿主机侧 SQL Server TCP 中继(infra/app/db-relay.mjs): 公司内网库在 192.168.65.0/24,
+  # 而这个网段正是 Docker Desktop 自己占用的"宿主机↔VM"内部网段 —— 容器发往 .127/.161 的
+  # 包被当成同网段本地链路投递, 恒 EHOSTUNREACH(宿主机连得上, 容器连不上)。DB 后端是
+  # gateway/egress-ctl, 它们跑在容器里, 于是 DB_HOST 写 host.docker.internal:18434 由这里
+  # 代拨公司库。掉线的症状是"过一会儿所有查询报连不上库", 与 llm-proxy 同款, 故一并纳管。
+  "db-relay|18434|$ROOT/infra/app|node db-relay.mjs"
 )
 
 # 只取服务名(给"未知服务"的报错与校验用), 从 SERVICES 派生而非另写一份清单。

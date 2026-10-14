@@ -74,6 +74,28 @@ jobs:
       - name: 纪要 append/覆盖语义 + 窄口回归
         run: node tests/test_meeting_ai.mjs
 
+  # 门户身份票兑换(/api/portal-identity → 快照 → lm_portal Cookie → /api/platform/me)。
+  # 单列成 job 的理由: 这条链路坏了**没有任何报错**, 表现只是"从门户进来还是匿名"。
+  # 而门户侧口径一年里改了三回(免凭证登记、票 12h 可复用、生产从 .25 搬到 .86),
+  # 每一次都只改变症状(503/403/静默匿名)。测试用假门户 + 隔离端口 spawn, 不需要
+  # SQL Server/LiveKit/真实门户, 因此能进 CI。
+  portal-identity:
+    name: 门户身份票回归 (test_portal_identity.mjs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: backend/token-service
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: 安装依赖
+        run: npm ci --no-audit --no-fund
+      - name: 兑换门槛 + 来源校验 + 快照认人
+        run: node tests/test_portal_identity.mjs
+
   # 录音归属(operator)。单独成 job 的理由: 这两条链路此前**全仓测试零命中**, 于是留下
   # 两个静默回归 —— 列表接口漏读 ?operator 让他人录音元数据下发(前端客户端过滤把它
   # 掩盖得看不出来), bulk-delete 全程无归属校验让任何人能给个 id 就删别人的录音。
