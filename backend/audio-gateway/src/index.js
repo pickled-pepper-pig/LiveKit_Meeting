@@ -29,6 +29,7 @@ import { GateObserver } from "./gateObserver.js";
 import { MemoryTranscriptStore } from "./persistence/transcriptStore.js";
 import { SqlServerTranscriptStore } from "./persistence/sqlServerStore.js";
 import { createRollingSummary } from "./rollingSummary.js";
+import { createMinuteGenerate } from "./minuteGenerate.js";
 import { installShutdown, runSteps } from "../../../shared/shutdown.mjs";
 
 // 加载 .env(DB_* 等配置; 与 token-service 一致)
@@ -187,6 +188,45 @@ const rollingSummary = createRollingSummary({
   everySegs: ROLLING_SUMMARY_EVERY,
   // 粗筛步长取阈值的 1/3: 触发点最多比阈值晚 1/3 个周期, 而问库的次数降到 1/50 条一次
   checkStride: Math.max(1, Math.round(ROLLING_SUMMARY_EVERY / 3)),
+});
+
+// ---- 散会后「纪要正文」生成的触发器(见 minuteGenerate.js) ----
+// 与滚动摘要同一套取舍: 触发在这里(它知道哪场会刚在本进程结束), 生成在 token-service。
+// TOKEN_SERVICE_HTTP 留空即整体关闭; DB_ENABLED=false 时 store 没有 Minute 那套方法, 同样关闭。
+// 超时给到 120s: 下游是"抢完就真跑一轮 LLM"的长调用, 掐太短会让它一边生成一边被我们判失败。
+// 六个参数都过 envNum(): 非数字(写错环境变量)会一路 NaN 下去 —— setInterval(NaN) 在 Node 里被
+// 夹成 1ms(等于把兜底扫描变成打满 CPU 与数据库的死循环), concurrency 的 NaN 则让并发护栏
+// 直接失效(一轮打空所有待生成篇目, 顺带拖死会中问答)。二者都不报错, 只会表现为"网关突然很忙"。
+const envNum = (v, dflt, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) => {
+  // 空串先当"没配": Number("") === 0 是有限数, 会被夹到 min 而不是退回默认值 —— 于是
+  // "MINUTE_GEN_TIMEOUT_MS="(留了个空值)会变成"每次投递 1 秒超时", 全线静默失败。
+  if (v === undefined || String(v).trim() === "") return dflt;
+  const n = Number(v);
+  if (!Number.isFinite(n)) return dflt;
+  return Math.min(max, Math.max(min, n));
+};
+const MINUTE_GEN_TIMEOUT_MS = envNum(process.env.MINUTE_GEN_TIMEOUT_MS, 120_000, { min: 1_000 });
+// 5min 一轮: 再快对"事后补一篇正文"没有意义(用户不会守着), 再慢就是"散会半小时正文还空着"。
+// 下限给到 30s, 是"想调快调试"与"手滑写成 5"之间不至于打爆数据库的距离。
+const MINUTE_GEN_SCAN_INTERVAL_MS = envNum(process.env.MINUTE_GEN_SCAN_INTERVAL_MS, 300_000, { min: 30_000 });
+const MINUTE_GEN_SCAN_LIMIT = envNum(process.env.MINUTE_GEN_SCAN_LIMIT, 20, { min: 1, max: 200 });
+// 60s 以内的交给散会即时触发, 兜底不去抢(同 /minutes/pending-gen 的默认口径)
+const MINUTE_GEN_SCAN_OLDER_THAN_SEC = envNum(process.env.MINUTE_GEN_SCAN_OLDER_THAN_SEC, 60, { min: 0 });
+// 3 次是"网络/重启类偶发失败够自愈一次, 而内容本身有问题的那种不会再烧第 4 轮 LLM"的折中。
+// 下限 1: 设成 0 等于"一篇都不许自动试", 那不是收紧重试, 那是关掉功能却没有任何提示。
+const MINUTE_GEN_MAX_ATTEMPTS = envNum(process.env.MINUTE_GEN_MAX_ATTEMPTS, 3, { min: 1 });
+// 并发 2: 生成正文是本服务里最重的出站调用, 而 llm-proxy 单点在宿主机 —— 一次打十几个
+// 并发长请求会把同一条链路上的会中问答一起拖死。
+const MINUTE_GEN_CONCURRENCY = envNum(process.env.MINUTE_GEN_CONCURRENCY, 2, { min: 1 });
+const minuteGenerate = createMinuteGenerate({
+  store: transcriptStore,
+  tokenServiceHttp: TOKEN_SERVICE_HTTP,
+  internalToken: INTERNAL_TOKEN,
+  timeoutMs: MINUTE_GEN_TIMEOUT_MS,
+  scanLimit: MINUTE_GEN_SCAN_LIMIT,
+  scanOlderThanSec: MINUTE_GEN_SCAN_OLDER_THAN_SEC,
+  maxAttempts: MINUTE_GEN_MAX_ATTEMPTS,
+  concurrency: MINUTE_GEN_CONCURRENCY,
 });
 
 // ---- Phase 1-A: ASR Session Manager (链路A -> backend/asr-service) ----
@@ -437,6 +477,85 @@ function readJsonBody(req) {
     req.on("error", reject);
   });
 }
+
+// ---------- 「会议纪要管理平台」端点的入参装配 ----------
+// 为什么要单独抽出来: 平台有 22 个端点、几十个可选查询参数, 而它们的容错口径必须一致 ——
+// 任一处让 ?page=abc 抛异常, 症状都是"列表页偶发 500"(且裸 node:http 回调里的异常
+// 会变成 unhandledRejection, 不是这一个请求失败那么简单)。
+// 一律"非法即回默认值", 不回 400: 这些参数来自用户可直接编辑的地址栏/书签,
+// 一次解析失败不该让整页数据消失; 真正的必填校验(缺 code/缺 requester)在 store 里做,
+// 因为只有它知道"缺了这个字段这件事还成不成立"。
+
+/** 整数查询参数(夹在 [min,max] 内); 非法值回默认 */
+function qpInt(url, key, dft, { min = 1, max = Number.MAX_SAFE_INTEGER } = {}) {
+  const raw = url.searchParams.get(key);
+  if (raw == null || String(raw).trim() === "") return dft;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return dft;
+  return Math.min(max, Math.max(min, Math.trunc(n)));
+}
+
+/**
+ * 毫秒时间戳。空/非法必须回 null 而不是 0: 0 会被 store 换算成 1970-01-01,
+ * "不限"当场变成"只要历史最古老的", 而页面看起来只是"筛出来是空的"。
+ */
+function qpTs(url, key) {
+  const raw = url.searchParams.get(key);
+  if (raw == null || String(raw).trim() === "") return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** 字符串查询参数: 去空白 + 截到列宽内(超长交给数据库会直接抛"将被截断"而让整个请求 503) */
+function qpStr(url, key, max = 128) {
+  const raw = url.searchParams.get(key);
+  const s = String(raw ?? "").trim();
+  return s ? s.slice(0, max) : null;
+}
+
+/** 布尔查询参数: 只认 1/true。"0"/"false"/"yes" 都不算真, 否则前端拼错参数就静默提权 */
+function qpBool(url, key) {
+  const raw = String(url.searchParams.get(key) ?? "").trim().toLowerCase();
+  return raw === "1" || raw === "true";
+}
+
+/** 逗号分隔列表(去空、去重、限长)。上限 500 与 store 的 toKeyList/toIdList 同口径 */
+function qpList(url, key, itemMax = 64) {
+  const raw = url.searchParams.get(key);
+  if (!raw) return null;
+  const seen = new Set();
+  const out = [];
+  for (const part of String(raw).split(",")) {
+    const s = part.trim().slice(0, itemMax);
+    if (s && !seen.has(s)) {
+      seen.add(s);
+      out.push(s);
+      if (out.length >= 500) break;
+    }
+  }
+  return out.length ? out : null;
+}
+
+/**
+ * 路径段(code / id)解码与白名单。
+ * 必须校验: 这一段会进 SQL 参数与日志。放过控制字符等于允许在日志里伪造整行,
+ * 放过超长串则是把一个 32 列的字段变成 DoS 面。不合法直接 400, 不进 SQL。
+ */
+function pathSeg(raw, max = 64) {
+  let s;
+  try {
+    s = decodeURIComponent(String(raw ?? ""));
+  } catch {
+    return null; // 畸形的 %xx 序列: decodeURIComponent 会抛 URIError
+  }
+  s = s.trim().slice(0, max);
+  return /^[\w.\-]{1,64}$/.test(s) ? s : null;
+}
+
+// 平台端点的路径前缀(见下方路由块)。用来在 DB_ENABLED=false 时统一回 503。
+// qa-history 也在列: 它读的是 MinuteQa/MeetingQa 里只有 SQL 实现才有的聚合,
+// 内存实现根本没这些方法 —— 漏登记就是一次 TypeError 打崩进程(见路由块注释)。
+const PLATFORM_PATH_RE = /^\/(minute|minutes|minute-qa|qa-history|access-requests|access-grants|attachments|platform-stats|companies|categories)(\/|$)/;
 
 const httpServer = createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
@@ -953,6 +1072,10 @@ const httpServer = createServer(async (req, res) => {
     }
     const room = String(body?.room ?? "").trim();
     if (!room) return json(400, { error: "room is required" });
+    // "上一场"必须在 startNewMeeting **之前**取: 之后 getMeeting(room) 返回的就是刚开的
+    // 新一轮, 拿它去判定"刚结束的场次"会把生成请求投给一场正在进行的会。
+    // 只在触发器开着时才多这一次读 —— 关着的部署(未配 token-service / 内存模式)不该为它付往返。
+    const prevId = minuteGenerate.enabled ? ((await transcriptStore.getMeeting?.(room))?.id ?? null) : null;
     const res = await transcriptStore.startNewMeeting(room, {
       force: body?.force === true,
       peersAlive: roomALinks.get(room) ?? 0,
@@ -963,7 +1086,12 @@ const httpServer = createServer(async (req, res) => {
     if (res.meetingId != null) roomMeetingAbsent.delete(room);
     // 声纹注册表与持久层同步换场: 只在真开了新轮时轮换(续场时轮换会让编号中途跳号,
     // 且把进行中的会话与上一场质心割裂)。判据不等价, 见 AsrSessionManager.rotateEpoch。
-    if (res.openedNew) asrManager?.rotateEpoch(room);
+    if (res.openedNew) {
+      asrManager?.rotateEpoch(room);
+      // 开了新轮就意味着上一场被就地结束(force 直接关行, probe 走宽限期超时的内部关行),
+      // 那一篇正文该生成了。续场时上一场还没结束, 不触发。
+      if (prevId != null) minuteGenerate.onMeetingEnded(room, prevId, "new-round");
+    }
     return json(200, { ok: true, room, meetingId: res.meetingId, openedNew: res.openedNew });
   }
 
@@ -979,7 +1107,7 @@ const httpServer = createServer(async (req, res) => {
     } catch (e) {
       return json(e.statusCode ?? 400, { error: e.message });
     }
-    const written = await transcriptStore.setMeetingHost(body?.meetingId, body?.host);
+    const written = await transcriptStore.setMeetingHost(body?.meetingId, body?.host, body?.hostEmployeeId);
     return json(200, { ok: true, written });
   }
 
@@ -999,6 +1127,9 @@ const httpServer = createServer(async (req, res) => {
       .map((n) => Number(n))
       .filter((n) => Number.isFinite(n) && n > 0);
     if (!ids.length) return json(400, { error: "meetingIds is required" });
+    // 这里刻意**不**挂正文触发: 删除是"这场会不要了", 紧接着去生成它的正文等于把刚删的
+    // 东西再写回台账(而且是一次真金白银的 LLM 调用)。兜底扫描也不会误捞 —— 它按 Meeting
+    // JOIN Minute 取数, 场次行已随级联删除消失。
     const res = await transcriptStore.deleteMeetings(ids);
     if (!res) return json(503, { ok: false, error: "store unavailable" });
     return json(200, res);
@@ -1023,6 +1154,10 @@ const httpServer = createServer(async (req, res) => {
     if (!room) return json(400, { error: "room is required" });
     await transcriptStore.endMeeting(room);
     roomMeetingAbsent.delete(room); // 已显式结束, "未建场"标记随之作废
+    // 散会即生成正文的触发点之一。刻意不 await(见 minuteGenerate.onMeetingEnded 的注释):
+    // 这一行返回给 token-service 的就是"会议已结束", 不该为一次事后补正文的投递多等一趟库。
+    // endMeeting 不回场次 id, 故交给触发器自己按 room 反查"该房间最近一场"。
+    minuteGenerate.onMeetingEnded(room, null, "http-end");
     return json(200, { ok: true });
   }
 
@@ -1094,6 +1229,356 @@ const httpServer = createServer(async (req, res) => {
     await purgeAuditNow("manual");
     if (auditPurge.lastError) return json(503, { error: auditPurge.lastError });
     return json(200, { ok: true, retentionDays: AUDIT_RETENTION_DAYS, lastDeleted: auditPurge.lastDeleted });
+  }
+
+  // =========================================================================
+  // 「会议纪要管理平台」内部端点(由 token-service 服务端转调)
+  // -------------------------------------------------------------------------
+  // 与 /meetings、/audit-logs 完全同层: 只认内部 token、不配 CORS。浏览器永远只连同源的
+  // token-service(:18890), 由它验完 JWT 再把身份翻译成 viewer / isAdmin 传进来。
+  // 路径刻意不带 /api 前缀: /api/* 是 token-service 面向浏览器的命名空间, 这一层是
+  // 服务之间的 —— 加前缀只会让"该由谁鉴权"在名字上变得含糊, 进而多出一种"两边都以为
+  // 对方做过"的状态。
+  //
+  // ⚠ 信任边界(要说清楚这里在赌什么): viewer / isAdmin 是**调用方自报**的。持有
+  //   INTERNAL_TOKEN 的进程可以 isAdmin=1 读走全部正文, 包括 restricted 的。这里不再
+  //   复验用户 JWT: 本服务既没有会话也没有签名密钥, 复制一套验签等于把凭据扩散到第二个
+  //   进程(同"为什么不干脆给 token-service 装 mssql 直连"的既有取舍)。代价是
+  //   INTERNAL_TOKEN 一旦泄露, 处置动作必须是**立刻换 token 并重建容器**, 而不是
+  //   "还有一层权限逻辑兜着" —— 那一层在这里确实不存在。
+  //
+  // 统一响应口径(见各条的理由):
+  //   * store 永不 reject; 返回 null = "查不了" -> **503**。绝不回 200 + 空集: 那会把
+  //     "库挂了"渲染成"你还没有任何纪要", 是最容易被当成正常状态的一种撒谎(同
+  //     /audit-logs 用 total:-1 区分这两件事)。
+  //   * store 返回 {error,httpStatus} -> 照它的状态码回。400/403/404/409 的判据只有
+  //     摸到 SQL 结果的那一侧才知道, 在 HTTP 层重判一遍必然与它漂移。
+  //   * 其余 200 原样透出。
+  // =========================================================================
+
+  // 内存实现(MemoryTranscriptStore)根本没有 Minute 这套方法。不挡住的话一次平台调用会
+  // 抛 TypeError, 而这个裸 node:http 回调没有 try/catch —— 异常变成 unhandledRejection,
+  // 症状是"打开平台页面把整个音频网关带崩", 连带所有在跑的会议断字幕。
+  // 回 503 而不是 404: 404 会让调用方以为路径写错了, 真实原因却是这台实例没开持久层。
+  if (!DB_ENABLED && PLATFORM_PATH_RE.test(url.pathname)) {
+    return json(503, { ok: false, error: "minute store unavailable (DB_ENABLED=false)" });
+  }
+
+  /** store 返回值 -> HTTP(口径见上方注释块) */
+  const reply = (r) => {
+    if (r == null) return json(503, { ok: false, error: "store unavailable" });
+    // 检索/兜底扫描这类端点成功时返回数组, 数组上不会挂 error 字段, 但仍要走 200
+    if (!Array.isArray(r) && typeof r === "object" && r.error) return json(r.httpStatus ?? 400, r);
+    return json(200, r);
+  };
+
+  /**
+   * 读 JSON body。失败时已自行写好响应并返回 null, 调用方 `if (!body) return;` 即可。
+   * 22 个端点里有 8 个要读 body, 逐个重抄 try/catch 迟早有一份漏掉 413 的状态码。
+   */
+  const readBody = async () => {
+    try {
+      return await readJsonBody(req);
+    } catch (e) {
+      json(e.statusCode ?? 400, { error: e.message });
+      return null;
+    }
+  };
+
+  /**
+   * 列表 / 检索 / 概览共用的筛选与身份参数。
+   * 三处必须同源: 概览显示 15 篇而列表只有 12 行时, 用户看到的是"平台在骗人"。
+   * (SQL 侧同样是同一份 WHERE —— 见 sqlServerStore.buildMinuteScopeSql, 参数与行集
+   * 两头都只有一份实现, 才对得上。)
+   */
+  const scopeOpts = () => ({
+    from: qpTs(url, "from"),
+    to: qpTs(url, "to"),
+    kw: qpStr(url, "kw", 128),
+    companyKey: qpStr(url, "companyKey", 32),
+    categoryKey: qpStr(url, "categoryKey", 32),
+    host: qpStr(url, "host", 128),
+    visibility: qpStr(url, "visibility", 16),
+    role: qpStr(url, "role", 8),
+    onlyPending: qpBool(url, "onlyPending"),
+    companyScope: qpList(url, "companyScope", 32),
+    minuteIds: qpList(url, "minuteIds", 32),
+    viewer: qpStr(url, "viewer", 128),
+    viewerEmployeeId: qpStr(url, "viewerEmployeeId", 64),
+    isAdmin: qpBool(url, "isAdmin"),
+  });
+
+  // ---- 1. 建档 / 给存量会议补档案 ----
+  //   POST /minute  body {meetingId?|room?, title?, host?, companyKey?, categoryKey?,
+  //                       dept?, location?, recorder?, creator?, background?, visibility?,
+  //                       attendees?:[{name,role?,dept?,companyKey?}]}
+  //         -> 200 {ok,id,code,meetingId,created} | 400 | 404(那一场不存在) | 503
+  // 字段原样透传、不在这里做默认值填充: store 里 undefined 与 null 是两种语义
+  // (不改 / 清空), 在这一层"顺手补个空串"会把清空意图吃掉, 表现为"改密级把分区抹了"。
+  if (url.pathname === "/minute" && req.method === "POST") {
+    const body = await readBody();
+    if (!body) return;
+    return reply(await transcriptStore.createOrUpdateMinute(body));
+  }
+
+  // ---- 2. 平台列表(服务端筛选/排序/分页/权限裁决) ----
+  //   GET /minutes?page&pageSize&from&to&kw&companyKey&categoryKey&host&visibility
+  //                &role=host|mine|pending&sort=date_desc|date_asc|updated_desc|updated_asc
+  //                |code_desc|code_asc|title_asc|title_desc&viewer&isAdmin&onlyPending
+  //                &companyScope=a,b&minuteIds=1,2
+  //         -> 200 {total,page,pageSize,items[]} | 503
+  // 行上永不含 Content(正文只在详情给), vis=meta 的行连 aiSummary/keywords 都是 null:
+  // 摘要是正文的压缩, 给了摘要等于给了正文。
+  if (url.pathname === "/minutes" && req.method === "GET") {
+    return reply(await transcriptStore.listMinuteRows({
+      ...scopeOpts(),
+      page: qpInt(url, "page", 1),
+      pageSize: qpInt(url, "pageSize", 20, { max: 200 }),
+      sort: qpStr(url, "sort", 16),
+    }));
+  }
+
+  // ---- 3. 兜底扫描: 会已散、正文还没生成(或生成失败)的篇目 ----
+  //   GET /minutes/pending-gen?limit=20&olderThanSec=60
+  //         -> 200 [{code,meetingId,room,attempts}] | 503
+  // 这个端点存在的意义: 即时生成触发是"散会时发一个 HTTP 调用"级别的尽力而为, token-service
+  // 重启/网络抖一下就会丢。没有兜底扫描, 丢掉的正文就是永久空白, 而且没有任何地方显示"少了"。
+  // olderThanSec 默认 60s 是把刚散会的那一分钟让给即时触发, 否则两条路径同秒各起一次 LLM
+  // 调用 —— 两份钱、两份结果互相覆盖(抢占式 claim 也不会报错, 只是白跑一次)。
+  if (url.pathname === "/minutes/pending-gen" && req.method === "GET") {
+    return reply(await transcriptStore.listMinutesPendingGen({
+      limit: qpInt(url, "limit", 20, { max: 200 }),
+      olderThanSec: qpInt(url, "olderThanSec", 60, { min: 0, max: 86400 }),
+    }));
+  }
+
+  // ---- 4. 跨纪要检索(问答「全库提问」的取材口) ----
+  //   GET /minutes/search?q=&limit=8&viewer=&isAdmin=&companyScope=a,b
+  //         -> 200 [{code,title,startedAt,aiSummary,snippet}] | 400(缺 q) | 503
+  // snippet 会带出正文内容, 所以权限必须与列表**同源**(store 内部直接复用 listMinuteRows):
+  // 若在这里另写一份检索 SQL, 迟早出现"列表上锁的正文, 从问答这条路被 snippet 吐出来"。
+  // meta 行仍出现在结果里(标题/时间是目录信息), 但 aiSummary 与 snippet 一律为 null。
+  if (url.pathname === "/minutes/search" && req.method === "GET") {
+    const o = scopeOpts();
+    return reply(await transcriptStore.searchMinutesForQa({
+      // 检索词的主参数名是 q(问答就是这么调的), 但列表/概览那一套叫 kw —— 两个都收,
+      // 否则这里会回 "q is required" 而调用方怎么看你都传了词, 是最容易卡半天的一种错。
+      q: qpStr(url, "q", 128) ?? o.kw,
+      viewer: o.viewer,
+      viewerEmployeeId: o.viewerEmployeeId,
+      isAdmin: o.isAdmin,
+      companyScope: o.companyScope,
+      limit: qpInt(url, "limit", 8, { max: 20 }),
+    }));
+  }
+
+  // ---- 5. 单篇详情 / 人工修订 ----
+  //   GET  /minute/:code?viewer=&isAdmin=
+  //          -> 200 全量(含 content/attendees/decisions/todos/attachments/recordings/myRequest)
+  //             vis=meta 时 contentMasked:true 且正文四件套为 null、recordings[].filePath 为 null
+  //          -> 404 那一篇不存在 | 503
+  //   PUT  /minute/:code  body {content?, aiSummary?, keywords?, background?, companyKey?,
+  //                             categoryKey?, dept?, location?, recorder?, visibility?,
+  //                             updatedBy?, source?}  -> 200 {ok,code,contentRev}
+  // :code 同时接受档案号与 minuteId/meetingId —— 列表上"待归档"的行还没有 code,
+  // 只认 code 的话点那一行就只能报错, 而它明明是列表里能看到的一行。
+  const minuteMatch = url.pathname.match(/^\/minute\/([^/]+)$/);
+  if (minuteMatch) {
+    const code = pathSeg(minuteMatch[1], 64);
+    if (!code) return json(400, { error: "invalid minute code" });
+    if (req.method === "GET") {
+      return reply(await transcriptStore.getMinuteDetail(code, {
+        viewer: qpStr(url, "viewer", 128),
+        viewerEmployeeId: qpStr(url, "viewerEmployeeId", 64),
+        isAdmin: qpBool(url, "isAdmin"),
+      }));
+    }
+    if (req.method === "PUT") {
+      const body = await readBody();
+      if (!body) return;
+      // 传了 content 时 store 会把 ContentRev+1 并把 ContentSource 打成 manual,
+      // 这是"人工已接管"的唯一标记 —— finishMinuteGen 靠它决定要不要覆盖正文。
+      // HTTP 层不去猜这个标记: 让调用方能"顺手把 source 传成 ai"就等于没有这个保护。
+      return reply(await transcriptStore.updateMinuteContent(code, body));
+    }
+    return json(405, { error: "method not allowed" });
+  }
+
+  // ---- 6. 正文生成的抢占 / 回写 / 名单合并 ----
+  //   POST /minute/:code/gen-claim      -> 200 {claimed,code,meetingId,attempts,currentStatus}
+  //        claimed:false 也回 200(不是 409): 这里的"抢不到"是**预期内的让路** ——
+  //        重复点击、或兜底扫描与即时触发撞车。回 4xx 会让调用方把它当故障重试,
+  //        而重试的正是它刚让开的那个任务。真正的判别在 store 的单语句 UPDATE 里。
+  //   POST /minute/:code/gen-result     body {ok?,content?,aiSummary?,keywords?,error?}
+  //        -> 200 {ok,code,genStatus,contentSource,applied}
+  //        applied:false = 回写成功但正文没落进去(那篇是人工稿, 按产品口径不许覆盖)。
+  //        必须把这个位显出来, 否则上游只能记一条"成功", 事后没人知道内容是谁的。
+  //   POST /minute/:code/merge-attendees -> 200 {ok,code,added,skipped,merged}
+  //        把该场实际入会过的采集端并进门单(Source='joined'), 匿名值(user-827 等)跳过:
+  //        门单是权限判定的基准集合, 漏一个真人的代价是他读不到自己参加的会。
+  const minuteActMatch = url.pathname.match(/^\/minute\/([^/]+)\/(gen-claim|gen-result|merge-attendees)$/);
+  if (minuteActMatch && req.method === "POST") {
+    const code = pathSeg(minuteActMatch[1], 64);
+    if (!code) return json(400, { error: "invalid minute code" });
+    const act = minuteActMatch[2];
+    if (act === "gen-claim") return reply(await transcriptStore.claimMinuteGen(code));
+    if (act === "merge-attendees") return reply(await transcriptStore.mergeMinuteAttendeesFromParticipants(code));
+    const body = await readBody();
+    if (!body) return;
+    return reply(await transcriptStore.finishMinuteGen(code, body));
+  }
+
+  // ---- 7. 查阅申请: 列表 / 提交 / 审批 ----
+  //   GET  /access-requests?status=pending|approved|rejected|cancelled&requester=&page&pageSize&viewer&isAdmin=1
+  //          -> 200 {total,page,pageSize,items[](含 attendees: 审批判断要用的当场名单)}
+  //   POST /access-requests  body {code, requester, reason}
+  //          -> 200 {ok,id,minuteId,code,status,reused} (reused:true = 已有一笔待批, 不重复插)
+  //   POST /access-requests/:id/decide  body {approver, decision:"approve"|"reject",
+  //                                          comment?, grantee?, isAdmin?}
+  //          -> 200 {ok,id,status,grantee,granted} | 403(无权批) | 404 | 409(已被别人批过)
+  //   POST /access-requests/:id/withdraw body {actor}
+  //          -> 200 {ok,id,withdrawn,minuteId,code} | 404(不存在/不是本人提的) | 409(已处理)
+  // 撤回只认 body.actor(由 token-service 从验签身份带来), 申请人一律不接受前端自报 ——
+  // 否则"撤回"就成了任何人删别人申请单的口子。状态码的取舍见 store 同名方法。
+  // 409 而不是幂等的 200: 第二个审批人必须知道自己那一下没生效, 否则会以为自己的结论
+  // 落了库(两个审批人隔着电话给出相反结论, 就是这一刻的事)。
+  // 审批权在 store 的 decide 里**再判一次**(管理员/该会主持人/该场名单内), 与这里的列表
+  // 过滤是两件事: 列表是"给你看的视图", 不是访问控制。只靠列表过滤的话, 任何人直接
+  // POST /access-requests/123/decide 就能给自己授权。
+  if (url.pathname === "/access-requests" && req.method === "GET") {
+    return reply(await transcriptStore.listAccessRequests({
+      status: qpStr(url, "status", 16),
+      requester: qpStr(url, "requester", 128),
+      viewer: qpStr(url, "viewer", 128),
+      viewerEmployeeId: qpStr(url, "viewerEmployeeId", 64),
+      isAdmin: qpBool(url, "isAdmin"),
+      page: qpInt(url, "page", 1),
+      pageSize: qpInt(url, "pageSize", 20, { max: 200 }),
+    }));
+  }
+  if (url.pathname === "/access-requests" && req.method === "POST") {
+    const body = await readBody();
+    if (!body) return;
+    return reply(await transcriptStore.createAccessRequest(body));
+  }
+  const arDecideMatch = url.pathname.match(/^\/access-requests\/(\d+)\/decide$/);
+  if (arDecideMatch && req.method === "POST") {
+    const body = await readBody();
+    if (!body) return;
+    return reply(await transcriptStore.decideAccessRequest({
+      ...body,
+      id: Number(arDecideMatch[1]),
+    }));
+  }
+  const arWithdrawMatch = url.pathname.match(/^\/access-requests\/(\d+)\/withdraw$/);
+  if (arWithdrawMatch && req.method === "POST") {
+    const body = await readBody();
+    if (!body) return;
+    return reply(await transcriptStore.withdrawAccessRequest({
+      ...body,
+      id: Number(arWithdrawMatch[1]),
+    }));
+  }
+
+  // ---- 8. 已放行的查阅权: 查询 / 撤销 ----
+  //   GET    /access-grants?code=JY-TK-202609-018   或   ?grantee=张三
+  //            -> 200 {grants[](含 effective: 授权行是否仍在有效期内)}
+  //   DELETE /access-grants?code=&grantee=&operator=
+  //            -> 200 {ok,deleted,grant} | 400 | 503
+  // GET 必须带一个过滤条件: 无条件的全量授权名单等于把"谁能读什么"整张地图交出去,
+  // 而带 code / 带 grantee 这两种查询已经覆盖授权管理页与排障的全部真实用法。
+  // 撤销用 query 而不是 body: DELETE 带 body 会被一部分代理/客户端静默丢掉, 届时
+  // "撤销"点了没反应而界面显示成功 —— 权限体系里最坏的一类失败(看着生效, 权还在)。
+  // deleted:false 也回 200: 撤销天然幂等, 对已经不存在的授权再点一次撤销不是错误。
+  if (url.pathname === "/access-grants" && req.method === "GET") {
+    const code = qpStr(url, "code", 64);
+    const grantee = qpStr(url, "grantee", 128);
+    if (!code && !grantee) return json(400, { error: "code or grantee is required" });
+    return reply(await transcriptStore.listAccessGrants({ code, grantee }));
+  }
+  if (url.pathname === "/access-grants" && req.method === "DELETE") {
+    return reply(await transcriptStore.revokeAccessGrant({
+      code: qpStr(url, "code", 64),
+      grantee: qpStr(url, "grantee", 128),
+      operator: qpStr(url, "operator", 128),
+    }));
+  }
+
+  // ---- 9. 附件(只存元数据, 文件本体在 MinIO) ----
+  //   POST   /attachments  body {code, fileName, objectKey, size?, contentType?, uploader?}
+  //          -> 200 {ok,id,code,objectKey,fileName,createdAt} | 400 | 404(那一篇不存在) | 503
+  //   GET    /attachments?code=   -> 200 {attachments[]}
+  //   DELETE /attachments/:id     -> 200 {ok,deleted:false=那行本来不在,objectKey,fileName}
+  //                                  或 404
+  // 本服务不持对象存储凭据(口径同 Recording.FilePath), 所以这里只动元数据行:
+  // 上传由调用方先经 egress-ctl 做, 成功了再来登记 —— 顺序反了会在页面上留下一条
+  // 永远点不开的坏附件。删除同理, 先删行、再把响应里的 objectKey 交给 egress-ctl:
+  // 行没了就再没地方查这个键, 所以它必须出现在响应里(这也是 deleted:false 时回 404 的
+  // 原因 —— 没有键可交给下游, 不该让调用方以为有活要干)。
+  if (url.pathname === "/attachments" && req.method === "POST") {
+    const body = await readBody();
+    if (!body) return;
+    return reply(await transcriptStore.addAttachment(body));
+  }
+  if (url.pathname === "/attachments" && req.method === "GET") {
+    return reply(await transcriptStore.listAttachments(qpStr(url, "code", 64)));
+  }
+  const attMatch = url.pathname.match(/^\/attachments\/(\d+)$/);
+  if (attMatch && req.method === "DELETE") {
+    const r = await transcriptStore.deleteAttachment(Number(attMatch[1]));
+    if (r && r.ok && r.deleted === false) return json(404, { ...r, error: "attachment not found" });
+    return reply(r);
+  }
+
+  // ---- 10. 跨纪要问答留痕(不挂在任何一场会上) ----
+  //   POST /minute-qa  body {actor?, actorKnown?, question, answer, hitCodes?}
+  //          -> 200 {ok,id,hitCount,createdAt} | 400 | 503
+  //   GET  /minute-qa?limit=50  -> 200 {items[]}
+  // 为什么要单独一张表: 全库检索的问题没有 MeetingId 可挂, 硬塞进 MeetingQa 会让
+  // "该场问答"这个既有口径失真(历史抽屉里凭空多出几个没参加过的会的内容)。
+  if (url.pathname === "/minute-qa" && req.method === "POST") {
+    const body = await readBody();
+    if (!body) return;
+    return reply(await transcriptStore.appendMinuteQa(body));
+  }
+  if (url.pathname === "/minute-qa" && req.method === "GET") {
+    return reply(await transcriptStore.listMinuteQa({ limit: qpInt(url, "limit", 50, { max: 500 }) }));
+  }
+
+  //   GET /qa-history?actor=张三&limit=4  -> 200 {items[]} | 400(缺 actor) | 503
+  // "这个人提过哪些问题"的聚合口。actor 必须由 token-service 传验签后的身份 ——
+  // 本服务无从判断谁是谁, 而这一条的整个语义就是"只回本人提过的", 少了 actor 就
+  // 等于把全站问答正文开放成任何人可读, 所以缺参数是 400 而不是"不加过滤"。
+  // limit 上限 20: 调用方是工作台的一张卡(要 4 条), 放开只会让人拿它去整库翻问答。
+  if (url.pathname === "/qa-history" && req.method === "GET") {
+    return reply(await transcriptStore.qaHistory({
+      actor: qpStr(url, "actor", 128),
+      employeeId: qpStr(url, "viewerEmployeeId", 64),
+      isAdmin: qpBool(url, "isAdmin"),
+      limit: qpInt(url, "limit", 4, { max: 20 }),
+    }));
+  }
+
+  // ---- 11. 概览页聚合 ----
+  //   GET /platform-stats (与 /minutes 同一套筛选与身份参数, 只是不分页)
+  //          -> 200 {total,weekNew,pendingArchived,uncoded,avgDurationSec,
+  //                  byCompany[],byCategory[],trend[6]{period,count}} | 503
+  // trend 固定 6 个点(缺月由 store 在 JS 侧补 0): 画折线必须有等距点, 但"补 0"是展示
+  // 口径不是数据口径 —— 让 SQL 去造连续月份要引入数字表, 只为了几个 0 不值得。
+  if (url.pathname === "/platform-stats" && req.method === "GET") {
+    return reply(await transcriptStore.platformStats(scopeOpts()));
+  }
+
+  // ---- 12. 字典表(建档表单的下拉数据源) ----
+  //   GET /companies  -> 200 {companies[]}
+  //   GET /categories -> 200 {categories[](含 codePrefix: 档案号中段的预览要用它)}
+  // 不过权限: 公司名/类别名本身就是目录级信息, 而且新建档案时还没有 code,
+  // 拿"这篇能不能读"去筛字典表是无从谈起的。
+  if (url.pathname === "/companies" && req.method === "GET") {
+    return reply(await transcriptStore.listCompanies());
+  }
+  if (url.pathname === "/categories" && req.method === "GET") {
+    return reply(await transcriptStore.listCategories());
   }
 
   json(404, { error: "not found" });
@@ -1283,6 +1768,9 @@ wss.on("connection", (ws, req) => {
           // 刻意**只**挂在这里, 不挂到启动时的孤儿场次对账循环 —— 那会在进程一起来就为
           // 一堆陈年会议打 LLM, 既贵又像"没人碰它它自己动了"的诡异行为。
           rollingSummary.flushMeeting(identity.room);
+          // 正文生成与收尾摘要同挂此处(同一时刻"这场会真的说完了")。两者互不依赖:
+          // 摘要摘的是会中增量、正文读的是一次性转写全量, 谁失败都不影响对方重试。
+          minuteGenerate.onMeetingEnded(identity.room, null, "linkA-empty");
         } else {
           roomALinks.set(identity.room, left);
         }
@@ -1433,6 +1921,9 @@ httpServer.listen(PORT, () => {
         if (roomALinks.get(m.roomName)) continue;
         if (await transcriptStore.endMeetingById?.(m.id)) {
           console.log(`[persist] 运行期对账: 结束孤儿场次 #${m.id} room=${m.roomName}`);
+          // 对账结掉的场次同样是"散会", 不触发就会出现"客户端网络直接消失的那几场永远没有
+          // 正文"。真正的重复投递由 in-flight 去重与下游 claim 兜住, 这里宁多勿漏。
+          minuteGenerate.onMeetingEnded(m.roomName, m.id, "stale-reconcile");
         }
       }
     } catch (e) {
@@ -1450,10 +1941,30 @@ httpServer.listen(PORT, () => {
   // 只增不删的 Map 就是确定性泄漏。周期取回收阈值的 1/5, 保证"离场 5~10 分钟"
   // 之间一定被清到, 又不必为每个空闲条目单独挂定时器。
   setInterval(sweepIdleState, 60_000).unref();
+
+  // 正文生成的兜底扫描: 启动即跑一次 + 每 MINUTE_GEN_SCAN_INTERVAL_MS 一轮(与审计保留同法)。
+  // 启动就跑是必要的: 上一次进程存活期间散掉的会, 它的即时触发可能随进程一起没了(投递是
+  // fire-and-forget, 没有任何地方记账), 重启后没人会再替它投一次 —— 少了这一轮, 那几篇就
+  // 永久停在 pending, 而界面上与"还没散会"长得一模一样。
+  // 上面那处启动对账(reconcileOrphanMeetings)刻意**不**另挂即时触发: 它一次可能结掉几十场
+  // 陈年会议, 挨个投就是"进程一起来先打几十轮 LLM"; 交给这里按 olderThanSec / limit /
+  // 并发额度慢慢补, 代价只是那几篇晚几分钟。
+  minuteGenerate.scanOnce("boot");
+  setInterval(() => minuteGenerate.scanOnce("timer"), MINUTE_GEN_SCAN_INTERVAL_MS).unref();
   console.log(
     AUDIT_RETENTION_DAYS > 0
       ? `[audit] 保留策略: ${AUDIT_RETENTION_DAYS} 天 (每 ${Math.round(AUDIT_PURGE_INTERVAL_MS / 3600000)}h 清理一次)`
       : "[audit] ⚠ 保留策略: 永久保留 (AUDIT_RETENTION_DAYS=0) — 含身份与 IP 的流水不过期, 生产建议设上限"
+  );
+  // 触发器关着必须是"看得出来为什么关着": 只写"关"会让线上排查从"没生成"一路猜到手。
+  console.log(
+    minuteGenerate.enabled
+      ? `[minute-gen] 正文生成触发器: 开 (投递超时 ${minuteGenerate.timeoutMs}ms; 兜底每 ` +
+          `${Math.round(MINUTE_GEN_SCAN_INTERVAL_MS / 1000)}s 一轮, 每轮最多 ${minuteGenerate.scanLimit} 篇、` +
+          `并发 ${minuteGenerate.concurrency}、散会 ${minuteGenerate.scanOlderThanSec}s 内让给即时触发; ` +
+          `熔断 GenAttempts>=${minuteGenerate.maxAttempts})`
+      : "[minute-gen] ⚠ 正文生成触发器: 关 (需同时配 TOKEN_SERVICE_HTTP 与 DB_ENABLED=true; " +
+          "关着则散会后不会自动生成正文, 只能靠平台上的「重新生成」按钮)"
   );
 });
 

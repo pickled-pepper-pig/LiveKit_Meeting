@@ -333,3 +333,275 @@ BEGIN
     CREATE INDEX IX_MRS_Meeting_ToSeg ON dbo.Meet_MeetingRollingSummary (MeetingId, ToSegId);
 END
 GO
+
+-- ============================================================================
+-- 【平台表 11-18】会议纪要管理平台(原型 v1.0 落地)新增表
+--
+-- 共同口径(与 sqlServerStore.js 的 buildDDL 完全同构, 运行时以那份为准):
+--   * 只增不改: 上面 10 张会议表的列一律不动, 平台维度全部挂在新表上。
+--     存量会议没有 Meet_Minute 行时按「待归档」展示, **不做回填** —— 回填等于给
+--     一场没人确认过公司/类别的会议编造归档属性, 之后所有统计口径都不可信。
+--   * 字典用 Key(NVARCHAR) 而非自增 Id 外键: 公司/类别是业务语义标识, 门户组织数据
+--     到位后要拿它直接对号。故本段不建 FK 到字典表(允许先插字典后建表, 也便于 DBA 评审)。
+--   * 人名列(Recorder/Creator/Grantee/Requester)在身份体系接入前存自报 identity,
+--     接入后用 MinuteAttendee.UserId 等列补挂权威账号; 文本列刻意保留, 否则历史授权
+--     会随迁移蒸发。
+--   * 权限(谁能读哪篇)的判定逻辑在应用层, 库里只存事实(名单/授权/密级标记)。
+-- ============================================================================
+
+-- ----------------------------------------------------------------------------
+-- 11. 法人公司字典 (Company)
+--     一篇纪要归属唯一一家法人单位; 页头「数据范围」切换器按它收敛所有页面。
+--     5 家初始值取自平台原型; 后续可增可停用(Status), 不改代码。
+-- ----------------------------------------------------------------------------
+IF OBJECT_ID(N'dbo.Meet_Company', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.Meet_Company (
+        Id          INT IDENTITY(1,1)   NOT NULL CONSTRAINT PK_Company PRIMARY KEY,
+        CompanyKey  NVARCHAR(32)        NOT NULL CONSTRAINT UQ_Company_Key UNIQUE,
+        Name        NVARCHAR(64)        NOT NULL,
+        Color       NVARCHAR(16)        NULL,                    -- 前端标签前景色(设计令牌, 非业务数据)
+        BgColor     NVARCHAR(16)        NULL,
+        Description NVARCHAR(256)       NULL,
+        SortOrder   INT                 NOT NULL CONSTRAINT DF_Company_Sort DEFAULT 0,
+        Status      NVARCHAR(16)        NOT NULL CONSTRAINT DF_Company_Status DEFAULT N'active', -- active/disabled
+        CreatedAt   DATETIME2(3)        NOT NULL CONSTRAINT DF_Company_Created DEFAULT SYSUTCDATETIME()
+    );
+    CREATE INDEX IX_Company_Status_Sort ON dbo.Meet_Company (Status, SortOrder);
+END
+GO
+
+-- ----------------------------------------------------------------------------
+-- 12. 会议类别字典 (MeetingCategory)
+--     CodePrefix: 业务编号中段两个字母(JY-TK-202609-018 里的 TK)。放字典表而不是
+--     在代码里按类别名推导, 是因为「取哪两个字母」属档案口径, 写死就没有回头路。
+-- ----------------------------------------------------------------------------
+IF OBJECT_ID(N'dbo.Meet_MeetingCategory', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.Meet_MeetingCategory (
+        Id          INT IDENTITY(1,1)   NOT NULL CONSTRAINT PK_MeetingCategory PRIMARY KEY,
+        CategoryKey NVARCHAR(32)        NOT NULL CONSTRAINT UQ_Category_Key UNIQUE,
+        Name        NVARCHAR(64)        NOT NULL,
+        CodePrefix  NVARCHAR(8)         NULL,
+        Color       NVARCHAR(16)        NULL,
+        BgColor     NVARCHAR(16)        NULL,
+        SortOrder   INT                 NOT NULL CONSTRAINT DF_Category_Sort DEFAULT 0,
+        Status      NVARCHAR(16)        NOT NULL CONSTRAINT DF_Category_Status DEFAULT N'active',
+        CreatedAt   DATETIME2(3)        NOT NULL CONSTRAINT DF_Category_Created DEFAULT SYSUTCDATETIME()
+    );
+    CREATE INDEX IX_Category_Status_Sort ON dbo.Meet_MeetingCategory (Status, SortOrder);
+END
+GO
+
+-- ----------------------------------------------------------------------------
+-- 13. 业务编号发号器 (CodeSeq)
+--     (年月, 前缀) 一行, 取号走 UPDATE ... OUTPUT 保证并发不重号。
+--     为什么不用 MAX(Code)+1: 两场会同秒归档会算出同一个号, 而 Minute.Code 上有 UNIQUE
+--     约束, 症状是「第二篇归档静默失败」—— 最难查的那类竞态。
+-- ----------------------------------------------------------------------------
+IF OBJECT_ID(N'dbo.Meet_CodeSeq', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.Meet_CodeSeq (
+        Period  NVARCHAR(6) NOT NULL,                    -- YYYYMM
+        Prefix  NVARCHAR(8) NOT NULL,                    -- 类别 CodePrefix, 缺省 JY
+        LastNo  INT         NOT NULL CONSTRAINT DF_CodeSeq_LastNo DEFAULT 0,
+        CONSTRAINT PK_CodeSeq PRIMARY KEY (Period, Prefix)
+    );
+END
+GO
+
+-- ----------------------------------------------------------------------------
+-- 14. 纪要主体 (Minute)  -- 平台核心表, 与 Meet_Meeting 1:1
+--     Meeting 记「一场会的客观事实」(房间/起止/转写), Minute 记「一篇档案的业务属性」
+--     (分区/类别/正文/密级)。刻意分表而不往 Meeting 加列: 库里还有大量「只有录音没有
+--     会议内容」的行, 加列会把它们全部变成半个纪要。
+--     生命周期: 建会即建行(有 Code, GenStatus=pending) → 散会生成正文(Archived=1,
+--     GenStatus=ready) → 人工修订(ContentSource=manual, ContentRev+1)。
+--     「待归档」不是状态而是查询口径: CompanyKey/CategoryKey 任一为 NULL, 或压根没有
+--     Minute 行(存量会议)。不在这里存成枚举, 是为了让补录前后的历史统计能各自自洽。
+--     Visibility: normal=参会人全文/其他人仅目录(默认) | open=全员公开 | restricted=涉密,
+--     非参会需申请授权。判定在应用层, 库里只存这个标记。
+-- ----------------------------------------------------------------------------
+IF OBJECT_ID(N'dbo.Meet_Minute', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.Meet_Minute (
+        Id            BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_Minute PRIMARY KEY,
+        MeetingId     BIGINT        NOT NULL CONSTRAINT FK_Minute_Meeting REFERENCES dbo.Meet_Meeting(Id),
+        Code          NVARCHAR(32)  NOT NULL CONSTRAINT UQ_Minute_Code UNIQUE,
+        CompanyKey    NVARCHAR(32)  NULL,                       -- NULL = 未确认分区(待归档)
+        CategoryKey   NVARCHAR(32)  NULL,
+        Dept          NVARCHAR(128) NULL,                       -- 主办部门(建档时快照)
+        Location      NVARCHAR(128) NULL,                       -- 会议室/地点
+        Recorder      NVARCHAR(128) NULL,                       -- 记录人
+        Creator       NVARCHAR(128) NULL,                       -- 建档人(建会入口的身份)
+        Background    NVARCHAR(1024) NULL,                      -- 议题背景(建会时填, 生成时喂给模型)
+        Keywords      NVARCHAR(512)  NULL,                      -- JSON 数组文本
+        Content       NVARCHAR(MAX)  NULL,                      -- 纪要正文(HTML)
+        AiSummary     NVARCHAR(1024) NULL,                      -- 一句话摘要(列表/KPI 用)
+        ContentSource NVARCHAR(16)  NOT NULL CONSTRAINT DF_Minute_ContentSource DEFAULT N'none', -- none/ai/manual
+        ContentRev    INT           NOT NULL CONSTRAINT DF_Minute_ContentRev DEFAULT 0,          -- 人工修订次数
+        GenStatus     NVARCHAR(16)  NOT NULL CONSTRAINT DF_Minute_GenStatus DEFAULT N'pending',  -- pending/running/ready/failed
+        GenError      NVARCHAR(512) NULL,                       -- 失败原因(LLM 不可用时排障第一现场)
+        GenAttempts   INT           NOT NULL CONSTRAINT DF_Minute_GenAttempts DEFAULT 0,         -- 重试计数, 防毒重试循环
+        GeneratedAt   DATETIME2(3)  NULL,
+        Visibility    NVARCHAR(16)  NOT NULL CONSTRAINT DF_Minute_Visibility DEFAULT N'normal',  -- normal/open/restricted
+        Archived      BIT           NOT NULL CONSTRAINT DF_Minute_Archived DEFAULT 0,            -- 1 = 散会正文已入库
+        UpdatedBy     NVARCHAR(128) NULL,
+        UpdatedAt     DATETIME2(3)  NULL,
+        CreatedAt     DATETIME2(3)  NOT NULL CONSTRAINT DF_Minute_Created DEFAULT SYSUTCDATETIME(),
+        CONSTRAINT UQ_Minute_Meeting UNIQUE (MeetingId)
+    );
+    CREATE INDEX IX_Minute_Company_Created ON dbo.Meet_Minute (CompanyKey, CreatedAt);
+    CREATE INDEX IX_Minute_Category ON dbo.Meet_Minute (CategoryKey);
+    CREATE INDEX IX_Minute_GenStatus ON dbo.Meet_Minute (GenStatus, CreatedAt);
+    CREATE INDEX IX_Minute_Archived ON dbo.Meet_Minute (Archived, CreatedAt);
+END
+GO
+
+-- ----------------------------------------------------------------------------
+-- 15. 参会名单 (MinuteAttendee)  -- 权限判定的基准集合: 「在名单内 = 正文全文可读」
+--     不复用 Meet_MeetingParticipant: 那张表记的是**采集端**(哪台设备的麦克风进过会),
+--     会出现 user-827 这类匿名值, 也不含没开麦的列席者。名单是业务事实: 建会表单填
+--     (Source=manual), 实际入会者合并进来(Source=joined), 身份接入后回填 UserId。
+-- ----------------------------------------------------------------------------
+IF OBJECT_ID(N'dbo.Meet_MinuteAttendee', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.Meet_MinuteAttendee (
+        Id         BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_MinuteAttendee PRIMARY KEY,
+        MinuteId   BIGINT        NOT NULL CONSTRAINT FK_MA_Minute REFERENCES dbo.Meet_Minute(Id),
+        Name       NVARCHAR(128) NOT NULL,
+        Role       NVARCHAR(16)  NOT NULL CONSTRAINT DF_MA_Role DEFAULT N'attendee', -- host/attendee
+        Dept       NVARCHAR(128) NULL,
+        CompanyKey NVARCHAR(32)  NULL,
+        UserId     NVARCHAR(64)  NULL,                       -- 身份接入后回填门户账号
+        Source     NVARCHAR(16)  NOT NULL CONSTRAINT DF_MA_Source DEFAULT N'manual', -- manual/joined
+        CreatedAt  DATETIME2(3)  NOT NULL CONSTRAINT DF_MA_Created DEFAULT SYSUTCDATETIME(),
+        CONSTRAINT UQ_MA_Minute_Name UNIQUE (MinuteId, Name)
+    );
+    CREATE INDEX IX_MA_MinuteId ON dbo.Meet_MinuteAttendee (MinuteId);
+END
+GO
+
+-- ----------------------------------------------------------------------------
+-- 16. 查阅申请 (AccessRequest)
+--     批的是「谁能读」, 不是纪要内容审批流 —— 纪要本身仍是生成即归档。
+--     审批人: 管理员统管; 该会的主持/参会人也能授权自己会议的内容(见应用层 canApprove)。
+-- ----------------------------------------------------------------------------
+IF OBJECT_ID(N'dbo.Meet_AccessRequest', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.Meet_AccessRequest (
+        Id             BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_AccessRequest PRIMARY KEY,
+        MinuteId       BIGINT        NOT NULL CONSTRAINT FK_AR_Minute REFERENCES dbo.Meet_Minute(Id),
+        Requester      NVARCHAR(128) NOT NULL,
+        Reason         NVARCHAR(512) NOT NULL,
+        Status         NVARCHAR(16)  NOT NULL CONSTRAINT DF_AR_Status DEFAULT N'pending', -- pending/approved/rejected/cancelled
+        Approver       NVARCHAR(128) NULL,
+        ApproveComment NVARCHAR(512) NULL,
+        DecidedAt      DATETIME2(3)  NULL,
+        CreatedAt      DATETIME2(3)  NOT NULL CONSTRAINT DF_AR_Created DEFAULT SYSUTCDATETIME()
+    );
+    CREATE INDEX IX_AR_Minute_Status ON dbo.Meet_AccessRequest (MinuteId, Status);
+    CREATE INDEX IX_AR_Requester ON dbo.Meet_AccessRequest (Requester, CreatedAt);
+    CREATE INDEX IX_AR_Status_Created ON dbo.Meet_AccessRequest (Status, CreatedAt);
+END
+GO
+
+-- ----------------------------------------------------------------------------
+-- 17. 已放行的查阅权 (AccessGrant)
+--     批准后长期有效, 所以**撤销就是删行**: 软删(RevokedAt)要么配过滤唯一索引
+--     (Azure SQL Edge 上不值得赌这一下兼容性), 要么放任同一 (MinuteId, Grantee) 多行,
+--     让「现在有没有权」退化成一次聚合查询。授权/撤销的痕迹交给 Meet_AuditLog。
+-- ----------------------------------------------------------------------------
+IF OBJECT_ID(N'dbo.Meet_AccessGrant', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.Meet_AccessGrant (
+        Id              BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_AccessGrant PRIMARY KEY,
+        MinuteId        BIGINT        NOT NULL CONSTRAINT FK_AG_Minute REFERENCES dbo.Meet_Minute(Id),
+        Grantee         NVARCHAR(128) NOT NULL,
+        GrantedBy       NVARCHAR(128) NOT NULL,
+        Reason          NVARCHAR(512) NULL,
+        SourceRequestId BIGINT        NULL,
+        ExpiresAt       DATETIME2(3)  NULL,                  -- NULL = 长期有效
+        CreatedAt       DATETIME2(3)  NOT NULL CONSTRAINT DF_AG_Created DEFAULT SYSUTCDATETIME(),
+        CONSTRAINT UQ_AG_Minute_Grantee UNIQUE (MinuteId, Grantee)
+    );
+    CREATE INDEX IX_AG_Grantee_Created ON dbo.Meet_AccessGrant (Grantee, CreatedAt);
+END
+GO
+
+-- ----------------------------------------------------------------------------
+-- 18. 纪要附件 (Attachment)
+--     只存元数据, 文件本体在 MinIO(ObjectKey 口径同 Meet_Recording.FilePath)。
+-- ----------------------------------------------------------------------------
+IF OBJECT_ID(N'dbo.Meet_Attachment', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.Meet_Attachment (
+        Id          BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_Attachment PRIMARY KEY,
+        MinuteId    BIGINT        NOT NULL CONSTRAINT FK_ATT_Minute REFERENCES dbo.Meet_Minute(Id),
+        FileName    NVARCHAR(256) NOT NULL,
+        ObjectKey   NVARCHAR(512) NOT NULL,
+        FileSize    BIGINT        NULL,
+        ContentType NVARCHAR(128) NULL,
+        Uploader    NVARCHAR(128) NULL,
+        CreatedAt   DATETIME2(3)  NOT NULL CONSTRAINT DF_ATT_Created DEFAULT SYSUTCDATETIME()
+    );
+    CREATE INDEX IX_ATT_Minute_Created ON dbo.Meet_Attachment (MinuteId, CreatedAt);
+END
+GO
+
+-- ----------------------------------------------------------------------------
+-- 19. 跨纪要检索问答留档 (MinuteQa)
+--     与 Meet_MeetingQa 的区别是「不挂在任何一场会上」: 全库检索的问题没有 MeetingId 可填,
+--     硬塞 MeetingQa 要么改它的 NOT NULL + FK(动存量表, 已否), 要么编一个不存在的
+--     MeetingId 污染联表。单开一张轻表, 顺带成为「谁在查什么」的检索审计源。
+-- ----------------------------------------------------------------------------
+IF OBJECT_ID(N'dbo.Meet_MinuteQa', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.Meet_MinuteQa (
+        Id         BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_MinuteQa PRIMARY KEY,
+        Actor      NVARCHAR(128) NULL,
+        ActorKnown BIT           NOT NULL CONSTRAINT DF_MQ_ActorKnown DEFAULT 0,
+        Question   NVARCHAR(1024) NOT NULL,
+        Answer     NVARCHAR(MAX)  NOT NULL,                  -- Markdown 原文
+        HitCodes   NVARCHAR(1024) NULL,                      -- 命中纪要的 Code, 逗号分隔
+        HitCount   INT            NOT NULL CONSTRAINT DF_MQ_HitCount DEFAULT 0,
+        CreatedAt  DATETIME2(3)   NOT NULL CONSTRAINT DF_MQ_Created DEFAULT SYSUTCDATETIME()
+    );
+    CREATE INDEX IX_MQ_Created ON dbo.Meet_MinuteQa (CreatedAt);
+END
+GO
+
+-- 「谁读过这篇纪要」按 Code 查(Target 列存 Code)。AuditLog 原本只有 CreatedAt/RoomName/
+-- Action 三个索引, 缺 Target 会让这个查询全表扫 365 天的审计流水。
+IF OBJECT_ID(N'dbo.Meet_AuditLog', N'U') IS NOT NULL
+   AND NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Audit_Target' AND object_id = OBJECT_ID(N'dbo.Meet_AuditLog'))
+    CREATE INDEX IX_Audit_Target ON dbo.Meet_AuditLog (Target, CreatedAt);
+GO
+
+-- ----------------------------------------------------------------------------
+-- 20. 字典初始数据(只在空表时插; 管理员改过的内容不会被本脚本覆盖)
+-- ----------------------------------------------------------------------------
+IF NOT EXISTS (SELECT 1 FROM dbo.Meet_Company)
+INSERT INTO dbo.Meet_Company (CompanyKey, Name, Color, BgColor, Description, SortOrder)
+SELECT CompanyKey, Name, Color, BgColor, Description, SortOrder FROM (
+    SELECT N'silan_hq'   AS CompanyKey, N'士兰总部'  AS Name, N'#1650e6' AS Color, N'#edf2ff' AS BgColor, N'集团总部 · 战略、销售、财务与集团职能'   AS Description, 1 AS SortOrder UNION ALL
+    SELECT N'silan_ic',   N'士兰集成',  N'#0d8f96', N'#e5f6f7', N'8 英寸产线 · 芯片制造、工艺与质量',   2 UNION ALL
+    SELECT N'silan_jx',   N'士兰集昕',  N'#0f9d58', N'#e8f6ee', N'12 英寸产线 · IGBT 与功率器件制造',   3 UNION ALL
+    SELECT N'xiamen_jk',  N'厦门集科',  N'#e07800', N'#fdf1e0', N'厦门子公司 · 交付保障与供应链协同',   4 UNION ALL
+    SELECT N'chengdu_jj', N'成都集佳',  N'#6a3fd1', N'#f1ecfd', N'成都子公司 · 封测基地与人力试点',     5
+) s;
+GO
+
+IF NOT EXISTS (SELECT 1 FROM dbo.Meet_MeetingCategory)
+INSERT INTO dbo.Meet_MeetingCategory (CategoryKey, Name, CodePrefix, Color, BgColor, SortOrder)
+SELECT CategoryKey, Name, CodePrefix, Color, BgColor, SortOrder FROM (
+    SELECT N'weekly'     AS CategoryKey, N'周例会'   AS Name, N'WL' AS CodePrefix, N'#1650e6' AS Color, N'#edf2ff' AS BgColor, 1 AS SortOrder UNION ALL
+    SELECT N'review',     N'评审会',   N'RV', N'#6a3fd1', N'#f1ecfd', 2 UNION ALL
+    SELECT N'decision',   N'决策会',   N'DC', N'#d9363e', N'#fdecec', 3 UNION ALL
+    SELECT N'tech',       N'技术攻关', N'TK', N'#0d8f96', N'#e5f6f7', 4 UNION ALL
+    SELECT N'project',    N'项目推进', N'PJ', N'#e07800', N'#fdf1e0', 5 UNION ALL
+    SELECT N'training',   N'培训分享', N'TR', N'#0f9d58', N'#e8f6ee', 6 UNION ALL
+    SELECT N'customer',   N'客户会议', N'SV', N'#c2410c', N'#fdeee6', 7 UNION ALL
+    SELECT N'brainstorm', N'头脑风暴', N'BS', N'#b45309', N'#fdf3e2', 8
+) s;
+GO
