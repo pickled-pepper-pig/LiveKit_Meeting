@@ -14,6 +14,7 @@
 //       presigned URL 用本服务可达的 endpoint(默认 http://localhost:18900)签发。
 import {
   S3Client, HeadBucketCommand, CreateBucketCommand, GetObjectCommand, DeleteObjectCommand,
+  PutObjectCommand,
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import sql from "mssql";
@@ -118,6 +119,65 @@ export class RecordingService {
       credentials: { accessKeyId: this.s3cfg.accessKey, secretAccessKey: this.s3cfg.secretKey },
     });
     return getSignedUrl(signer, cmd, { expiresIn: this.s3cfg.urlTtlSec });
+  }
+
+  /**
+   * 给「会议纪要附件」签一个浏览器直传的 PUT 地址(可选附带同 TTL 的 GET 下载地址)。
+   *
+   * 为什么签名动作落在本服务: MinIO 凭据只有本服务与 egress 配置持有, 对浏览器开放的
+   * token-service 刻意不装 @aws-sdk、不持凭据 —— 出网面与凭据面都维持在单一进程。
+   * 本方法只签名, 不碰对象: 文件是否真传上来由浏览器那趟 PUT 决定。
+   *
+   * 一律用 signEndpoint(= S3_PUBLIC_ENDPOINT)签, 与 presign() 同口径。用容器内 endpoint
+   * 签出来的地址"签名有效但浏览器连不上", 症状极易被误判成权限问题(历史踩过)。
+   *
+   * contentType 只有在调用方明确给出时才写进签名: 多签一个头, 浏览器就必须一字不差地
+   * 带上那个头, 否则 403 SignatureDoesNotMatch。前端直传常见做法是不设 Content-Type
+   * (或固定 application/octet-stream), 这里默认不签它, 把自由度留给调用方。
+   */
+  async presignUpload({ key, expiresIn, contentType, withDownload = false, downloadName } = {}) {
+    const cleanKey = String(key ?? "").trim();
+    // key 是本服务唯一没有经数据库校验的入参(附件行记在 audio-gateway 库里)。
+    // 相对路径/穿越段会签出一个能写到别处的地址, 这里直接拒掉, 不做规范化(规范化会
+    // 把 "a/../../b" 变成 "b" 这种看起来无害、实则越界的写法, 不如一口拒绝)。
+    if (!cleanKey || cleanKey.startsWith("/") || cleanKey.split("/").includes("..")) {
+      throw Object.assign(new Error("非法的对象 key(必须是 bucket 内的相对路径)"), { httpStatus: 400 });
+    }
+    await this.ensureBucket();
+    // 下限 60s: 再短的话"签完还没开始传就过期", 排查时看到的全是 403;
+    // 上限 7d: 直传地址被转发出去后的可利用窗口, 与预签名的常识上限对齐。
+    const ttl = Math.min(Math.max(Number(expiresIn) || 900, 60), 7 * 24 * 3600);
+    const signer = new S3Client({
+      endpoint: this.s3cfg.signEndpoint,
+      region: this.s3cfg.region,
+      forcePathStyle: this.s3cfg.forcePathStyle,
+      credentials: { accessKeyId: this.s3cfg.accessKey, secretAccessKey: this.s3cfg.secretKey },
+    });
+    const putCmd = new PutObjectCommand({
+      Bucket: this.s3cfg.bucket,
+      Key: cleanKey,
+      ...(contentType ? { ContentType: String(contentType).slice(0, 128) } : {}),
+    });
+    const out = {
+      key: cleanKey,
+      bucket: this.s3cfg.bucket,
+      ttlSec: ttl,
+      expiresAt: new Date(Date.now() + ttl * 1000).toISOString(),
+      uploadUrl: await getSignedUrl(signer, putCmd, { expiresIn: ttl }),
+    };
+    if (withDownload) {
+      // 强制附件下载(而不是在浏览器里就地打开), 文件名经安全化后放进 disposition。
+      const named = String(downloadName ?? "").replace(/["\\\r\n]/g, "").trim();
+      const getCmd = new GetObjectCommand({
+        Bucket: this.s3cfg.bucket,
+        Key: cleanKey,
+        ResponseContentDisposition: named
+          ? `attachment; filename="${named}"`
+          : "attachment",
+      });
+      out.downloadUrl = await getSignedUrl(signer, getCmd, { expiresIn: ttl });
+    }
+    return out;
   }
 
   // ---------------- egress 生命周期 ----------------

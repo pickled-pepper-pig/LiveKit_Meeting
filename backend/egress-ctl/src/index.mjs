@@ -351,12 +351,39 @@ const server = createServer(async (req, res) => {
   // ---- 内部鉴权闸口 ----
   // 放在 /webhook(自带 LiveKit JWT 验签)之后、所有 /api/recording* 与运维口子之前。
   // /health 保持开放(存活探针, 不含业务数据)。
-  if (url.pathname.startsWith("/api/")) {
+  // /s3/ 必须一并纳入: 该前缀下的 presign-put 能签出**可写的**直传地址, 是新增的
+  // 第二个内部面。它不在 /api/ 前缀里, 若沿用旧条件就等于挂了个免鉴权的签名服务。
+  if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/s3/")) {
     if (!tokenOk(req)) {
       console.warn(`[auth] 拒绝未授权 ${req.method} ${url.pathname} from ${req.socket.remoteAddress}`);
       json(res, 401, { error: "internal token required" });
       return;
     }
+  }
+
+  // ---- POST /s3/presign-put: 给附件签一个浏览器直传地址(供 token-service 转调) ----
+  //   body { key, expiresIn?, contentType?, withDownload?, downloadName? }
+  //   resp { key, bucket, ttlSec, expiresAt, uploadUrl, downloadUrl? }
+  // 权限判定不在这里: 谁能对哪篇档案上传/下载附件由 token-service 按可信身份问
+  // audio-gateway 得到, 本服务只回答"这个 key 的签名地址是多少"。因此这里既不查库
+  // 也不认 viewer —— 多认一套身份只会和上游那套漂开。
+  // expiresIn 的键名必须与 presignUpload 的形参逐字相同: 之前这里解构成 expiresSec
+  // 再传成 expiresIn, 于是 TTL 恒为默认 900s —— 上游把 ATTACH_GET_TTL_SEC 调成 600
+  // 也不会生效, 且没有任何报错, 是最难发现的一种"配了等于没配"。
+  if (req.method === "POST" && url.pathname === "/s3/presign-put") {
+    try {
+      const { key, expiresIn, contentType, withDownload, downloadName } = await readJsonBody(req);
+      json(res, 200, await recording.presignUpload({
+        key,
+        expiresIn,
+        contentType,
+        withDownload: withDownload === true,
+        downloadName,
+      }));
+    } catch (err) {
+      json(res, err.httpStatus ?? 500, { error: err.message });
+    }
+    return;
   }
 
   // ---- Phase 1-E: 录制控制 API ----
