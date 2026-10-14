@@ -114,6 +114,63 @@ const EGRESS_CTL_HTTP = (process.env.EGRESS_CTL_HTTP ?? "http://localhost:18889"
 // 返回给前端的最大历史条数(与问答上下文窗口一致量级)
 const HISTORY_MAX = Number(process.env.HISTORY_MAX ?? 500);
 
+// ===========================================================================
+// 「会议纪要管理平台」公开 API 层(/api/platform/*)的配置
+// ---------------------------------------------------------------------------
+// 这一层的定位是**适配层 + 信任边界**: 权限判定(谁能读哪一篇)在 audio-gateway 的 SQL 里
+// (见其 minuteVisExpr), 本服务负责的是另一件事 —— 决定"谁是 viewer、他是不是管理员"。
+// 那两个值是 gateway 侧**调用方自报**的(它没有会话、也没有签名密钥), 全系统只有本服务
+// 能可信地回答它们, 所以绝不允许浏览器把同名字段透进来。
+//
+// 管理员名单(逗号分隔; 比对 join token 的 identity 或门户的 userName/nickName)。
+// 大小写与首尾空白归一: 门户给的 userName 常是全小写拼音, 而会议里输入的 identity 可能是
+// "ZhangSan" —— 不归一就会出现"名单里明明有他, 点进去还是普通成员"这种查半天的表现。
+// **名单为空 => 谁都不是管理员**(fail-closed)。刻意不给默认值: 漏配的表现是"管理员功能
+// 打不开", 而给一个默认身份的表现是"多了一个没人知道的管理员"。
+const ADMIN_IDENTITIES = (process.env.ADMIN_IDENTITIES ?? "")
+  .split(",")
+  .map((s) => s.trim().toLowerCase())
+  .filter(Boolean);
+
+// 门户身份快照的登记时长。取值与 join token 的 TTL(签发处 "6h")同量级并略放宽到 12h:
+// 门户嵌入模式下用户是"从门户点进来待半小时", 12h 覆盖一个工作日; 超过就该重新兑票。
+const PORTAL_SESSION_TTL_MS = Number(process.env.PORTAL_SESSION_TTL_HOURS ?? 12) * 3600_000;
+// 登记上限: 防着"有人拿脚本反复兑票"把这张 Map 撑爆。到顶即淘汰最旧的一条(FIFO),
+// 表现为"最早那个标签页退回匿名", 而不是进程 OOM。
+const PORTAL_SESSION_MAX = Number(process.env.PORTAL_SESSION_MAX ?? 5000);
+
+// 「重新生成」对浏览器的同步等待上限。必须 < 前端 api.js 里 regenerateMinute 的 60s 超时,
+// 否则浏览器先 abort、用户看到"失败", 而正文几十秒后悄悄落库 —— 是最容易误判成"接口不稳"
+// 的一种错位。留 5s 给响应回程。超时不代表生成失败: 任务继续在后台跑完并回写。
+const MINUTE_GEN_WAIT_MS = Number(process.env.MINUTE_GEN_WAIT_MS ?? 55_000);
+// 生成本身的硬截止。必须 < gateway 侧投递超时(MINUTE_GEN_TIMEOUT_MS, 默认 120s),
+// 好让本服务在调用方放弃之前还能把 GenStatus 打成 failed 并写明原因; 否则那一轮
+// 会永远停在 running, 只能等 claim 的 30 分钟 stale 例外才解得开。
+const MINUTE_GEN_DEADLINE_MS = Number(process.env.MINUTE_GEN_DEADLINE_MS ?? 100_000);
+// 超长转写的分段压缩(map 步)最多多少块。比问答的 QA_MAX_COMPILES(6)宽: 问答是
+// "人在等一个回复", 慢就是失败; 正文生成是"这篇迟早要有", 多花几十秒换全覆盖划算。
+// 超过上限**不降级为截断**, 而是直接判失败并写明原因 —— 纪要少了开头一半内容却显示
+// "生成成功", 比生成失败难发现得多。
+const MINUTE_GEN_MAX_COMPILES = Number(process.env.MINUTE_GEN_MAX_COMPILES ?? 12);
+// 跨纪要问答一次最多读几篇的正文。每篇一次详情往返, 且正文是几 KB 量级的 token 消耗;
+// 检索召回的 top-N 里第 7 篇往后对答案的边际贡献远小于这两项代价。
+const PLATFORM_QA_MAX_MINUTES = Number(process.env.PLATFORM_QA_MAX_MINUTES ?? 6);
+// 正文生成的字数上限(Content 列是 NVARCHAR(MAX), 这个值是止损而非裁剪: 模型跑飞
+// 刷出几十万字时宁可失败重来, 也不要把一页永远渲染不完的"纪要"落进台账)。
+const MINUTE_MAX_CONTENT_CHARS = Number(process.env.MINUTE_MAX_CONTENT_CHARS ?? 120_000);
+// 概览统计里"可读正文篇数"的扫描步长与上限(见 countVisibleFull 的注释: gateway 没有
+// 按计算列 Vis 过滤的参数, 只能拉行回来数)。
+const PLATFORM_SCAN_PAGE_SIZE = Number(process.env.PLATFORM_SCAN_PAGE_SIZE ?? 200);
+const PLATFORM_SCAN_MAX_ROWS = Number(process.env.PLATFORM_SCAN_MAX_ROWS ?? 1000);
+// 附件直传对象的 key 前缀与大小上限(上限只在响应里回给前端做提示, 真正的拦截在 MinIO
+// 与浏览器两侧 —— 预签名 URL 无法限制 body 大小, 除非签 Content-Length, 而那样一来
+// 客户端必须逐字节对上, 常见于分片上传的直接 403)。
+const ATTACH_KEY_PREFIX = (process.env.ATTACH_KEY_PREFIX ?? "attachments").replace(/^\/+|\/+$/g, "");
+const ATTACH_MAX_MB = Number(process.env.ATTACH_MAX_MB ?? 50);
+// 预签名地址有效期: 上传要给"几十 MB 在内网传完"留够(默认 15 分钟), 下载给一次点开即可。
+const ATTACH_PUT_TTL_SEC = Number(process.env.ATTACH_PUT_TTL_SEC ?? 900);
+const ATTACH_GET_TTL_SEC = Number(process.env.ATTACH_GET_TTL_SEC ?? 600);
+
 const PORT = Number(process.env.TOKEN_SERVICE_PORT ?? 18890); // 18881 留给 LiveKit RTC TCP
 
 // ---- P1: 门户身份票(qiankun 嵌入模式)的兑换配置 ----
@@ -121,8 +178,10 @@ const PORT = Number(process.env.TOKEN_SERVICE_PORT ?? 18890); // 18881 留给 Li
 // 前端把票转交本端点, 由本端点携 appSecret 找门户后端兑换成 PortalIdentity 快照回给前端
 // —— secret 只在本服务端, 前端/浏览器永远摸不到门户登录态(协议: qiankun 仓库
 // docs/subapp-identity.md; 接入指南: docs/subapp-integration-identity.md)。
-// 三项全配才启用; 缺任一项 = 端点 503(fail-closed), 与 AUDIT_VIEW_TOKEN 同一口径。
-// PORTAL_EXCHANGE_URL 是门户后端兑换端点的**完整 URL**(含 /prod-api 前缀)。
+// 两项(URL + appKey)齐才启用; 缺任一项 = 端点 503(fail-closed), 与 AUDIT_VIEW_TOKEN 同一口径。
+// PORTAL_EXCHANGE_URL 是门户后端兑换端点的**完整 URL**。
+// ⚠ 本服务在容器里跑(infra/app/docker-compose.yml), 此处绝不能写 localhost:8080 ——
+//   那是容器自己。宿主机上的门户后端要用 http://host.docker.internal:<端口>/...
 const PORTAL_EXCHANGE_URL = (process.env.PORTAL_EXCHANGE_URL ?? "").trim();
 // PORTAL_APP_KEY 取的是门户那一侧的**入口标识**(portal_menu 分组行的 entry_id, 门户按它签票),
 // 不是应用标识 meeting —— 门户 2026-09-29 把会议纪要的入口号从 meeting-sys 改成了 meeting_summary,
@@ -131,6 +190,10 @@ const PORTAL_EXCHANGE_URL = (process.env.PORTAL_EXCHANGE_URL ?? "").trim();
 // 让报错和真实原因对齐, 比兜一个可能过期的号更好排查。
 // 值写在 backend/token-service/.env（compose 的 env_file 会先读仓库根 .env 再读这份, 后者优先）。
 const PORTAL_APP_KEY = (process.env.PORTAL_APP_KEY ?? "").trim();
+// secret **可选**: 门户把 meeting_summary 登记成免凭证档(注册表里是裸 appKey), 该头门户不校验。
+// 早期这里要求三项齐(即必须配一个占位 secret), 表现是"照文档配完仍 503 未配置"—— 与门户口径
+// 不符, 已于 2026-10-14 放宽成两项。将来门户若给本入口改回 `appKey:appSecret`, 填上此值即可,
+// 非空才发头(见兑换处), 空则一个头都不带 —— 免凭证档下"不带头"才是准确的表现。
 const PORTAL_APP_SECRET = (process.env.PORTAL_APP_SECRET ?? "").trim();
 // ---- 兑换端点的来源校验白名单(接入方硬约束, 门户文档 §5) ----
 // 门户 2026-09-28 起把各家入口登记为**免凭证**: 兑换只认 appKey + 票, 多带的
@@ -140,17 +203,103 @@ const PORTAL_APP_SECRET = (process.env.PORTAL_APP_SECRET ?? "").trim();
 // iframe 首载 URL 里, 泄漏面比想象中大(日志、误粘贴、第三方脚本读 location.search)。
 // 取值 = 用户实际访问本系统用的 scheme://host(页面与 /api 同源, 经 plain-frontend 反代):
 //   9444 是门户 iframe 用的地址, 18443 是直连生产入口, 18080 是本机/服务器自测。
+// 9444 的主机是 **192.168.65.86**(2026-10-09 门户与会议整体从 .25 搬到 .86; 默认值里那份
+// .25 是搬机前的地址, 留着会让生产上的每一次兑换静默 403 —— 症状只是"用户名没自动填")。
 // 换对外域名改这个环境变量即可, 不必动代码。
 // 刻意不拿 Host 头比对: 反代把 host 改写成了 localhost:18890(见 plain-frontend.cjs), 比了恒假。
 // 用 `||` 而非 `??`: 把变量配成空串= 用内置默认, 不是"关掉校验"—— 白名单为空会让
 // 每一次兑换都静默 403, 而症状只是"用户名没自动填", 极难归因到配置。
 const PORTAL_IDENTITY_ORIGINS = (
   (process.env.PORTAL_IDENTITY_ORIGINS ?? "").trim()
-  || "https://192.168.65.25:9444,https://dify.silan.com:18443,http://localhost:18080,http://127.0.0.1:18080"
+  || "https://192.168.65.86:9444,https://dify.silan.com:18443,http://localhost:18080,http://127.0.0.1:18080"
 )
   .split(",")
   .map((s) => s.trim().toLowerCase())
   .filter(Boolean);
+
+// ---- 平台公开 API 的第二个身份来源: 门户身份快照的**服务端登记** ----
+// 为什么必须有: 门户嵌入模式(生产主用法)下, 用户是从门户点进平台页面的, 那一路上
+// **没有任何 join token** —— 令牌只在 /join 入会时签发, 而平台页面根本不入会。
+// 只认令牌的话, 生产上的每一次平台读取都会以 viewer=NULL 落到 gateway 的权限表达式里,
+// 结果是全库只剩 visibility='open' 的纪要可读、其余一律上锁 —— 平台等于没上线。
+//
+// 做法: /api/portal-identity 兑换成功那一刻(那是唯一一次本服务**从门户后端**而不是从
+// 浏览器拿到身份的时刻)登记一份快照, 回一枚随机、HttpOnly、SameSite=Lax 的 Cookie。
+// 浏览器之后每次同源调用自动带上它, 本服务据此还原 viewer —— 关键在于: 快照的**内容**
+// 从未经过浏览器之手, 它只是拿着一个不透明句柄来查。所以这不是"接受浏览器自报身份"
+// (那正是 viewer 参数被禁的原因), 而是把一次性票的兑换结果延长成一个短期会话。
+//
+// 与 Phase 5-B(正式 SSO 会话)的关系: 这是内存态、单实例、重启即失效的最小版本, 不提供
+// 登出与单人撤销。刻意不做持久化 —— 那等于在本服务里长出第二个会话存储。
+const PORTAL_SESSION_COOKIE = "lm_portal";
+const portalSessions = new Map(); // sessionToken -> { userName, nickName, deptName, roles, at }
+
+/**
+ * 门户角色数组的净化: 只收字符串元素、逐个 trim 限长、总量封顶。
+ * 这份 roles 会参与 isAdmin 判定(见 platformActor), 所以宁可清洗得死板一点:
+ * 门户约定 roles 是 role_key 列表(超管为 "admin"), 出现别的形状就是契约变了。
+ */
+function sanitizeRoles(v) {
+  return Array.isArray(v)
+    ? v.map((r) => String(r ?? "").trim().slice(0, 64)).filter(Boolean).slice(0, 32)
+    : [];
+}
+
+/** 登记一份门户身份快照, 返回句柄(写进 Cookie) */
+function portalSessionPut(snap) {
+  // 惰性清扫: 兑票是低频动作, 不值得为它单开一个定时器(多一处要在 shutdown 里收尾的东西)
+  const now = Date.now();
+  for (const [k, v] of portalSessions) if (now - v.at > PORTAL_SESSION_TTL_MS) portalSessions.delete(k);
+  while (portalSessions.size >= PORTAL_SESSION_MAX) {
+    const oldest = portalSessions.keys().next();
+    if (oldest.done) break;
+    portalSessions.delete(oldest.value);
+  }
+  const sid = randomUUID().replace(/-/g, "") + randomUUID().replace(/-/g, "");
+  portalSessions.set(sid, {
+    userName: String(snap?.userName ?? "").trim().slice(0, 128),
+    nickName: String(snap?.nickName ?? "").trim().slice(0, 128),
+    deptName: String(snap?.deptName ?? "").trim().slice(0, 128),
+    // 工号是门户里唯一可信的人键(user_name 会重名, nick_name 当前无重复但无保证)。
+    // 存进快照后, 建档/审批等写入点据此把工号一并落库, 读侧权限据此按工号判人。
+    employeeId: String(snap?.employeeId ?? "").trim().slice(0, 64),
+    // 角色(兑票结果的一部分, 浏览器经手不了内容): roles 含 "admin" 即门户超级管理员,
+    // platformActor 据此给 isAdmin=1 —— 超管可看全库所有人的纪要(无需再进姓名白名单)。
+    roles: sanitizeRoles(snap?.roles),
+    at: now,
+  });
+  return sid;
+}
+
+/** 由请求 Cookie 取回快照(未登记/已过期 => null) */
+function portalSessionGet(req) {
+  const raw = String(req.headers.cookie ?? "");
+  if (!raw) return null;
+  let sid = "";
+  for (const part of raw.split(";")) {
+    const i = part.indexOf("=");
+    if (i < 0) continue;
+    if (part.slice(0, i).trim() === PORTAL_SESSION_COOKIE) {
+      sid = part.slice(i + 1).trim();
+      break;
+    }
+  }
+  if (!sid) return null;
+  const s = portalSessions.get(sid);
+  if (!s) return null;
+  if (Date.now() - s.at > PORTAL_SESSION_TTL_MS) {
+    portalSessions.delete(sid);
+    return null;
+  }
+  return s;
+}
+
+/** Cookie 属性串(与 /api/portal-identity 的响应头共用一份, 免得两处口径漂) */
+function portalSessionCookie(sid) {
+  return `${PORTAL_SESSION_COOKIE}=${sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(
+    PORTAL_SESSION_TTL_MS / 1000
+  )}`;
+}
 
 /**
  * 从请求头取"发起页的源"(scheme://host, 小写)。取不到返回空串。
@@ -254,6 +403,19 @@ const ENDPOINT_OF = {
   "/api/qa-history": "qa_history",
   "/api/chat": "chat",
   "/api/chat-history": "chat_history",
+  // 平台路由只登记**不含路径参数**的那些。带 :code/:id 的(纪要详情/修订/重生成/附件)
+  // 并进 other —— 与既有的 /api/recording/:id/url 同一口径: 标签取值必须是代码里写死的
+  // 有限集合, 拿 pathname 当标签就等于让任意 URL 无界地造新时间序列。
+  "/api/platform/companies": "platform_companies",
+  "/api/platform/categories": "platform_categories",
+  "/api/platform/stats": "platform_stats",
+  "/api/platform/minutes": "platform_minutes",
+  "/api/platform/search": "platform_search",
+  "/api/platform/qa": "platform_qa",
+  "/api/platform/qa-history": "platform_qa_history",
+  "/api/platform/access-requests": "platform_access_requests",
+  "/api/platform/access-grants/revoke": "platform_grant_revoke",
+  "/api/platform/attachments/upload-url": "platform_attach_upload",
 };
 
 function gwFetch(url, opts = {}) {
@@ -765,6 +927,13 @@ async function handleRequest(req, res) {
     }
   }
 
+  // ---- 会议纪要管理平台(对浏览器的唯一公开面) ----
+  // 整段前缀收在一个分发函数里, 而不是铺在 handleRequest 中: 这十九个路由共用同一份
+  // 可信身份推导(viewer/isAdmin)、同一套 send/降级口径, 分散写必然出现"某条忘了验签"。
+  if (url.pathname === "/api/platform" || url.pathname.startsWith("/api/platform/")) {
+    return handlePlatform(req, res, url);
+  }
+
   if (url.pathname === "/api/token" && req.method === "POST") {
     // body: { room: string, identity: string }
     let body = "";
@@ -1074,9 +1243,12 @@ async function handleRequest(req, res) {
         // 显式关掉持久层里进行中的场次行(fire-and-forget): 探询建的会议行没有链路A
         // (入会从未开转写), 不显式关就要等网关的运行期对账兜底(空闲 600s + 5min 轮询),
         // 用户点了结束、历史页仍会显示"未结束"一刻钟。失败不重试不阻塞 —— 兜底照常。
-        fetch(`${AUDIO_GATEWAY_HTTP}/meeting/end`, {
+        // 必须走 gwFetch 而不是手搓 fetch: 这个常量此前写成不存在的 AUDIO_GATEWAY_HTTP,
+        // ReferenceError 落在下面的 try 里 -> 被外层 catch 成 409「操作失败」, 于是
+        // 紧随其后的 setTimeout 根本没排定 —— 停录制与销毁房间这两步从未执行过。
+        gwFetch(`${GATEWAY_HTTP}/meeting/end`, {
           method: "POST",
-          headers: { "content-type": "application/json", "x-internal-token": INTERNAL_TOKEN },
+          headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ room }),
           signal: AbortSignal.timeout(5000),
         }).catch((e) => console.error(`[moderate] 结束会议关场投递失败 room=${room}: ${e.message}`));
@@ -2026,6 +2198,44 @@ async function handleRequest(req, res) {
     }
   }
 
+  // ---- 纪要正文生成(仅供 audio-gateway 内网调用) ----
+  // body: { code, meetingId?, room? }   code 是档案号, 也是本流程的唯一主键
+  // 触发方有两处: 会议结束时的即时投递, 与 GenStatus 兜底扫描的补投。两条都打到这里,
+  // 因此这里必须自己解决并发互斥(见 runMinuteGeneration 的 gen-claim)。
+  //
+  // 状态码口径与 /internal/summarize **刻意不同**, 这点必须写清:
+  // 投递方 minuteGenerate.postGenerate 对非 2xx 一律 throw 并计一次"投递失败",
+  // 兜底扫描随后还会按 maxAttempts 重试。而"生成失败"这件事早已由 gen-result 落到
+  // GenStatus=failed 并被扫描按业务规则重排 —— 再用 HTTP 层报一遍只会让同一篇被
+  // 重复投递, 且日志里分不清"没送到"和"送到了但没生成出来"。
+  // 所以: 只要抢占成功跑完流程(无论成/败)一律 200, 让路(没抢到)也一律 200;
+  // 只有"请求本身不成立"(缺 code / 该档案不存在)才回 4xx 让投递方知道自己发错了。
+  if (url.pathname === "/internal/generate-minute" && req.method === "POST") {
+    const send = (code, obj) => {
+      res.writeHead(code, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(obj));
+    };
+    if (!internalOk(req)) return send(401, { error: "internal token required" });
+    if (!LLM_API_KEY) return send(500, { error: "LLM_API_KEY not configured" });
+
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    let payload = {};
+    try {
+      payload = JSON.parse(raw || "{}");
+    } catch {
+      payload = {};
+    }
+    const code = String(payload.code ?? "").trim();
+    const meetingId = Number(payload.meetingId) || 0;
+    const room = String(payload.room ?? "").trim();
+    if (!code && !meetingId && !room) return send(400, { error: "code or meetingId is required" });
+
+    const r = await runMinuteGeneration({ code, meetingId, room });
+    const preClaimFail = r.ok === false && (r.status === 400 || r.status === 404);
+    return send(preClaimFail ? r.status : 200, r);
+  }
+
   // ---- P1: 门户身份票兑换(浏览器 → 本服务 → 门户后端) ----
   // 前端从 URL 收到 ?ticket= 后转交这里; 本端点携 appSecret 找门户兑换。
   // appKey/secret 错、票过期/已用、门户停用该应用……对前端一律 401 + portalCode,
@@ -2035,10 +2245,11 @@ async function handleRequest(req, res) {
       res.writeHead(code, { "Content-Type": "application/json" });
       res.end(JSON.stringify(obj));
     };
-    // fail-closed: 三项配置缺一即拒。未配置的表现是前端拿不到身份、停在匿名态,
+    // fail-closed: 兑换地址与入口号缺一即拒。未配置的表现是前端拿不到身份、停在匿名态,
     // 而不是拿假票也能换出档案 —— 与 AUDIT_VIEW_TOKEN 的开关语义一致。
-    if (!PORTAL_EXCHANGE_URL || !PORTAL_APP_KEY || !PORTAL_APP_SECRET) {
-      return send(503, { error: "门户身份未配置(PORTAL_EXCHANGE_URL/PORTAL_APP_KEY/PORTAL_APP_SECRET)" });
+    // (appSecret 不在门槛里: 本入口门户按免凭证登记, 详见 PORTAL_APP_SECRET 注释)
+    if (!PORTAL_EXCHANGE_URL || !PORTAL_APP_KEY) {
+      return send(503, { error: "门户身份未配置(PORTAL_EXCHANGE_URL/PORTAL_APP_KEY)" });
     }
     // 来源校验排在读 body 之前: 非自家前端的调用连"这张票有效吗"都不该被告知。
     // 门户把本入口登记为免凭证后, 这道校验是本端点唯一的一次防线(见上面白名单注释)。
@@ -2061,7 +2272,11 @@ async function handleRequest(req, res) {
     try {
       const r = await fetch(PORTAL_EXCHANGE_URL, {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-App-Secret": PORTAL_APP_SECRET },
+        // secret 非空才发这个头: 免凭证档下"根本不发"比"发一个占位值"更贴近真实契约
+        headers: {
+          "Content-Type": "application/json",
+          ...(PORTAL_APP_SECRET ? { "X-App-Secret": PORTAL_APP_SECRET } : {}),
+        },
         body: JSON.stringify({ appKey: PORTAL_APP_KEY, ticket }),
         signal: AbortSignal.timeout(8000),
       });
@@ -2070,6 +2285,11 @@ async function handleRequest(req, res) {
       if (r.ok && j.code === 200 && j.data) {
         // 不记 ticket 本身(一次性凭证, 落日志等于留了一份可用副本)
         console.log(`[portal-identity] 兑换成功 user=${j.data.userName} dept=${j.data.deptName ?? "-"}`);
+        // 顺手把这份快照登记成一个短期会话, 供 /api/platform/* 还原 viewer(见
+        // portalSessionPut 的注释)。刻意只在**兑换成功**时下发: 失败还发 Cookie 就是
+        // 给探测者一个"这台服务认这个 Cookie"的信号, 也把匿名请求变成了带凭据请求。
+        const sid = portalSessionPut(j.data);
+        res.setHeader("Set-Cookie", portalSessionCookie(sid));
         return send(200, j.data);
       }
       // 业务拒绝(40101票无效/40102 key不匹配/40103停用/42901限流) → 401 + portalCode 原样透传;
@@ -2195,6 +2415,92 @@ function lastUserMessage(messages) {
     }
   }
   return "";
+}
+
+/**
+ * 从"一整句话"里取候选关键词。
+ *
+ * 为什么必须有这一层: gateway 的检索是单条 `LIKE %词%`(见其 searchMinutesForQa), 把整句
+ * 问题当关键词, 语义就成了"这句话必须在纪要里原样出现过" —— 实测问「产品评审流程的触发
+ * 规则最后怎么定的」命中 0 篇, 而正文里逐字写着「产品评审流程触发规则优化」。表现是
+ * 「AI 检索永远回答没有检索到相关纪要」, 而库里明明有 —— 功能等于没做。
+ *
+ * 做法是"去停用词 + 按标点/空白切", 不引中文分词依赖: 问答要的只是几个能进 LIKE 的实词,
+ * 不是词性标注。取最长的一小撮(长的更像专名、也更能收敛结果), 上限 3 个是成本闸 ——
+ * 每个词在 gateway 那边最多带一个 TranscriptSegment 的 EXISTS 相关子查询, 开销随词数线性涨。
+ * 切完什么都不剩(纯停用词的问题)时退回整串, 保持"原样搜这句话"的老行为而不是返回全部。
+ */
+const QA_STOPWORDS = [
+  "什么", "怎么", "怎样", "如何", "为什么", "为何", "哪些", "哪个", "哪里", "多少", "是否",
+  "有没有", "请问", "帮我", "我想知道", "介绍一下", "讲讲", "说一下", "以及", "还有", "或者",
+  "因为", "所以", "如果", "但是", "这个", "那个", "这些", "那些", "我们", "你们", "他们",
+  "一下", "时候", "进行", "通过", "关于", "对于", "需要", "可以", "应该", "已经", "正在",
+  "然后", "最后", "主要", "分别", "其中", "有没有人", "大家", "谁",
+];
+
+function searchKeywords(text, max = 3) {
+  const raw = String(text ?? "").trim().slice(0, 128);
+  if (!raw) return [];
+  let s = raw.toLowerCase();
+  for (const w of QA_STOPWORDS) s = s.split(w).join(" ");
+  s = s.replace(/[\s，。、；：？！,.;:!?"'“”()（）【】\[\]《》<>~`@#$%^&*_+=|\\/-]+/g, " ");
+  const terms = s
+    .split(" ")
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2)
+    .sort((a, b) => b.length - a.length)
+    .slice(0, max);
+  return terms.length ? terms : [raw];
+}
+
+/**
+ * 多关键词的检索结果按档案号合并。
+ *
+ * termCount(命中了几个词)是"关键词检索"能给出的最接近相关性的信号: 两个词都命中的那篇
+ * 几乎总比只命中一个词的更相关, 所以按它降序、再以日期降序兜底。同 code 只留**第一个带
+ * snippet 的**命中 —— snippet 是按该词算出来的上下文, 前端只显示一条。
+ */
+function mergeSearchHits(lists, max = 8) {
+  const by = new Map();
+  for (const hits of lists) {
+    for (const h of hits ?? []) {
+      if (!h?.code) continue;
+      const cur = by.get(h.code);
+      if (!cur) by.set(h.code, { ...h, termCount: 1 });
+      else {
+        cur.termCount += 1;
+        if (!cur.snippet && h.snippet) {
+          cur.snippet = h.snippet;
+          cur.aiSummary = h.aiSummary ?? cur.aiSummary;
+        }
+      }
+    }
+  }
+  return [...by.values()]
+    .sort(
+      (a, b) =>
+        b.termCount - a.termCount ||
+        String(b.startedAt ?? "").localeCompare(String(a.startedAt ?? ""))
+    )
+    .slice(0, max);
+}
+
+/**
+ * 逐关键词并行检索。
+ * @param {string[]} terms @param {(term:string)=>Promise<Array|null>} one 单个词的取命中函数
+ *   返回 null = 这一路失败(区别于返回空数组 = 这个词确实没命中任何东西)。
+ * @returns {{hits:Array, allFailed:boolean, failed:number}} hits 已按 code 合并并按 termCount 排序
+ *
+ * "只有全挂才算失败"是有意的: 部分词失败时继续用其余词的命中(并在调用方打日志), 因为
+ * 少一个词只是召回变窄, 而把一次抖动报成"检索失败"会让用户以为平台坏了 —— 症状是列表页
+ * 那个红色错误条, 比"少了几条命中"恶劣得多。
+ */
+async function searchByTerms(terms, one, max = 8) {
+  const rs = await Promise.all(terms.map((t) => one(t).catch(() => null)));
+  const failed = rs.filter((x) => x === null).length;
+  if (failed === rs.length) return { hits: [], allFailed: true, failed };
+  if (failed) console.warn(`[platform] 关键词检索有 ${failed}/${rs.length} 路失败, 命中数会偏小`);
+  return { hits: mergeSearchHits(rs.filter((x) => Array.isArray(x)), max), allFailed: false, failed };
 }
 
 /** 非流式(stream:false)的 OpenAI 兼容应答体: chat.completion 对象 */
@@ -2713,6 +3019,2073 @@ async function callLlmRawStream({ system, user, task = "qa", onDelta }) {
     labels: `outcome="error",task="${task}"`,
   });
   throw lastErr;
+}
+
+// ===========================================================================
+// 「会议纪要管理平台」公开 API 层
+// -------------------------------------------------------------------------
+// 定位: **适配层 + 信任边界**。两件事, 缺一不可:
+//
+//   1) 信任边界 —— viewer / isAdmin 只可能由本文件推导出来(见 platformActor)。
+//      audio-gateway 的那 22 个平台端点把这两个值当**调用方自报**参数(它没有会话、
+//      也没有签名密钥, 复验 JWT 等于把凭据扩散到第二个进程), 所以整条链路上只有
+//      本服务能回答"你是谁"。浏览器传来的同名参数一律丢弃: 那是越权的唯一入口 ——
+//      只要放过一个 viewer=isAdmin 的 query, 上面所有的权限设计就同时作废, 而且
+//      症状是"看起来一切正常"(谁能读出别人的涉密纪要, 不会有任何日志说他不该读)。
+//
+//   2) 适配 —— 前端的字段名与 gateway 的列名不是一套(api.js 是唯一契约, 逐字照它
+//      实现), 差异全部收在下面这一小片 shape* 函数里。宁可在这里多写十行映射,
+//      也不要在 gateway 再加一套别名或在前端各页就地兜字段: 那两处都会长出第二套口径。
+//
+// 组合调用的往返次数: gateway 刻意不做"按人聚合"(platformStats 只有全库口径 —— 它
+// 每次查询都得带身份, 而"工作台上下两段讲的是两件事"是前端的产品口径, 不该沉进 SQL)。
+// 所以 /stats 由本层并行发 6~7 次 gateway 查询凑出来, 见 buildPlatformStats 的注释。
+// 代价是多几次内网往返(都命中同一个 SQL 连接池, 实测单查 ~20ms); 换来的是 gateway 侧
+// 一份行集 SQL、一个权限表达式, 不会出现"概览 15 篇、列表 12 行"那种分裂。
+// ===========================================================================
+
+/** 与前端 MinutesContext 的 SCOPE_ALL 同值: scope 传这个(或空)表示"全集团", 不下推过滤 */
+const SCOPE_ALL = "all";
+/** 字典缺色时的中性值, 与前端 MinutesContext 里的 fallback 逐字相同(两边不能各猜一个) */
+const DICT_FALLBACK_COLOR = "#8d97a8";
+const DICT_FALLBACK_BG = "#f1f3f7";
+/** 趋势图要几个点(月)。写进契约的是"近 6 个月连续", 不是"有数据的月份" */
+const TREND_MONTHS = 6;
+// 平台请求体的上限。人工修订一篇纪要的正文最多数万字, 2MB 已是十倍余量;
+// 有这个数在, 一次误贴(或恶意)的超大 body 会在读完时立刻 413, 而不是把堆吃掉。
+const MAX_PLATFORM_BODY_BYTES = 2_000_000;
+
+const isOk = (s) => s >= 200 && s < 300;
+const normIdent = (v) => String(v ?? "").trim().toLowerCase();
+
+/**
+ * 平台请求的可信身份。**只**从两个来源推导:
+ *   - join token 验签出的 identity(会中/刚散会那段时间最准);
+ *   - 门户身份快照(portalSessionGet, 生产嵌入模式下的常态)。
+ * query 与 body 里的 viewer/isAdmin/operator/requester 一律不进这里 —— 见文件头。
+ */
+async function platformActor(req) {
+  const id = await readIdentity(req);
+  let viewer = id?.identity ?? "";
+  let alias = ""; // 同一自然人的另一个可信标识(门户的 userName / nickName 是两个值)
+  let employeeId = ""; // 工号只有门户验签快照才给得出; join token 的 identity 只是自报姓名
+  let portalAdmin = false; // 兑票快照 roles 含 "admin" => 门户超级管理员(见 portalSessionPut)
+  let source = "";
+  if (viewer) {
+    source = "token";
+  } else {
+    const snap = portalSessionGet(req);
+    if (snap) {
+      // nickName 优先: 门单(MinuteAttendee.Name)与 Meeting.Host 存的是入会时输入的
+      // 显示名, 拿登录号 userName 去比对会把真人判成"不在场" —— 那是最容易漏测的一种
+      // 权限错(表现为"我参加的会还要申请查阅")。
+      viewer = snap.nickName || snap.userName || "";
+      alias = snap.nickName ? snap.userName : "";
+      employeeId = snap.employeeId || "";
+      portalAdmin = (snap.roles ?? []).includes("admin");
+      source = "portal";
+    }
+  }
+  viewer = String(viewer).trim().slice(0, 128);
+  const names = [viewer, alias].map(normIdent).filter(Boolean);
+  return {
+    viewer: viewer || null,
+    // 工号与 viewer 同性质(可信、不可自报), 缺席就是空 —— gateway 侧会回落姓名匹配
+    employeeId: employeeId || null,
+    // 两条来路: 门户兑票 roles 含 admin(生产常态), 或姓名在 ADMIN_IDENTITIES 白名单
+    // (join token 来源没有角色可用)。名单为空且非门户超管 => 恒 false(fail-closed)
+    isAdmin: portalAdmin || (names.length > 0 && names.some((n) => ADMIN_IDENTITIES.includes(n))),
+    source,
+  };
+}
+
+/**
+ * 数据范围 -> gateway 的 companyScope。'all'/空 = 不收窄; 非法字符一律剔除
+ *
+ * ⚠ scope 与 company 是**两个不同语义**, 绝不能合并成一个条件:
+ *   - scope  = 页头「数据范围」切换器, 收敛的是**这个人这次能看见哪些目录**(权限的输入);
+ *   - company = 列表页的筛选器, 只在**已经可见的那批里**再挑一家公司(查询条件)。
+ * 合并的后果不是查错几行, 而是权限被放宽或收紧到错的那个: 比如把 company 当 scope 下推,
+ * 用户在"全集团"范围下按某家公司过滤时, 概览的分母会跟着变成那一家的分母(工作台上的
+ * "可见总数"当场对不上列表行数)。两者在 gateway 上也确实是两个参数
+ * (companyScope 是 IN 列表、companyKey 是单值等值), 这里保持一比一。
+ */
+function scopeKeyOf(sp) {
+  const raw = String(sp.get("scope") ?? "").trim();
+  if (!raw || raw.toLowerCase() === SCOPE_ALL) return "";
+  const key = raw.split(",")[0].trim().replace(/[^\w.\-]/g, "").slice(0, 32);
+  return key;
+}
+
+/**
+ * 读列表/检索/统计上的一个筛选参数, 同时接受**正名**与**历史别名**。
+ *
+ * 正名以 `frontend/src/platform/api.js` 为准: 对外只有 `company` / `cat`。
+ * `companyKey` / `categoryKey` 是 gateway 的**列名**, 早期手工 curl 与个别运维脚本照列名
+ * 传过, 删掉就会让那些调用静默"筛不到东西", 所以留一层别名。
+ * 兼容期: 到 **v2.9.0**(当前 2.7.0 起算两个发版周期)为止, 期间靠下面这条 warn 看是否
+ * 还有真实调用方; 届时把 aliases 入参清空即可, 不要长成永久双份逻辑。
+ * 规则: 显式写了正名就以正名为准(含正名为空串 = 不筛), 只有正名整个缺席才回退别名。
+ */
+function spFilter(sp, canonical, ...aliases) {
+  if (sp.has(canonical)) return String(sp.get(canonical) ?? "").trim();
+  for (const a of aliases) {
+    if (!sp.has(a)) continue;
+    const v = String(sp.get(a) ?? "").trim();
+    if (!v) continue;
+    console.warn(`[platform] 参数名 ${a} 已废弃(正名 ${canonical}), 本次仍按 ${a} 生效`);
+    return v;
+  }
+  return "";
+}
+
+/**
+ * 身份 + 范围 + 附加条件 -> gateway 的 query。
+ * 之所以集中成一个函数: /minutes、/platform-stats、/minutes/search 三处必须**同源**
+ * (gateway 那边共用一份行集 SQL, 这里只要有一处漏传 viewer, 概览与列表就开始互相打脸)。
+ */
+function platformQs(actor, sp, over = {}) {
+  const p = new URLSearchParams();
+  if (actor.viewer) p.set("viewer", actor.viewer);
+  if (actor.employeeId) p.set("viewerEmployeeId", actor.employeeId);
+  if (actor.isAdmin) p.set("isAdmin", "1");
+  const scope = scopeKeyOf(sp);
+  if (scope) p.set("companyScope", scope);
+  for (const [k, v] of Object.entries(over)) {
+    if (v === undefined || v === null || v === "") continue;
+    p.set(k, String(v));
+  }
+  return p;
+}
+
+/**
+ * 日期筛选值 -> 毫秒时间戳(gateway 的 qpTs 只认数字毫秒)。
+ * 前端能给的形态不止一种, 这里全部收口: 'YYYY-MM-DD'(date 控件)、
+ * 'YYYY-MM-DDTHH:mm'(datetime-local)、13 位毫秒(RANGE_PRESETS 自己算好的边界)。
+ *
+ * 不带时区的日期/日期时间一律按**北京时间**解释: 场次时间是 UTC 存储、北京时间展示的,
+ * 而本服务跑在 TZ=UTC 的容器里 —— 直接 Date.parse('2026-10-13T08:00') 会把它当成 UTC
+ * 零点, 用户选的"13 日 08:00"漂成"13 日 16:00"; 裸日期更糟, 圈进的其实是前一天。
+ * 已经带 Z 或 ±HH:MM 的 ISO 串尊重原样(时区是调用方明确指定的, 不该再猜)。
+ * to 还要补到当天 23:59:59.999 —— gateway 判的是 StartedAt <= @to, 给零点等于把当天排除。
+ *
+ * 认不出来返回 null, 由调用方 warn 后**丢掉这一条筛选**: 坏日期只该让那一栏不生效,
+ * 既不该 500(整页挂掉), 更不该悄悄当成 1970(表现是"一篇都查不到", 没人会怀疑到参数写错)。
+ * 纯数字只认 ≥13 位: 10 位是秒级时间戳, 擅自 ×1000 是猜; 11~12 位对应 1973~2001 年,
+ * 不可能是本平台的会议时间 —— 判非法比把它们当毫秒解释更安全。
+ */
+function toMs(v, { end = false } = {}) {
+  const s = String(v ?? "").trim();
+  if (!s) return null;
+  if (/^\d+$/.test(s)) return s.length >= 13 ? Number(s) : null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    const t = Date.parse(`${s}T${end ? "23:59:59.999" : "00:00:00.000"}+08:00`);
+    return Number.isFinite(t) ? t : null;
+  }
+  if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(s)) {
+    const t = Date.parse(`${s.replace(" ", "T")}+08:00`);
+    return Number.isFinite(t) ? t : null;
+  }
+  const t = Date.parse(s);
+  return Number.isFinite(t) ? t : null;
+}
+
+/** 取一个日期筛选参数; 缺省或非法都返回"不加这条筛选", 非法时留一条 warn 便于定位 */
+function rangeMs(sp, key, { end = false } = {}) {
+  const raw = sp.get(key);
+  if (raw == null || !String(raw).trim()) return null;
+  const ms = toMs(raw, { end });
+  if (ms === null) console.warn(`[platform] 无法解析的日期筛选 ${key}=${raw}, 本次忽略该条件(支持 YYYY-MM-DD / YYYY-MM-DDTHH:mm / 毫秒)`);
+  return ms;
+}
+
+/**
+ * 调 audio-gateway 的平台端点。永不 reject。
+ * 网络级失败并成 502 是本层唯一的"谎报"(把"连不上"报成上游错误), 但状态码类别没变、
+ * 文案里带原因, 且 gwFetch 已经把这类失败计进 upstream_errors_total。
+ */
+async function gwPlatform(path, { method = "GET", body, timeout = 12_000 } = {}) {
+  try {
+    const r = await gwFetch(`${GATEWAY_HTTP}${path}`, {
+      method,
+      headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(timeout),
+    });
+    const data = await r.json().catch(() => ({}));
+    return { status: r.status, data };
+  } catch (e) {
+    console.error(`[platform] gateway ${method} ${path} 调用失败: ${e.message}`);
+    return { status: 502, data: { error: `服务不可达: ${e.message}` } };
+  }
+}
+
+/** 上游非 2xx -> 浏览器响应。状态码尽量原样透传(见 gateway 平台段的统一口径注释) */
+function replyUpstream(send, r) {
+  if (isOk(r.status)) return send(200, r.data);
+  const st = [400, 401, 403, 404, 409, 413, 503].includes(r.status) ? r.status : 502;
+  const msg =
+    typeof r.data?.error === "string" ? r.data.error
+      : typeof r.data?.message === "string" ? r.data.message
+        : `gateway HTTP ${r.status}`;
+  return send(st, { error: msg });
+}
+
+/** 读 JSON body; 失败时已自行响应并返回 null(调用方 `if (!p) return;`) */
+async function readPlatformBody(req, send) {
+  let raw = "";
+  try {
+    for await (const chunk of req) {
+      raw += chunk;
+      if (raw.length > MAX_PLATFORM_BODY_BYTES) {
+        send(413, { error: "请求体过大" });
+        return null;
+      }
+    }
+  } catch (e) {
+    send(400, { error: `读取请求体失败: ${e.message}` });
+    return null;
+  }
+  if (!raw.trim()) return {};
+  try {
+    const v = JSON.parse(raw);
+    if (v === null || typeof v !== "object" || Array.isArray(v)) {
+      send(400, { error: "请求体必须是 JSON 对象" });
+      return null;
+    }
+    return v;
+  } catch {
+    send(400, { error: "invalid json" });
+    return null;
+  }
+}
+
+// ---------------- shape*: gateway 列名 -> 前端契约 ----------------
+
+/** 公司字典: companyKey/description/bgColor -> key/desc/bg(前端 api.js 逐字在用) */
+function shapeCompany(c) {
+  return {
+    key: c.companyKey ?? c.key ?? "",
+    name: c.name ?? c.companyKey ?? "",
+    color: c.color || DICT_FALLBACK_COLOR,
+    bg: c.bgColor || c.bg || DICT_FALLBACK_BG,
+    desc: c.description ?? c.desc ?? "",
+  };
+}
+
+/** 类别字典: 同上; codePrefix 一并留给建档表单预览档案号 */
+function shapeCategory(c) {
+  return {
+    key: c.categoryKey ?? c.key ?? "",
+    name: c.name ?? c.categoryKey ?? "",
+    color: c.color || DICT_FALLBACK_COLOR,
+    bg: c.bgColor || c.bg || DICT_FALLBACK_BG,
+    codePrefix: c.codePrefix ?? "",
+  };
+}
+
+/** 场次起止 -> 时长(分钟)。未结束的场次(EndedAt 为空)一律 0, 不猜"到现在为止" */
+function durationMinOf(startedAt, endedAt) {
+  const s = new Date(startedAt).getTime();
+  const e = endedAt == null ? NaN : new Date(endedAt).getTime();
+  if (!Number.isFinite(s) || !Number.isFinite(e) || e < s) return 0;
+  return Math.round((e - s) / 60000);
+}
+
+/**
+ * 列表行(gateway 的 _mapMinuteListRow) -> 前端的 rows。
+ * 三个字段是**派生**的, gateway 给不出:
+ *   durationMin  —— 行上只有 startedAt/endedAt(时长口径必须是场次墙钟, 不是 audioSec:
+ *                   没开录制的会也有真实时长);
+ *   myRole       —— 需要"我在这不在", 见 probeMineIds(行上没有名单, 那是逐行子查询);
+ *   contentMasked —— 与 vis 同一事实的两种说法, 前端两个都在用, 这里由 vis 算死,
+ *                   免得两处判断哪天漂开。
+ */
+function shapeMinuteRow(row, actor, mineIds) {
+  const vis = row.vis ?? "meta";
+  const full = vis === "full";
+  const viewer = actor.viewer;
+  let myRole = "";
+  if (viewer) {
+    if (row.host && row.host === viewer) myRole = "host";
+    else if (mineIds?.has(Number(row.minuteId))) myRole = "attendee";
+  }
+  return {
+    code: row.code ?? null,
+    title: row.title ?? "",
+    startedAt: row.startedAt ?? null,
+    durationMin: durationMinOf(row.startedAt, row.endedAt),
+    companyKey: row.companyKey ?? null,
+    categoryKey: row.categoryKey ?? null,
+    hostName: row.host ?? null,
+    attendeeCount: Number(row.attendeeCount) || 0,
+    // 出席名单由 gateway 随列表行一并给出(它已经在同一批里查过当页的 MinuteAttendee)。
+    // 这里只透传不改写: meta 行 gateway 给的就是 null, 本层若"顺手补个 []"就把上锁
+    // 与"确实没人"这两种状态抹成同一种了(口径同下面的 keywords)。
+    attendees: Array.isArray(row.attendees)
+      ? row.attendees.map((a) => ({ name: a?.name ?? "", role: a?.role === "host" ? "host" : "attendee" }))
+      : null,
+    myRole,
+    transcriptCount: Number(row.transcriptCount) || 0,
+    audioSec: Number(row.audioSec) || 0,
+    qaCount: Number(row.qaCount) || 0,
+    summary: row.aiSummary ?? null,
+    keywords: Array.isArray(row.keywords) ? row.keywords : [],
+    vis,
+    contentMasked: !full,
+    // —— 以下为详情页/后续页面要用的稳定标识(前端按需取, 不参与现有渲染) ——
+    meetingId: row.meetingId ?? null,
+    minuteId: row.minuteId ?? null,
+    roomName: row.roomName ?? null,
+    endedAt: row.endedAt ?? null,
+    status: row.status ?? null,
+    host: row.host ?? null,
+    dept: row.dept ?? null,
+    location: row.location ?? null,
+    recorder: row.recorder ?? null,
+    creator: row.creator ?? null,
+    background: row.background ?? null,
+    visibility: row.visibility ?? null,
+    contentSource: row.contentSource ?? null,
+    contentRev: Number(row.contentRev) || 0,
+    genStatus: row.genStatus ?? null,
+    archived: row.archived === true,
+    generatedAt: row.generatedAt ?? null,
+    updatedAt: row.updatedAt ?? null,
+    speakerCount: Number(row.speakerCount) || 0,
+  };
+}
+
+/**
+ * 探"这一页里哪些篇我是参与者"。
+ * 行上没有出席名单(那是逐行的子查询, gateway 刻意不带), 但有 role=mine 过滤 +
+ * minuteIds 收敛 —— 组合起来一次往返就能给整页定 myRole。
+ * 失败退回空集: myRole 只是列表上的一个角标, 不该因为一次抖动把整页打死。
+ */
+async function probeMineIds(actor, sp, rows) {
+  const ids = (rows ?? []).map((r) => Number(r.minuteId)).filter((n) => Number.isFinite(n) && n > 0);
+  if (!actor.viewer || !ids.length) return new Set();
+  const q = platformQs(actor, sp, {
+    role: "mine",
+    minuteIds: ids.join(","),
+    page: 1,
+    pageSize: Math.min(PLATFORM_SCAN_PAGE_SIZE, ids.length),
+  }).toString();
+  const r = await gwPlatform(`/minutes?${q}`, { timeout: 8000 });
+  if (!isOk(r.status)) return new Set();
+  const items = Array.isArray(r.data?.items) ? r.data.items : [];
+  return new Set(items.map((x) => Number(x.minuteId)));
+}
+
+/** 查阅申请行: requester/approver/title -> applicant/decidedBy/minuteTitle */
+function shapeAccessRequestRow(r, actor) {
+  const attendees = Array.isArray(r.attendees) ? r.attendees : [];
+  const viewer = actor.viewer;
+  return {
+    id: r.id,
+    code: r.code ?? null,
+    minuteTitle: r.title ?? r.roomName ?? "",
+    applicant: r.requester ?? "",
+    // ⚠ 近似值: AccessRequest 表没有"申请人所属公司"这一列, 这里给的是**该篇纪要的归属
+    //   分区**(r.companyKey = Minute.CompanyKey)。逐人公司只在 MinuteAttendee.CompanyKey
+    //   里, 而那要按篇拉详情才能取到(N 次往返换一列展示, 不值)。前端目前只用它做副标题,
+    //   真要精确值应在 gateway 给申请行补一列, 而不是在这里拼调用。
+    applicantCompany: r.companyKey ?? "",
+    reason: r.reason ?? "",
+    status: r.status,
+    createdAt: r.createdAt ?? null,
+    decidedBy: r.approver ?? null,
+    decidedAt: r.decidedAt ?? null,
+    approveComment: r.approveComment ?? null,
+    // 审批权: 管理员, 或该场主持人, 或该场名单内的人(与 gateway decide 里的复验同源)
+    canDecide:
+      actor.isAdmin ||
+      (Boolean(viewer) && (r.host === viewer || attendees.includes(viewer))),
+    minuteId: r.minuteId ?? null,
+    host: r.host ?? null,
+    roomName: r.roomName ?? null,
+    startedAt: r.startedAt ?? null,
+    attendees,
+  };
+}
+
+// ---------------- 概览统计的组合 ----------------
+
+/** 本周一 00:00(UTC)的毫秒数。与 gateway platformStats 的"本周"取同一瞬间, 两处才能对上 */
+function utcWeekStartMs() {
+  const now = new Date();
+  const dow = (now.getUTCDay() + 6) % 7;
+  return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - dow);
+}
+
+/**
+ * 'YYYYMM' -> 'YYYY-MM'。前端契约里趋势的键就叫 **month**(不是 gateway 的 period/date),
+ * 因为 DashboardPage 拿去喂 fmtMonth, 而 fmtMonth 是按 '2026-09' 这种 7 字符切 slice(5,7)。
+ * 用 date 会把"9 月"渲染成"NaN 月"且只在有数据的那几个月才看得出来 —— 补出来的 0 月点
+ * 少了标签, 折线就整体错位。
+ * 不做本地时区换算: period 是 gateway 按 UTC 的 StartedAt 分月的既成事实, 这里改口径
+ * 只会让趋势图与列表按日期筛选互相矛盾。
+ */
+const periodToMonth = (p) => {
+  const s = String(p ?? "");
+  return /^\d{6}$/.test(s) ? `${s.slice(0, 4)}-${s.slice(4, 6)}` : s;
+};
+
+/**
+ * 趋势补齐成**连续的 6 个月**, 缺月给 0。
+ * gateway 的 platformStats 已经在它自己的 JS 侧补过一轮, 这里再兜一层有两个理由:
+ *   1) 补零是**展示契约**而不是数据口径 —— 折线图必须等距, 只回"有数据的月份"会让
+ *      9 月和 11 月成为相邻两点, 读图的人看到的是"连续两个月"; 前端不做补零。
+ *   2) 线上镜像可能还是旧版 gateway(只回非连续的分组结果), 少补一次就画错一条线。
+ * 分月走的是 UTC 月序, 与 gateway 那一圈 Date.UTC(y, m-i, 1) 完全同式, 不会两处漂开。
+ * 上游一条都没有时保持空数组: 那是"这个范围里没有纪要", 画六根 0 柱子反而像统计挂了。
+ */
+function fillTrendMonths(trend, months = TREND_MONTHS) {
+  if (!trend.length) return [];
+  const byMonth = new Map(trend.map((t) => [t.month, t.count]));
+  const now = new Date();
+  return Array.from({ length: months }, (_, i) => {
+    const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - (months - 1 - i), 1));
+    const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+    return { month: key, count: byMonth.get(key) ?? 0 };
+  });
+}
+
+/** 字典响应 -> 「key → 颜色」表(取不到就是空表, 由 DICT_FALLBACK_COLOR 兜底) */
+function dictColorMap(r, listField, keyField) {
+  const list = isOk(r.status) && Array.isArray(r.data?.[listField]) ? r.data[listField] : [];
+  return new Map(list.map((x) => [x[keyField] ?? "", x.color || DICT_FALLBACK_COLOR]));
+}
+
+/**
+ * /stats 的实现: 并行 10 次 gateway 调用凑出前端要的三组数。
+ *   [1] platform-stats      全库 KPI + byCompany/byCategory/trend
+ *   [2] companies           给"按公司"分布图补字典色(聚合结果只有 key/name/count)
+ *   [3] categories          给"按类别"分布图补字典色(同上, 与 [2] 并行, 不多花一次串行往返)
+ *   [4] minutes?role=host   hostTotal
+ *   [5] minutes?role=host&from=周初   hostWeek
+ *   [6] minutes?role=mine&from=周初   attendedWeek
+ *   [7] minutes(扫描取行)   visibleTotal(=total) 与 visibleFull(数 vis==='full')
+ *   [8] access-requests?status=pending  minePending 与 pendingApproval
+ *   [9] minutes?role=mine   attendedTotal(参会名单内的篇数, 含主持 —— 与 [6] 只差一个
+ *       from, 同一条 SQL 谓词就是"我在名单内"这件事的第二种时间范围, 不在本层再推一遍)
+ *  [10] access-requests?requester=我   mineTotal(我提过的全部申请, 含已处理)
+ * 任何一路失败都只把**它自己那格**降级成 0/空数组: 工作台的四张 KPI 卡缺一张仍能读出
+ * "另外三张是多少", 而整页 500 只会让人以为平台挂了。降级会打进日志, 不静默。
+ * [7] 的代价见 countFromScan。
+ */
+async function buildPlatformStats(actor, sp) {
+  const base = (over) => platformQs(actor, sp, over).toString();
+  const weekStart = utcWeekStartMs();
+  const scanSize = PLATFORM_SCAN_PAGE_SIZE;
+  const [
+    statsR, companiesR, categoriesR, hostTotalR, hostWeekR, attendedWeekR, visibleR,
+    requestsR, attendedTotalR, myRequestsR,
+  ] = await Promise.all([
+    gwPlatform(`/platform-stats?${base({})}`),
+    gwPlatform(`/companies`, { timeout: 6000 }),
+    gwPlatform(`/categories`, { timeout: 6000 }),
+    gwPlatform(`/minutes?${base({ role: "host", page: 1, pageSize: 1 })}`, { timeout: 8000 }),
+    gwPlatform(`/minutes?${base({ role: "host", from: weekStart, page: 1, pageSize: 1 })}`, { timeout: 8000 }),
+    gwPlatform(`/minutes?${base({ role: "mine", from: weekStart, page: 1, pageSize: 1 })}`, { timeout: 8000 }),
+    gwPlatform(`/minutes?${base({ page: 1, pageSize: scanSize })}`, { timeout: 12_000 }),
+    gwPlatform(`/access-requests?${base({ status: "pending", page: 1, pageSize: scanSize })}`, { timeout: 8000 }),
+    gwPlatform(`/minutes?${base({ role: "mine", page: 1, pageSize: 1 })}`, { timeout: 8000 }),
+    // requester 这一路只在有可信身份时发: 没有身份时"我提的申请"这个集合无从定义。
+    // 不带 requester 去问 = 拿到全库申请数并把它报成某个匿名用户的数字, 那比 0 更糟。
+    actor.viewer
+      ? gwPlatform(`/access-requests?${base({ requester: actor.viewer, page: 1, pageSize: 1 })}`, { timeout: 8000 })
+      : Promise.resolve(null),
+  ]);
+
+  const zero = {
+    mine: {
+      hostTotal: 0, hostWeek: 0, attendedWeek: 0, attendedTotal: 0, visibleTotal: 0, visibleFull: 0,
+    },
+    requests: { minePending: 0, mineTotal: 0, pendingApproval: 0 },
+    byCompany: [],
+    byCategory: [],
+    trend: [],
+  };
+  const degraded = [];
+  const totalOf = (r, name) => {
+    // r 为 null = 这一路压根没发出去(见上面 requester 那一路的条件), 不是失败, 不打降级
+    if (!r) return 0;
+    if (!isOk(r.status)) {
+      degraded.push(`${name}(HTTP ${r.status})`);
+      return 0;
+    }
+    return Number(r.data?.total ?? 0);
+  };
+
+  // 可见总数直接取扫描那一趟的 total(它就是"权限过滤后的行数"), 不必再查一次
+  const visibleTotal = totalOf(visibleR, "visibleTotal");
+  let visibleFull = 0;
+  if (isOk(visibleR.status)) {
+    const items = Array.isArray(visibleR.data?.items) ? visibleR.data.items : [];
+    visibleFull += items.filter((x) => x.vis === "full").length;
+    visibleFull += await countFullBeyondFirstPage(actor, sp, visibleR.data, items.length);
+  }
+
+  // 分布图的颜色只存在于字典里(聚合结果只有 key/name/count), 而"未确认分区"这一栏
+  // 在 gateway 侧是被 GROUP BY 出来的**空串行**(CompanyKey IS NULL, 存量会议全落在这里):
+  // 它必须拿中性色而不是任何一家公司的颜色 —— 上色成某家的颜色, 图上就会出现"这家
+  // 公司有一坨没人认领的会", 那是会让人去追问的假信号。
+  const companyColor = dictColorMap(companiesR, "companies", "companyKey");
+  const categoryColor = dictColorMap(categoriesR, "categories", "categoryKey");
+  if (!isOk(companiesR.status)) degraded.push(`byCompany-color(HTTP ${companiesR.status})`);
+  if (!isOk(categoriesR.status)) degraded.push(`byCategory-color(HTTP ${categoriesR.status})`);
+  const bucket = (key, name, colors, count) => ({
+    key: key ?? "",
+    name: name ?? "",
+    color: key ? (colors.get(key) ?? DICT_FALLBACK_COLOR) : DICT_FALLBACK_COLOR,
+    count: Number(count) || 0,
+  });
+
+  const reqRows = isOk(requestsR.status) && Array.isArray(requestsR.data?.items)
+    ? requestsR.data.items.map((r) => shapeAccessRequestRow(r, actor))
+    : [];
+  if (!isOk(requestsR.status)) degraded.push(`requests(HTTP ${requestsR.status})`);
+
+  const st = isOk(statsR.status) ? statsR.data : null;
+  if (!st) degraded.push(`platform-stats(HTTP ${statsR.status})`);
+
+  return {
+    stats: {
+      mine: {
+        hostTotal: totalOf(hostTotalR, "hostTotal"),
+        hostWeek: totalOf(hostWeekR, "hostWeek"),
+        attendedWeek: totalOf(attendedWeekR, "attendedWeek"),
+        attendedTotal: totalOf(attendedTotalR, "attendedTotal"),
+        visibleTotal,
+        visibleFull,
+      },
+      requests: {
+        minePending: actor.viewer ? reqRows.filter((r) => r.applicant === actor.viewer).length : 0,
+        // 走 gateway 的 requester 过滤拿 total, 而不是像 minePending 那样在扫描回来的
+        // 一页里筛: 那个口径是"待批的"(行数天然少, 一页装得下), 而"我提过的全部申请"
+        // 会随时间只增不减, 拉一页自己数必然在攒够 scanSize 之后悄悄偏小 —— KPI 偏小
+        // 是没人报 bug 的那种错。
+        mineTotal: totalOf(myRequestsR, "mineTotal"),
+        pendingApproval: reqRows.filter((r) => r.canDecide).length,
+      },
+      byCompany: (st?.byCompany ?? []).map((x) => bucket(x.companyKey, x.name, companyColor, x.count)),
+      byCategory: (st?.byCategory ?? []).map((x) => bucket(x.categoryKey, x.name, categoryColor, x.count)),
+      // 上游的月份列名不是一份(period/旧版还叫过 date), 对外只有一份 month(见 periodToMonth)
+      trend: fillTrendMonths(
+        (st?.trend ?? []).map((x) => ({
+          month: periodToMonth(x.period ?? x.month ?? x.date),
+          count: Number(x.count) || 0,
+        }))
+      ),
+      // 上游全崩时给 zero(而不是缺字段), 保证 api.js 的 ?? 0 兜得住
+      weekNew: Number(st?.weekNew ?? 0),
+      pendingArchived: Number(st?.pendingArchived ?? 0),
+      uncoded: Number(st?.uncoded ?? 0),
+      avgDurationSec: Number(st?.avgDurationSec ?? 0),
+    },
+    degraded,
+    zero,
+    allFailed: !st && !isOk(visibleR.status),
+  };
+}
+
+/**
+ * 数"可读正文的篇数"(vis==='full')。
+ * gateway 的 Vis 是**计算列**(见其 minuteVisExpr), 列表没有按它过滤的参数, 只能把行拉
+ * 回来数。第一页已经在 /stats 的扫描里取回, 这里只补剩下的页, 且封顶
+ * PLATFORM_SCAN_MAX_ROWS —— 超出部分不再翻(每翻一页都是一次带权限计算的整表扫描),
+ * 代价是"可读正文"在超大规模库里偏小。宁可偏小也不报一个更大的谎:
+ * 少算只会让人多点一次列表, 多算会让人以为自己有权限读到其实读不到的东西。
+ */
+async function countFullBeyondFirstPage(actor, sp, firstPageData, firstPageRows) {
+  const total = Number(firstPageData?.total ?? 0);
+  if (total <= firstPageRows) return 0;
+  const cap = Math.min(total, PLATFORM_SCAN_MAX_ROWS);
+  const per = PLATFORM_SCAN_PAGE_SIZE;
+  const pages = [];
+  for (let p = 2; (p - 1) * per < cap; p++) pages.push(p);
+  if (!pages.length) return 0;
+  const rs = await Promise.all(
+    pages.map((p) =>
+      gwPlatform(`/minutes?${platformQs(actor, sp, { page: p, pageSize: per }).toString()}`, { timeout: 12_000 })
+    )
+  );
+  let n = 0;
+  for (const r of rs) {
+    if (!isOk(r.status)) {
+      console.warn(`[platform] 统计可读正文时翻页失败(HTTP ${r.status}), 该数将偏小`);
+      continue;
+    }
+    n += (r.data?.items ?? []).filter((x) => x.vis === "full").length;
+  }
+  if (total > PLATFORM_SCAN_MAX_ROWS) {
+    console.warn(
+      `[platform] 可见纪要 ${total} 篇超过扫描上限 ${PLATFORM_SCAN_MAX_ROWS}, ` +
+        `visibleFull 只数了前 ${PLATFORM_SCAN_MAX_ROWS} 篇(可调 PLATFORM_SCAN_MAX_ROWS)`
+    );
+  }
+  return n;
+}
+
+// ---------------- 正文 HTML 白名单清洗 ----------------
+
+/**
+ * 生成正文允许的标签。刻意不含 <h2>/<h3>/<table>/<a>/<img>/<br>:
+ * 纪要是要进台账并被别人转发阅读的, 允许链接就等于允许"把内部结论点到外部站点",
+ * 允许 img 就等于允许一个带外请求(阅读者是谁, 一次 1x1 的 src 就回传了)。
+ */
+const MINUTE_ALLOWED_TAGS = new Set(["p", "h4", "ul", "li", "strong", "span"]);
+/** 整段(含内容)丢弃的标签: 只剥标签会把代码变成"看得见的正文" */
+const MINUTE_STRIP_WITH_CONTENT = "script|style|iframe|object|embed|link|meta|svg|math|form|input|button|template";
+
+/** 标签间的裸文本转义: 只处理 < > 与不构成实体的 &(模型输出的合法实体保持原样) */
+function escapeTextNode(s) {
+  return String(s).replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/&(?![a-zA-Z]+;|#\d+;)/g, "&amp;");
+}
+
+/**
+ * 服务端白名单清洗(LLM 产出的正文落库前必过)。不用第三方库: 本服务没有任何 HTML 解析
+ * 依赖, 为一个"已知形状的骨架"引整套 DOM(还要赌它的宽松模式不被畸形输入绕过)不划算。
+ *
+ * 立场是**默认丢弃**: 认不出的标签一律只保留其文本内容, 属性一律不带过(唯一例外是
+ * span 的 class, 且取值只能是 hl)。模型被注入后刷出 <img onerror=...> 也只是少个标签。
+ *
+ * 三条容易漏的真实坑, 都在这份实现里:
+ *   1) 注释与 CDATA 先整段删 —— <!-- --><script> 这类历史绕过全靠这一步;
+ *   2) 未配对的闭合标签直接丢, 未闭合的在结尾补上 —— 否则一段残缺 HTML 会让前端
+ *      整棵 DOM 错位, 表现为"纪要页面样式全乱"而看不出是内容的问题;
+ *   3) <p>/<h4>/<li> 允许"隐式闭合"(<p><p>), 这里按同样规则处理, 不把它当成嵌套。
+ */
+function sanitizeMinuteHtml(raw) {
+  let s = String(raw ?? "");
+  if (!s.trim()) return "";
+  // 模型把整段 HTML 实体化时(&lt;p&gt;…)先解一层再清洗, 否则清洗后留下一屏转义文本 ——
+  // 症状是"纪要正文显示成一堆标签代码", 而且只在模型状态不好时复现, 最难归因。
+  if (!/<(p|h4|ul|li|strong|span)\b/i.test(s) && /&lt;\s*(p|h4|ul|li|strong|span)\b/i.test(s)) {
+    s = s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'");
+  }
+  s = s.replace(/<!--[\s\S]*?(?:-->|$)/g, "").replace(/<!\[CDATA\[[\s\S]*?(?:\]\]>|$)/g, "");
+  s = s
+    .replace(new RegExp(`<(${MINUTE_STRIP_WITH_CONTENT})\\b[^>]*>[\\s\\S]*?</\\1\\s*>`, "gi"), "")
+    .replace(new RegExp(`</?(${MINUTE_STRIP_WITH_CONTENT})\\b[^>]*>`, "gi"), "");
+
+  const out = [];
+  const stack = [];
+  const closeTop = (name) => {
+    const i = stack.lastIndexOf(name);
+    if (i < 0) return false; // 没人开的闭合标签: 丢
+    for (let k = stack.length - 1; k > i; k--) out.push(`</${stack[k]}>`);
+    stack.length = i;
+    out.push(`</${name}>`);
+    return true;
+  };
+  let last = 0;
+  // 只认"看起来像标签"的片段; 认不出的 < 会被当成文本转义掉
+  for (const m of s.matchAll(/<\/?([a-zA-Z][a-zA-Z0-9]*)\b((?:"[^"]*"|'[^']*'|[^>"'])*)>|([^<]*)/g)) {
+    const piece = m[0];
+    if (m[3] !== undefined) continue; // 纯文本片段: 由结尾的 slice 统一处理
+    out.push(escapeTextNode(s.slice(last, m.index)));
+    last = m.index + piece.length;
+    const name = m[1].toLowerCase();
+    if (!MINUTE_ALLOWED_TAGS.has(name)) continue; // 白名单外: 丢标签, 留内容
+    if (piece[1] === "/") {
+      closeTop(name);
+      continue;
+    }
+    const selfClosed = /\/\s*$/.test(m[2] ?? "");
+    if (name === "p" || name === "h4") {
+      if (stack[stack.length - 1] === name) closeTop(name); // 隐式闭合
+    } else if (name === "li") {
+      if (stack[stack.length - 1] === "li") closeTop("li");
+      // 裸 <li>(模型偶尔漏掉 <ul>): 补一个 ul 包起来, 比丢弃结构更好读
+      if (!stack.includes("ul")) {
+        out.push("<ul>");
+        stack.push("ul");
+      }
+    } else if (name === "span") {
+      const cls = /\bclass\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(m[2] ?? "");
+      const v = (cls?.[1] ?? cls?.[2] ?? cls?.[3] ?? "").trim().toLowerCase();
+      if (v !== "hl") continue; // 没有 hl 的 span 不带任何语义, 连标签一起丢
+      // 必须把 class 一起放行: 提示词就是让模型用 <span class="hl"> 标关键数字/结论,
+      // 前端按 .hl 上底色。这里若退化成裸 <span>, 清洗"通过"了但高亮全丢,
+      // 表现是"纪要里那些重点一个都没标出来", 而内容看起来完全正常 —— 没人会怀疑清洗层。
+      out.push('<span class="hl">');
+      stack.push(name);
+      if (selfClosed) closeTop(name);
+      continue;
+    }
+    out.push(`<${name}>`);
+    stack.push(name);
+    if (selfClosed) closeTop(name);
+  }
+  out.push(escapeTextNode(s.slice(last)));
+  while (stack.length) out.push(`</${stack.pop()}>`);
+  let html = out.join("").replace(/<(p|h4|ul|li|strong)>\s*<\/\1>/g, "").trim();
+  if (html.length > MINUTE_MAX_CONTENT_CHARS) {
+    // 截在最后一个完整标签之后: 半截标签会被下一轮的转义变成可见文本, 比少一段内容糟
+    const cut = html.lastIndexOf(">", MINUTE_MAX_CONTENT_CHARS);
+    html = html.slice(0, cut > 0 ? cut + 1 : MINUTE_MAX_CONTENT_CHARS);
+  }
+  return html;
+}
+
+/** 正文 -> 纯文本(跨纪要问答的取材用: 提示词里给 HTML 只会白烧 token 并诱导模型模仿) */
+function htmlToText(html) {
+  return String(html ?? "")
+    .replace(/<\s*(h4)\b[^>]*>/gi, "\n## ")
+    .replace(/<\s*li\b[^>]*>/gi, "\n- ")
+    .replace(/<\s*\/?\w[^>]*>/g, "")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/[ \t]+\n/g, "\n")
+    .trim();
+}
+
+/** 宽松解析"模型只输出 JSON 对象"的返回(容忍 ```json 包裹与前后寒暄) */
+function parseJsonBlock(text) {
+  const raw = String(text ?? "").trim();
+  if (!raw) return { ok: false, error: "模型未返回内容" };
+  const stripped = raw.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/, "").trim();
+  const start = stripped.indexOf("{");
+  const end = stripped.lastIndexOf("}");
+  if (start < 0 || end <= start) return { ok: false, error: `返回中未找到 JSON 对象: ${raw.slice(0, 120)}` };
+  try {
+    return { ok: true, obj: JSON.parse(stripped.slice(start, end + 1)) };
+  } catch (e) {
+    return { ok: false, error: `JSON 解析失败: ${e.message}` };
+  }
+}
+
+// ---------------- 纪要正文生成 ----------------
+
+const MINUTE_GEN_SYSTEM_PROMPT = `你是企业会议纪要撰写人。输入是一场会议的转写原文(或其分段压缩笔记)与该场的既有台账信息。只输出一个 JSON 对象，不要输出其它文字，也不要用 Markdown 代码块包裹。
+
+JSON 结构：
+{
+  "content": "纪要正文，HTML",
+  "aiSummary": "一句话摘要，不超过 80 字，纯文本，不要出现标签",
+  "background": "会议背景，1 句",
+  "keywords": ["关键词", "……"]
+}
+
+content 只写纪要内容本身，最多两个小节，各以一个 <h4> 开头，确实没有内容的小节整节省略：
+<h4>结论与待办</h4><ul><li>每条一句话，写"定了什么"或"谁做什么（期限）"，不写"讨论了"</li></ul>
+<h4>讨论要点</h4><ul><li>每个议题一条，每条不超过 40 字，只留有信息量的过程结论</li></ul>
+不要写"会议概况"这类小节(时间、主持人、参会人已有台账)，也不要写"其他/风险/下次安排"这类兜底小节。
+
+HTML 白名单：只允许 <p> <h4> <ul> <li> <strong> 与 <span class="hl">(hl 只用来标关键数字、日期、结论)。
+任何其它标签、任何属性、任何 Markdown 记号(#、**、行首 - )都会被服务端丢弃，不要用。
+
+硬性要求：
+1. 只写输入里实际出现的事实。人名、数字、日期、型号一律照原文，不得推断、补全或换算。
+2. 没达成的事不能进"结论与待办"；"再看看""回头同步"这类直接不写。
+3. 转写来自实时语音识别，有断句破碎与同音错字：可以顺句，不能改义。拿不准的专有名词保留原文。
+4. keywords 取 3-6 个，每个不超过 12 字，是这篇纪要的主题词(项目名、器件名、议题类别)，不是"会议/讨论"这类空词。
+5. background：输入里【会议背景】已有内容时**原样返回那句话**(不要改写、不要扩写)；标注为"空"时才按会议内容补写一句。
+6. 不复述原话、不写"讨论热烈/一致同意/圆满成功"这类无信息量的话。content 全文控制在 400 字以内，能短则短。`;
+
+/** 取该场的转写原文(只留链路A: 链路B 是 AEC 对照用的 Fake, 混进来就是假发言) */
+async function fetchTranscriptForGen({ meetingId, room }) {
+  const q = meetingId
+    ? `meetingId=${encodeURIComponent(meetingId)}`
+    : `room=${encodeURIComponent(room)}`;
+  const r = await gwPlatform(`/transcript?${q}`, { timeout: 15_000 });
+  if (!isOk(r.status)) throw Object.assign(new Error(r.data?.error ?? `取转写失败 HTTP ${r.status}`), { status: r.status });
+  return (Array.isArray(r.data?.segments) ? r.data.segments : [])
+    .filter((s) => String(s.link ?? "A") === "A")
+    .map((s) => ({
+      participant: s.participant ?? "",
+      speaker: s.speaker ?? s.participant ?? "",
+      speakerLabel: s.speakerLabel ?? null,
+      text: String(s.text ?? ""),
+      startMs: Number(s.startMs) || 0,
+      endMs: Number(s.endMs) || 0,
+    }));
+}
+
+/**
+ * 组装一次"多件套"生成的输入。
+ *
+ * 超长转写走**分段压缩 + 全量合成**, 不是截断: 与 /api/qa 的 map-reduce 同一套思路
+ * (buildChunks 按说话人轮次切块, 切点绝不落在半句话中间)。区别在于这里**没有降级档**:
+ * 问答超预算可以退回"只用摘要 + 最近原文"并如实标注覆盖范围(用户能据此判断答案偏在哪),
+ * 而纪要少了一半内容却标着"生成成功", 事后没人看得出来 —— 所以块数超上限直接判失败。
+ */
+async function compileMinuteInput({ code, meetingId, meta, segments, summaries, decisions, todos, deadlineAt }) {
+  const tail = (v) => (Date.now() > v ? "生成超时(已达本轮硬截止), 提前终止取材" : "取材失败");
+  const facts = [
+    `【档案号】${code || "(未编号)"}`,
+    `【会议标题】${meta.title || "(无标题)"}`,
+    meta.roomName ? `【房间名】${meta.roomName}` : "",
+    `【开始时间】${meta.startedAt || "未知"}`,
+    meta.endedAt ? `【结束时间】${meta.endedAt}` : "【结束时间】未结束",
+    meta.companyName ? `【归属公司】${meta.companyName}` : "",
+    meta.categoryName ? `【会议类别】${meta.categoryName}` : "",
+    meta.host ? `【主持人】${meta.host}` : "",
+    meta.attendees?.length
+      ? `【参会名单】${meta.attendees.map((a) => (a.role === "host" ? `${a.name}(主持)` : a.name)).join("、")}`
+      : "",
+    meta.dept ? `【承办部门】${meta.dept}` : "",
+    meta.location ? `【地点】${meta.location}` : "",
+    meta.recorder ? `【记录人】${meta.recorder}` : "",
+    meta.background
+      ? `【会议背景】${meta.background}`
+      : "【会议背景】(空)",
+  ].filter(Boolean).join("\n");
+
+  const aiBlock = [
+    decisions?.length ? `【已有决议】\n${decisions.map((d) => `- ${d.text}${d.owner ? `(负责人 ${d.owner})` : ""}`).join("\n")}` : "",
+    todos?.length ? `【已有待办】\n${todos.map((t) => `- ${t.text}${t.owner ? `(负责人 ${t.owner})` : ""}${t.status === "done" ? "[已完成]" : ""}`).join("\n")}` : "",
+  ].filter(Boolean).join("\n\n");
+
+  const summaryBlock = summaries?.length
+    ? `【会中滚动摘要】\n${summaries.map((s) => `- ${String(s.summary ?? "").trim()}`).join("\n")}`
+    : "";
+
+  const overhead = facts.length + aiBlock.length + summaryBlock.length + 1200; // 1200: 系统提示词的余量
+  const budget = Math.max(4000, LLM_MAX_INPUT_CHARS - overhead);
+  const lines = segments.map(formatLine);
+  const joined = lines.join("\n");
+
+  if (joined.length <= budget) {
+    return { facts, aiBlock, summaryBlock, body: `【会议转写原文(${segments.length} 段)】\n${joined}`, segs: segments.length, notes: 0 };
+  }
+
+  const chunks = buildChunks(segments, { maxChars: LLM_CHUNK_CHARS });
+  if (!chunks.length) throw new Error(tail(deadlineAt));
+  if (chunks.length > MINUTE_GEN_MAX_COMPILES) {
+    throw new Error(
+      `转写过长(${segments.length} 段 / ${chunks.length} 块)超过单次生成上限 ${MINUTE_GEN_MAX_COMPILES} 块, ` +
+        `拒绝以截断方式出稿; 可调 MINUTE_GEN_MAX_COMPILES 或人工分段录入`
+    );
+  }
+  const notes = [];
+  for (const c of chunks) {
+    if (Date.now() > deadlineAt) throw new Error(tail(deadlineAt));
+    const note = await callLlmRaw({
+      system: COMPILE_SYSTEM_PROMPT + glossarySection(),
+      user: buildCompileUserPrompt(c.text, `${hhmmss(c.fromMs)} - ${hhmmss(c.toMs)}`),
+      task: "compile",
+    });
+    notes.push(`【${hhmmss(c.fromMs)} - ${hhmmss(c.toMs)}】${note}`);
+  }
+  return {
+    facts,
+    aiBlock,
+    summaryBlock,
+    body: `【会议内容: 全场分 ${notes.length} 段压缩后的笔记(已覆盖全部 ${segments.length} 段转写)】\n${notes.join("\n\n")}`,
+    segs: segments.length,
+    notes: notes.length,
+  };
+}
+
+/**
+ * 生成一篇纪要的正文并回写。
+ * @returns {Promise<object>} 交给 /internal/generate-minute 与「重新生成」两条调用路径共用,
+ *   保证"散会自动触发"与"人工点重新生成"跑的是**同一份**代码(两套必然漂开: 历史上
+ *   自动出稿能看、手动重生成把 HTML 洗坏那类事故就是这么来的)。
+ */
+async function runMinuteGeneration({ code, meetingId, room }) {
+  const key = String(code ?? "").trim() || String(meetingId ?? "").trim();
+  if (!key) return { ok: false, status: 400, error: "code or meetingId is required" };
+
+  // ---- 1) 抢占 ----
+  const claim = await gwPlatform(`/minute/${encodeURIComponent(key)}/gen-claim`, {
+    method: "POST",
+    body: {},
+    timeout: 8000,
+  });
+  if (!isOk(claim.status)) {
+    return { ok: false, status: claim.status === 404 ? 404 : claim.status, error: claim.data?.error ?? `gen-claim HTTP ${claim.status}` };
+  }
+  const c = claim.data ?? {};
+  if (!c.claimed) {
+    // 抢不到是**预期内的让路**(重复点击 / 兜底扫描与即时触发撞车)。两条调用方都要 200:
+    // gateway 的投递方与浏览器都不该把"别人正在生成"当故障重试 —— 重试的正是刚让开的那个任务。
+    console.log(`[minute-gen] code=${c.code ?? key} 已有任务在生成(${c.currentStatus ?? "?"}), 本次让路`);
+    return { skipped: true, claimed: false, code: c.code ?? code ?? null, currentStatus: c.currentStatus ?? null };
+  }
+
+  const mid = Number(c.meetingId) || Number(meetingId) || 0;
+  const realCode = c.code || code;
+  // probe 必须在 try 之前声明: 失败分支的 catch 也要用它回写 gen-result,
+  // 写在 try 里会在 catch 里 ReferenceError —— 于是 GenStatus 卡在 running 解不开。
+  const probe = encodeURIComponent(String(realCode || key));
+  const deadlineAt = Date.now() + MINUTE_GEN_DEADLINE_MS;
+  counter("livekit_token_minute_gen_total", {
+    help: "Minute-content generation runs (one per claimed generation).",
+    labels: `outcome="started"`,
+  });
+
+  try {
+    // ---- 2) 取材(四路并行: 都是各自独立的只读查询) ----
+    // isAdmin=1 只用在**取材**这一处且只对本服务内部: 素材本来就是这一篇自己的内容,
+    // 回写的也是这一篇; 真正的读权限在每一次 GET /minute/:code 上判。若这里按 viewer
+    // 收敛, 会出现"参与者点了重新生成, 却因为没有 background 而生成出残缺稿"——
+    // 生成侧的可见性从来不是权限边界, 读侧才是。
+    const [detailR, segments, aiR, sumR] = await Promise.all([
+      gwPlatform(`/minute/${probe}?isAdmin=1`, { timeout: 10_000 }),
+      mid ? fetchTranscriptForGen({ meetingId: mid }) : fetchTranscriptForGen({ room }),
+      mid ? gwPlatform(`/meeting/${mid}/ai`, { timeout: 10_000 }) : Promise.resolve({ status: 404, data: {} }),
+      mid ? gwPlatform(`/summary?meetingId=${mid}`, { timeout: 10_000 }) : Promise.resolve({ status: 404, data: {} }),
+    ]);
+    if (!isOk(detailR.status) && !segments.length) {
+      throw Object.assign(new Error(`取材失败: ${detailR.data?.error ?? `minute HTTP ${detailR.status}`}`), { status: 502 });
+    }
+    const d = detailR.data ?? {};
+    if (!segments.length) {
+      throw Object.assign(new Error("该场次没有可用转写原文(链路A 为空), 无法生成正文"), { status: 409 });
+    }
+    const meta = {
+      code: realCode ?? d.code ?? null,
+      title: d.title ?? null,
+      roomName: d.roomName ?? null,
+      startedAt: d.startedAt ?? null,
+      endedAt: d.endedAt ?? null,
+      host: d.host ?? null,
+      companyName: d.companyName ?? null,
+      categoryName: d.categoryName ?? null,
+      dept: d.dept ?? null,
+      location: d.location ?? null,
+      recorder: d.recorder ?? null,
+      // 取材阶段专门要 background: 有值就照抄、为空才补写(见系统提示词第 5 条)
+      background: d.background ?? null,
+      attendees: Array.isArray(d.attendees) ? d.attendees : [],
+    };
+    const input = await compileMinuteInput({
+      code: meta.code,
+      meetingId: mid,
+      meta,
+      segments,
+      summaries: Array.isArray(sumR.data?.items) ? sumR.data.items : [],
+      decisions: Array.isArray(aiR.data?.decisions) ? aiR.data.decisions : [],
+      todos: Array.isArray(aiR.data?.todos) ? aiR.data.todos : [],
+      deadlineAt,
+    });
+
+    // ---- 3) 一次 LLM 调用产出多件套(沿用 /internal/summarize 的立场: 同一批内容
+    //        出网一遍, 拆成四次调用不会更准, 只会贵四倍并让四处互相矛盾) ----
+    const user = [
+      input.facts,
+      "",
+      input.aiBlock,
+      input.aiBlock ? "" : "",
+      input.summaryBlock,
+      input.summaryBlock ? "" : "",
+      input.body,
+      "",
+      "请按要求只输出 JSON 对象。",
+    ].filter((x) => x !== "").join("\n");
+    const raw = await callLlmRaw({
+      system: MINUTE_GEN_SYSTEM_PROMPT + glossarySection(),
+      user,
+      task: "compile",
+    });
+    const parsed = parseJsonBlock(raw);
+    if (!parsed.ok) throw Object.assign(new Error(`生成结果不可用: ${parsed.error}`), { status: 502 });
+
+    // ---- 4) 清洗 + 落库 ----
+    const content = sanitizeMinuteHtml(parsed.obj.content);
+    if (!content) throw Object.assign(new Error("模型给出的正文清洗后为空(多半是没按白名单写)"), { status: 502 });
+    const aiSummary = String(parsed.obj.aiSummary ?? "").replace(/<[^>]*>/g, "").trim().slice(0, 120);
+    const keywords = (Array.isArray(parsed.obj.keywords) ? parsed.obj.keywords : [])
+      .map((k) => String(k ?? "").trim().slice(0, 40))
+      .filter(Boolean)
+      .slice(0, 6);
+    const wrote = await gwPlatform(`/minute/${probe}/gen-result`, {
+      method: "POST",
+      body: { ok: true, content, aiSummary: aiSummary || undefined, keywords },
+      timeout: 12_000,
+    });
+    if (!isOk(wrote.status) || wrote.data?.ok === false) {
+      throw Object.assign(new Error(wrote.data?.error ?? `正文回写失败 HTTP ${wrote.status}`), { status: 503 });
+    }
+    // background 只在原本为空时补写: updateMinuteContent 对"传了的列"才 SET,
+    // 而记录人手工填过的背景属于人工判断, 一次自动生成没有资格覆盖它。
+    const bg = String(parsed.obj.background ?? "").trim().slice(0, 1000);
+    if (!meta.background && bg) {
+      await gwPlatform(`/minute/${probe}`, {
+        method: "PUT",
+        body: { background: bg, updatedBy: "ai-generate" },
+        timeout: 8000,
+      });
+    }
+    // 名单合并(把该场实际入会过的采集端并进门单): 门单是权限判定的基准集合,
+    // 漏一个真人的代价是"他读不到自己参加的会"。失败不影响正文, 只打日志。
+    const merged = await gwPlatform(`/minute/${probe}/merge-attendees`, { method: "POST", body: {}, timeout: 8000 });
+    if (!isOk(merged.status)) {
+      console.warn(`[minute-gen] code=${realCode} 合并参会名单失败(正文已落库): HTTP ${merged.status}`);
+    }
+    counter("livekit_token_minute_gen_total", {
+      help: "Minute-content generation runs (one per claimed generation).",
+      labels: `outcome="ok"`,
+    });
+    console.log(
+      `[minute-gen] code=${realCode} meeting=${mid} 正文生成完成: ${content.length} 字` +
+        `｜${input.notes ? `${input.notes} 段笔记` : `${input.segs} 段原文`}｜applied=${wrote.data?.applied}`
+    );
+    return {
+      ok: true,
+      claimed: true,
+      code: realCode ?? null,
+      meetingId: mid || null,
+      genStatus: wrote.data?.genStatus ?? "ready",
+      contentSource: wrote.data?.contentSource ?? null,
+      applied: wrote.data?.applied !== false,
+      contentChars: content.length,
+      aiSummary,
+      keywords,
+      segments: input.segs,
+      compiledNotes: input.notes,
+    };
+  } catch (e) {
+    const msg = String(e?.message ?? e).slice(0, 500);
+    console.error(`[minute-gen] code=${realCode ?? key} 生成失败: ${msg}`);
+    counter("livekit_token_minute_gen_total", {
+      help: "Minute-content generation runs (one per claimed generation).",
+      labels: `outcome="failed"`,
+    });
+    // 失败也必须回写: GenStatus 停在 running 的话, 只能等 claim 的 30 分钟 stale 例外
+    // 才解得开, 而兜底扫描每 5 分钟一轮 —— 那几轮全都会因为"抢不到"而跳过这一篇。
+    await gwPlatform(`/minute/${probe}/gen-result`, {
+      method: "POST",
+      body: { ok: false, error: msg },
+      timeout: 8000,
+    });
+    return { ok: false, claimed: true, code: realCode ?? null, error: msg, status: e?.status ?? 502 };
+  }
+}
+
+// ---------------- 跨纪要问答的取材与提示词 ----------------
+
+const PLATFORM_QA_SYSTEM_PROMPT = `你是企业会议纪要库的检索问答助手。输入是按问题召回的若干篇纪要(或其摘要/片段)，请只依据这些材料回答。
+
+要求：
+1. 每条结论后面标注来源档案号，形如「(JY-TK-202609-018)」；材料里没有依据的话不要编。
+2. 材料之间结论冲突时，把两边的说法与各自的档案号都列出来，并说明以较新的一场为准需要额外确认。
+3. 材料里没有提到、或某篇被标注为「仅目录」而没有正文时，明确说这部分材料缺失 —— 说不知道比编一个答案有用。
+4. 用 Markdown 组织答案(小标题 + 列表)，控制在 600 字以内，不复述整段材料。
+5. 不复述材料里的人名清单来"凑字数"；被点名的人说了什么才算内容。`;
+
+/**
+ * 一次跨纪要问答的取材。
+ * codes 非空 => 只读指定几篇(检索页的"聚焦某篇"); 否则先检索再取 top-N 详情。
+ * 权限: 全部经 gateway 按 viewer 判, vis!=='full' 的**不进材料**(它给的就是 null 正文)。
+ */
+async function gatherQaMaterial(actor, sp, { question, codes, speaker }) {
+  const base = (over) => platformQs(actor, sp, over).toString();
+  let wanted = (Array.isArray(codes) ? codes : []).map((s) => String(s).trim()).filter(Boolean);
+  let hits = [];
+  if (!wanted.length) {
+    const { hits: found, allFailed } = await searchByTerms(
+      searchKeywords(question),
+      (t) =>
+        gwPlatform(`/minutes/search?${base({ q: t, limit: PLATFORM_QA_MAX_MINUTES })}`, { timeout: 12_000 })
+          .then((r) => (isOk(r.status) ? (Array.isArray(r.data) ? r.data : []) : null)),
+      PLATFORM_QA_MAX_MINUTES
+    );
+    if (allFailed) throw Object.assign(new Error("检索失败（gateway 不可达）"), { status: 502 });
+    hits = found;
+    wanted = hits.map((h) => h.code).filter(Boolean);
+  }
+  const details = await Promise.all(
+    wanted.slice(0, PLATFORM_QA_MAX_MINUTES).map((code) =>
+      gwPlatform(`/minute/${encodeURIComponent(code)}?${base({})}`, { timeout: 10_000 })
+        .then((r) => ({ code, r }))
+    )
+  );
+  const blocks = [];
+  const locked = [];
+  const usedCodes = [];
+  for (const { code, r } of details) {
+    if (!isOk(r.status) || !r.data) continue;
+    const d = r.data;
+    if (d.vis !== "full") {
+      locked.push(code);
+      continue;
+    }
+    usedCodes.push(d.code ?? code);
+    // speaker 是**服务端过滤**: 指定发言人时改取该人的原文(SQL 侧按 Speaker 过滤),
+    // 而不是把全场正文交给模型再叮嘱"只看某人" —— 后者会让模型拿全场纪要凑个人的观点。
+    let body = "";
+    if (speaker && d.meetingId) {
+      const t = await gwPlatform(
+        `/transcript/tail?meetingId=${encodeURIComponent(d.meetingId)}&speaker=${encodeURIComponent(speaker)}&limit=400`,
+        { timeout: 10_000 }
+      );
+      const segs = isOk(t.status) && Array.isArray(t.data?.segments) ? t.data.segments : [];
+      body = segs.length ? segs.map(formatLine).join("\n") : `(该场没有 ${speaker} 的发言记录)`;
+    } else {
+      body = htmlToText(d.content) || d.aiSummary || "(该篇尚无正文)";
+    }
+    const head = `【${d.code ?? code}】${d.title ?? ""}｜${String(d.startedAt ?? "").slice(0, 10)}` +
+      `${d.hostName || d.host ? `｜主持 ${d.hostName || d.host}` : ""}`;
+    blocks.push({ code: d.code ?? code, head, text: body });
+  }
+  return { blocks, locked, usedCodes, hits };
+}
+
+/**
+ * 把材料塞进预算。
+ * 超预算时按篇**等比截断**并在提示词里写明哪几篇被截了 —— 这里不像正文生成那样
+ * "超上限即失败": 问答是一次人在等的交互, 少一段内容但如实标注, 比不给答案有用;
+ * 而纪要少一半却标成功, 没人会发现(所以那边选择了硬失败)。
+ */
+function fitQaBlocks(blocks, budget) {
+  const total = blocks.reduce((n, b) => n + b.text.length, 0);
+  if (total <= budget || !blocks.length) {
+    return { blocks, truncated: [] };
+  }
+  const per = Math.max(600, Math.floor(budget / blocks.length));
+  const truncated = [];
+  const out = blocks.map((b) => {
+    if (b.text.length <= per) return b;
+    truncated.push(b.code);
+    return { ...b, text: `${b.text.slice(0, per)}\n(以下内容因长度预算被省略)` };
+  });
+  return { blocks: out, truncated };
+}
+
+function buildPlatformQaPrompt({ question, speaker, blocks, truncated, locked }) {
+  const head = [
+    speaker ? `【发言人过滤】只依据各场中 ${speaker} 的发言回答(服务端已按人筛过原文)` : "",
+    truncated.length ? `【注意】以下档案号的材料被截断过: ${truncated.join("、")}` : "",
+    locked.length ? `【注意】以下档案号只有目录、正文对你上锁: ${locked.join("、")}` : "",
+    `【召回材料】共 ${blocks.length} 篇`,
+  ].filter(Boolean).join("\n");
+  return [head, "", ...blocks.map((b) => `${b.head}\n${b.text}`), "", `【问题】${question}`].join("\n\n");
+}
+
+// ---------------- 附件 ----------------
+
+/** 文件名清洗: 只留展示用的安全形态, 对象 key 里的路径段由本服务决定 */
+function safeFileName(name) {
+  const s = String(name ?? "").replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_").trim().replace(/^\.+/, "").slice(0, 160);
+  return s || "attachment";
+}
+
+/** 附件 key: 前缀/档案号/年月子目录 + 时间戳 + 随机段, 天然防撞且不暴露原始路径 */
+function attachmentObjectKey(code, fileName) {
+  const now = new Date();
+  const ym = `${now.getUTCFullYear()}${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+  const rand = randomUUID().replace(/-/g, "").slice(0, 8);
+  const safe = safeFileName(fileName);
+  return `${ATTACH_KEY_PREFIX}/${String(code).replace(/[^\w.\-]/g, "_")}/${ym}-${Date.now()}-${rand}-${safe}`;
+}
+
+/**
+ * 附件 id → 归属档案号: 只认调用方显式带的 ?code=(正名, 已写进前端契约)。
+ *
+ * 为什么删掉"本服务签上传地址时顺手记下 id→code"那层进程内映射: 附件行在 SQL Server、
+ * 文件本体在 MinIO, 两边都跨重启长期存在, 而那份映射只活到下一次进程重启 ——
+ * 之后"按 id 删/下载"就再也答不出它属于哪一篇, 而权限判定(requireReadable)必须先知道
+ * 是哪一篇。留着的表现是"测试环境全绿、线上发一次版就坏", 正是最该删的那类代码。
+ * 归属因此改成每次请求显式带上, 而不是依赖某个进程恰好记得。
+ * gateway 侧也没有 id→档案号 的反查端点(附件只能按 code 查列表), 所以缺 code 时只能
+ * 400 说清缺什么参数 —— 猜一个、或回个语义含糊的 409, 都只会让调用方去翻后端源码。
+ */
+function normAttachmentCode(raw) {
+  return String(raw ?? "").trim().replace(/[^\w.\-]/g, "").slice(0, 64);
+}
+
+/** 找出某篇纪要里某个附件行(带权限判定所需的一切) */
+async function findAttachment(code, id) {
+  const r = await gwPlatform(`/attachments?code=${encodeURIComponent(code)}`, { timeout: 8000 });
+  if (!isOk(r.status)) return { error: r.data?.error ?? `gateway HTTP ${r.status}`, status: r.status };
+  const list = Array.isArray(r.data?.attachments) ? r.data.attachments : [];
+  const att = list.find((a) => Number(a.id) === Number(id));
+  if (!att) return { error: `attachment ${id} 不在档案 ${code} 下`, status: 404 };
+  return { att };
+}
+
+/** 经 egress-ctl 签 MinIO 预签名地址(本服务不持 S3 凭据, 见该端点注释) */
+async function s3Presign({ key, expiresIn = ATTACH_GET_TTL_SEC, withDownload = false, contentType, downloadName }) {
+  const r = await (async () => {
+    try {
+      const resp = await gwFetch(`${EGRESS_CTL_HTTP}/s3/presign-put`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key, expiresIn, withDownload, contentType, downloadName }),
+        signal: AbortSignal.timeout(8000),
+      });
+      const data = await resp.json().catch(() => ({}));
+      return { status: resp.status, data };
+    } catch (e) {
+      console.error(`[platform] egress-ctl 签名失败 key=${key}: ${e.message}`);
+      return { status: 502, data: { error: `对象存储签名服务不可达: ${e.message}` } };
+    }
+  })();
+  if (!isOk(r.status)) return { error: r.data?.error ?? `egress-ctl HTTP ${r.status}`, status: r.status === 401 ? 500 : r.status };
+  return { presigned: r.data };
+}
+
+// ---------------- /api/platform/* 路由分发 ----------------
+
+/**
+ * 平台公开 API 的总入口。放在 handleRequest 之外是为了: 一个前缀下十九条路由若全部
+ * 内联, 那个函数会长到没人能通读; 而这里的每条路由都共用同一份身份推导与响应口径,
+ * 集中一处才看得清"哪些动作用到了可信身份"。
+ */
+async function handlePlatform(req, res, url) {
+  const send = (code, obj) => {
+    res.writeHead(code, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(obj));
+  };
+  const p = url.pathname;
+  const sp = url.searchParams;
+  const method = req.method;
+  const actor = await platformActor(req);
+  // 写动作一律要可信身份: 这一层的身份是权限判定的输入, 匿名写就等于把台账变成
+  // 谁都能改的公共便签。门户模式有 Cookie 快照、会中有 join token, 正常路径不会撞 401。
+  const needActor = () => {
+    if (actor.viewer) return true;
+    send(401, { error: "需要可识别的身份(门户登录或入会令牌); 匿名请求不能执行该操作" });
+    return false;
+  };
+
+  // ---- 当前身份(侧栏按角色显隐用) ----
+  //   GET /api/platform/me -> 200 {identity,isAdmin,role,portal}
+  // 为什么要有这一条: isAdmin 只可能由本层推导出来(见 platformActor), 前端此前没有任何
+  // 途径知道自己是什么角色 —— 而侧栏要按角色决定「集团概览」是否可见(普通成员看不到
+  // 全集团数据)。让前端自己按身份名字猜角色, 就是在本层之外长出第二套权限口径。
+  // ⚠ 只回**当前身份自己**的信息: 绝不接受 ?identity= / ?user= 之类的 query 去问别人 ——
+  // 一个"只读的角色查询"接口一旦能指定他人, 就是枚举全公司谁有管理员权限的口子,
+  // 而且它看起来无害到没人会给它加审计。
+  // ADMIN_IDENTITIES 未配置(名单为空)时 role 恒为 'member': 与本层 isAdmin 的 fail-closed 一致。
+  if (p === "/api/platform/me" && method === "GET") {
+    const snap = portalSessionGet(req);
+    return send(200, {
+      identity: actor.viewer ?? "",
+      isAdmin: actor.isAdmin,
+      role: actor.isAdmin ? "admin" : "member",
+      // 门户身份快照原样回给前端(没有门户 Cookie 时为 null): 前端可据此显示部门、判断
+      // "我是从门户进来的还是只有入会令牌"。刻意不回 at —— 那是本进程的会话记账字段。
+      portal: snap ? { userName: snap.userName, nickName: snap.nickName, deptName: snap.deptName } : null,
+    });
+  }
+
+  // ---- 字典 ----
+  if (p === "/api/platform/companies" && method === "GET") {
+    return replyUpstream(send, await gwPlatform("/companies", { timeout: 6000 })
+      .then((r) => (isOk(r.status) ? { status: 200, data: { companies: (r.data?.companies ?? []).map(shapeCompany) } } : r)));
+  }
+  if (p === "/api/platform/categories" && method === "GET") {
+    return replyUpstream(send, await gwPlatform("/categories", { timeout: 6000 })
+      .then((r) => (isOk(r.status) ? { status: 200, data: { categories: (r.data?.categories ?? []).map(shapeCategory) } } : r)));
+  }
+
+  // ---- 概览统计 ----
+  if (p === "/api/platform/stats" && method === "GET") {
+    const built = await buildPlatformStats(actor, sp);
+    if (built.allFailed) {
+      // 全上游皆空才 503: 单路失败按降级处理(见 buildPlatformStats 注释)。
+      // 报 500/200 都不行 —— 500 让人以为是本服务的 bug, 200 + 全 0 会被读成"你还没有纪要"。
+      return send(503, { error: "统计服务暂不可用(上游全部失败)", degraded: built.degraded });
+    }
+    if (built.degraded.length) console.warn(`[platform] stats 降级: ${built.degraded.join(", ")}`);
+    return send(200, built.stats);
+  }
+
+  // ---- 纪要列表 ----
+  if (p === "/api/platform/minutes" && method === "GET") {
+    // 左边的键是 **gateway 的参数名**, 右边读的是**对外的正名**(见 spFilter):
+    // 两套名字在这里一次性换算完, gateway 与前端各自只认一套。
+    const over = {
+      companyKey: spFilter(sp, "company", "companyKey"),
+      categoryKey: spFilter(sp, "cat", "categoryKey"),
+      kw: sp.get("q") ?? "",
+      role: sp.get("role") ?? "",
+      sort: sp.get("sort") || "date_desc",
+      page: Math.max(1, Number(sp.get("page")) || 1),
+      pageSize: Math.min(200, Math.max(1, Number(sp.get("pageSize")) || 20)),
+    };
+    const from = rangeMs(sp, "from");
+    const to = rangeMs(sp, "to", { end: true });
+    if (from !== null) over.from = from;
+    if (to !== null) over.to = to;
+    // code / meetingId 两个"就点这一篇"的过滤器: gateway 的行集只认 Minute.Id,
+    // 所以先经详情把钥匙换成 minuteId(详情同时会告诉我们那一篇存不存在)。
+    const codeKey = String(sp.get("code") ?? "").trim() || String(sp.get("meetingId") ?? "").trim();
+    if (codeKey) {
+      const d = await gwPlatform(`/minute/${encodeURIComponent(codeKey)}?${platformQs(actor, sp, {}).toString()}`, { timeout: 8000 });
+      // 404 必须降级成空集, 不能原样透传: 详情端点回 404 是对的("这一篇不存在"), 但这里是
+      // **列表**端点, 一次筛选没有命中不是错误。透传的后果是档案号筛选框里打错一个字符、
+      // 或历史页按一个已删除的场次过滤时, 页面弹"请求失败"而不是显示"无结果"。
+      // 只吞 404 —— 502/503 要继续冒出来, 否则库挂了的时候这里显示"没有档案",
+      // 用户会以为档案被删了, 而真相应是"现在查不到"。
+      if (d.status === 404) return send(200, { total: 0, page: over.page, pageSize: over.pageSize, rows: [] });
+      if (!isOk(d.status)) return replyUpstream(send, d);
+      const mid = Number(d.data?.minuteId);
+      if (!Number.isFinite(mid) || mid <= 0) {
+        // 未建档的场次没有 Minute.Id, 也就无所谓"这一篇档案" —— 空集是正确答案而非失败
+        return send(200, { total: 0, page: over.page, pageSize: over.pageSize, rows: [] });
+      }
+      over.minuteIds = mid;
+    }
+    const vis = ["full", "meta"].includes(sp.get("vis")) ? sp.get("vis") : "";
+    if (vis) {
+      // vis 是对**计算列** Vis 的过滤, gateway 没有这个参数(见 countFullBeyondFirstPage 同因),
+      // 只能在这里拉行回来数完再分页。total 因此只在扫描窗口内准确, 超窗时按扫描结果给。
+      const scan = await scanMinutesForVis(actor, sp, over, vis);
+      return send(200, scan);
+    }
+    const r = await gwPlatform(`/minutes?${platformQs(actor, sp, over).toString()}`);
+    if (!isOk(r.status)) return replyUpstream(send, r);
+    const items = Array.isArray(r.data?.items) ? r.data.items : [];
+    const mineIds = await probeMineIds(actor, sp, items);
+    return send(200, {
+      total: Number(r.data?.total ?? 0),
+      page: Number(r.data?.page ?? over.page),
+      pageSize: Number(r.data?.pageSize ?? over.pageSize),
+      rows: items.map((row) => shapeMinuteRow(row, actor, mineIds)),
+    });
+  }
+
+  // ---- 手工建档 ----
+  if (p === "/api/platform/minutes" && method === "POST") {
+    if (!needActor()) return;
+    const body = await readPlatformBody(req, send);
+    if (!body) return;
+    // creator 覆盖写: 建档人必须是验签身份, 前端传来的同名字段一并丢弃。
+    // viewer/isAdmin 必须显式删掉而不是靠"gateway 不读它们"兜着: 这条 body 是整体透传的,
+    // 只要 gateway 哪天给 createOrUpdateMinute 加一个按 viewer 收敛的分支, 这里就当场变成
+    // 越权入口 —— 而症状是"看起来一切正常"。
+    const payload = { ...body, creator: actor.viewer };
+    delete payload.viewer;
+    delete payload.isAdmin;
+    // 主办部门 / 地点 / 参会名单三项**不再采集也不再落库**(产品口径): 建档入口一律丢掉,
+    // 不给 gateway 透传。出席名单不受影响 —— 它由会中真实入会者自动合并, 不走这个字段。
+    delete payload.dept;
+    delete payload.location;
+    delete payload.attendees;
+    // 主持人 = 发起人: 建档时按验签身份强制写入(前端的主持人栏只读展示)。
+    // store 侧 setMeetingHost 是 "WHERE Host IS NULL" 的先到先得写, 之后真正入会的人
+    // 抢不走这个主持人 —— 这正是"谁发起谁主持"要的语义。客户端传来的同名字段一并作废。
+    payload.host = actor.viewer;
+    // 主持人工号: 与 host 同源(门户验签快照的 employeeId), 客户端自报的同名字段一并作废。
+    // 这是"人名可能重、工号才唯一"的落点 —— gateway 会把它写进 Meeting.HostEmployeeId,
+    // 并带进出席名单的 host 行(MinuteAttendee.EmployeeId)。
+    payload.hostEmployeeId = actor.employeeId || undefined;
+    // 房间号 = 会议编号: 不再在这里生成随机房名。不带 room 的建档请求交给 gateway,
+    // 它建场后把 RoomName 直接写成会议编号并随响应的 room 字段回传, 前端用它跳 /join。
+    if (payload.visibility && !["normal", "open", "restricted"].includes(payload.visibility)) {
+      return send(400, { error: "visibility 只能是 normal / open / restricted" });
+    }
+    const r = await gwPlatform("/minute", { method: "POST", body: payload });
+    if (isOk(r.status)) {
+      audit(req, {
+        action: "minute.create",
+        room: String(r.data?.room ?? r.data?.roomName ?? "") || null,
+        target: r.data?.code ?? null,
+        detail: `建档: ${String(payload.title ?? "")}｜meeting=${r.data?.meetingId ?? "-"}`,
+        actor: actor.viewer,
+        actorKnown: true,
+      });
+    }
+    return replyUpstream(send, r);
+  }
+
+  // ---- 单篇详情 / 人工修订 ----
+  const minuteMatch = p.match(/^\/api\/platform\/minutes\/([^/]+)$/);
+  if (minuteMatch) {
+    const code = decodeURIComponent(minuteMatch[1]).replace(/[^\w.\-]/g, "").slice(0, 64);
+    if (!code) return send(400, { error: "invalid minute code" });
+    const qs = platformQs(actor, sp, {}).toString();
+    if (method === "GET") {
+      const r = await gwPlatform(`/minute/${encodeURIComponent(code)}?${qs}`);
+      if (!isOk(r.status)) return replyUpstream(send, r);
+      const d = r.data;
+      // vis='none' 必须和"这篇不存在"给出**逐字相同**的答复(同一句 404 文案)。
+      // gateway 的 vis 表达式里 none 的语义是"整行都不该出现", 列表那条 SQL 也确实把
+      // none 筛掉了(Bob 按 ?code= 过滤得到 total:0); 但详情是另一条 SQL, 它对 none 只做
+      // "正文列置 NULL", 标题/主持人/房间名/时间/参会名单照样返回。不补这一刀, 任何人只要
+      // 见过或猜到档案号, 就能用详情确认"存在这么一场涉密会、谁主持、谁参加" ——
+      // 而参会名单本身就是涉密会议最敏感的那一列。
+      if (d.vis === "none") return send(404, { error: `minute ${code} not found` });
+      // 审计只记"正文真的给了"的每一次读取。上锁的那一次不记: 打开列表页会连着点几行,
+      // 全是 meta 的话审计里就多出十几条没有任何内容外泄的噪音 —— 而 minute.read 要回答
+      // 的问题恰恰是"这篇涉密正文被谁看过"。(与 transcript-history 只在 export 才记同取舍)
+      if (d.vis === "full") {
+        audit(req, {
+          action: "minute.read",
+          room: d.roomName ?? null,
+          target: d.code ?? code,
+          detail: `读取正文: ${String(d.title ?? "")}｜${String(d.startedAt ?? "").slice(0, 10)}｜rev=${d.contentRev ?? 0}`,
+          actor: actor.viewer,
+          actorKnown: Boolean(actor.viewer),
+        });
+      }
+      return send(200, {
+        minute: { ...d, durationMin: durationMinOf(d.startedAt, d.endedAt), hostName: d.host ?? null },
+        vis: d.vis ?? "meta",
+        contentMasked: d.vis !== "full",
+      });
+    }
+    if (method === "PUT") {
+      if (!needActor()) return;
+      const body = await readPlatformBody(req, send);
+      if (!body) return;
+      const mine = await gwPlatform(`/minute/${encodeURIComponent(code)}?${qs}`, { timeout: 8000 });
+      if (!isOk(mine.status)) return replyUpstream(send, mine);
+      // vis='meta' 一律 403, 且这道判断排在 editPermissionOf **之前**:
+      // gateway 的 vis 表达式只认 管理员/主持人/名单/授权, 而本层的可改名单还认 recorder
+      // 与 creator。放过 meta 就等于给"从没读到过这篇正文的人"一个盲改通道 ——
+      // 他能把 Visibility 从 restricted 改成 open、把 CompanyKey 挪到自己部门,
+      // 那是把上锁的档案换成自己写得算的档案, 比读出去严重得多。
+      if (mine.data?.vis === "none") return send(404, { error: `minute ${code} not found` });
+      if (mine.data?.vis !== "full") return send(403, { error: "该篇正文对你上锁，请先申请查阅权限后再修订" });
+      const perm = editPermissionOf(mine.data, actor);
+      if (!perm.can) return send(403, { error: perm.reason });
+      // 只透传白名单列: 前端若多传 code/meetingId/vis 之类的字段, 到这里一律作废 ——
+      // 档案号是台账的主键, 让它被一次修订改掉比多存一列危险得多。
+      // dept/location 已下线(不采集不落库), 刻意不在白名单里。
+      const patch = {};
+      for (const k of ["content", "aiSummary", "keywords", "background", "companyKey", "categoryKey", "recorder", "visibility"]) {
+        if (body[k] !== undefined) patch[k] = body[k];
+      }
+      if (patch.visibility && !["normal", "open", "restricted"].includes(patch.visibility)) {
+        return send(400, { error: "visibility 只能是 normal / open / restricted" });
+      }
+      // 人工稿的 ContentSource=manual 由 store 打上(那是 AI 覆盖保护的唯一开关),
+      // 本层绝不代传 source —— 能指定 source 就等于能关掉自己的保护。
+      patch.updatedBy = actor.viewer;
+      if (patch.content !== undefined) patch.content = sanitizeMinuteHtml(patch.content);
+      const r = await gwPlatform(`/minute/${encodeURIComponent(code)}`, { method: "PUT", body: patch });
+      if (isOk(r.status)) {
+        audit(req, {
+          action: "minute.update",
+          room: mine.data?.roomName ?? null,
+          target: r.data?.code ?? code,
+          detail: `修订字段: ${Object.keys(patch).filter((k) => k !== "updatedBy").join(",") || "无"}`,
+          actor: actor.viewer,
+          actorKnown: true,
+        });
+      }
+      return replyUpstream(send, r);
+    }
+    return send(405, { error: "method not allowed" });
+  }
+
+  // ---- 重新生成正文 ----
+  const regenMatch = p.match(/^\/api\/platform\/minutes\/([^/]+)\/regenerate$/);
+  if (regenMatch && method === "POST") {
+    if (!needActor()) return;
+    const code = decodeURIComponent(regenMatch[1]).replace(/[^\w.\-]/g, "").slice(0, 64);
+    if (!code) return send(400, { error: "invalid minute code" });
+    const qs = platformQs(actor, sp, {}).toString();
+    const mine = await gwPlatform(`/minute/${encodeURIComponent(code)}?${qs}`, { timeout: 8000 });
+    if (!isOk(mine.status)) return replyUpstream(send, mine);
+    // 与 PUT 同理(见 PUT 那段注释), 而且这里比 PUT 更要挡: 响应体里带 aiSummary / keywords,
+    // 两者都是从正文提炼的 —— 只挡"读"侧而放过这个写侧, 等于给 vis 不是 full 的人留了一份
+    // 摘要出口(他可以是该篇的 recorder: 有编辑资格却从没被授权读正文)。
+    if (mine.data?.vis === "none") return send(404, { error: `minute ${code} not found` });
+    if (mine.data?.vis !== "full") return send(403, { error: "该篇正文对你上锁，请先申请查阅权限后再重新生成" });
+    const perm = editPermissionOf(mine.data, actor);
+    if (!perm.can) return send(403, { error: perm.reason });
+
+    audit(req, {
+      action: "minute.regenerate",
+      room: mine.data?.roomName ?? null,
+      target: mine.data?.code ?? code,
+      detail: `触发正文重新生成: ${String(mine.data?.title ?? "")}`,
+      actor: actor.viewer,
+      actorKnown: true,
+    });
+    // 抢占在 runMinuteGeneration 内部完成, 抢不到就是 {skipped:true, claimed:false}。
+    // 对浏览器同样回 200 而不是 409: 见 gateway gen-claim 的注释 —— 把"别人正在生成"
+    // 报成错误, 前端就会重试, 而重试的正是刚让开的那个任务(结果是两个人抢同一篇, 白烧两份 LLM)。
+    const gen = runMinuteGeneration({ code: mine.data?.code ?? code, meetingId: mine.data?.meetingId ?? null, room: mine.data?.roomName ?? "" });
+    const raced = await Promise.race([
+      gen,
+      new Promise((r) => setTimeout(() => r(null), MINUTE_GEN_WAIT_MS)),
+    ]);
+    if (raced === null) {
+      // 等待超时: 任务继续跑完并自行回写(它内部有 MINUTE_GEN_DEADLINE_MS 兜底)。
+      // 这里必须显式说"还没完", 不能让前端把"没收到结果"读成"生成失败"。
+      gen.catch((e) => console.error(`[minute-gen] code=${code} 后台收尾异常: ${e?.message ?? e}`));
+      return send(200, { ok: true, pending: true, code: mine.data?.code ?? code, genStatus: "running", waitedMs: MINUTE_GEN_WAIT_MS });
+    }
+    if (raced.skipped) return send(200, { skipped: true, reason: "running", code: raced.code, currentStatus: raced.currentStatus });
+    if (!raced.ok) return send(raced.status && raced.status < 500 ? raced.status : 502, { ok: false, error: raced.error, code: raced.code });
+    return send(200, raced);
+  }
+
+  // ---- 某篇的附件清单 ----
+  const attListMatch = p.match(/^\/api\/platform\/minutes\/([^/]+)\/attachments$/);
+  if (attListMatch && method === "GET") {
+    const code = decodeURIComponent(attListMatch[1]).replace(/[^\w.\-]/g, "").slice(0, 64);
+    const gate = await requireReadable(code, actor, sp, send);
+    if (!gate) return;
+    return replyUpstream(send, await gwPlatform(`/attachments?code=${encodeURIComponent(code)}`, { timeout: 8000 }));
+  }
+
+  // ---- 附件: 直传签名(先签后登: 登记元数据在签名这一步一起做) ----
+  if (p === "/api/platform/attachments/upload-url" && method === "POST") {
+    if (!needActor()) return;
+    const body = await readPlatformBody(req, send);
+    if (!body) return;
+    const code = String(body.code ?? "").trim().replace(/[^\w.\-]/g, "").slice(0, 64);
+    const fileName = safeFileName(body.fileName);
+    if (!code || !body.fileName) return send(400, { error: "code 与 fileName 必填" });
+    const size = Number(body.size);
+    if (Number.isFinite(size) && size > ATTACH_MAX_MB * 1024 * 1024) {
+      return send(413, { error: `附件超过 ${ATTACH_MAX_MB}MB 上限` });
+    }
+    const gate = await requireReadable(code, actor, sp, send);
+    if (!gate) return;
+    const objectKey = attachmentObjectKey(code, fileName);
+    const signed = await s3Presign({ key: objectKey, expiresIn: ATTACH_PUT_TTL_SEC });
+    if (signed.error) return send(signed.status ?? 502, { error: signed.error });
+    // 登记元数据。gateway 那边的注释建议"先传成功再登记"(反了会留下一条点不开的坏行),
+    // 但前端契约里只有 requestAttachmentUploadUrl 一个动作 —— 没有"上传完成"的回调,
+    // 不在这里登记就永远不会登记。留下的坏行为可见、可删(列表里显示 0 字节/未上传完),
+    // 比"上传成功但清单里没有"这种静默丢文件好。
+    const reg = await gwPlatform("/attachments", {
+      method: "POST",
+      body: {
+        code,
+        fileName,
+        objectKey,
+        size: Number.isFinite(size) ? size : undefined,
+        contentType: String(body.contentType ?? "").slice(0, 128) || undefined,
+        uploader: actor.viewer,
+      },
+    });
+    if (!isOk(reg.status)) return replyUpstream(send, reg);
+    // 不在这里记 id→code 的进程内映射: 附件的行与对象都跨重启存在, 映射却不跨重启,
+    // 记了等于埋一个"重启后才复现"的坑。删除/下载的归属由调用方带 ?code= 给出。
+    audit(req, {
+      action: "attachment.upload-url",
+      target: reg.data?.code ?? code,
+      detail: `登记附件 #${reg.data?.id} ${fileName}(${Number.isFinite(size) ? size : "?"}B)`,
+      actor: actor.viewer,
+      actorKnown: true,
+    });
+    return send(200, {
+      uploadUrl: signed.presigned.uploadUrl,
+      method: "PUT",
+      expiresAt: signed.presigned.expiresAt,
+      attachmentKey: objectKey,
+      id: reg.data.id,
+      code: reg.data.code,
+      fileName: reg.data.fileName,
+      maxBytes: ATTACH_MAX_MB * 1024 * 1024,
+    });
+  }
+
+  // ---- 附件: 下载签名 ----
+  //   GET /api/platform/attachments/:id/download-url?code=<档案号>
+  //         -> 200 {downloadUrl,method,expiresAt,fileName,objectKey} | 400(缺 code)
+  const attGetMatch = p.match(/^\/api\/platform\/attachments\/(\d+)\/download-url$/);
+  if (attGetMatch && method === "GET") {
+    const id = Number(attGetMatch[1]);
+    const code = normAttachmentCode(sp.get("code"));
+    if (!code) return send(400, { error: "缺少 code: 请按 ?code=<档案号> 带上该附件所属的纪要(权限判定要先知道是哪一篇)" });
+    const gate = await requireReadable(code, actor, sp, send);
+    if (!gate) return;
+    const found = await findAttachment(code, id);
+    if (found.error) return send(found.status ?? 502, { error: found.error });
+    const signed = await s3Presign({
+      key: found.att.objectKey,
+      expiresIn: ATTACH_GET_TTL_SEC,
+      withDownload: true,
+      // 带文件名下发: 不带的话浏览器按 key 的随机后缀命名, 用户拿到的是
+      // "1698765432-a3f9c1b2-季度预算表.xlsx"这类没法归档的名字
+      downloadName: found.att.fileName,
+    });
+    if (signed.error) return send(signed.status ?? 502, { error: signed.error });
+    audit(req, {
+      action: "attachment.download-url",
+      target: code,
+      detail: `取下载地址 #${id} ${found.att.fileName ?? ""}`,
+      actor: actor.viewer,
+      actorKnown: Boolean(actor.viewer),
+    });
+    return send(200, {
+      downloadUrl: signed.presigned.downloadUrl ?? signed.presigned.uploadUrl,
+      method: "GET",
+      expiresAt: signed.presigned.expiresAt,
+      fileName: found.att.fileName ?? null,
+      objectKey: found.att.objectKey,
+    });
+  }
+
+  // ---- 附件: 删除(只删元数据行, 见报告里的残留风险) ----
+  //   DELETE /api/platform/attachments/:id?code=<档案号>
+  //         -> 200 {ok,...} | 400(缺 code) | 403(非管理员且非上传者)
+  const attDelMatch = p.match(/^\/api\/platform\/attachments\/(\d+)$/);
+  if (attDelMatch && method === "DELETE") {
+    if (!needActor()) return;
+    const id = Number(attDelMatch[1]);
+    const code = normAttachmentCode(sp.get("code"));
+    if (!code) return send(400, { error: "缺少 code: 请按 ?code=<档案号> 带上该附件所属的纪要(权限判定要先知道是哪一篇)" });
+    const gate = await requireReadable(code, actor, sp, send);
+    if (!gate) return;
+    const found = await findAttachment(code, id);
+    if (found.error) return send(found.status ?? 502, { error: found.error });
+    if (!(actor.isAdmin || (actor.viewer && found.att.uploader === actor.viewer))) {
+      return send(403, { error: "仅管理员或上传者本人可删除该附件" });
+    }
+    const r = await gwPlatform(`/attachments/${id}`, { method: "DELETE", timeout: 8000 });
+    if (isOk(r.status)) {
+      audit(req, {
+        action: "attachment.delete",
+        target: code,
+        detail: `删除附件 #${id} ${found.att.fileName ?? ""}(对象键 ${r.data?.objectKey ?? found.att.objectKey})`,
+        actor: actor.viewer,
+        actorKnown: true,
+      });
+    }
+    return replyUpstream(send, r);
+  }
+
+  // ---- 查阅申请: 列表 ----
+  if (p === "/api/platform/access-requests" && method === "GET") {
+    const over = {
+      status: sp.get("status") ?? "",
+      page: Math.max(1, Number(sp.get("page")) || 1),
+      pageSize: Math.min(200, Math.max(1, Number(sp.get("pageSize")) || 20)),
+    };
+    // mine=1 只能在本层做: gateway 的可见范围是"我提的 ∨ 我能批的", 而 mine 的语义
+    // 是前者。先用一次取回(已含 requester 列)再筛, 不必额外往返。
+    const r = await gwPlatform(`/access-requests?${platformQs(actor, sp, over).toString()}`, { timeout: 10_000 });
+    if (!isOk(r.status)) return replyUpstream(send, r);
+    let rows = (Array.isArray(r.data?.items) ? r.data.items : []).map((x) => shapeAccessRequestRow(x, actor));
+    if (sp.get("mine") === "1") {
+      rows = actor.viewer ? rows.filter((x) => x.applicant === actor.viewer) : [];
+      return send(200, { total: rows.length, page: over.page, pageSize: over.pageSize, rows });
+    }
+    return send(200, {
+      total: Number(r.data?.total ?? 0),
+      page: Number(r.data?.page ?? over.page),
+      pageSize: Number(r.data?.pageSize ?? over.pageSize),
+      rows,
+    });
+  }
+
+  // ---- 查阅申请: 提交 / 审批 ----
+  if (p === "/api/platform/access-requests" && method === "POST") {
+    if (!needActor()) return;
+    const body = await readPlatformBody(req, send);
+    if (!body) return;
+    if (!String(body.reason ?? "").trim()) return send(400, { error: "申请理由必填(审批人要据此判断)" });
+    const r = await gwPlatform("/access-requests", {
+      method: "POST",
+      body: { code: String(body.code ?? "").trim().slice(0, 64), requester: actor.viewer, reason: String(body.reason).slice(0, 500) },
+    });
+    if (isOk(r.status)) {
+      audit(req, {
+        action: "access.request",
+        target: r.data?.code ?? body.code ?? null,
+        detail: `申请查阅: ${String(body.reason).slice(0, 120)}`,
+        actor: actor.viewer,
+        actorKnown: true,
+      });
+    }
+    return replyUpstream(send, r);
+  }
+  const decisionMatch = p.match(/^\/api\/platform\/access-requests\/(\d+)\/decision$/);
+  if (decisionMatch && method === "POST") {
+    if (!needActor()) return;
+    const body = await readPlatformBody(req, send);
+    if (!body) return;
+    // 前端说的是"结论"(approved/rejected, 与列表的 status 同词), gateway 要的是"动作"
+    // (approve/reject)。归一在这里做, 且只认这两个值 —— 放过任意字符串就等于让前端
+    // 直接把 store 的入参名当契约, 那以后 store 改词就要改前端。
+    const word = String(body.decision ?? "").trim().toLowerCase();
+    const action = /^(approved?|approve)$/.test(word) ? "approve" : /^(reject(ed)?|reject)$/.test(word) ? "reject" : "";
+    if (!action) return send(400, { error: "decision 只能是 approved 或 rejected" });
+    const r = await gwPlatform(`/access-requests/${decisionMatch[1]}/decide`, {
+      method: "POST",
+      // grantee 缺省时由 store 取申请人本人; 不接受前端指定的第三人
+      body: { approver: actor.viewer, approverEmployeeId: actor.employeeId || undefined, decision: action, comment: body.comment ? String(body.comment).slice(0, 500) : undefined, isAdmin: actor.isAdmin },
+    });
+    if (isOk(r.status)) {
+      audit(req, {
+        action: "access.decide",
+        target: r.data?.code ?? null,
+        detail: `审批申请 #${decisionMatch[1]} -> ${r.data?.status}${body.comment ? `｜${String(body.comment).slice(0, 100)}` : ""}`,
+        actor: actor.viewer,
+        actorKnown: true,
+      });
+    }
+    return replyUpstream(send, r);
+  }
+
+  // ---- 查阅申请: 撤回 ----
+  // body 一律不读: 申请人只可能来自验签身份。接受前端传 requester 等于把"撤回"变成
+  // 任何人删别人申请单的口子(gateway 那边还会按 actor 复判本人 + pending, 但那道判据
+  // 的输入必须是本层给的可信身份)。
+  // 状态码沿用 gateway 的: 404 = 不存在或不是本人提的(与列表的可见性同一说法, 不给
+  // 枚举别人单号的侧信道), 409 = 已经批过/驳过(撤不回, 该走 revokeAccessGrant)。
+  const withdrawMatch = p.match(/^\/api\/platform\/access-requests\/(\d+)\/withdraw$/);
+  if (withdrawMatch && method === "POST") {
+    if (!needActor()) return;
+    const r = await gwPlatform(`/access-requests/${withdrawMatch[1]}/withdraw`, {
+      method: "POST",
+      body: { actor: actor.viewer },
+    });
+    if (isOk(r.status)) {
+      audit(req, {
+        action: "access.withdraw",
+        target: r.data?.code ?? null,
+        detail: `撤回申请 #${withdrawMatch[1]}(minuteId=${r.data?.minuteId ?? "?"})`,
+        actor: actor.viewer,
+        actorKnown: true,
+      });
+    }
+    return replyUpstream(send, r);
+  }
+
+  // ---- 撤销已放行的查阅权 ----
+  // 对外用 POST 而 gateway 用 DELETE+query: 撤销是"改权限"这个动作, 不是一次幂等的
+  // 资源删除, 且要带审计与操作者。更要紧的是浏览器侧 —— fetch 的 DELETE 带 body 在
+  // 部分代理上会被静默丢掉, 那正是权限体系里最坏的一类失败(点了没反应而界面显示成功)。
+  // 用 POST + JSON 就把这条路堵死。
+  if (p === "/api/platform/access-grants/revoke" && method === "POST") {
+    if (!needActor()) return;
+    const body = await readPlatformBody(req, send);
+    if (!body) return;
+    const code = String(body.code ?? "").trim().replace(/[^\w.\-]/g, "").slice(0, 64);
+    const grantee = String(body.grantee ?? "").trim().slice(0, 128);
+    if (!code || !grantee) return send(400, { error: "code 与 grantee 必填" });
+    const mine = await gwPlatform(`/minute/${encodeURIComponent(code)}?${platformQs(actor, sp, {}).toString()}`, { timeout: 8000 });
+    if (!isOk(mine.status)) return replyUpstream(send, mine);
+    const perm = editPermissionOf(mine.data, actor);
+    if (!perm.can) return send(403, { error: `无权撤销该篇的查阅权(${perm.reason})` });
+    const q = platformQs(actor, sp, {}).toString();
+    void q; // 撤销走 query(见 gateway 该端点注释), 身份另经 operator 传
+    const r = await gwPlatform(
+      `/access-grants?code=${encodeURIComponent(code)}&grantee=${encodeURIComponent(grantee)}&operator=${encodeURIComponent(actor.viewer ?? "")}`,
+      { method: "DELETE", timeout: 8000 }
+    );
+    if (isOk(r.status)) {
+      audit(req, {
+        action: "access.grant.revoke",
+        target: code,
+        detail: `撤销 ${grantee} 的查阅权(deleted=${r.data?.deleted})`,
+        actor: actor.viewer,
+        actorKnown: true,
+      });
+    }
+    return replyUpstream(send, r);
+  }
+
+  // ---- 跨纪要检索 ----
+  if (p === "/api/platform/search" && method === "GET") {
+    const q = String(sp.get("q") ?? "").trim().slice(0, 128);
+    if (!q) return send(400, { error: "q is required" });
+    const limit = Math.min(20, Math.max(1, Number(sp.get("limit")) || 8));
+    const cat = spFilter(sp, "cat", "categoryKey");
+    // 关键词检索按**词**并行, 不按整串: gateway 那边是单条 LIKE %词%, 整串进来就等于要求
+    // 这句话在纪要里原样出现过(详见 searchKeywords 的注释)。UI 的检索框同样受益 ——
+    // 打「IGBT 封装」过去是 0 命中, 现在是两个词的并集且两词都命中的排最前。
+    const terms = searchKeywords(q);
+    // 每个词两路并行: search 给命中片段(snippet), 列表给目录列(companyKey/categoryKey)。
+    // 二者是同一条行集 SQL、同一个 kw、同一个排序, 所以按 code 配对是可靠的 ——
+    // 这也是"为什么不再多写一份检索 SQL": 检索端点刻意不给目录列, 而另起一份检索
+    // 迟早会出现"列表上锁的正文从检索泄漏"那种事故(gateway 该端点的注释同样这么说)。
+    const [hitRs, rowRs] = await Promise.all([
+      Promise.all(
+        terms.map((t) =>
+          gwPlatform(`/minutes/search?${platformQs(actor, sp, { q: t, limit, categoryKey: cat }).toString()}`, { timeout: 12_000 })
+        )
+      ),
+      Promise.all(
+        terms.map((t) =>
+          gwPlatform(`/minutes?${platformQs(actor, sp, { kw: t, categoryKey: cat, page: 1, pageSize: limit, sort: "date_desc" }).toString()}`, { timeout: 12_000 })
+        )
+      ),
+    ]);
+    const bad = hitRs.filter((r) => !isOk(r.status));
+    // 只有全挂才算失败: 少一个词只是召回变窄, 而把一次抖动报成红色错误条会让用户以为平台坏了
+    if (bad.length === hitRs.length) return replyUpstream(send, bad[0]);
+    if (bad.length) console.warn(`[platform] 关键词检索有 ${bad.length}/${hitRs.length} 路失败, 命中数会偏小`);
+    const rawHits = mergeSearchHits(
+      hitRs.filter((r) => isOk(r.status)).map((r) => (Array.isArray(r.data) ? r.data : [])),
+      limit
+    );
+    const rowBy = new Map();
+    for (const r of rowRs) {
+      for (const it of Array.isArray(r.data?.items) ? r.data.items : []) {
+        if (it.code) rowBy.set(it.code, it);
+      }
+    }
+    const hits = rawHits.map((h) => {
+      const row = rowBy.get(h.code) ?? {};
+      return {
+        code: h.code ?? row.code ?? null,
+        title: h.title ?? row.title ?? "",
+        companyKey: row.companyKey ?? null,
+        categoryKey: row.categoryKey ?? null,
+        startedAt: h.startedAt ?? row.startedAt ?? null,
+        snippet: h.snippet ?? null,
+        aiSummary: h.aiSummary ?? null,
+        vis: row.vis ?? (h.snippet ? "full" : "meta"),
+        // score 是本层的粗排, 不是 BM25: 先看得中了几个词(这是"关键词检索"能给出的
+        // 最接近相关性的信号), 再看命中位置(标题 > 摘要 > 正文片段), 最后加一点新鲜度。
+        // 给这些数只为了前端能把"标题就叫这个"排在"正文里提过一次"前面;
+        // 真要相关性排序得请 gateway 上全文检索, 那不是这一层能补的。
+        score:
+          (Number(h.termCount) || 1) * 2 +
+          (terms.some((t) => String(h.title ?? "").toLowerCase().includes(t)) ? 3 : 0) +
+          (h.aiSummary ? 2 : 0) +
+          (h.snippet ? 1 : 0) +
+          (Number.isFinite(new Date(h.startedAt ?? row.startedAt).getTime())
+            ? Math.min(0.9, (new Date(h.startedAt ?? row.startedAt).getTime() - Date.UTC(2025, 0, 1)) / (3.2e10))
+            : 0),
+      };
+    });
+    return send(200, { hits });
+  }
+
+  // ---- 我最近的问答留档(只回当前验签身份本人提过的) ----
+  //   GET /api/platform/qa-history?limit=4 -> 200 {items:[{question,answer,askedAt,refs[]}]}
+  // 身份只从验签结果取, **不接受 ?actor=**: 与 /api/platform/me 同一条理由 —— 一个"看我
+  // 自己的留档"的接口一旦能指定他人, 就成了翻别人问答的口子, 而问答正文往往正是会议内容
+  // 里最敏感的那几句(它还带着 refs 的档案号, 等于连"谁在关注哪几篇"一起交出去)。
+  // 没有可信身份 -> 401 而不是空数组: 空会被读成"你还没问过", 那是对一个身份没认出来的人
+  // 撒谎; 而回全库问答是泄漏。两种都不该悄悄发生。
+  // 刻意**不跟着 scope 收窄**: 这一张卡讲的是"我这个人问过什么", 与当前看的是哪个法人
+  // 分区无关(按纪要列表那套 scope 去筛问答, 只会让人以为自己没问过)。
+  if (p === "/api/platform/qa-history" && method === "GET") {
+    if (!needActor()) return;
+    const limit = Math.min(20, Math.max(1, Number(sp.get("limit")) || 4));
+    const r = await gwPlatform(
+      `/qa-history?${platformQs(actor, sp, { actor: actor.viewer, limit }).toString()}`,
+      { timeout: 8000 }
+    );
+    if (!isOk(r.status)) return replyUpstream(send, r);
+    return send(200, { items: Array.isArray(r.data?.items) ? r.data.items : [] });
+  }
+
+  // ---- 跨纪要问答(SSE, 协议与 /api/qa 逐字节相同) ----
+  if (p === "/api/platform/qa" && method === "POST") {
+    return platformQa(req, res, url, actor, send);
+  }
+
+  return send(404, { error: `unknown platform route: ${method} ${p}` });
+}
+
+/**
+ * "能不能读这篇"的闸门 —— 判据完全交给 gateway(它的 vis 就是答案), 本层只回答
+ * "vis 从哪来": 用可信身份去问, 而不是信前端传来的 vis。
+ * 返回 false 表示已经响应过(403/404/503)。
+ */
+async function requireReadable(code, actor, sp, send) {
+  if (!code) {
+    send(400, { error: "code is required" });
+    return false;
+  }
+  const r = await gwPlatform(`/minute/${encodeURIComponent(code)}?${platformQs(actor, sp, {}).toString()}`, { timeout: 8000 });
+  if (!isOk(r.status)) {
+    replyUpstream(send, r);
+    return false;
+  }
+  if (r.data?.vis === "none") {
+    // none 与不存在给同一个 404: 附件/上传/下载这些闸门若对 none 回 403, 就等于用状态码
+    // 告诉无权者"这篇存在且是涉密的"。文案与 gateway 的 not found 逐字一致。
+    send(404, { error: `minute ${code} not found` });
+    return false;
+  }
+  if (r.data?.vis !== "full") {
+    // 连"这一篇存在"都不确认(none 已在上面挡掉, 走到这里的一定是 meta)
+    // —— 文案也只说"正文上锁", 不报归属、不报标题。
+    send(403, { error: "该篇正文对你上锁，请先提交查阅申请" });
+    return false;
+  }
+  return r.data;
+}
+
+/** 修订/重生成/撤销授权的准入: 管理员、该场主持人、记录人或建档人、该场名单内 */
+function editPermissionOf(detail, actor) {
+  if (actor.isAdmin) return { can: true };
+  const viewer = actor.viewer;
+  if (!viewer) return { can: false, reason: "需要可识别的身份" };
+  if (detail.host && detail.host === viewer) return { can: true };
+  if (detail.creator && detail.creator === viewer) return { can: true };
+  if (detail.recorder && detail.recorder === viewer) return { can: true };
+  const names = Array.isArray(detail.attendees) ? detail.attendees.map((a) => a?.name) : [];
+  if (names.includes(viewer)) return { can: true };
+  return { can: false, reason: "仅管理员、该场主持人或参会成员可修订该纪要" };
+}
+
+/**
+ * vis=full|meta 的列表过滤: 把行拉回来数完再分页(见 /minutes 分支里同样的取舍)。
+ * 只扫 PLATFORM_SCAN_MAX_ROWS 行, 超窗时 total 按已扫到的给并在 detail 里标注扫描边界。
+ */
+async function scanMinutesForVis(actor, sp, over, vis) {
+  const per = PLATFORM_SCAN_PAGE_SIZE;
+  const first = await gwPlatform(
+    `/minutes?${platformQs(actor, sp, { ...over, page: 1, pageSize: per }).toString()}`
+  );
+  if (!isOk(first.status)) return { total: 0, page: over.page, pageSize: over.pageSize, rows: [], error: first.data?.error };
+  let items = Array.isArray(first.data?.items) ? [...first.data.items] : [];
+  const total = Number(first.data?.total ?? items.length);
+  for (let pg = 2; (pg - 1) * per < Math.min(total, PLATFORM_SCAN_MAX_ROWS); pg++) {
+    const r = await gwPlatform(`/minutes?${platformQs(actor, sp, { ...over, page: pg, pageSize: per }).toString()}`);
+    if (!isOk(r.status)) break;
+    items = items.concat(Array.isArray(r.data?.items) ? r.data.items : []);
+  }
+  const mineIds = await probeMineIds(actor, sp, items);
+  const rows = items
+    .filter((x) => (vis === "full" ? x.vis === "full" : x.vis !== "full"))
+    .map((x) => shapeMinuteRow(x, actor, mineIds));
+  const size = over.pageSize;
+  const start = (over.page - 1) * size;
+  return { total: rows.length, page: over.page, pageSize: size, rows: rows.slice(start, start + size) };
+}
+
+/**
+ * /api/platform/qa —— 跨纪要问答。
+ * SSE 的输出形态与 /api/qa **逐字节相同**(前端复用同一个 postQaStream 解析, 见
+ * core/api/qa.js 的注释): chunk 的 delta.content 是增量, 收尾带 coverage 扩展字段,
+ * 流开始后的失败只能发 error 事件就地终止。
+ */
+async function platformQa(req, res, url, actor, send) {
+  const payload = await readPlatformBody(req, send);
+  if (!payload) return;
+  const question = String(payload.question ?? lastUserMessage(payload.messages) ?? "").trim();
+  const speaker = String(payload.speaker ?? "").trim().slice(0, 128);
+  const codes = Array.isArray(payload.codes) ? payload.codes : [];
+  const stream = payload.stream !== false;
+  const model = LLM_MODEL;
+  const sendErr = (code, message, type = "invalid_request_error") => {
+    res.writeHead(code, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: { message, type, code } }));
+  };
+  if (!question) return sendErr(400, "question is required");
+  if (!LLM_API_KEY) return sendErr(500, "LLM_API_KEY 未配置（backend/token-service/.env）", "server_error");
+
+  // 审计在取材之前: 提问把整篇/整库内容送出系统边界, 取材失败也要知道是谁在问
+  audit(req, {
+    action: "platform.qa",
+    target: codes.length ? `codes=${codes.slice(0, 6).join(",")}` : "全库检索",
+    detail: `问题: ${question.slice(0, 300)}｜身份来源 ${actor.source || "匿名"}`,
+    actor: actor.viewer,
+    actorKnown: Boolean(actor.viewer),
+  });
+
+  let material;
+  try {
+    material = await gatherQaMaterial(actor, url.searchParams, { question, codes, speaker });
+  } catch (e) {
+    return sendErr(e.status ?? 502, e.message, "upstream_error");
+  }
+  const budget = Math.max(6000, LLM_MAX_INPUT_CHARS - question.length - 2000);
+  const fitted = fitQaBlocks(material.blocks, budget);
+  const coverage = {
+    minutes: fitted.blocks.length,
+    codes: fitted.blocks.map((b) => b.code),
+    locked: material.locked,
+    truncated: fitted.truncated,
+    speaker: speaker || null,
+    // 问答材料全来自**已生成正文/已按人过滤的原文**, 没有逐段覆盖概念;
+    // 这两个字段留空是为了让复用同一解析的前端不至于拿到 undefined 之外的形态
+    totalSegs: 0,
+    coveredSegs: 0,
+  };
+  if (!fitted.blocks.length) {
+    const text = material.locked.length
+      ? "召回的纪要正文当前都对你上锁，无法作为回答依据。请先在详情页提交查阅申请。"
+      : "没有检索到与这个问题相关的纪要（可能问题用词与纪要里的说法不同，换个提法试试）。";
+    if (!stream) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(completionObject({ id: "chatcmpl-fallback", created: Math.floor(Date.now() / 1000), model, text, coverage })));
+      return;
+    }
+    const sse = qaSse(res, model);
+    sse.chunk({ role: "assistant", content: "" });
+    sse.chunk({ content: text });
+    sse.finish(coverage);
+    res.end();
+    return;
+  }
+
+  const user = buildPlatformQaPrompt({ question, speaker, ...fitted, locked: material.locked });
+  const sse = qaSse(res, model);
+  if (stream) {
+    sse.open();
+    sse.chunk({ role: "assistant", content: "" });
+  }
+  let answer = "";
+  try {
+    answer = await callLlmRawStream({
+      system: PLATFORM_QA_SYSTEM_PROMPT + glossarySection(),
+      user,
+      task: "qa",
+      onDelta: stream ? (t) => sse.chunk({ content: t }) : () => {},
+    });
+    if (!stream) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(completionObject({ id: sse.id, created: sse.created, model, text: answer, coverage })));
+    } else {
+      sse.finish(coverage);
+    }
+    // 留档在答案生成之后(与 saveQa 同一条理由: 存档失败不该让已到手的回答回不去)
+    gwPlatform("/minute-qa", {
+      method: "POST",
+      body: {
+        actor: actor.viewer,
+        actorKnown: Boolean(actor.viewer),
+        question,
+        answer,
+        hitCodes: coverage.codes,
+      },
+    }).then((r) => {
+      if (!isOk(r.status)) console.error(`[platform-qa] 留档失败 HTTP ${r.status}: ${r.data?.error ?? ""}`);
+    });
+  } catch (e) {
+    console.error(`[platform-qa] LLM 调用失败: ${e.message}`);
+    if (stream) sse.abort(e.message);
+    else sendErr(500, e.message, "server_error");
+  } finally {
+    if (stream) res.end();
+  }
+  return;
+}
+
+/**
+ * 一套 OpenAI 风格的 SSE 写手。抽成函数是因为 /api/qa 与 /api/platform/qa 必须
+ * 逐字节一致 —— 两处各写一份就是"改一处忘改另一处"的那次返工(见 core/api/qa.js 头)。
+ */
+function qaSse(res, model) {
+  const id = `chatcmpl-${randomUUID().replace(/-/g, "").slice(0, 24)}`;
+  const created = Math.floor(Date.now() / 1000);
+  const open = () => {
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+  };
+  const chunk = (delta, extra = {}) =>
+    res.write(`data: ${JSON.stringify({
+      id,
+      object: "chat.completion.chunk",
+      created,
+      model,
+      choices: [{ index: 0, delta, finish_reason: null }],
+      ...extra,
+    })}\n\n`);
+  const finish = (coverage) => {
+    chunk({}, {
+      choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+      ...(coverage ? { coverage } : {}),
+    });
+    res.write("data: [DONE]\n\n");
+  };
+  const abort = (message) => {
+    res.write(`data: ${JSON.stringify({
+      error: { message, type: "llm_stream_error", code: "llm_failed" },
+    })}\n\n`);
+    res.write("data: [DONE]\n\n");
+  };
+  return { id, created, open, chunk, finish, abort };
 }
 
 server.listen(PORT, () => {
