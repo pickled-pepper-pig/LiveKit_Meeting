@@ -1,0 +1,341 @@
+// 查阅授权(/grants) —— 原型 PAGES.grant(第 1702-1752 行)的 React 版
+//
+// 这一页只有一条硬规矩: **审批权只看行上的 canDecide**。
+// 它由服务端按「管理员 ∨ 该场主持人 ∨ 该场名单内的人」算好随每行下发
+// (见 token-service shapeAccessRequestRow 与 gateway minuteVisExpr 的同源判定)。
+// 前端一旦改成"我是管理员就全部可批"或"标题看着像我的会就让我批", 就会出现
+// 界面给了按钮、点下去 403 的两套口径 —— 历史会议页已经在这上面返工过一次。
+//
+// 三个页签的取参都走服务端(status/scope/mine), 不在前端过滤大列表:
+// "待我审批"的集合会随身份与范围变化, 前端自算等于把权限判断又写一遍。唯一在前端做的一次
+// 显隐过滤是"pending 行里挑出 canDecide 为真的那些"(见 todoRows) —— 判据仍是服务端的旗标。
+//
+// 「历史授权」的口径与原型的差别(原型注释第 1705 行也这么写): 原型的 doneGrants 还把
+// GRANTED(别人直接授权给我的篇目)并进来, 而真实系统里**没有"不经申请直接授权"这条路**
+// —— 每一次放行都是一条被批准的申请。所以这一页签 = 我发起的、已经处理完(批准或拒绝)的申请,
+// 全部来自 listAccessRequests(mine), 没有第二种数据源。
+import React, { useCallback, useMemo, useState } from "react";
+import { useNavigate, useSearchParams } from "react-router-dom";
+import { Button, Modal, Tabs } from "antd";
+import { useMinutes } from "../MinutesContext.jsx";
+import {
+  decideAccessRequest, fmtDay, listAccessRequests, revokeAccessGrant, withdrawAccessRequest,
+} from "../api.js";
+import useResource from "../useResource.js";
+import { PLATFORM_PATHS } from "../routes.jsx";
+import { Failed, Loading } from "../components/PageState.jsx";
+import Icon from "../icons.jsx";
+import { toast } from "../toast.jsx";
+import "./peripherals.css";
+
+/** 页签(原型 groups[] 的 k/n, 逐字)。副标随身份变的那句见 tabSub */
+const GRANT_TABS = [
+  { key: "todo", label: "待我授权" },
+  { key: "mine", label: "我发起的申请" },
+  { key: "done", label: "历史授权" },
+];
+
+/** 页签副标(原型 groups[].s)。todo 那句按管理员/普通成员分两写, 与原型 isAdmin() 一致 */
+function tabSub(key, isAdmin) {
+  if (key === "todo") return isAdmin ? "全部查阅申请由管理员处理" : "你主持或参会的会议，可由你授权";
+  if (key === "mine") return "以当前身份提出的查阅请求";
+  // 原型这里写「别人授权给我的纪要」—— 那条路径在真实系统里不存在(见文件头), 不能照抄一句
+  // 会让用户以为"有人能直接塞给我"的话, 所以按实际口径写。
+  return "我发起并已处理的查阅申请";
+}
+
+/** 每页取回的行数。三个页签的计数 pill 用的就是这一页里的行数, 超过时要留意(见下方 capped 说明) */
+const PAGE_SIZE = 50;
+
+/** 状态 → 文案与配色(原型 card() 里那三元, 逐字) */
+const STATUS = {
+  pending: { text: "等待处理", style: { color: "#e07800", borderColor: "#f2d9b3" } },
+  approved: { text: "已批准 · 正文可读", style: { color: "var(--green)", borderColor: "#bfe6cd", background: "var(--green-s)" } },
+  rejected: { text: "已拒绝", style: { color: "#d9363e", borderColor: "#d9363e33" } },
+};
+
+const numOr = (v, fallback) => (Number.isFinite(Number(v)) ? Number(v) : fallback);
+
+/** 名字首字圆片(原型 ava(name, 20)): 只做视觉归属, 不参与任何判断 */
+function Initials({ name }) {
+  const n = String(name || "?").trim();
+  return <span className="ini">{n.slice(0, 1)}</span>;
+}
+
+/**
+ * 一张申请卡(原型 card(r, can) 的第 1707-1731 行)。
+ *
+ * 原型的 .gt 在标题后还挂一枚红色「涉密」pill, 但查阅申请行上没有涉密标记
+ * (shapeAccessRequestRow 给的字段里没有 visibility/restricted, 而涉密篇目对非参会人
+ * 根本不出现在任何列表里) —— 前端不猜, 所以这一枚不渲染。
+ */
+function GrantCard({ r, me, can, busy, onDecide, onWithdraw, onRevoke, onOpen }) {
+  const st = STATUS[r.status] || STATUS.pending;
+  const decided = r.status !== "pending";
+  return (
+    <div className={`gcard${can ? " on" : ""}`}>
+      <div className="row" style={{ gap: 9, marginBottom: 7 }}>
+        <span className="g-user"><Initials name={r.applicant} />{r.applicant === me ? "我" : (r.applicant || "—")}</span>
+        <span style={{ fontSize: "12.4px", color: "var(--t2)" }}>申请查阅</span>
+        <span className="sp" />
+        <span style={{ fontSize: "11.6px", color: "var(--t3)" }}><Icon name="clock" /> {fmtYMDHM(r.createdAt)}</span>
+      </div>
+      <div className="gt"><a onClick={() => onOpen(r)}>{r.minuteTitle || r.code || "（该篇已不在可见范围）"}</a></div>
+      {r.reason ? <div className="gw">{r.reason}</div> : null}
+      <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+        {can ? (
+          <>
+            <span className="sp" />
+            <Button
+              type="primary"
+              size="small"
+              disabled={!!busy}
+              onClick={() => onDecide(r, "approved")}
+            >
+              <Icon name="check" />同意长期查阅
+            </Button>
+            <Button size="small" disabled={!!busy} onClick={() => onDecide(r, "rejected")}>
+              拒绝
+            </Button>
+          </>
+        ) : (
+          <>
+            <span className="pill" style={st.style}>{st.text}</span>
+            {!decided ? (
+              <>
+                <span className="snote" style={{ margin: 0 }}>待 <b>管理员或会议参会人</b> 审批</span>
+                <span className="sp" />
+                <Button size="small" disabled={!!busy} onClick={() => onWithdraw(r)}>
+                  撤回申请
+                </Button>
+              </>
+            ) : (
+              <>
+                <span className="snote" style={{ margin: 0 }}>
+                  <Icon name="check" />由 <b>{r.decidedBy || "—"}</b> 审批
+                  {r.decidedAt ? ` · ${fmtDay(r.decidedAt)}` : ""}
+                </span>
+                {/* 原型这里没有任何按钮(它的历史授权是只读列表)。撤销放行是接了真接口后才
+                    补上的一颗 —— 服务端没有给出"这条能不能被我撤"的旗标, 所以按钮照旧显示,
+                    点下去由服务端裁决(无权时返回 403 并把它的理由显示出来)。 */}
+                {onRevoke ? (
+                  <>
+                    <span className="sp" />
+                    <Button
+                      size="small"
+                      disabled={!!busy}
+                      title="撤销后该用户回到「仅目录」状态"
+                      onClick={() => onRevoke(r)}
+                    >
+                      撤销授权
+                    </Button>
+                  </>
+                ) : null}
+              </>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export default function GrantsPage() {
+  const navigate = useNavigate();
+  const [params, setParams] = useSearchParams();
+  const { scope, identity, isAdmin } = useMinutes();
+
+  const tabRaw = params.get("tab") || "todo";
+  const tab = GRANT_TABS.some((t) => t.key === tabRaw) ? tabRaw : "todo";
+  const cur = GRANT_TABS.find((t) => t.key === tab);
+
+  // 与原型同形状: 一次把两份行集取回, 三个页签都从它们派生(原型是一个 REQ 数组派生三个视图)。
+  // 代价是多一次请求, 换来的是三个页签的计数 pill 能同时是真的(原型每个页签后面都带数)。
+  const pendingList = useResource(
+    () => listAccessRequests({ scope, status: "pending", page: 1, pageSize: PAGE_SIZE }),
+    [scope],
+  );
+  const myList = useResource(
+    () => listAccessRequests({ scope, mine: true, page: 1, pageSize: PAGE_SIZE }),
+    [scope],
+  );
+
+  const pendingRows = useMemo(() => (Array.isArray(pendingList.data?.rows) ? pendingList.data.rows : []), [pendingList.data]);
+  const mineRows = useMemo(() => (Array.isArray(myList.data?.rows) ? myList.data.rows : []), [myList.data]);
+  // 待我授权 = 服务端 pending 集合里 canDecide 为真的那些(只是显隐过滤, 判断本身没重写)
+  const todoRows = useMemo(() => pendingRows.filter((r) => r.canDecide), [pendingRows]);
+  // 历史授权 = 我发起且已处理完的申请(见文件头的口径说明)
+  const doneRows = useMemo(() => mineRows.filter((r) => r.status !== "pending"), [mineRows]);
+
+  // 当前页签的数据源: 加载态与错误态各跟各的, 一块挂了不会把另两个页签也打死
+  const src = tab === "todo" ? pendingList : myList;
+  const rows = tab === "todo" ? todoRows : tab === "done" ? doneRows : mineRows;
+  const counts = {
+    todo: todoRows.length,
+    // 「我发起的申请」的总数取服务端 total(含已处理), 而不是这一页的行数 —— 历史攒多了
+    // 之后页内计数必然偏小, 而它同时是工作台跳过来的深链要核对的那个数。
+    mine: numOr(myList.data?.total, mineRows.length),
+    done: doneRows.length,
+  };
+
+  const [busyId, setBusyId] = useState("");
+  const [revokeRow, setRevokeRow] = useState(null);
+  const [revoking, setRevoking] = useState(false);
+
+  const setTab = useCallback((key) => {
+    const next = new URLSearchParams(params);
+    next.set("tab", key);
+    setParams(next, { replace: true });
+  }, [params, setParams]);
+
+  /** 审批完/撤回完都要把两份行集一起重取: 一行会从 todo 消失、同时改变 mine/done 的内容 */
+  const refresh = useCallback(() => {
+    pendingList.reload();
+    myList.reload();
+  }, [pendingList, myList]);
+
+  const decide = useCallback(async (row, decision) => {
+    if (busyId) return;
+    setBusyId(row.id);
+    try {
+      await decideAccessRequest(row.id, { decision });
+      // 两句文案照原型 approve / deny 的 toast
+      if (decision === "approved") {
+        toast.success(`已同意：${row.applicant || "申请人"} 现在可以读这篇的正文与录音`);
+      } else {
+        toast.info("已拒绝该申请，申请人可在「我发起的申请」中看到状态");
+      }
+      refresh();
+    } catch (e) {
+      toast.error(e.message || "审批失败");
+      refresh(); // 失败常见原因是"已经被别人批掉了", 重取一次让界面回到真相
+    } finally {
+      setBusyId("");
+    }
+  }, [busyId, refresh]);
+
+  const withdraw = useCallback(async (row) => {
+    if (busyId) return;
+    setBusyId(row.id);
+    try {
+      await withdrawAccessRequest(row.id);
+      toast.success("已撤回申请");
+      refresh();
+    } catch (e) {
+      // 404 = 这条已经不是你的(或已不在可见范围); 409 = 它已被处理, 撤回这条路走不通。
+      // 两种都以服务端的说法为准显示, 并顺手重取列表 —— 用户看到的应当是它真正的下场。
+      toast.error(e.message || "撤回失败");
+      refresh();
+    } finally {
+      setBusyId("");
+    }
+  }, [busyId, refresh]);
+
+  const revoke = useCallback(async (row) => {
+    if (revoking) return;
+    setRevoking(true);
+    try {
+      await revokeAccessGrant({ code: row.code, grantee: row.applicant });
+      toast.success(`已撤销 ${row.applicant || "该用户"} 对 ${row.code} 的查阅权`);
+      setRevokeRow(null);
+      refresh();
+    } catch (e) {
+      toast.error(e.message || "撤销失败");
+    } finally {
+      setRevoking(false);
+    }
+  }, [refresh, revoking]);
+
+  return (
+    <div className="page">
+      {/* 页签卡: 原型 1741 行是一张 `padding:0 14px` 的薄卡(行内样式照搬), 三个页签都带计数
+          pill —— 那一排的徽标用 .pill 而不是详情页的 .c: 原型 1744 行就是 pill + 行内
+          font-size:10.5/padding:0 6, 且它不受选中态影响(详情页的 .c 选中时会染成主色)。 */}
+      <div className="card g-tabs" style={{ marginBottom: 14, padding: "0 14px" }}>
+        <Tabs
+          activeKey={tab}
+          onChange={setTab}
+          items={GRANT_TABS.map((t) => ({
+            key: t.key,
+            label: <>{t.label}<span className="pill" style={{ fontSize: "10.5px", padding: "0 6px" }}>{counts[t.key]}</span></>,
+          }))}
+        />
+      </div>
+
+      <div className="card">
+        <div className="card-hd" style={{ flexWrap: "wrap", rowGap: 6 }}>
+          <h3>{cur.label}</h3>
+          <span className="sub">{tabSub(tab, isAdmin)}</span>
+          <span className="sp" />
+          {!identity ? (
+            <span className="pill" style={{ color: "var(--orange)", borderColor: "#f2d9b3" }} title="没有验签身份就认不出哪些申请是你的、你能批哪些">
+              <Icon name="warn" />未登录（匿名）
+            </span>
+          ) : null}
+          <span className="pill">{counts[tab]} 条</span>
+        </div>
+        <div className="card-bd">
+          {src.loading && !src.data ? (
+            <Loading />
+          ) : src.error ? (
+            <Failed error={src.error} onRetry={src.reload} />
+          ) : rows.length ? (
+            <>
+              {rows.map((r) => (
+                <GrantCard
+                  key={r.id}
+                  r={r}
+                  me={identity}
+                  can={tab === "todo"}
+                  busy={!!busyId}
+                  onDecide={decide}
+                  onWithdraw={withdraw}
+                  onRevoke={tab === "done" && r.code ? setRevokeRow : null}
+                  onOpen={(row) => navigate(PLATFORM_PATHS.minute(row.code))}
+                />
+              ))}
+              {/* 服务端 total 与本页行数的差要说出口: 否则"我发起的申请 87 条"底下只有 50 张卡,
+                  读起来像是有一笔笔申请被吞了。原型没有分页(它的 REQ 就几十条), 真库会有。 */}
+              {tab === "mine" && counts.mine > rows.length ? (
+                <div className="snote" style={{ marginTop: 2 }}>
+                  共 {counts.mine} 条，这里只列出最近 {rows.length} 条。
+                </div>
+              ) : null}
+            </>
+          ) : (
+            <div className="empty" style={{ padding: "26px" }}>暂无</div>
+          )}
+        </div>
+      </div>
+
+      {/* 撤销确认框做成受控 Modal 而不用 Modal.confirm: 后者是 antd 的静态方法,
+          在 React 19 下走独立渲染根、拿不到 ConfigProvider 的 locale/主题(本项目的
+          toast.jsx 顶部就是为此写的同一套理由)。 */}
+      <Modal
+        open={!!revokeRow}
+        onCancel={() => !revoking && setRevokeRow(null)}
+        width={460}
+        className="plf"
+        title="撤销该篇的查阅权？"
+        maskClosable={!revoking}
+        keyboard={!revoking}
+        footer={
+          <div className="row" style={{ gap: 9, justifyContent: "flex-end" }}>
+            <Button disabled={revoking} onClick={() => setRevokeRow(null)}>取消</Button>
+            <Button type="primary" disabled={revoking} onClick={() => revoke(revokeRow)}>
+              {revoking ? "撤销中…" : "确认撤销"}
+            </Button>
+          </div>
+        }
+      >
+        {revokeRow ? (
+          <div className="note note-warn">
+            <Icon name="key" />　{revokeRow.applicant || "该用户"} 将立刻读不到
+            <b>《{revokeRow.minuteTitle || revokeRow.code}》</b>的正文，回到「仅目录」状态。
+            这一操作只影响该用户对这一篇的查阅权，不影响其他人。
+          </div>
+        ) : null}
+      </Modal>
+    </div>
+  );
+}

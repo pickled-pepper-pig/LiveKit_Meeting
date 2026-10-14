@@ -1,0 +1,77 @@
+// 旧链接兼容层 —— 必须在 BrowserRouter 创建**之前**改写地址栏
+//
+// 【为什么必须存在】过去几个月里, 主持人从会议内点「邀请」复制链接发给同事,
+// 那些链接长这样:
+//     https://<host>/?room=ab12cd34ef        (受邀进指定房间)
+//     https://<host>/?identity=张三&room=…    (诊断/自动化: 跳过表单直达入会)
+//     https://<host>/?name=张三               (门户 qiankun 嵌入时的用户名预填)
+//     https://<host>/?ticket=xxxx             (门户发的一次性身份票)
+// 平台占根之后 `/` 是工作台, 这些链接会被当成"打开平台", 邀请直接死掉 ——
+// 而链接已经散在微信/邮件里, 没法回收。所以进 router 之前先按老口径认一遍地址。
+//
+// 【改写规则 = 旧 App.jsx 的 view 判定, 一条都不许变味】
+//   ?identity= 有 → /meeting   旧版 `new URLSearchParams(...).get("identity") ? "meeting" : "join"`
+//   ?room=     有 → /join      旧版受邀模式: 停在入会卡片, 房间名与 🎲 锁定(🔒 房间已固定),
+//                              让用户先确认用户名和麦克风/摄像头再进会。
+//                              —— 这一条看着像"没直达会议", 但它是旧行为的原样搬迁: 直达
+//                              会让首次受邀的人以空身份进房, 字幕里的说话人名字就废了。
+//   ?name=/ticket= → /join     旧版只回填用户名、停在卡片; 票也只能在卡片那一侧兑换。
+//   以上都没有   → 不改写      `/` 就是平台工作台(这是本次唯一的产品变化)。
+//
+// 【为什么用 replace 而不是 push】
+//   1) push 会在浏览器历史里留下"原始旧链接"这一条。用户进会之后按后退, 会退回
+//      `/?room=xxx`, 兼容层又把它改写一次 —— 表现为"后退没反应, 却重新连了一次会";
+//      整条后退链会连环触发重连。
+//   2) 旧链接本身不是一个"页面", 它只是同一页面的另一种写法。改写是纠正入口,
+//      不该产生一次导航记录(与 SPA 时代 setView() 不留历史的行为等价)。
+//   3) replace 之后地址栏就是规范的新式链接, 用户此时复制地址栏分享出去得到的是
+//      新链接, 老链接只承担一次"过渡", 不会继续繁殖。
+//
+// 【实现取向】纯 URL 逻辑, 不依赖 React、不查路由表: 在 main.jsx 里于渲染前调用,
+// 改写完成后 BrowserRouter 读到的就已经是新地址, 组件树里不会出现"先渲染工作台
+// 再跳走"的闪动(那会白跑一次平台的字典与统计接口)。
+import { PLATFORM_PATHS } from "../platform/routes.jsx";
+
+/** 平台占根之前, 老地址的 pathname 只有 `/`(带前缀部署时按末尾段兜底) */
+function isRootPath(pathname) {
+  const p = String(pathname || "").replace(/\/+$/, "");
+  return p === "" || p === "/" || p.endsWith("/index.html");
+}
+
+/**
+ * 识别并改写旧链接。
+ * @returns {{from:string,to:string}|null} 改写了什么(没改写返回 null)
+ */
+export function applyLegacyLinkCompat(href = window.location.href) {
+  let url;
+  try {
+    url = new URL(href, window.location.origin);
+  } catch {
+    return null;
+  }
+  if (!isRootPath(url.pathname)) return null;
+
+  const q = url.searchParams;
+  const has = (k) => !!q.get(k);
+
+  // 优先级照旧: identity 是"直达入会", room 只是"锁定房间", name/ticket 只是"填名字"。
+  let to = "";
+  if (has("identity")) to = PLATFORM_PATHS.meeting;
+  else if (has("room") || has("name") || has("ticket")) to = PLATFORM_PATHS.join;
+  if (!to) return null;
+
+  // 参数原样带过去, 一个都不解释、不裁剪 —— 读取口径完全由目标页沿用旧版实现。
+  // 刻意不删 ticket: 它必须留在 URL 上才能被 portalIdentity.js 兑换(兑换时才被抹掉)。
+  const from = `${url.pathname}${url.search}`;
+  url.pathname = to;
+  url.search = q.toString() ? `?${q.toString()}` : "";
+  const toHref = `${url.pathname}${url.search}${url.hash}`;
+
+  try {
+    // 见文件头"为什么 replace": 不留历史记录, 后退不会退回旧写法再次触发重连
+    window.history.replaceState(null, "", toHref);
+  } catch {
+    return null; // 隐私模式等异常环境: 放弃改写, 让页面按平台工作台渲染
+  }
+  return { from, to: toHref };
+}

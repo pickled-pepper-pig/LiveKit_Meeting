@@ -7,6 +7,7 @@
 //   - ⋯ 菜单: 邀请 / 布局 / 全屏 / 快捷键; 快捷键: M V Shift+H L F Esc
 // 数据链路(不动): livekit-client 进会发布订阅 + 链路A PCM 直推 gateway + 字幕面板
 import React, { useEffect, useRef, useState, useCallback, useMemo } from "react";
+import { useNavigate } from "react-router-dom";
 import silanLogo from "../assets/silan.png";
 import {
   Room,
@@ -29,6 +30,9 @@ import useRecording from "./useRecording.js";
 import { fmtClock, reportChat, getMeetingAi, updateMeetingAiItem, getMeetingChat } from "../core/api/recording.js";
 import { askQaStream } from "../core/api/qa.js";
 import { setJoinToken, configureTokenRefresh, authedFetch } from "../core/api/joinToken.js";
+// 旧「历史会议」抽屉已退役, 会内所有"会后去哪回看"的指引统一指向平台纪要库;
+// 路径从 platform/routes.jsx 取, 不在这里手写字面量(改路径时只有一处真源)。
+import { PLATFORM_PATHS } from "../platform/routes.jsx";
 // 头像色板/首字母: 与历史页共用同一实现(同一人在会内/回看处颜色一致)
 import { avColor, avInitial } from "./avatarColor.js";
 
@@ -74,7 +78,7 @@ const AUDIO_CONSTRAINTS = {
   channelCount: 1,
 };
 
-// 会内「纪要」页签暂时隐藏: 展示形态未定稿前不对用户开放(与 App.jsx 的 SHOW_AUDIT_ENTRY 同一做法)。
+// 会内「纪要」页签暂时隐藏: 展示形态未定稿前不对用户开放(与 JoinPage.jsx 的 SHOW_AUDIT_ENTRY 同一做法)。
 // 只隐藏入口 —— NotesPanel、/api/meeting-ai* 链路、会中滚动摘要抽取(rollingSummary)全部照常运行,
 // 数据照常累积; 恢复时把此开关改回 true 重新构建即可, 之前抽出的决议/待办一条不丢。
 const SHOW_NOTES_ENTRY = false;
@@ -121,7 +125,10 @@ const EMPTY_SET = new Set();
 // 也不能用固定 RMS 门限: 原先取 0.008(按某台"静音 0.0009 / 说话 0.01~0.03"的设备校准),
 // 换台机器或改系统输入音量就整体失效。
 
-export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnInit = true, camOn: camOnInit = true }) {
+export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnInit = true, camOn: camOnInit = true, autoTranscribe = false }) {
+  // 会内跳平台纪要库用(旧「历史会议」入口的替代)。会议室始终渲染在 BrowserRouter 内,
+  // 因此这里可以安全用 hook; 不跳 /history-legacy 是为了不再把人引回将退役的界面。
+  const navigate = useNavigate();
   // webAudioMix=false(SDK 默认值): 远端音频走 <audio> 元素直出, 由 RemoteAudioSink 显式挂载。
   // (若开启 webAudioMix, 元素会被强制静音并依赖 AudioContext, 是"没声音"的常见根因)
   const roomRef = useRef(new Room({ webAudioMix: false }));
@@ -191,6 +198,10 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   // 入会后以房间元数据为准 —— 加入已有会议时他人已开启的转写会照常同步过来。
   const [aiTranscribe, setAiTranscribe] = useState(false);
   const aiOnRef = useRef(aiTranscribe);
+  // 建档页勾的「语音转文字」: **只消费一次**(首次入会那一下)。用 ref 而不是 state 是因为
+  // 进房 effect 会被断线重连重跑, 若每次都重放这个意图, 就会盖掉用户会中手动关掉的选择 ——
+  // "开会自动开转写"是**开场**的默认值, 不是**每次连接**的强制值。
+  const autoTranscribeRef = useRef(autoTranscribe);
   aiOnRef.current = aiTranscribe;
   const [asrModel, setAsrModel] = useState(() => localStorage.getItem("lm_asr_model") || "SenseVoiceSmall");
   const asrModelRef = useRef(asrModel);
@@ -841,9 +852,13 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
 
         // 会议级共享状态同步: 房间元数据存在则以其为准(全员一致);
         // 同时声明主持人(服务端先到先得, 房间已有 host 则不覆盖 -> 第一个入会的人是主持人)。
-        // seed 只带本机偏好(asrModel): 转写/声纹开关**不**在此上传 —— 新一轮会议由
+        // seed 只带本机偏好(asrModel): 转写/声纹开关**不**通过 seed 上传 —— 新一轮会议由
         // 服务端强制关(见 room-state 的 resetSwitches)。前端此刻的 aiOnRef 可能已被上面
         // applyRoomMeta 读到的上一场残留元数据污染, 拿它当默认值上传会让"重开必关"落空。
+        // 唯一的例外是下面 wantAutoOn: 那是建档页上用户刚勾的意图, 走**显式字段**而非 seed
+        // (服务端对显式布尔是"照单收下", 对 seed 才是"仅在该项没被设过时兜底")。
+        const wantAutoOn = autoTranscribeRef.current;
+        autoTranscribeRef.current = false;
         let meta = {};
         try { meta = JSON.parse(room.metadata || "{}"); } catch { meta = {}; }
         // ignoreEnded=true: 上一场遗留的 ended 标记不作数(本次入会请求会清除它)
@@ -856,6 +871,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
               room: roomName,
               claimHost: identity,
               seed: { asrModel: asrModelRef.current },
+              ...(wantAutoOn ? { aiTranscribe: true } : {}),
             }),
           });
           const rj = await r.json().catch(() => ({}));
@@ -2271,7 +2287,25 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
         >
           <div>
             会议将立即结束，<b>所有 {remotes.length + 1} 位</b>参会者都会退回会议创建页。
-            <div className="hint" style={{ marginTop: 8 }}>已生成的转写与录音仍可在「历史会议」中查看。</div>
+            <div className="hint" style={{ marginTop: 8 }}>
+              已生成的转写与录音会归档到「纪要管理库」，会后随时可回看。
+              {/* 会内唯一指向旧「历史会议」的文案，改成平台入口。点它等于离开本场会
+                  (卸载 MeetingRoom 会 disconnect)，而本弹窗的语义正是"结束会议"，
+                  所以此时跳走没有误伤; 带修饰键的点击则放行给浏览器开新标签 ——
+                  "想现在去看库但不想把会开了"也是真实诉求。 */}
+              <a
+                href={PLATFORM_PATHS.library}
+                style={{ display: "inline-block", marginTop: 6, cursor: "pointer", color: "var(--accent)" }}
+                onClick={(e) => {
+                  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                  e.preventDefault();
+                  setEndAllOpen(false);
+                  navigate(PLATFORM_PATHS.library);
+                }}
+              >
+                前往纪要管理库 →
+              </a>
+            </div>
           </div>
         </ConfirmDialog>
       )}

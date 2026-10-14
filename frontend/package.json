@@ -11,9 +11,12 @@
   "dependencies": {
     "@livekit/components-react": "^2.8.0",
     "@livekit/components-styles": "^1.2.0",
+    "antd": "^6.6.6",
+    "dayjs": "^1.11.23",
     "livekit-client": "^2.8.0",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react-dom": "^19.0.0",
+    "react-router-dom": "^6.30.6"
   },
   "devDependencies": {
     "@vitejs/plugin-react": "^4.3.4",

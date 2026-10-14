@@ -1,0 +1,374 @@
+// 会议纪要管理平台 —— 全部后端调用集中在这一处
+//
+// 口径与 core/api/recording.js 一致: 前端只与**同源**的 token-service 通信(/api/* 由
+// vite dev proxy 与 plain-frontend 两处统一转发到 18890, 见 infra/livekit/plain-frontend.cjs),
+// 由它再转发到 gateway / egress-ctl。平台侧新接口统一挂在 /api/platform/* 下 —— 必须落在
+// backend/token-service, 落到 audio-gateway 前端是够不着的(它只对 /ws/audio、/health 可达)。
+// 好处是运维在反代与审计里能一眼区分"开会流量"和"平台流量"。
+//
+// 为什么不复用 recording.js 里的 req(): 它是模块私有的(未导出), 且超时/错误文案是
+// 按录制接口调的。两处真正共用的是 authedFetch —— 平台页面通常没有 join token(不在会中),
+// 那时它等价于裸 fetch, 一旦从"发起会议"跳进平台就自动带上令牌, 服务端据此认出操作者。
+import { authedFetch } from "../core/api/joinToken.js";
+import { postQaStream } from "../core/api/qa.js";
+
+const BASE = "/api/platform";
+
+async function req(path, { method = "GET", body, timeout = 20000 } = {}) {
+  const r = await authedFetch(path, {
+    method,
+    headers: body ? { "Content-Type": "application/json" } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(timeout),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const err = new Error(data?.error || data?.message || `HTTP ${r.status}`);
+    err.status = r.status;
+    throw err;
+  }
+  return data;
+}
+
+/** 只拼非空参数: 后端把"缺参数"和"参数为空串"当作不同语义(未筛选 vs 清空筛选) */
+function qs(params = {}) {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined || v === null || v === "") continue;
+    q.set(k, String(v));
+  }
+  const s = q.toString();
+  return s ? `?${s}` : "";
+}
+
+// ---------------- 字典(法人公司 / 会议类别) ----------------
+//
+// 刻意做一层内存缓存: 侧栏的范围切换器、工作台的两张分布图、管理库的筛选器都要用
+// 同一份字典, 各页各拉一次会让"进平台"变成 4~6 次重复请求。字典改动频率是"季度级",
+// 所以进程内缓存 + 手动失效(expireDictCache)足够, 不引入 TTL 定时器那种看不见的失效。
+let dictCache = null; // { companies, categories }
+const DICT_TTL_MS = 10 * 60 * 1000; // 长会话(门户里开着不关)也不至于永远拿旧字典
+let dictAt = 0;
+
+/**
+ * 清掉字典缓存(管理员改了公司/类别配置、或字典拉取失败后重试时调用)。
+ * 参数保留是为了调用方语义清晰("我想让公司字典重新生效"), 但失效粒度是整份 ——
+ * 两个字典接口总是一起 Promise.all 拉、且都很轻, 拆成两半缓存只会多一份不一致状态。
+ */
+export function expireDictCache(_key) {
+  dictCache = null;
+  dictAt = 0;
+}
+
+async function ensureDict() {
+  if (dictCache && Date.now() - dictAt < DICT_TTL_MS) return dictCache;
+  const [companies, categories] = await Promise.all([
+    req(`${BASE}/companies`).then((d) => d.companies ?? []),
+    req(`${BASE}/categories`).then((d) => d.categories ?? []),
+  ]);
+  dictCache = { companies, categories };
+  dictAt = Date.now();
+  return dictCache;
+}
+
+/** 法人公司分区字典 @returns {Promise<Array<{key,name,color,bg,desc}>>} */
+export async function listCompanies() {
+  return (await ensureDict()).companies;
+}
+
+/** 会议类别字典 @returns {Promise<Array<{key,name,color,bg}>>} */
+export async function listCategories() {
+  return (await ensureDict()).categories;
+}
+
+// ---------------- 工作台 / 概览统计 ----------------
+
+/**
+ * 工作台/概览的聚合统计。字段名即前端契约(见 DashboardPage 的用点), 缺字段会渲染成
+ * 0 或空图 —— 所以后端**不要**省略值为 0 的字段, 也不要改名。
+ *
+ * @param {{scope?: string}} [query] scope: 'all' | 公司 key —— 与列表接口同一口径,
+ *   由各页卡头内嵌的「数据范围」切换器带下来(原型只在概览/管理库/AI 检索三页放它);
+ *   缺省等价 'all'。
+ * @returns {Promise<{
+ *   mine: { hostTotal:number, hostWeek:number, attendedWeek:number, attendedTotal:number,
+ *           visibleTotal:number, visibleFull:number },
+ *   requests: { minePending:number, mineTotal:number, pendingApproval:number },
+ *   byCompany: Array<{key:string,name:string,color:string,count:number}>,
+ *   byCategory: Array<{key:string,name:string,color:string,count:number}>,
+ *   trend: Array<{month:string,count:number}>
+ * }>}
+ *   mine.*  全部按"我"(当前身份)口径; byCompany/byCategory/trend 按当前 scope 的全库口径,
+ *   两者刻意不混算 —— 工作台上下两段讲的是两件事。
+ *   attendedTotal  参会名单内的篇数(原型 vrow「参会名单内 → 全文」的数)
+ *   mineTotal      我发起的查阅申请总数(含已处理), 管理库「我申请的 N」chip 用它
+ */
+export function getPlatformStats(query = {}) {
+  return req(`${BASE}/stats${qs({ scope: query.scope })}`);
+}
+
+// ---------------- 纪要 ----------------
+
+/**
+ * 纪要列表(服务端筛选 + 分页 + 逐行权限)。
+ *
+ * 权限一律以返回的 vis/contentMasked 为准: 后端已经算好"你能不能读正文", 前端只照渲染。
+ * 前端再推一遍规则就会出现两套口径(历史会议页已经在这个坑里返工过一次)。
+ *
+ * @param {{page?:number,pageSize?:number,scope?:string,company?:string,cat?:string,q?:string,
+ *   role?: 'host'|'mine'|'', vis?: 'full'|'meta', from?: string, to?: string, sort?: string,
+ *   code?: string, meetingId?: number}} [query]
+ *   role: 'host'=我主持的, 'mine'=我参与的(主持或列席); 后端的"我"取自验签身份, 不由前端自报。
+ * @returns {Promise<{total:number,page:number,pageSize:number,rows:Array}>}
+ *   rows 每行的字段名(工作台已在用, 改动需同步 DashboardPage):
+ *     code            纪要编号(路由 /minutes/:code 用它)
+ *     title           标题
+ *     startedAt       会议开始时间(ISO 或 'YYYY-MM-DD HH:mm', 前端只截到天)
+ *     durationMin     会议时长(分钟)
+ *     companyKey      归属法人公司(对应 listCompanies 的 key)
+ *     categoryKey     会议类别(对应 listCategories 的 key)
+ *     hostName        主持人
+ *     attendeeCount   出席人数
+ *     attendees       [{name, role:'host'|'attendee'}] —— 管理库「出席人员」列要显示头像与
+ *                   悬停名单。meta 行不给(null): 出席名单同样是目录之外的信息。
+ *     myRole          'host' | 'attendee' | ''(我与会的关系, 服务端算)
+ *     transcriptCount 转写句数
+ *     audioSec        录音时长(秒), 无录音给 0
+ *     qaCount         该场问答条数
+ *     summary         AI 摘要(vis=meta 时前端不渲染)
+ *     keywords        string[](vis=meta 时前端不渲染)
+ *     vis             'full' | 'meta'
+ *     contentMasked   正文/录音是否上锁
+ */
+export function listMinutes(query = {}) {
+  return req(
+    `${BASE}/minutes${qs({
+      page: query.page,
+      pageSize: query.pageSize,
+      scope: query.scope,
+      company: query.company,
+      cat: query.cat,
+      q: query.q,
+      role: query.role,
+      vis: query.vis,
+      from: query.from,
+      to: query.to,
+      sort: query.sort,
+      code: query.code,
+      meetingId: query.meetingId,
+    })}`,
+  );
+}
+
+/** 单篇纪要详情 @returns {Promise<{minute:object, vis:string, contentMasked:boolean}>} */
+export const getMinute = (code) => req(`${BASE}/minutes/${encodeURIComponent(code)}`);
+
+/** 人工修订纪要(标题/正文/类别/归属公司等)。正文改动只留一条修订提示, 不构成审批流。 */
+export const updateMinute = (code, patch) =>
+  req(`${BASE}/minutes/${encodeURIComponent(code)}`, { method: "PUT", body: patch });
+
+/** 让 AI 按当前转写重出纪要(覆盖正文, 保留人工修订历史) */
+export const regenerateMinute = (code) =>
+  req(`${BASE}/minutes/${encodeURIComponent(code)}/regenerate`, { method: "POST", timeout: 60000 });
+
+/** 手工建库(导入外部会议平台的纪要) */
+export const createMinute = (body) => req(`${BASE}/minutes`, { method: "POST", body });
+
+// ---------------- 查阅授权 ----------------
+
+/**
+ * @param {{status?: 'pending'|'approved'|'rejected'|'', scope?: string, mine?: boolean,
+ *   page?: number, pageSize?: number}} [query]
+ * @returns {Promise<{total:number,page:number,pageSize:number,rows:Array}>}
+ *   rows: [{ id, code, minuteTitle, applicant, applicantCompany, reason, status,
+ *            createdAt, decidedBy, decidedAt, canDecide }]
+ */
+export function listAccessRequests(query = {}) {
+  return req(
+    `${BASE}/access-requests${qs({
+      status: query.status,
+      scope: query.scope,
+      mine: query.mine ? "1" : undefined,
+      page: query.page,
+      pageSize: query.pageSize,
+    })}`,
+  );
+}
+
+/** 发起查阅申请(正文被锁时唯一读正文的合法路径, 由管理员或有参会身份的人审批) */
+export const createAccessRequest = (body) =>
+  req(`${BASE}/access-requests`, { method: "POST", body });
+
+/** 审批一条申请: body = { decision: 'approved'|'rejected', comment? } */
+export const decideAccessRequest = (id, body) =>
+  req(`${BASE}/access-requests/${encodeURIComponent(id)}/decision`, { method: "POST", body });
+
+/**
+ * 撤回自己发起且仍在等待中的查阅申请(原型 `data-act="withdraw"`)。
+ * 只能撤回自己的 pending 申请 —— 服务端按验签身份判定, 已经批过的不能撤
+ * (批过就已留下授权记录, 撤销放行是 revokeAccessGrant 那一条路, 两件事不混)。
+ */
+export const withdrawAccessRequest = (id) =>
+  req(`${BASE}/access-requests/${encodeURIComponent(id)}/withdraw`, { method: "POST" });
+
+/** 撤销已放行的查阅授权 body = { code, grantee } */
+export const revokeAccessGrant = (body) =>
+  req(`${BASE}/access-grants/revoke`, { method: "POST", body });
+
+// ---------------- AI 跨纪要检索 ----------------
+
+/**
+ * 检索召回集(服务端已按当前身份收敛可见性: 锁着的正文不会从摘要里泄漏出来)。
+ * @returns {Promise<{hits:Array<{code,title,companyKey,categoryKey,startedAt,snippet,score}>}>}
+ */
+export function searchMinutes(query = {}) {
+  return req(`${BASE}/search${qs({ q: query.q, scope: query.scope, cat: query.cat, limit: query.limit })}`);
+}
+
+/**
+ * 跨纪要问答(流式)。解析逻辑复用 core/api/qa.js 的 postQaStream —— 协议同源, 不复用
+ * 就会出现"改一处忘改另一处"的双份实现。
+ * @param {{question:string, scope?:string, codes?:string[], speaker?:string}} body
+ *   codes 非空时只针对指定几篇提问(检索页的"聚焦某篇")。
+ *   scope 走 URL 而不是 body: 服务端读的是 `url.searchParams`(与 /minutes、/search
+ *   共用一个 platformQs), 而 postQaStream 是固定 POST 且不带查询串。曾把 scope 留在
+ *   body 里, 结果是"检索范围"这个开关对问答静默无效 —— 这里显式搬进 query, 并从
+ *   body 摘掉, 免得留下一个看着像生效其实被忽略的字段。
+ * @param {{onDelta?:(d:string)=>void, onCoverage?:(c:object)=>void}} [handlers]
+ */
+export function askPlatformQaStream(body, handlers) {
+  const { scope, ...rest } = body ?? {};
+  return postQaStream(`${BASE}/qa${qs({ scope })}`, rest, handlers);
+}
+
+/**
+ * 我最近的问答留档(跨纪要, 只回当前验签身份本人提过的问题)。
+ *
+ * 工作台那张「我最近的问答留档」卡用它: 问答是**按场次**落在 MeetingQa 里的
+ * (Actor = 提问人), 而这一句要的是"我这个人问过什么", 只能服务端按 Actor 聚合 ——
+ * 前端手上有的是纪要列表, 拿不到逐场的问答, 硬凑就会变成"发 N 个请求只为拼 4 行"。
+ *
+ * @param {{limit?: number}} [query]
+ * @returns {Promise<{items: Array<{question:string, answer:string, askedAt:string,
+ *   refs: Array<{code:string|null, title:string|null, companyKey:string|null}>}>}>
+ *   refs 是该条问答实际召回的纪要(跨纪要提问会命中多篇; 会中单场问答就一篇)。
+ *   工作台的「引用 N 篇」与点击跳转都取 refs[0]。
+ */
+export function listMyQa(query = {}) {
+  return req(`${BASE}/qa-history${qs({ limit: query.limit })}`);
+}
+
+// ---------------- 附件 ----------------
+
+/** 某篇纪要的附件清单 @returns {Promise<{attachments:Array}>} */
+export const listAttachments = (code) => req(`${BASE}/minutes/${encodeURIComponent(code)}/attachments`);
+
+/**
+ * 删附件。`code` 必传: 附件归属只能按「档案号 → 清单」定位, 而那是 gateway 唯一的查询能力
+ * (它没有 id→归属 的反查)。后端一度用进程内 Map 记这个映射, 于是"重启后按 id 删除必坏"——
+ * 跨重启不可靠的进程内状态不该出现在鉴权链路上, 所以宁可让调用方多传一个参数。
+ * 清单接口的每一行都自带 code, 调用处直接从行上取即可。
+ */
+export const deleteAttachment = (id, code) =>
+  req(`${BASE}/attachments/${encodeURIComponent(id)}${qs({ code })}`, { method: "DELETE" });
+
+/** 附件下载: 后端现签一个短时效的 MinIO 地址(同 deleteAttachment 需要 code) */
+export const attachmentDownloadUrl = (id, code) =>
+  req(`${BASE}/attachments/${encodeURIComponent(id)}/download-url${qs({ code })}`);
+
+/**
+ * 取附件直传的预签名地址。**这一步后端已经把 Attachment 元数据登记掉了**, 前端只需
+ * 拿着 uploadUrl 自己 PUT 一次, 不必也没有"上传完成"回调 —— 前端契约里只有一个动作,
+ * 若在签名这步不登记, 客户端 PUT 完没人再告诉服务端, 清单就永远少这一条。
+ * 代价是"签了名但没 PUT"会留下一条 0 字节的死行: 它在清单里可见、可删, 比"文件传上去了
+ * 但清单里没有"的静默丢文件好处理。
+ * 走签名直传而不是经服务端中转, 是因为纪要附件里常有几十 MB 的试验报告, 中转会把
+ * token-service 的内存和超时都拖爆。
+ * @returns {Promise<{uploadUrl:string, method:'PUT', expiresAt:string, attachmentKey:string,
+ *   id:number, code:string, fileName:string, maxBytes:number}>}
+ */
+export const requestAttachmentUploadUrl = ({ code, fileName, size, contentType }) =>
+  req(`${BASE}/attachments/upload-url`, {
+    method: "POST",
+    body: { code, fileName, size, contentType },
+    timeout: 30000,
+  });
+
+// ---------------- 当前身份 ----------------
+
+/**
+ * 我是谁 / 是不是管理员。侧栏要按角色显隐「集团概览」(普通成员看不到全集团数据),
+ * 而 isAdmin 只在服务端由 ADMIN_IDENTITIES + 验签身份推导, 前端不自己判。
+ * 任何 query 传进来服务端都会忽略(否则等于把"我是管理员"交给浏览器说了算)。
+ * @returns {Promise<{identity:string,isAdmin:boolean,role:'admin'|'member',portal:object|null}>}
+ */
+export const getMe = () => req(`${BASE}/me`);
+
+// ---------------- 展示格式化 ----------------
+
+/** 秒 -> m:ss(录音时长胶囊用, 与原型 fmtDur 同口径) */
+export function fmtDur(sec) {
+  const m = Math.floor((sec || 0) / 60);
+  const s = Math.floor((sec || 0) % 60);
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+/**
+ * 时间格式化的**唯一**口径: 先 Date.parse 再取本地字段。
+ *
+ * 为什么不能像早期版本那样直接对字符串 slice(5,16): 服务端下发的是 UTC 时刻
+ * (`2026-09-28T07:17:45.551Z`), 按字面截出来的 07:17 在东八区是**错 8 小时**的墙上时间。
+ * 而旧的「历史会议」页走的是 core/api/recording.js 的 fmtDateTime(解析 + 本地字段),
+ * 于是同一场会在这两个页面会显示成两个时间 —— 这类"哪页是对的"的疑问比晚一天更糟。
+ *
+ * `YYYY-MM-DD`(不带时刻)**必须原样输出**: new Date("2026-09-28") 按 UTC 零点解释,
+ * 再取本地日期会掉回 09-27。没有时刻就没有时区可换算, 不去解析它。
+ */
+const DATE_ONLY = /^(\d{4})-(\d{2})-(\d{2})$/;
+const pad2 = (n) => String(n).padStart(2, "0");
+
+function localParts(iso) {
+  const s = String(iso ?? "").trim();
+  if (!s || s === "null" || s === "0000-00-00T00:00:00.000Z") return null;
+  if (DATE_ONLY.test(s)) return null;
+  const t = new Date(s);
+  if (Number.isNaN(t.getTime())) return null;
+  return { y: t.getFullYear(), mo: pad2(t.getMonth() + 1), d: pad2(t.getDate()), h: pad2(t.getHours()), mi: pad2(t.getMinutes()) };
+}
+
+/** ISO/YYYY-MM-DD[ HH:mm] -> 本地 YYYY-MM-DD(列表与卡片只显示到时/天时用) */
+export function fmtDay(iso) {
+  const s = String(iso ?? "").trim();
+  const only = DATE_ONLY.exec(s);
+  if (only) return s;
+  const p = localParts(s);
+  return p ? `${p.y}-${p.mo}-${p.d}` : s.slice(0, 10) || "—";
+}
+
+/** 原型的 `m.date.slice(5,16)` 口径 -> 本地 MM-DD HH:mm(列表时间列、卡片副行) */
+export function fmtMDHM(iso) {
+  const p = localParts(iso);
+  if (p) return `${p.mo}-${p.d} ${p.h}:${p.mi}`;
+  const s = String(iso ?? "").trim();
+  const only = DATE_ONLY.exec(s);
+  return only ? `${only[2]}-${only[3]}` : s.slice(5, 16) || "—";
+}
+
+/** 同上只到「月-日」(授权动态那种只需要知道是哪天) */
+export function fmtMD(iso) {
+  const p = localParts(iso);
+  if (p) return `${p.mo}-${p.d}`;
+  const s = String(iso ?? "").trim();
+  const only = DATE_ONLY.exec(s);
+  return only ? `${only[2]}-${only[3]}` : s.slice(5, 10) || "—";
+}
+
+/** 同上但保留年份: 详情页抬头/附件时间这类"要能确认是哪一年"的场合(原型 `m.date` 全量) */
+export function fmtYMDHM(iso) {
+  const p = localParts(iso);
+  if (p) return `${p.y}-${p.mo}-${p.d} ${p.h}:${p.mi}`;
+  return String(iso ?? "").trim().replace("T", " ").slice(0, 16) || "—";
+}
+
+/** 月份 '2026-09' -> '9月'(趋势图横轴; 这是**期间标签**不是时刻, 不做时区换算) */
+export const fmtMonth = (m) => `${Number(String(m).slice(5, 7)) || ""}月`;

@@ -1,0 +1,22 @@
+/* 纪要详情页的页面级补丁。
+ *
+ * 为什么不并进 platform.css: 那份是"原型 CSS 的逐行移植件", 且并行的任务正在改它,
+ * 两边同时写就是互相覆盖。CSS 一旦被 import 就是全局的(与 JS 的模块作用域不同),
+ * 所以这里每条规则都挂在 .detail-page 这个只属于本页的根类下。
+ *
+ * 这里只剩"页签布局"一条: 原型问答页签靠内联 style 把卡片拉成 flex 列(第 1585 行),
+ * 而本平台是"打开过的页签常驻挂载、只藏不卸"(见 MinuteDetailPage 的渲染注释),
+ * 内联 display:none 已经由 JS 写在每个 .tab-pane 上。问答浮层(.qa-pop)、留档行
+ * (.qa-i)、播放器(.player/.p-*)、附件行(.file-i)这些样式全在 platform.css 里,
+ * 本页不再补任何 .qa-* 浅色化 —— 就地流式问答已经从这一页移除, 输入框是原生 .inp。
+ */
+
+/* 问答页签的卡片撑出下限高度, 让底部输入条贴到卡片下沿而不是浮在半空(原型 1585 行的
+ * display:flex 内联样式的等价物)。.tab-pane 是"只藏不卸"的页签容器: 隐藏态由行内
+ * display:none 决定, 行内样式优先级高于本文件, 所以这里的 flex 只会作用到当前可见的
+ * 那一屏 —— 不需要再去匹配 [style] 之类的脆弱选择器。 */
+.plf .detail-page .card-flex { display: flex; flex-direction: column; min-height: 460px; }
+.plf .detail-page .card-flex > .card-bd { flex: 1; display: flex; flex-direction: column; }
+.plf .detail-page .card-flex > .card-bd > .tab-pane {
+  flex: 1; display: flex; flex-direction: column; min-height: 0;
+}

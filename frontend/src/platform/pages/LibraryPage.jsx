@@ -1,0 +1,576 @@
+// 纪要管理库(/library) —— 原型 PAGES.library(第 1302-1397 行)+ libFiltered(第 1266-1300 行)
+// 的 React 版。控件顺序、DOM 结构、列宽、文案都逐字照原型, 但有一处**必须**不同:
+//
+// 原型把全库放在一个 JS 数组里, 筛选/排序/分页都是前端数组操作。真实库里没有这个数组
+// —— 行集、总数、权限收敛都在 gateway 的 SQL 里(见 listMinuteRows), 所以这里一个筛选
+// 都不在前端做: 每个条件都翻成 listMinutes 的参数交给服务端, 拿回来的就是当页要渲染的行。
+// 顺手拉全量再本地 filter 的实现方式会同时丢掉真分页与"服务端按身份收敛可见性"这两件事。
+//
+// 状态放在 URL 里(useSearchParams 直读, 不另存一份 useState): 筛选条是这一页的全部状态,
+// 两处存就必然出现"地址栏说一套、页面显示另一套"。刷新/回退/把链接发给同事都直接回到同一屏。
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate, useSearchParams } from "react-router-dom";
+import { Button, DatePicker, Input, Pagination, Select } from "antd";
+import dayjs from "dayjs";
+import { useMinutes } from "../MinutesContext.jsx";
+import { getPlatformStats, listMinutes, listAccessRequests, fmtDur, fmtMDHM } from "../api.js";
+import { PLATFORM_PATHS } from "../routes.jsx";
+import { POPUP_CLASS } from "../antdTheme.js";
+import useResource from "../useResource.js";
+import Icon from "../icons.jsx";
+// Avatar 复用 Tags.jsx 那一份(与会议界面同一套身份色板): 同一个人的头像在会中字幕、
+// 详情页和本页必须是同一个颜色, 在本文件再写一个 ava() 就等于让颜色按页面漂移。
+import { CompanyTag, CategoryTag, Avatar } from "../components/Tags.jsx";
+import { Failed, TableSkeleton } from "../components/PageState.jsx";
+import ScopeChip from "../components/ScopeChip.jsx";
+import "./library.css";
+
+const DEFAULT_SIZE = 10;
+
+/** 空串=不筛。这些默认值同时是"URL 里不该出现的值"(见 patchParams) */
+const DEFAULTS = {
+  q: "", company: "", cat: "", range: "all", from: "", to: "", role: "", vis: "", sort: "date_desc",
+  page: "1", size: String(DEFAULT_SIZE),
+};
+
+/** 时间预设。后端只有 from/to 两个参数(没有 range), 所以预设在这页换算成日期 */
+const RANGE_OPTIONS = [["all", "全部时间"], ["7", "近 7 天"], ["30", "近 30 天"], ["90", "近一季"], ["custom", "自定义…"]];
+
+/**
+ * 与"我"的关系(role 由服务端按验签身份判定, 前端不自报身份)。
+ *
+ * 服务端只有 host / mine / pending 三档(gateway 的 buildMinuteScopeSql 就这三个 role 分支)。
+ * 原型那三枚 chip 是 host / attendee / req, 其中 **req(我申请的)后端没有对应分支** ——
+ * 那需要"按 AccessRequest 反查纪要"这一维, 行集 SQL 里没有。按"筛选一律在服务器做"的铁律,
+ * 前端不自己拼这个集合, 所以这一枚只做两件事: 显示服务端给的计数, 点击跳到它的真实归属页
+ * grants?tab=mine。代价是"我申请的"不能与可见性/时间等条件叠加筛选; 好处是不会出现
+ * "chip 说有 12 篇、点进去列表按当页行集本地过滤出 3 篇"这种两套口径。
+ */
+const ROLE_TIPS = {
+  host: "会议由我主持，纪要正文通常可修订",
+  mine: "我在该场参会名单内（主持或列席）",
+  pending: "尚未建档，或建了档但公司/类别分区还没确认",
+};
+
+/** URL 里 role 的合法值 = 服务端真有的那三档, 与上面 ROLE_TIPS 同源, 避免两处漂移 */
+const ROLES = Object.keys(ROLE_TIPS);
+
+const pad2 = (n) => String(n).padStart(2, "0");
+const dayStr = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+
+/**
+ * 近 N 天 → 起止日期(含今天)。
+ * 只给 YYYY-MM-DD 不给时刻: token-service 的 toMs() 会把裸日期按北京时间解释,
+ * 并把 to 自动补到当天 23:59:59 —— 这里再补一次就成了两次偏移。
+ */
+function presetBounds(days) {
+  const end = new Date();
+  const start = new Date(end.getTime() - (days - 1) * 86400000);
+  return { from: dayStr(start), to: dayStr(end) };
+}
+
+/**
+ * 「部分录音」的判定。原型有 m.audioFrom(录音中途开启的时刻)可以直接问; 真实数据里
+ * 只有 audioSec(混音录音累计秒)与 durationMin(会议墙钟分钟), 只能倒推:
+ * 录音时长不足会议时长的 90% 就当"没录全"。留 10% 而不是按 1.0 判, 是给分段录音、
+ * 首尾各差几秒的正常抖动留余量 —— 卡 100% 会把几乎全程的录音都误报成"部分录音"。
+ */
+const isPartialAudio = (audioSec, durationMin) => durationMin > 0 && audioSec < durationMin * 60 * 0.9;
+
+/** 我对某篇的查阅申请状态(原型 reqSt / reqPill, 第 1312-1318 行) */
+const REQ_ST = {
+  pending: ["等待处理", "#b06c0f", "#f2d9b3"],
+  approved: ["已批准", "#0c8a43", "#bfe6cd"],
+  rejected: ["已拒绝", "#d9363e", "#d9363e33"],
+};
+
+function ReqPill({ status }) {
+  const [label, color, border] = REQ_ST[status] || ["未知", "#a8b1c2", "#dfe4ec"];
+  return (
+    <span
+      className="pill"
+      style={{ fontSize: "10.5px", padding: "1px 6px", color, borderColor: border, background: "transparent" }}
+      title="我的查阅申请状态"
+    >
+      {label}
+    </span>
+  );
+}
+
+/** 表格列宽(骨架行要用同一组宽度，否则加载完那一瞬间整表会横向抖一下) */
+const COLS = [
+  { k: "code", t: "会议编号", w: 134 },
+  { k: "title", t: "会议主题", w: 310 },
+  { k: "company", t: "公司", w: 80 },
+  { k: "cat", t: "类别", w: 72 },
+  { k: "date", t: "会议时间", w: 94 },
+  { k: "host", t: "主持人", w: 60 },
+  { k: "att", t: "出席人员", w: 88 },
+  { k: "assets", t: "音频资产", w: 98 },
+  { k: "ops", t: "操作", w: 58 },
+];
+
+/** 出席人员列：前 3 个头像 + 悬停全名单(原型第 1372-1376 行那一坨的 React 版) */
+function AttendeeCell({ row }) {
+  if (row.vis === "meta") {
+    return <span className="pill" style={{ color: "#a8b1c2" }}><Icon name="lock" />受保护</span>;
+  }
+  const atts = row.attendees ?? [];
+  // 降级路径：名单没给(旧后端未返回这一列，或那篇确实没登记参会人)时只报人数 ——
+  // 悬停浮层若渲染成空壳，看着像"名单被藏起来了"，而那正是上锁才该有的观感。
+  // 一个人都没有时给破折号而不是"0": 未建档的场次从没登记过参会名单, 那个 0 是
+  // "我们不知道", 不是"这场会没人参加" —— 后者会被读成数据坏了。
+  if (!atts.length) return row.attendeeCount ? <span className="pill">{row.attendeeCount}</span> : <span className="muted">—</span>;
+  const extra = atts.length - Math.min(3, atts.length);
+  return (
+    <span className="att-hold">
+      <span className="row" style={{ gap: 0 }}>
+        {atts.slice(0, 3).map((a, i) => (
+          <span key={`${a.name}-${i}`} style={{ marginRight: -6, border: "2px solid #fff", borderRadius: "50%" }}>
+            <Avatar name={a.name} size={20} />
+          </span>
+        ))}
+        {extra > 0 ? (
+          <span className="pill" style={{ marginLeft: 9, fontSize: "10.5px", padding: "1px 5px" }}>+{extra}</span>
+        ) : null}
+      </span>
+      <span className="att-pop">
+        <span className="ap-hd">出席人员 · {atts.length} 人</span>
+        {atts.map((a, i) => (
+          <span className="ap-i" key={`pop-${a.name}-${i}`}>
+            <Avatar name={a.name} size={16} />
+            {a.name}
+            {a.role === "host" ? <span className="role">主持人</span> : null}
+          </span>
+        ))}
+      </span>
+    </span>
+  );
+}
+
+/** 音频资产列的四种状态(原型第 1377-1384 行)：上锁 / 有转写 / 录音(全程或部分) / 无录音 */
+function AudioCell({ row }) {
+  const meta = row.vis === "meta";
+  const partial = !meta && isPartialAudio(row.audioSec, row.durationMin);
+  return (
+    <div className="row" style={{ gap: 5, flexWrap: "wrap" }}>
+      {meta ? <span className="pill" style={{ color: "#a8b1c2" }}><Icon name="lock" />受保护</span> : null}
+      {!meta && row.transcriptCount ? <span className="pill"><Icon name="mic" />{row.transcriptCount}</span> : null}
+      {!meta && row.audioSec ? (
+        partial ? (
+          <span
+            className="pill"
+            style={{ color: "#b06c0f", borderColor: "#f2d9b3", background: "var(--orange-s)" }}
+            title={`录音中途开启，仅覆盖会议末段 ${Math.round(row.audioSec / 60)} 分钟`}
+          >
+            {Math.round(row.audioSec / 60)}′ / {row.durationMin}′
+          </span>
+        ) : (
+          <span className="pill"><Icon name="audio" />{fmtDur(row.audioSec)}</span>
+        )
+      ) : null}
+      {!meta && !row.audioSec ? (
+        <span className="pill" style={{ color: "#a8b1c2", borderColor: "#dfe4ec" }} title="本会议未开启混音录音">
+          <Icon name="audio" />无录音
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+/** 行上的三种角标：只描述"这篇处于什么状态"，不参与任何权限判断 */
+function RowBadges({ row }) {
+  const pending = !row.code || !row.companyKey || !row.categoryKey;
+  const gen = row.genStatus;
+  const notGenerated = !!gen && gen !== "ready";
+  if (!pending && !notGenerated && row.visibility !== "restricted") return null;
+  return (
+    <>
+      {pending ? (
+        <span className="pill" style={{ fontSize: "10.5px", padding: "1px 6px", color: "#b06c0f", borderColor: "#f2d9b3", background: "var(--orange-s)" }} title="尚未建档，或公司/类别分区未确认">待归档</span>
+      ) : null}
+      {row.visibility === "restricted" ? (
+        <span className="pill" style={{ fontSize: "10.5px", padding: "1px 6px", color: "#d9363e", borderColor: "#f3c8cb", background: "var(--red-s)" }} title="涉密会议：非参会人完全不可见，也不在接受查阅申请之列">涉密</span>
+      ) : null}
+      {notGenerated ? (
+        <span className="pill" style={{ fontSize: "10.5px", padding: "1px 6px" }} title={`正文生成状态：${gen}`}>
+          {gen === "running" ? "生成中" : gen === "pending" ? "未生成" : "生成失败"}
+        </span>
+      ) : null}
+    </>
+  );
+}
+
+export default function LibraryPage() {
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const { scope, setScope, companies, categories, companyOf, categoryOf } = useMinutes();
+
+  // 筛选状态一律从 URL 读(单一事实源)；只有关键词是本地草稿 —— 它要边打字边显示，
+  // 而每敲一个字符就改一次地址栏会把历史记录刷爆，也来不及防抖。
+  // company / sort / size 三项原型没有控件, 但仍从 URL 解析: 概览页下钻、工作台 KPI 卡
+  // 这些深链会带它们进来, 只是不再渲染成可编辑的入口。
+  const f = useMemo(() => {
+    const raw = (k) => {
+      const v = searchParams.get(k);
+      return v === null ? DEFAULTS[k] : v;
+    };
+    // 工作台的 KPI 卡深链用的是 ?tab=host(routes.jsx 里约定的别名)，在这里归一成 role。
+    // 白名单只有服务端真有的那三档：链接里出现过 role=req(原型有、后端没有)这类值时，
+    // 宁可当成没筛，也不要让"全部纪要"那枚 chip 亮着却什么都没筛出来。
+    const legacyTab = searchParams.get("tab");
+    const pickRole = (v) => (ROLES.includes(v) ? v : "");
+    const role = pickRole(raw("role")) || pickRole(legacyTab);
+    return {
+      q: raw("q"), company: raw("company"), cat: raw("cat"), range: raw("range"),
+      from: raw("from"), to: raw("to"), role, vis: raw("vis"), sort: raw("sort"),
+      page: Math.max(1, Number(raw("page")) || 1), size: Math.min(200, Number(raw("size")) || DEFAULT_SIZE),
+    };
+  }, [searchParams]);
+
+  const patchParams = useCallback((patch, { replace = false } = {}) => {
+    const next = new URLSearchParams(searchParams);
+    // tab= 是入站别名，出站链接统一只写 role= —— 留着它会出现"tab=host 与 role=mine 并存"
+    // 这种自相矛盾且没人能看懂的链接
+    next.delete("tab");
+    for (const [k, v] of Object.entries(patch)) {
+      const s = v === undefined || v === null ? "" : String(v);
+      if (s === "" || s === DEFAULTS[k]) next.delete(k);
+      else next.set(k, s);
+    }
+    // 改了任何筛选条件都回第 1 页(patch 里没显式给 page 时)；第 1 页本身不写进地址栏
+    if (!("page" in patch)) next.delete("page");
+    setSearchParams(next, { replace });
+  }, [searchParams, setSearchParams]);
+
+  // 链接里带的 ?scope= 只在挂载时认一次(筛选条里的「数据范围」切换器才是这个状态的常驻入口)。
+  // 不做双向同步：两处互相回写会出现"切了范围又被 URL 拽回去"的乒乓。
+  const scopeApplied = useRef(false);
+  useEffect(() => {
+    if (scopeApplied.current) return;
+    scopeApplied.current = true;
+    const want = searchParams.get("scope");
+    if (want && want !== scope && companies.some((c) => c.key === want)) setScope(want);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [companies]);
+
+  const [qDraft, setQDraft] = useState(f.q);
+  // URL 变了(浏览器回退、同事发来的链接)就把输入框对齐过去；
+  // 防抖落进 URL 后 f.q 与 qDraft 相等，这里的同值 setState 会被 React 直接跳过。
+  useEffect(() => { setQDraft(f.q); }, [f.q]);
+  useEffect(() => {
+    if (qDraft === f.q) return undefined;
+    const t = setTimeout(() => patchParams({ q: qDraft }, { replace: true }), 500);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [qDraft]);
+
+  const bounds = useMemo(() => {
+    if (f.range === "custom") return { from: f.from, to: f.to };
+    if (f.range === "all") return { from: "", to: "" };
+    return presetBounds(Number(f.range));
+  }, [f.range, f.from, f.to]);
+
+  const query = useMemo(() => ({
+    scope,
+    page: f.page,
+    pageSize: f.size,
+    q: f.q,
+    company: f.company,
+    cat: f.cat,
+    role: f.role,
+    vis: f.vis,
+    from: bounds.from,
+    to: bounds.to,
+    sort: f.sort,
+  }), [scope, f.page, f.size, f.q, f.company, f.cat, f.role, f.vis, bounds.from, bounds.to, f.sort]);
+
+  // deps 用序列化后的键：useResource 把 deps 直接摊进 useEffect，传对象每次渲染都是新引用
+  const res = useResource(() => listMinutes(query), [JSON.stringify(query)]);
+  const rows = res.data?.rows ?? [];
+  const total = Number(res.data?.total ?? 0);
+  const pages = Math.max(1, Math.ceil(total / f.size));
+  const loading = res.loading && !res.data;
+
+  // 卡头那几枚 chip 的计数(原型 hostN / mineAll.length - hostN / reqN)。
+  // 与工作台同一份 /stats 口径, 不在这里数当页的行 —— 数当页会得到"最多 10"的假数。
+  const stats = useResource(() => getPlatformStats({ scope }), [scope]);
+  const mine = stats.data?.mine ?? {};
+  const hostN = Number(mine.hostTotal ?? 0);
+  const attendN = Math.max(0, Number(mine.attendedTotal ?? 0) - hostN);
+  const reqN = Number(stats.data?.requests?.mineTotal ?? 0);
+  const pendingN = Number(stats.data?.pendingArchived ?? 0);
+
+  // 「我对这篇申请过没有」的客观状态(标题后那枚 pill)。只拉我发起的前 50 条建一张
+  // code -> status 的表；服务端按"待批优先、创建时间倒序"返回, 所以第一次出现的那条
+  // 就是要展示的状态。这是**标注**而不是筛选, 所以不参与 listMinutes 的参数。
+  const myReqs = useResource(() => listAccessRequests({ mine: true, pageSize: 50 }), []);
+  const reqStatusByCode = useMemo(() => {
+    const map = new Map();
+    for (const r of myReqs.data?.rows ?? []) {
+      if (r.code && !map.has(r.code)) map.set(r.code, r.status);
+    }
+    return map;
+  }, [myReqs.data]);
+
+  const filtered = !!(f.q || f.company || f.cat || f.role || f.vis || f.range !== "all");
+
+  const toggleRole = (role) => patchParams({ role: f.role === role ? "" : role });
+
+  /** chip 顺序照原型(host / attendee / req)再加我们的「待归档」；req 见 ROLE_TIPS 上方注释 */
+  const chips = [
+    { key: "host", role: "host", tip: ROLE_TIPS.host, label: `我主持的 ${hostN}` },
+    { key: "mine", role: "mine", tip: ROLE_TIPS.mine, label: `我参与的 ${attendN}` },
+    {
+      key: "req",
+      to: `${PLATFORM_PATHS.grants}?tab=mine`,
+      tip: "我发起过跨公司查阅申请的纪要 · 批准后长期有效（跳转到查阅授权页的「我发起的申请」）",
+      label: `我申请的 ${reqN}`,
+    },
+    { key: "pending", role: "pending", tip: ROLE_TIPS.pending, label: `待归档 ${pendingN}` },
+  ];
+
+  /**
+   * 行点击 → 详情。
+   * 待归档那行的 code 是 null(存量会议从未建档)，但网关定位单篇的钥匙有三种
+   * (Code / Minute.Id / Meeting.Id，见 sqlServerStore 的 minuteKeyWhere)，
+   * 所以退一步用 meetingId 当路径参数照样能打开 —— 不必把用户丢回旧历史页。
+   */
+  const openRow = (row) => navigate(PLATFORM_PATHS.minute(row.code ?? row.meetingId));
+
+  return (
+    <div className="page lib-page">
+      {/* ---------- 筛选条(原型 1320-1341)：控件顺序严格照原型，没有排序、没有公司下拉、
+              没有「清空筛选」—— 公司维度由卡头前的 ScopeChip 承担，这里再来一个下拉会出现
+              「范围=士兰集成 而公司筛了另一家」的自相矛盾 ---------- */}
+      <div className="card" style={{ marginBottom: 14 }}>
+        <div className="card-bd" style={{ padding: "13px 16px" }}>
+          <div className="toolbar">
+            <Input
+              className="gsearch"
+              // 原型的 .gsearch 是"绝对定位一个放大镜 + 裸 input", antd 的 prefix 就是这件事
+              // 的正规版本; allowClear 顺手替掉了原型里根本没有的「清空筛选」按钮。
+              // 高度/浅底/圆角由 platform.css 的 `.gsearch.ant-input-affix-wrapper` 按原型定(34)
+              style={{ width: 250 }}
+              prefix={<Icon name="search" />}
+              placeholder="标题 / 编号 / 关键词 / 出席人"
+              value={qDraft}
+              allowClear
+              onChange={(e) => setQDraft(e.target.value)}
+              // 回车立刻查：防抖窗口只有 500ms，但对"我已经打完了"的人来说 500ms 也是卡
+              onPressEnter={() => patchParams({ q: qDraft })}
+              onClear={() => patchParams({ q: "" })}
+            />
+            <ScopeChip />
+            <Select
+              value={f.vis}
+              onChange={(v) => patchParams({ vis: v })}
+              popupClassName={POPUP_CLASS}
+              popupMatchSelectWidth={false}
+              options={[
+                { value: "", label: "全部可见" },
+                { value: "full", label: "仅可读正文" },
+                { value: "meta", label: "仅上锁的目录" },
+              ]}
+            />
+            <Select
+              value={f.cat}
+              onChange={(v) => patchParams({ cat: v })}
+              popupClassName={POPUP_CLASS}
+              popupMatchSelectWidth={false}
+              options={[
+                { value: "", label: "全部类别" },
+                ...categories.map((c) => ({ value: c.key, label: c.name })),
+              ]}
+            />
+            <Select
+              style={{ minWidth: 112 }}
+              value={f.range}
+              popupClassName={POPUP_CLASS}
+              popupMatchSelectWidth={false}
+              options={RANGE_OPTIONS.map(([v, n]) => ({ value: v, label: n }))}
+              onChange={(v) => {
+                // 离开"自定义"要连起止一起清掉：留着 from/to 会让下一次切回自定义时
+                // 显示一对没人选过的旧日期，而它们仍在参与筛选
+                patchParams({ range: v, ...(v === "custom" ? {} : { from: "", to: "" }) });
+              }}
+            />
+            {f.range === "custom" ? (
+              <span className="row" style={{ gap: 6, alignItems: "center", flex: "0 0 auto" }}>
+                <DatePicker
+                  size="small"
+                  style={{ width: 128 }}
+                  allowClear={false}
+                  popupClassName={POPUP_CLASS}
+                  format="YYYY-MM-DD"
+                  placeholder="开始日期"
+                  value={f.from ? dayjs(f.from) : null}
+                  onChange={(_, s) => patchParams({ from: typeof s === "string" ? s : "" })}
+                />
+                <span className="muted" style={{ fontSize: "11.8px" }}>至</span>
+                <DatePicker
+                  size="small"
+                  style={{ width: 128 }}
+                  allowClear={false}
+                  popupClassName={POPUP_CLASS}
+                  format="YYYY-MM-DD"
+                  placeholder="结束日期"
+                  value={f.to ? dayjs(f.to) : null}
+                  onChange={(_, s) => patchParams({ to: typeof s === "string" ? s : "" })}
+                />
+              </span>
+            ) : null}
+          </div>
+        </div>
+      </div>
+
+      {/* ---------- 清单(原型 1343-1394) ---------- */}
+      <div className="card">
+        <div className="card-hd" style={{ flexWrap: "wrap", rowGap: 6 }}>
+          <h3>纪要清单</h3>
+          {chips.map((c) => {
+            const act = () => (c.to ? navigate(c.to) : toggleRole(c.role));
+            return (
+              <span
+                key={c.key}
+                role="button"
+                tabIndex={0}
+                title={c.tip}
+                className={`chip${c.role && f.role === c.role ? " on" : ""}`}
+                onClick={act}
+                onKeyDown={(e) => { if (e.key === "Enter") act(); }}
+              >
+                {c.label}
+              </span>
+            );
+          })}
+          {f.role ? (
+            <span
+              role="button"
+              tabIndex={0}
+              className="chip"
+              onClick={() => patchParams({ role: "" })}
+              onKeyDown={(e) => { if (e.key === "Enter") patchParams({ role: "" }); }}
+            >
+              <span className="dot" style={{ background: "#8d97a8" }} />全部纪要
+            </span>
+          ) : null}
+          <span className="sp" />
+          <Button size="small" type="primary" onClick={() => navigate(PLATFORM_PATHS.newMeeting)}>
+            <Icon name="cam" />发起会议
+          </Button>
+        </div>
+
+        <div className="card-bd" style={{ padding: 0 }}>
+          {/* overflow:visible 是必须的(原型 1352): 出席人员的悬停名单是个绝对定位浮层,
+              而 .tw 默认 overflow-x:auto —— 会连自己的滚动容器外的东西一并裁掉 */}
+          <div className="tw" style={{ overflow: "visible" }}>
+            <table className="tbl" style={{ tableLayout: "fixed" }}>
+              <thead>
+                <tr>
+                  {COLS.map((c) => <th key={c.k} style={{ width: c.w }}>{c.t}</th>)}
+                </tr>
+              </thead>
+              <tbody>
+                {loading ? (
+                  <TableSkeleton cols={COLS.map((c) => c.w)} rows={Math.min(f.size, 8)} />
+                ) : res.error ? (
+                  <tr>
+                    <td colSpan={COLS.length} style={{ border: "none" }}>
+                      <Failed error={res.error} onRetry={res.reload} text="纪要列表加载失败" />
+                    </td>
+                  </tr>
+                ) : rows.length ? rows.map((row) => {
+                  const meta = row.vis === "meta";
+                  const key = row.code ?? `m-${row.meetingId}`;
+                  const reqSt = row.code ? reqStatusByCode.get(row.code) : undefined;
+                  return (
+                    <tr key={key} className={`clk${meta ? " mrow" : ""}`} onClick={() => openRow(row)}
+                      title={meta ? "仅目录可见，点开可查看申请入口" : undefined}>
+                      <td className="mono" style={{ whiteSpace: "nowrap" }}>{row.code || <span className="muted">未编号</span>}</td>
+                      <td>
+                        <div style={{ fontWeight: 500, lineHeight: 1.45 }}>
+                          {row.title || "（未命名会议）"}{" "}
+                          <RowBadges row={row} />
+                          {meta ? <span className="lock" title="仅目录可见，正文需申请查阅"><Icon name="lock" /></span> : null}
+                          {/* 原型只在 role=req 筛选下画这枚 pill；后端没有那一档、chip 改成了
+                              跳转，所以这里在所有行上按映射画它 —— 它是「我对这篇申请过没有」的
+                              客观状态，本来就不该依赖某个筛选条件才出现 */}
+                          {reqSt ? <ReqPill status={reqSt} /> : null}
+                        </div>
+                        {/* meta 行到此为止：关键词是正文的压缩，后端给了也不渲染 */}
+                        {meta ? (
+                          <div style={{ fontSize: 11, color: "#a8b1c2", marginTop: 4 }}>你未出席本次会议，正文、转写与录音已上锁</div>
+                        ) : (row.keywords?.length ? (
+                          <div className="row" style={{ gap: 6, marginTop: 4, flexWrap: "wrap" }}>
+                            {row.keywords.slice(0, 3).map((k) => (
+                              <span key={k} style={{ fontSize: "10.8px", color: "var(--t3)", background: "var(--panel-2)", border: "1px solid var(--line-2)", borderRadius: 4, padding: "0 5px" }}>{k}</span>
+                            ))}
+                          </div>
+                        ) : null)}
+                      </td>
+                      <td><CompanyTag companyOf={companyOf} k={row.companyKey} /></td>
+                      <td><CategoryTag categoryOf={categoryOf} k={row.categoryKey} /></td>
+                      <td className="num" style={{ whiteSpace: "nowrap" }}>{fmtMDHM(row.startedAt)}</td>
+                      <td>{row.hostName || "—"}</td>
+                      <td><AttendeeCell row={row} /></td>
+                      <td><AudioCell row={row} /></td>
+                      <td onClick={(e) => e.stopPropagation()}>
+                        {/* meta 行这里就是一个破折号：「申请查阅」是详情页 lockPanel 的职责，
+                            列表上摆按钮会出现两个入口、两套审批前状态 */}
+                        {meta ? (
+                          <span className="muted" style={{ fontSize: "11.6px" }}>—</span>
+                        ) : (
+                          <button type="button" className="ask-btn" title="跳到本篇纪要的问答留档直接提问"
+                            onClick={() => navigate(`${PLATFORM_PATHS.minute(row.code ?? row.meetingId)}?tab=qa`)}>
+                            <Icon name="ai" />提问
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                }) : (
+                  <tr>
+                    <td colSpan={COLS.length} style={{ border: "none" }}>
+                      {/* 两种空态必须分开说：「库里没有」是事实，「筛得太严」是可以自救的提示。
+                          这里不放"清空筛选"按钮 —— 筛选条里已经没有这个控件了 */}
+                      <div className="empty">
+                        {filtered || f.sort !== DEFAULTS.sort ? (
+                          <>没有符合条件的纪要{f.q ? <>（关键词「{f.q}」）</> : null}</>
+                        ) : (
+                          "纪要库里还没有内容。散会后 AI 会自动生成并归档，无需人工建档。"
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        {/* 分页条(原型 1390-1394 的文案留在左边) + antd Pagination 作控件。
+            不显示「每页条数」：原型 LIBSIZE 是常量 10，能改条数就等于多一个没人要的口径。 */}
+        <div className="card-bd" style={{ borderTop: "1px solid var(--line-2)", padding: "11px 16px" }}>
+          <div className="row" style={{ gap: 9 }}>
+            <span className="muted" style={{ fontSize: "11.8px" }}>
+              共 {total} 篇 · 第 {f.page} / {pages} 页
+            </span>
+            <span className="sp" />
+            <Pagination
+              size="small"
+              current={f.page}
+              total={total}
+              pageSize={f.size}
+              disabled={!!res.error}
+              showSizeChanger={false}
+              showQuickJumper={false}
+              responsive={false}
+              onChange={(p) => patchParams({ page: p })}
+            />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

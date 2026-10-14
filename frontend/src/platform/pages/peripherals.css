@@ -1,0 +1,209 @@
+/* 平台外围页面的补充样式: AI 跨纪要检索 / 集团概览 / 查阅授权 / 发起会议弹窗
+ *
+ * 为什么不并进 platform.css: 那份是"原型 CSS 的逐行移植件"(选择器与原型 HTML 对得上),
+ * 混入原型没有的布局类之后, 照着原型改页面的人就分不清哪条来自原型、哪条是后加的。
+ * 这里只放两类东西: ①复用会中问答组件时必须的浅色化中和; ②这三页特有的布局与零碎。
+ *
+ * 作用域与 platform.css 一致(全部挂在 .plf 下)。antd 弹层渲染在 document.body、
+ * 在 .plf 之外, 用到本文件类的 Modal 必须显式 className="plf"(见各详情页的弹层用法)。
+ */
+
+/* ---------- ① 把会议界面的设计令牌映射到平台浅色板 ----------
+ *
+ * QaComposer / QaWelcome / Markdown 属于**会中深色面板**, 它们的颜色一律写成
+ * index.css :root 里的 var(--fg)/--muted/--border/--accent。平台按项目规则复用同一套
+ * 组件(问答交互只允许存在一处实现), 但这些变量在 .plf 子树里仍解析成深色值 ——
+ * 症状是"输入框白底白字、快捷按钮灰底白字", 而且只在平台出现, 极易被误判成组件坏了。
+ * 在 .plf 上重映射一次, 比给每个类补一条覆盖不容易漏(共享组件以后新增类也自动生效)。
+ *
+ * 只影响 .plf 子树: 会议室/入会页不在 .plf 内, 仍是原来的深色。
+ * --panel / --panel-2 / --bg 已由 platform.css 定义, 这里刻意不再重复(谁生效取决于
+ * import 顺序, 同一个文件里两处定义同名变量是最难查的一类自伤)。
+ */
+.plf {
+  --fg: var(--t1);        /* 共享组件的正文色 */
+  --muted: var(--t3);     /* 占位符、副标、次要文字 */
+  --border: var(--line);  /* 控件描边 */
+  --hover: rgba(22, 80, 230, .07);
+  --accent: var(--pri);   /* 强调色收敛到平台主蓝: 保留青蓝渐变描边但不再串会议配色 */
+  --warn: #b06c0f;        /* index.css 的 #f2c94c 是给黑底的, 白底上近乎读不出 */
+}
+
+/* 深色板上"半透明黑"堆出来的层次, 在白底上会变成脏灰块 —— 这几处只能逐个显式改 */
+.plf .qa-composer { padding: 0; }
+.plf .qa-quick { background: #fff; border-color: var(--line); color: var(--t1); }
+.plf .qa-quick:hover:not(:disabled) { border-color: var(--pri-b); background: var(--pri-s); }
+.plf .qa-quick-off { background: var(--panel-2); border-style: dashed; color: var(--t3); }
+/* index.css 给发送钮配的是"亮青底 + 近黑字", 换成主蓝后必须是白字才够对比度 */
+.plf .qa-send:not(:disabled) { background: var(--pri); color: #fff; }
+.plf .qa-send:not(:disabled):hover { background: var(--pri-d); }
+.plf .qa-slash { background: #fff; border-color: var(--line); box-shadow: var(--sd-lg); }
+/* 覆盖范围提示在暗色面板里按 92% 收着(气泡右侧留白), 平台的卡片本身就是宽度上限 */
+.plf .qa-coverage-note { max-width: 100%; }
+
+/* ---------- ② AI 跨纪要检索 ----------
+ * 这一页只有一个卡片(与原型 PAGES.ai 同形状: 聊天流 + 「试试」+ 输入卡), 撑满可视区
+ * 交给 platform.css 的 .view.fill。这里只剩两条原型 DOM 兜不住的小事。
+ */
+/* ⚠️ 选择器必须把 .card-bd 一起写上: 这个节点同时带 `card-bd`(platform.css 里
+ * `.plf .card-bd{padding:16px}` 是 (0,2,0)), 只写 `.plf .ai-chat` 同为 (0,2,0) ——
+ * 谁生效取决于两份文件的 import 顺序, 实测被 platform.css 顶掉、内衬停在 16/16。
+ * 原型 1650 行给的是 padding:14px 18px。
+ * chat-log 的 padding-top 也不再改: 原型 343 行本来就是 6px, 之前压到 2 是在补
+ * 上面那个失效的 16/16, 根因修掉后它就多余了。 */
+.plf .card-bd.ai-chat { padding: 14px 18px; }
+/* 「试试」的 chips 装的是本人问过的原句, 长度不可控: 限宽省略, 否则一排能把输入卡挤没 */
+.plf .ai-suggest .chip { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; }
+/* 回答里引用的档案号: 点击进详情(出处可溯是这一页存在的理由, 不能只把编号写成灰字) */
+.plf .cite a { cursor: pointer; }
+.plf .cov-line { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 7px; }
+
+/* ---------- ③ 集团概览 ---------- */
+.plf .ovf-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+/* 原型给 range select 的是内联 width:126px(两枚日期输入框另有 148px, 由 JSX 内联给) */
+.plf .ovf-tools .inp { width: 126px; }
+/* 公司横向对比表里"未确认分区"那一行: 它不是一家公司, 用中性色并给一句解释, 别让它
+   看起来像统计出错(概览突然多出一大块没人认领的数是会被当 bug 报的) */
+.plf .row-unconfirmed td { background: #fbfbfd; }
+.plf .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: 0 0 8px; }
+
+/* ---------- ④ 查阅授权 ---------- */
+.plf .g-user {
+  display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto;
+  background: var(--pri); color: #fff; border-radius: 14px;
+  padding: 3px 10px 3px 4px; font-size: 11.8px; font-weight: 600;
+}
+.plf .g-user .ini {
+  width: 20px; height: 20px; border-radius: 50%; background: rgba(255, 255, 255, .22);
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 10px; font-weight: 700; flex: 0 0 20px;
+}
+.plf .gcard .gt a { color: inherit; }
+.plf .g-tabs { padding: 0 14px; }
+
+/* ---------- ⑤ 发起会议页(NewMeetingPage)与表单零碎类 ---------- */
+.plf .field-err { font-size: 11.5px; color: var(--red); }
+.plf .att-editor {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-height: 32px;
+  border: 1px solid var(--line); border-radius: 7px; background: #fff; padding: 4px 7px;
+}
+.plf .att-editor:focus-within { border-color: var(--pri-b); box-shadow: 0 0 0 3px var(--pri-s); }
+.plf .att-editor .chip { height: 22px; cursor: default; }
+.plf .att-x {
+  border: none; background: none; cursor: pointer; color: inherit; opacity: .6;
+  font-size: 13px; line-height: 1; padding: 0 0 0 2px;
+}
+.plf .att-x:hover { opacity: 1; }
+.plf .att-input { flex: 1; min-width: 96px; border: none; background: none; height: 22px; font-size: 12.6px; }
+.plf .att-input:focus { outline: none; box-shadow: none; }
+/* 房间号是"自动生成、只读"的展示栏: 去掉输入框的可编辑观感, 但保留等宽字体 */
+.plf input.inp[readonly] { background: var(--panel-2); color: var(--t2); cursor: default; }
+
+/* ---------- ⑥ 发起会议页(NewMeetingPage)的亮色玻璃卡 ----------
+ * 视觉语言照搬入会页的 .pj-card(见 index.css): 玻璃卡 + 顶部受光高光线 + 大圆角控件 +
+ * 渐变主按钮。差别只在配色 —— 那套是给深空底写的(半透明黑 + 白描边), 这里翻成亮色:
+ * 卡底用不透明白的渐变 + 白描边, 控件描边改用深色低透明度, 否则白底上描边会消失。
+ * 背景极光与居中布局不在这里, 在 platform.css 的「亮底极光」段(.main-light/.view-light)。
+ */
+.plf .page.nm-page { width: 680px; max-width: 100%; }
+.plf .nm-card {
+  position: relative;
+  padding: 30px 30px 24px;
+  border: 1px solid rgba(255, 255, 255, .85);
+  border-radius: 20px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, .92), rgba(255, 255, 255, .74));
+  backdrop-filter: blur(18px) saturate(1.35);
+  -webkit-backdrop-filter: blur(18px) saturate(1.35);
+  box-shadow:
+    0 24px 64px rgba(23, 43, 99, .13),
+    0 2px 8px rgba(23, 43, 99, .05),
+    inset 0 1px 0 rgba(255, 255, 255, .9);
+  overflow: hidden;
+  animation: nm-in .4s cubic-bezier(.2, .7, .3, 1) both;
+}
+/* 顶部一道光沿卡边缓慢横扫。入会页同位置是静止的高光线: 亮底上静止的那条几乎看不见,
+   改成走动的反而读得出"玻璃在受光"。卡本身 overflow:hidden, 不会因此多出滚动区。 */
+.plf .nm-card::before {
+  content: "";
+  position: absolute;
+  top: 0; left: -42%; width: 42%; height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(0, 164, 224, .9), rgba(106, 63, 209, .6), transparent);
+  animation: nm-sweep 7s ease-in-out infinite;
+}
+@keyframes nm-in { from { opacity: 0; transform: translateY(12px) scale(.985); } to { opacity: 1; transform: none; } }
+@keyframes nm-sweep { from { transform: translateX(0); } to { transform: translateX(340%); } }
+
+.plf .nm-head { display: flex; align-items: center; gap: 13px; }
+.plf .nm-logo { width: 42px; height: auto; object-fit: contain; flex-shrink: 0; }
+.plf .nm-heading h1 { font-size: 21px; font-weight: 700; letter-spacing: .5px; color: var(--t1); }
+.plf .nm-heading p { margin-top: 1px; font-size: 12.5px; color: var(--t3); }
+.plf .nm-sep { height: 1px; margin: 17px 0 16px; background: linear-gradient(90deg, rgba(21, 27, 43, .12), rgba(21, 27, 43, .02)); }
+
+/* 栅格本身沿用 platform.css 的 .fm(一行两列), 这里只把行距放宽一档 */
+.plf .nm-card .fm { gap: 15px 13px; }
+.plf .nm-card .fm label { font-size: 11.8px; font-weight: 600; letter-spacing: .3px; color: var(--t2); }
+.plf .nm-card .nm-req { color: var(--red); font-style: normal; }
+
+/* 控件大一档: 主题的 controlHeight 是 32(为密集表格定的), 这一屏只有一张卡, 32 高的
+   控件配 20px 圆角的卡片显得小气。⚠️ 不动 antd 的 hover/focus 配色 —— 那是 token 管的
+   (见 antdTheme.js 的 colorPrimary), 在这里硬写青蓝会和其它页的焦点态分成两套。 */
+.plf .nm-card .ant-input,
+.plf .nm-card .ant-select-single .ant-select-selector {
+  height: 42px;
+  border-radius: 11px;
+  background: rgba(255, 255, 255, .8);
+  border-color: rgba(21, 27, 43, .13);
+  font-size: 14px;
+}
+.plf .nm-card textarea.ant-input { height: auto; padding: 10px 11px; line-height: 1.6; }
+.plf .nm-card .ant-select-single .ant-select-selector { padding: 0 12px; }
+.plf .nm-card .ant-select-single .ant-select-selection-item,
+.plf .nm-card .ant-select-single .ant-select-selection-placeholder { line-height: 40px; }
+.plf .nm-card .ant-select-single .ant-select-selection-search-input { height: 40px; }
+.plf .nm-card .ant-input[readonly] { background: rgba(247, 249, 252, .8); color: var(--t2); cursor: default; }
+/* 悬停/聚焦要单独补: 上面那条基础样式是 (0,4,0), antd 的 hover 只有 (0,2,0)、
+   `.ant-input:focus` 只有 (0,2,0) —— 不补的话控件会"按不上焦点"(描边永远停在灰的)。
+   Select 的 focused 选择器本身够长(带三个 :not), 归 antd 自己管, 这里不抢。
+   色值用 --pri(=主题的 colorPrimary), 不另开一套青蓝, 免得焦点态与全站分家。 */
+.plf .nm-card .ant-input:hover,
+.plf .nm-card .ant-select:not(.ant-select-disabled):hover .ant-select-selector { border-color: rgba(21, 27, 43, .26); background: #fff; }
+.plf .nm-card .ant-input:focus,
+.plf .nm-card .ant-input-focused { border-color: var(--pri); background: #fff; }
+
+/* 涉密: 勾选框与一句话说明同一行, 原来下面那两行解释压成一行 */
+.plf .nm-card .fm .f.nm-secure { flex-direction: row; align-items: center; gap: 9px; flex-wrap: wrap; margin-top: 1px; }
+.plf .nm-secure-hint { font-size: 11.8px; color: var(--t3); }
+
+.plf .nm-alert {
+  display: flex; align-items: flex-start; gap: 8px;
+  margin-bottom: 15px; padding: 10px 13px;
+  border-radius: 11px; font-size: 12.5px; line-height: 1.65;
+  background: rgba(224, 120, 0, .07); border: 1px solid rgba(224, 120, 0, .26); color: #8a5a00;
+}
+.plf .nm-alert svg { width: 14px; height: 14px; flex: 0 0 14px; margin-top: 3px; }
+.plf .nm-alert-err { background: rgba(217, 54, 62, .06); border-color: rgba(217, 54, 62, .28); color: #a3282e; }
+
+.plf .nm-actions { display: grid; justify-items: center; gap: 4px; margin-top: 20px; }
+/* 主按钮 = 入会页那颗渐变钮(135° 青→蓝 + 顶部内高光 + 悬停辉光加深) */
+.plf .nm-submit {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  width: 100%; padding: 13px;
+  border: none; border-radius: 12px;
+  font-family: inherit; font-size: 15.5px; font-weight: 600; letter-spacing: 2px; color: #fff;
+  background: linear-gradient(135deg, #00a4e0, #2f6fed);
+  box-shadow: 0 8px 22px rgba(0, 140, 220, .3), inset 0 1px 0 rgba(255, 255, 255, .3);
+  cursor: pointer;
+  transition: background .18s ease, box-shadow .18s ease, transform .1s ease;
+}
+.plf .nm-submit svg { width: 17px; height: 17px; }
+.plf .nm-submit:hover { background: linear-gradient(135deg, #10b0ec, #4079f0); box-shadow: 0 12px 30px rgba(0, 140, 220, .42), inset 0 1px 0 rgba(255, 255, 255, .3); }
+.plf .nm-submit:active { transform: translateY(1px); box-shadow: 0 4px 12px rgba(0, 140, 220, .3), inset 0 1px 0 rgba(255, 255, 255, .3); }
+.plf .nm-submit:disabled { opacity: .6; cursor: not-allowed; transform: none; }
+.plf .nm-ghost { padding: 4px 10px; border: none; background: none; font-family: inherit; font-size: 12.5px; color: var(--t3); cursor: pointer; transition: color .15s ease; }
+.plf .nm-ghost:hover { color: var(--pri); }
+.plf .nm-ghost:disabled { opacity: .5; cursor: not-allowed; }
+
+@media (prefers-reduced-motion: reduce) {
+  .plf .nm-card { animation: none; }
+  .plf .nm-card::before { display: none; }
+}

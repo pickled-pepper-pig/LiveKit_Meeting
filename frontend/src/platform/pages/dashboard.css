@@ -1,0 +1,23 @@
+/* 工作台的页面级补丁。
+ *
+ * 为什么不直接往 platform.css 加: 那份文件是原型样式的照搬清单, 并行的任务正在改它,
+ * 两边同时写就是互相覆盖。而 CSS 一旦被 import 就是全局的(与 JS 的模块作用域不同),
+ * 所以这里每条规则都挂在 .dash-page 这个只属于本页的根类下(同 library.css 的做法)。
+ *
+ * 只收两类东西: 原型里靠"字符串拼接"顺带成立、搬到 JSX 后需要显式补的形状; 以及原型 CSS
+ * 本身就漏掉的声明。卡片尺寸一律走 platform.css 的原型令牌, 不在这里二次定义。
+ */
+
+/* 1) 数据边界三条 vrow 前的彩点。.dot 的尺寸在原型 CSS 里只写在 .dsel-i 下(范围选择器),
+ *    工作台这三行拿不到 —— 补齐形状, 否则三条口径说明各少一个关键的颜色锚点。 */
+.plf .dash-page .vrow .dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 7px; }
+
+/* 2) 卡头标题里的图标(我的数据边界那把 shield)。原型是 `${ICON.shield}我的数据边界` 直接
+ *    拼字符串, 图标与文字之间没有任何间隙; 组件化后需要显式让出这 5px。 */
+.plf .dash-page .card-hd h3 svg { margin-right: 5px; }
+
+/* 3) 问答留档的一行: 原型的问题文案最长十几字, flex 项不折行也看不出问题。真数据里一句
+ *    长问句会把时间/引用数那几段挤出卡片, 所以文本项必须允许收缩并任意换行。 */
+.plf .dash-page .qa-line { display: flex; gap: 7px; font-size: 12.6px; line-height: 1.6; }
+.plf .dash-page .qa-line .qa-ico { color: var(--pri); flex: 0 0 auto; }
+.plf .dash-page .qa-line .qa-q { min-width: 0; overflow-wrap: anywhere; }

@@ -1,0 +1,25 @@
+/* 纪要管理库的页面级补丁。
+ *
+ * 为什么不直接往 platform.css 加: 那份文件是原型样式的照搬清单, 并行的任务正在改它,
+ * 两边同时写就是互相覆盖。而 CSS 一旦被 import 就是全局的(与 JS 的模块作用域不同),
+ * 所以这里每条规则都挂在 .lib-page 这个只属于本页的根类下 —— 别的页面引用不到这些
+ * 选择器, 本页也就不会反过来影响别的页面。
+ */
+
+/* 1) 固定表宽 + 中文长标题必须能折行: table-layout:fixed 下不换行的长房间名会把整列挤爆 */
+.plf .lib-page .tbl td { overflow-wrap: anywhere; }
+
+/* 2) 九列(原型列宽合计 994 + 每格 12px 左右内边距)在窄窗口要有横向滚动的下限,
+      否则固定列宽会被等比压缩到"纪要编号"那一列竖着排。
+      注意 .tw 在本页被改成了 overflow:visible(出席人员的悬停浮层不能被裁),
+      所以真正的横向滚动由外层 .view 承担, 这条 min-width 就是它不压列的保底。 */
+.plf .lib-page .tw .tbl { min-width: 1102px; }
+
+/* 3) 筛选条里的原生 date 控件在 Chrome 下会带着自己的内边距, 与同排的 select 差 2px;
+      统一高度让这一行不用靠眼睛去对齐 */
+.plf .lib-page input[type="date"].inp { height: 32px; line-height: 1.4; }
+
+/* 4) 「全部纪要」那枚 chip 里的小圆点(原型 1348 行的 <span class="dot">)。
+      platform.css 只在 .dsel-i 下定义过 .dot, chip 里这一枚没人管过尺寸 ——
+      不补就等于渲染成一个不可见的空 span, 那点"这是另一种口径"的视觉提示全丢。 */
+.plf .lib-page .chip .dot { flex: 0 0 auto; width: 7px; height: 7px; border-radius: 50%; }

@@ -8,6 +8,9 @@
 // 排序/分页/录音归属(含孤儿判定)全部在 gateway 的 SQL 侧完成: 本页只持有当页若干行,
 // 判定若放前端, 不在当页的会议其录音会被全部误判成孤儿。
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
+// 迁移提示条跳平台纪要库用(路径集中定义在 routes.jsx, 本页不写字面量)
+import { PLATFORM_PATHS } from "../platform/routes.jsx";
 import silanLogo from "../assets/silan.png";
 import { DeleteRecordingDialog } from "./RecordingPanel.jsx";
 import ConfirmDialog from "./ConfirmDialog.jsx";
@@ -978,6 +981,9 @@ export function Pager({ page, pageSize, total, onPage, onPageSize, sizes = [10, 
 }
 
 export default function MeetingHistory({ identity, onBack }) {
+  // 本页现在只由 /history-legacy 渲染(必在 BrowserRouter 内), 因此可用 useNavigate;
+  // 审计页只 import 本文件的 Pager / RANGE_PRESETS 等纯函数, 不经过这个 hook。
+  const navigate = useNavigate();
   const [rows, setRows] = useState([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -1190,6 +1196,33 @@ export default function MeetingHistory({ identity, onBack }) {
             <img className="pj-logo" src={silanLogo} alt="SiLan" title="SiLan" />
             <h1>历史会议</h1>
           </div>
+        </div>
+
+        {/* 【退役提示条】本页按"人查场次"(/api/meetings)组织, 平台纪要库按"纪要"这一实体
+            组织且权限口径由服务端算好; 两者会长期给出不同结果 —— 提示条必须写清差异,
+            否则用户以本页为准去找录音, 到库里发现"少了/多了"会当成 bug 报上来。
+            本页样式是深色主题, 而迁移提示是临时物(平台补齐后即随本页一起删除),
+            故用内联样式, 不往 index.css 里加终将无主的类。 */}
+        <div
+          style={{
+            display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap",
+            padding: "10px 14px", borderRadius: 10,
+            background: "rgba(255, 180, 60, .1)", border: "1px solid rgba(255, 180, 60, .35)",
+            fontSize: 13, color: "var(--fg)", lineHeight: 1.6,
+          }}
+        >
+          <span style={{ flex: "1 1 320px" }}>
+            本页已迁移到平台的<b>「纪要管理库」</b>：那里按纪要归集转写、录音与问答，
+            并且能看到更完整的权限范围。本页仅作过渡保留，后续会下线。
+          </span>
+          <button
+            type="button"
+            className="primary"
+            style={{ whiteSpace: "nowrap" }}
+            onClick={() => navigate(PLATFORM_PATHS.library)}
+          >
+            前往纪要管理库
+          </button>
         </div>
 
         <div className="hist-toolbar">

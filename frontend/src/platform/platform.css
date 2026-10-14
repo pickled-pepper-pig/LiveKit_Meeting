@@ -1,0 +1,648 @@
+/* 会议纪要管理平台 —— 视觉地基
+ *
+ * 移植自《会议纪要管理平台_原型_v2.html》第 1-460 行那一整段 CSS。移植时做了三件事,
+ * 后续照原型写页面时需要知道:
+ *
+ * 1) 所有选择器统一挂到 `.plf` 根类下(PlatformShell 的最外层 div)。
+ *    原因不是"洁癖", 而是本仓库的 index.css 是**会议界面的深色主题**, 里面有
+ *    `* {}`、`button {}`、`input {}`、`body {}` 这类全局元素规则, 也有与原型同名的
+ *    `.grid` `.brand` `.pill` `.toolbar` `.modal` `.tab` 裸类。原型样式若照原样
+ *    贴成全局, 会议室的画廊宫格(.grid)、顶栏药丸(.pill)、底部工具栏(.toolbar)
+ *    会被平台样式串色 —— 那是"开会功能坏了"级别的事故。收窄作用域 + 下面标了
+ *    "中和"的显式覆盖, 是为了让两套 CSS 在同一个 bundle 里互不可见。
+ * 2) 原型的类名一律不改(.nav-item/.kpi/.dtag/.tag/.grid g4/.btn ...),
+ *    这样后续页面可以照着原型 HTML 直接翻译结构, 不需要维护一张改名对照表。
+ *    唯一例外是最外层容器: 原型用 `.app`, 这里由 `.plf` 自己承担(避免与
+ *    index.css 的全局类名空间再新增一个巧合名)。
+ * 3) `:root` 变量改成挂在 `.plf` 上。index.css 的 `:root` 里有同名的 `--bg`
+ *    `--panel` `--panel-2`(深色值), 若平台也写 `:root` 就会按文件加载顺序互相覆盖,
+ *    最终谁生效取决于 import 顺序 —— 这种"看构建顺序决定的 bug"最难查。
+ *
+ * 弹窗/日期选择/分页这类交互件走 antd, 不用下面的 .modal/.mask 手搓(原型那两组
+ * 类保留在这里, 只是为了照抄结构时不至于完全对不上)。注意 antd 的弹层渲染在
+ * document.body 下、在 `.plf` 之外: 若要在 Modal 里用本文件的类, 给 Modal 传
+ * className="plf" 让它重新进入作用域。
+ */
+
+/* ---------- 设计令牌(原型的 :root, 见文件头第 3 条) ----------
+ * 令牌与**布局**分家是有原因的: `.plf` 这个类不只挂在应用根节点上, 还被刻意挂在
+ * antd 的弹层上(Modal 的 className、Dropdown 的 overlayClassName) —— 那些弹层 portal
+ * 到 body 下, 不带 .plf 就拿不到变量、也用不了 .btn/.note/.pill 这些原型类。
+ * 若把 `height:100vh; display:flex; background` 留在 .plf 上, 一个弹窗根节点就会变成
+ * 撑满整屏的灰底 flex 容器(表现是"弹窗贴到页面顶上、中间一大片空白")。
+ * 所以下面这两组必须各归各位: .plf 只给变量, .plf-app 才给承载布局。 */
+.plf {
+  --bg: #eef1f6; --panel: #fff; --panel-2: #f7f9fc; --line: #e3e8f0; --line-2: #eef1f6;
+  --t1: #151b2b; --t2: #5a6478; --t3: #8d97a8;
+  --pri: #1650e6; --pri-d: #0f3cb8; --pri-s: #edf2ff; --pri-b: #c9d8ff;
+  --green: #0f9d58; --green-s: #e8f6ee;
+  --orange: #e07800; --orange-s: #fdf1e0;
+  --red: #d9363e; --red-s: #fdecec;
+  --purple: #6a3fd1; --purple-s: #f1ecfd;
+  --cyan: #0d8f96; --cyan-s: #e5f6f7;
+  --r: 10px; --r-sm: 6px;
+  --sd: 0 1px 2px rgba(21, 27, 43, .05), 0 4px 14px rgba(21, 27, 43, .05);
+  --sd-lg: 0 12px 40px rgba(21, 27, 43, .16);
+}
+
+/* 平台的外层(PlatformShell 的根 div): 原型的 body 承载(平台占满视口, 会议界面仍是 index.css 的深色 body) */
+.plf-app {
+  display: flex;
+  height: 100vh;
+  overflow: hidden;
+  font-family: "PingFang SC", "Microsoft YaHei", "Segoe UI", -apple-system, Roboto, sans-serif;
+  background: var(--bg);
+  color: var(--t1);
+  font-size: 13.5px;
+  line-height: 1.62;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ---------- 元素级 reset(原型是全局的, 这里全部收进 .plf) ---------- */
+.plf, .plf * { box-sizing: border-box; }
+/* 原型第 75 行是 `*{box-sizing:border-box;margin:0;padding:0}` —— 这半条"清掉所有元素默认
+   margin/padding"的规则之前漏了(本文件只有 box-sizing, index.css 里也只有 body{margin:0})。
+   后果是 `.plf` 内每一个 h1~h6 / p / ul / ol 都带回了浏览器默认外边距, 而原型里没有:
+   实测每张卡的 `.card-hd` 因此从 47.3px 涨到 74.9px(h3 的 UA margin 上下各 13.8),
+   全站几十处卡头一起变高, 页面整体就"不像"原型了; `.doc ul` 除了自己的 margin-left:20
+   还要再吃 UA 的 padding-left:40, 缩进直接翻倍。
+   两条刻意的取舍:
+   1) 权重留在 (0,1,0)(用 :where 包住元素名) —— 它只负责抹平 UA 默认值, 任何具名规则
+      包括 antd 的 `.ant-btn`(0,1,0, 且注入顺序在后)都能盖过它, 不参与设计决策;
+   2) 不写成 `:where(*)` 而是列出"本身带 UA 边距"的块级元素 —— 通配会把 antd 组件内部
+      那些靠 padding 撑开的节点也清掉, 而同权重下谁赢取决于 CSS-in-JS 的注入顺序, 太脆。
+   表单控件不在列表内, 同理: 它们由各自的具名规则与 antd token 管。 */
+.plf :where(h1, h2, h3, h4, h5, h6, hgroup, p, ul, ol, dl, dd, dt, figure, blockquote, fieldset, legend, form, pre, address) { margin: 0; padding: 0; }
+.plf a { color: var(--pri); text-decoration: none; }
+/* 裸按钮归零。**必须排除 antd 的类**：antd 的 `.ant-btn` 只有 (0,1,0)，不排除的话这条
+   会把 antd 按钮的背景/描边整个吃掉，表现就是"按钮变成一行裸文字"。
+   但排除条件一定要包在 :where() 里 —— `:not([class^="ant-"])` 这种属性选择器是**计入权重**
+   的，两个 :not 直接把这条从 (0,1,1) 抬到 (0,3,1)，反过来压过 `.plf .ask-btn`(0,2,1) 等
+   所有原型按钮类，实测结果就是提问按钮背景变 transparent、字色回落到正文色。
+   :where() 权重恒为 0，既排掉 antd，又保持"元素级 reset 永远让位于任何具名类"。 */
+.plf button:where(:not([class^="ant-"]):not([class*=" ant-"])) {
+  font-family: inherit; font-size: inherit; cursor: pointer;
+  border: none; background: none; color: inherit;
+}
+/* 同理：antd 的 input/textarea 由它自己的 token 管字号与描边，这里只管"我们手搓的" */
+.plf input:where(:not([class^="ant-"]):not([class*=" ant-"])),
+.plf select:where(:not([class^="ant-"]):not([class*=" ant-"])),
+.plf textarea:where(:not([class^="ant-"]):not([class*=" ant-"])) { font-family: inherit; font-size: inherit; color: inherit; }
+.plf .anticon { vertical-align: -2px; }
+/* 裸 SVG 兜底: 无 width 属性的 svg 默认宽 100%, 在非 flex 容器(.note 等)会撑满整页。
+   Donut 的 width 属性与 LineChart 的内联 style 不受影响; .btn svg 等具名规则优先级更高。 */
+.plf svg:not([width]) { width: 1em; height: 1em; flex-shrink: 0; vertical-align: -2px; }
+.plf ::-webkit-scrollbar { width: 9px; height: 9px; }
+.plf ::-webkit-scrollbar-thumb { background: #c8d0de; border-radius: 6px; }
+.plf ::-webkit-scrollbar-thumb:hover { background: #aeb9cb; }
+.plf ::-webkit-scrollbar-track { background: transparent; }
+
+/* ---------- sidebar ---------- */
+.plf .sidebar { width: 228px; flex: 0 0 228px; background: #0e1729; color: #c3cbdb; display: flex; flex-direction: column; overflow: hidden; }
+.plf .brand {
+  padding: 16px 16px 14px; display: flex; align-items: center; gap: 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, .07);
+  /* 中和 index.css 的 .brand(会议顶栏 logo: width:56px + 提亮 filter + opacity .85) */
+  width: auto; height: auto; flex: 0 0 auto; object-fit: initial; opacity: 1; filter: none;
+}
+.plf .brand .logo { width: 32px; height: 32px; border-radius: 8px; background: linear-gradient(135deg, #2a6bff, #5b8cff); display: flex; align-items: center; justify-content: center; color: #fff; font-weight: 700; font-size: 12px; flex: 0 0 32px; letter-spacing: -.5px; }
+.plf .brand .tt { font-size: 13.8px; font-weight: 600; color: #fff; letter-spacing: .2px; line-height: 1.25; }
+.plf .brand .st { font-size: 10px; color: #7d879c; letter-spacing: .6px; }
+.plf .nav { flex: 1; overflow-y: auto; padding: 10px 10px 8px; }
+.plf .nav-grp { font-size: 10.5px; color: #69738a; letter-spacing: 1.4px; padding: 14px 10px 6px; font-weight: 600; }
+.plf .nav-item { display: flex; align-items: center; gap: 10px; padding: 9px 11px; border-radius: 8px; color: #b6bfd1; cursor: pointer; font-size: 13.2px; transition: background .14s, color .14s; position: relative; }
+.plf .nav-item:hover { background: rgba(255, 255, 255, .06); color: #fff; }
+.plf .nav-item.active { background: linear-gradient(90deg, rgba(42, 107, 255, .30), rgba(42, 107, 255, .10)); color: #fff; font-weight: 500; }
+.plf .nav-item.active::before { content: ""; position: absolute; left: -10px; top: 8px; bottom: 8px; width: 3px; border-radius: 0 3px 3px 0; background: #3f7dff; }
+.plf .nav-item svg { width: 16px; height: 16px; flex: 0 0 16px; }
+.plf .nav-item .cnt { margin-left: auto; font-size: 11px; background: rgba(255, 255, 255, .14); border-radius: 9px; padding: 0 6px; line-height: 16px; color: #dbe3f2; }
+.plf .nav-item .cnt.hot { background: rgba(217, 54, 62, .92); color: #fff; font-weight: 600; }
+.plf .side-foot { padding: 11px 15px; border-top: 1px solid rgba(255, 255, 255, .07); font-size: 10.8px; color: #69738a; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.plf .side-foot .who { color: #98a2b6; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---------- main ---------- */
+.plf .main { flex: 1; display: flex; flex-direction: column; overflow: hidden; min-width: 0; }
+/* 全局搜索框。原型是「`.gsearch` 相对定位 + 绝对定位放大镜 + 裸 input(height:34, 浅底,
+   圆角 8, padding-left 32)」; 这里换成 antd Input(prefix 承担放大镜、allowClear 承担清空),
+   所以那三条按裸 input 写的规则整体改写成按 affix wrapper 写。
+   ⚠️ 不要再给 `.gsearch svg` 写 position:absolute —— antd 的放大镜是正常流里的 prefix,
+   绝对定位会把它从 flex 里抽走、文字跟着左移。宽度仍由组件上的 style={{width:250}} 给。 */
+.plf .gsearch { position: relative; }
+.plf .gsearch.ant-input-affix-wrapper { height: 34px; padding: 0 11px; background: var(--panel-2); border-radius: 8px; }
+.plf .gsearch.ant-input-affix-wrapper > .ant-input { background: transparent; }
+.plf .gsearch .ant-input-prefix { margin-inline-end: 6px; color: var(--t3); }
+.plf .gsearch .ant-input-prefix svg { width: 15px; height: 15px; }
+.plf .gsearch.ant-input-affix-wrapper-focused { background: #fff; }
+.plf .view { flex: 1; overflow-y: auto; padding: 18px 20px 60px; }
+.plf .page { max-width: 1440px; margin: 0 auto; animation: plf-fade .22s ease; }
+/* ---------- 发起会议页: 亮底极光 + 表单居中 ----------
+   默认灰底来自 .plf-app{background:var(--bg)}(见「设计令牌」段), 而 .view 本身不画底。
+   这页整屏只有一张表单卡, 灰底衬白卡的层次对它没意义, 贴左上角又像漏排版 —— 所以
+   给它单独一套亮色底 + 轻微动效, 其余 6 页维持原型配色(只有 meta.light 的页面挂得上
+   .main-light / .view-light, 见 PlatformShell)。
+   动效照搬入会页/历史页那套极光分层(见 index.css 的 .pj-wrap): 静态底(噪点 + 细网格 +
+   顶部提亮 + 渐变) 之上叠两朵只动画 transform 的光斑; 但配色从"深空"翻成"白昼" ——
+   底色仍是白到极浅蓝紫的渐变, 光斑只染四角, 中央(卡片所在处)保持最亮。 */
+.plf .main.main-light {
+  position: relative;
+  background:
+    /* 颗粒噪点: 白底上强度要更低, 否则整屏发灰 */
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.022'/%3E%3C/svg%3E"),
+    /* 细网格: 极低透明度的蓝灰描线, 只做"隐约可感"的工程感 */
+    linear-gradient(rgba(22, 80, 230, .03) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(22, 80, 230, .03) 1px, transparent 1px),
+    /* 顶部提亮: 中间最亮, 视线聚焦表单 */
+    radial-gradient(1100px 620px at 50% -6%, #fff, transparent 62%),
+    /* 亮底 */
+    linear-gradient(165deg, #fff 0%, #f5f8fe 55%, #eaf0fb 100%);
+  background-size: 160px 160px, 44px 44px, 44px 44px, auto, auto;
+}
+/* 光斑为什么画在 .main 而不是 .view:
+   · .view 是滚动容器(overflow-y:auto 会把 overflow-x 也算成 auto), 而极光层要
+     inset:-20% 外扩 + 位移动画, 溢出会被算进滚动区 —— 表现是右侧/底部凭空多一截能滚的空白。
+     .main 本就是 overflow:hidden, 天生是个裁切框。
+   · 也不能照抄入会页的 position:fixed: fixed 以整个视口为基准, 光斑会糊到深色侧栏上。
+   keyframes 复用 index.css 的 pj-aurora-a/b(关键帧是文档全局的), 两页共用一套运动语言。
+   透明度是照着"底是白的"重新标过的: 同样一层青蓝, 压在 #0e131a 上要 .22 才看得出来,
+   压在 #fff 上 .22 就已经发紫了 —— 这里取 .16~.3 之间, 四角有色、中央仍读作白。 */
+.plf .main.main-light::before,
+.plf .main.main-light::after {
+  content: "";
+  position: absolute;
+  inset: -20%;
+  z-index: 0;
+  pointer-events: none;
+  will-change: transform;
+}
+.plf .main.main-light::before {
+  background:
+    radial-gradient(760px 520px at 18% 12%, rgba(0, 164, 224, .32), transparent 62%),
+    radial-gradient(900px 620px at 86% 88%, rgba(106, 63, 209, .24), transparent 62%),
+    radial-gradient(560px 400px at 56% 54%, rgba(22, 80, 230, .14), transparent 66%);
+  animation: pj-aurora-a 18s ease-in-out infinite alternate;
+}
+.plf .main.main-light::after {
+  background:
+    radial-gradient(660px 470px at 80% 18%, rgba(0, 200, 255, .26), transparent 62%),
+    radial-gradient(720px 520px at 12% 84%, rgba(124, 77, 255, .18), transparent 62%);
+  animation: pj-aurora-b 26s ease-in-out infinite alternate;
+}
+@media (prefers-reduced-motion: reduce) {
+  .plf .main.main-light::before,
+  .plf .main.main-light::after { animation: none; will-change: auto; }
+}
+/* 极光层 z-index:0, 内容必须抬到它上面(入会页的 .pj-card 同理用 z-index:1) */
+.plf .main.main-light > .view { position: relative; z-index: 1; }
+.plf .view.view-light { display: flex; flex-direction: column; padding: 28px 20px 40px; }
+/* 垂直居中用 margin:auto 而不是 justify-content:center: 后者在卡片高过视口时会把顶部
+   顶出滚动区(往上滚不回去), 而 auto 边距在没有剩余空间时自动归零, 天然不会截断。 */
+.plf .view.view-light > .page { margin: auto; }
+/* AI 检索页撑满可视区: view 变 flex 列后, 卡片与聊天区逐级撑满、底部贴边 */
+.plf .view.fill { display: flex; flex-direction: column; padding-bottom: 18px; }
+.plf .view.fill .page { flex: 1; display: flex; flex-direction: column; min-height: 0; width: 100%; }
+.plf .view.fill .card { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+.plf .view.fill .card-bd { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+.plf .view.fill .chat { flex: 1; min-height: 0; height: auto; }
+@keyframes plf-fade { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+
+/* 侧栏底部的当前身份(原型是 select#meSwitch 演示切换器; 接 SSO 后只读)。
+   深色侧栏里不能用 .inp 那套白底, 所以自成一组配色。 */
+.plf .me-chip {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 150px; min-width: 0;
+  height: 22px; padding: 0 7px; border-radius: 6px; font-size: 10.8px; color: #c3cbdb;
+  background: transparent; border: 1px solid rgba(255, 255, 255, .14); white-space: nowrap; overflow: hidden;
+}
+.plf .me-chip svg { width: 12px; height: 12px; flex: 0 0 12px; color: #8b95a8; }
+.plf .me-chip .rchip { height: 16px; font-size: 9.8px; padding: 0 5px; }
+.plf .me-chip .me-retry { border: none; background: none; padding: 0 2px; font-size: 10.8px; color: #8ab0ff; cursor: pointer; text-decoration: underline; }
+
+/* ---------- atoms ---------- */
+.plf .btn { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 13px; border-radius: 7px; font-size: 13px; font-weight: 500; border: 1px solid var(--line); background: #fff; color: var(--t1); transition: .14s; white-space: nowrap; cursor: pointer; }
+.plf .btn:hover { border-color: #c9d3e4; background: #fafbfe; }
+.plf .btn svg { width: 14px; height: 14px; }
+.plf .btn-pri { background: var(--pri); border-color: var(--pri); color: #fff; }
+.plf .btn-pri:hover { background: var(--pri-d); border-color: var(--pri-d); }
+.plf .btn-gho { border-color: transparent; background: transparent; color: var(--t2); }
+.plf .btn-gho:hover { background: var(--panel-2); color: var(--t1); }
+.plf .btn-sm { height: 27px; padding: 0 10px; font-size: 12.3px; }
+.plf .btn-xs { height: 22px; padding: 0 8px; font-size: 11.6px; border-radius: 6px; }
+.plf .btn:disabled { opacity: .45; cursor: not-allowed; }
+/* 管理库脚部的分页换成了 antd Pagination, 但它的页码默认是"1px 透明边框"(只有活动项
+   才描边), 一排看过去像几个孤立的数字; 原型 1393 行是每枚都带 --line 边框的 .btn.btn-sm
+   方格。前后翻页箭头原型里没有(它只渲染页码), 既然保留就要跟页码同框, 否则一行里两套形状。
+   字号/字重也在这里一起按 .btn-sm 钉死: 主题里的 Pagination.itemFontSize token 实测只管
+   总数文案、管不到 `.ant-pagination-item a`(它继承组件的 fontSize 13), 而 antd 给活动项
+   默认 fw600、非活动 fw400 —— 原型每枚都是 .btn 的 500/12.3px。 */
+.plf .ant-pagination-item,
+.plf .ant-pagination-prev .ant-pagination-item-link,
+.plf .ant-pagination-next .ant-pagination-item-link { border: 1px solid var(--line); background: #fff; border-radius: 7px; font-size: 12.3px; }
+.plf .ant-pagination-item a { font-size: 12.3px; font-weight: 500; }
+.plf .ant-pagination-item-active a { font-weight: 500; }
+.plf .ant-pagination-item-active { border-color: var(--pri); background: var(--pri); }
+.plf .inp { height: 32px; border: 1px solid var(--line); border-radius: 7px; padding: 0 11px; background: #fff; font-size: 13px; min-width: 120px; }
+.plf .inp:focus { border-color: var(--pri-b); box-shadow: 0 0 0 3px var(--pri-s); }
+.plf select.inp { cursor: pointer; padding-right: 6px; }
+.plf textarea.inp { height: auto; padding: 9px 11px; line-height: 1.6; resize: vertical; width: 100%; }
+.plf .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); box-shadow: var(--sd); }
+.plf .card-hd { padding: 12px 16px; border-bottom: 1px solid var(--line-2); display: flex; align-items: center; gap: 10px; }
+.plf .card-hd h3 { font-size: 13.8px; font-weight: 600; }
+.plf .card-hd .sp { flex: 1; }
+.plf .card-hd .sub { font-size: 11.5px; color: var(--t3); }
+.plf .card-bd { padding: 16px; }
+.plf .grid {
+  display: grid; gap: 14px;
+  /* 中和 index.css 的 .grid(会议室画廊宫格): 那三条会让平台的卡片间距与列宽失控 */
+  grid-auto-rows: auto; align-content: start; flex: 0 0 auto;
+}
+.plf .g2 { grid-template-columns: 1fr 1fr; }
+.plf .g3 { grid-template-columns: repeat(3, 1fr); }
+.plf .g4 { grid-template-columns: repeat(4, 1fr); }
+.plf .g6 { grid-template-columns: repeat(6, 1fr); }
+.plf .g-2-1 { grid-template-columns: 2fr 1fr; }
+.plf .g-2-1 > .stack > .card { flex: 1; display: flex; flex-direction: column; }
+.plf .g-2-1 > .stack > .card .card-bd { flex: 1; }
+.plf .g-1-2 { grid-template-columns: 1fr 2fr; }
+@media (max-width: 1180px) {
+.plf .g4, .plf .g6 { grid-template-columns: repeat(3, 1fr); }
+.plf .g-2-1, .plf .g-1-2, .plf .g3 { grid-template-columns: 1fr; }
+}
+
+/* kpi */
+.plf .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); padding: 14px 16px; box-shadow: var(--sd); position: relative; overflow: hidden; cursor: default; }
+.plf .kpi.clk { cursor: pointer; }
+.plf .kpi.clk:hover { border-color: var(--pri-b); box-shadow: 0 4px 16px rgba(22, 80, 230, .11); }
+.plf .kpi .lb { font-size: 12px; color: var(--t2); display: flex; align-items: center; gap: 6px; }
+.plf .kpi .vl { font-size: 26px; font-weight: 700; letter-spacing: -.5px; margin-top: 5px; line-height: 1.1; }
+.plf .kpi .fo { font-size: 11.5px; color: var(--t3); margin-top: 3px; }
+.plf .kpi .ico { position: absolute; right: 12px; top: 12px; width: 30px; height: 30px; border-radius: 8px; display: flex; align-items: center; justify-content: center; }
+.plf .kpi .ico svg { width: 16px; height: 16px; }
+.plf .acc-line { position: absolute; left: 0; top: 0; bottom: 0; width: 3px; }
+
+/* badges */
+.plf .tag { display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 5px; font-size: 11.5px; font-weight: 500; border: 1px solid transparent; white-space: nowrap; }
+.plf .dtag { display: inline-flex; align-items: center; gap: 5px; height: 20px; padding: 0 8px; border-radius: 10px; font-size: 11.5px; font-weight: 500; white-space: nowrap; }
+.plf .dtag::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+.plf .chip { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px; border-radius: 12px; font-size: 12px; background: var(--panel-2); border: 1px solid var(--line); color: var(--t2); cursor: pointer; transition: .14s; }
+.plf .chip:hover { border-color: var(--pri-b); color: var(--pri); background: var(--pri-s); }
+.plf .chip.on { border-color: var(--pri); color: var(--pri); background: var(--pri-s); font-weight: 500; }
+.plf .pill {
+  display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 6px;
+  font-size: 11.5px; background: var(--panel-2); border: 1px solid var(--line); color: var(--t2); white-space: nowrap;
+  /* 中和 index.css 的 .pill(会议室顶栏深色药丸: 半透明黑底 + padding 5px 11px)。
+     1.62 是原型 body 的行高, .pill 自己不设 —— 之前写 1.5 会把药丸从 24.6 高压成 23.3,
+     整排元信息 pill 一起缩 1.3px(实测)。 */
+  line-height: 1.62;
+}
+.plf .pill svg { width: 12px; height: 12px; flex: 0 0 12px; }
+.plf .pill b { font-weight: 600; }
+.plf .pill.ai { background: linear-gradient(135deg, #eef3ff, #f5efff); border-color: #d9e3fb; color: #3b5bbf; }
+
+/* 数据范围切换器(法人公司分区)。展开态的高亮/箭头翻转挂在按钮自己身上
+   (`.dsel-b.on`)：下拉面板已交给 antd Dropdown，它 portal 到 body 下，
+   原来那层 `.dsel` 相对定位容器没有存在意义了。
+   尺寸/字号直接取原型 `.dsel.sm .dsel-b` 那组: 原型里这颗 chip 只在三页的卡头
+   以 sm 形态出现过(原型 1047 行), 30px 的"基础态"从来没有真正被用到, 而本平台也不
+   再有 `.dsel` 外层 —— 留着 `.dsel.sm .dsel-b` 等于写一条永远选不中的规则(实测
+   按钮 30 高、11.8px, 比原型大一号)。 */
+.plf .dsel-b {
+  display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 8px; border-radius: 8px;
+  font-size: 11.3px; font-family: inherit; background: var(--pri-s); border: 1px solid var(--pri-b);
+  color: var(--pri); cursor: pointer; transition: .14s;
+}
+.plf .dsel-b:hover { border-color: var(--pri); }
+.plf .dsel-b svg { width: 13px; height: 13px; flex: 0 0 13px; }
+.plf .dsel-b .dtx { color: var(--t2); font-weight: 400; }
+.plf .dsel-b b { font-weight: 600; }
+.plf .dsel-b .car { width: 11px; height: 11px; flex: 0 0 11px; opacity: .72; transition: transform .16s; }
+.plf .dsel-b.on { border-color: var(--pri); box-shadow: 0 0 0 3px rgba(22, 80, 230, .1); }
+.plf .dsel-b.on .car { transform: rotate(180deg); }
+/* 范围切换器的面板。原本这条是 position:absolute + display:none 的手搓下拉(配合
+   .dsel.on 显隐); 换成 antd Dropdown 之后定位、显隐、白底、圆角、投影都归 antd 管,
+   这里只留原型量出来的宽度与内边距。 */
+.plf .dsel-m { width: 258px; padding: 6px; }
+.plf .dsel-hd { padding: 7px 9px 8px; border-bottom: 1px solid var(--line-2); margin-bottom: 5px; }
+.plf .dsel-hd .t { font-size: 11.8px; font-weight: 600; color: var(--t1); }
+.plf .dsel-hd .s { font-size: 10.8px; color: var(--t3); margin-top: 3px; line-height: 1.5; }
+.plf .dsel-i { display: flex; align-items: center; gap: 8px; padding: 7px 9px; border-radius: 8px; cursor: pointer; transition: .12s; }
+.plf .dsel-i:hover { background: var(--panel-2); }
+.plf .dsel-i.on { background: var(--pri-s); }
+.plf .dsel-i .dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 7px; }
+.plf .dsel-i .nm { font-size: 12.3px; color: var(--t1); font-weight: 500; line-height: 1.3; }
+.plf .dsel-i .sub { font-size: 10.6px; color: var(--t3); margin-top: 1px; }
+.plf .dsel-i .ck { margin-left: auto; color: var(--pri); display: flex; align-items: center; }
+.plf .dsel-i .ck svg { width: 13px; height: 13px; }
+.plf .dsel-i .n { margin-left: auto; font-size: 11px; color: var(--t3); font-variant-numeric: tabular-nums; }
+.plf .rchip { display: inline-block; font-size: 9.8px; padding: 0 5px; border-radius: 4px; vertical-align: 1px; background: #eef1f6; color: #5a6478; font-weight: 500; line-height: 15px; }
+.plf .rchip.admin { background: #f1ecfd; color: #5a2fb5; }
+.plf .rchip.member { background: #edf2ff; color: #1650e6; }
+
+/* 权限相关: 只渲染后端算好的 vis, 前端不重算规则 */
+.plf .lock { display: inline-flex; width: 12px; height: 12px; color: #a8b1c2; vertical-align: -1px; }
+.plf .lock svg { width: 12px; height: 12px; }
+.plf tr.mrow td { color: var(--t2); }
+.plf tr.mrow .tt { color: var(--t3); }
+.plf .locked { text-align: center; padding: 46px 20px; border: 1px dashed #cfd6e4; border-radius: 12px; background: var(--panel-2); }
+.plf .locked .li { width: 46px; height: 46px; border-radius: 50%; background: #fff; border: 1px solid var(--line); display: flex; align-items: center; justify-content: center; margin: 0 auto 13px; color: #8d97a8; }
+.plf .locked .li svg { width: 22px; height: 22px; }
+.plf .locked h3 { font-size: 14.5px; margin-bottom: 7px; }
+.plf .locked p { font-size: 12.4px; color: var(--t2); max-width: 520px; margin: 0 auto 5px; line-height: 1.75; }
+.plf .gcard { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; background: #fff; margin-bottom: 10px; }
+.plf .gcard.on { border-color: var(--pri-b); box-shadow: 0 3px 12px rgba(22, 80, 230, .08); }
+.plf .gcard .gt { font-size: 13.2px; font-weight: 600; margin-bottom: 4px; }
+.plf .gcard .gw { font-size: 12.2px; color: var(--t2); background: var(--panel-2); border-left: 2px solid #cfd6e4; padding: 7px 10px; border-radius: 0 6px 6px 0; margin: 9px 0; }
+.plf .vrow { display: flex; align-items: center; gap: 9px; padding: 10px 12px; border-bottom: 1px solid var(--line-2); font-size: 12.4px; }
+.plf .vrow:last-child { border-bottom: none; }
+.plf .who { display: inline-flex; align-items: center; gap: 6px; }
+
+/* table */
+.plf .tbl { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12.8px; }
+.plf .tbl th { text-align: left; font-weight: 600; color: var(--t2); background: var(--panel-2); padding: 9px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; font-size: 12.2px; }
+.plf .tbl th:first-child { border-radius: 8px 0 0 0; }
+.plf .tbl th:last-child { border-radius: 0 8px 0 0; }
+.plf .tbl td { padding: 10px 12px; border-bottom: 1px solid var(--line-2); vertical-align: middle; }
+.plf .tbl tbody tr { transition: background .12s; }
+.plf .tbl tbody tr:hover { background: #f8fafd; }
+.plf .tbl tbody tr.clk { cursor: pointer; }
+.plf .tbl .num { font-variant-numeric: tabular-nums; color: var(--t2); }
+.plf .mono { font-family: "SF Mono", Consolas, "Cascadia Mono", monospace; font-size: 11.8px; letter-spacing: -.2px; }
+.plf .tw { overflow-x: auto; border-radius: 8px; }
+
+/* layout helpers */
+.plf .row { display: flex; align-items: center; gap: 9px; }
+.plf .row.wrap { flex-wrap: wrap; }
+.plf .sp { flex: 1; }
+.plf .stack { display: flex; flex-direction: column; gap: 14px; }
+.plf .toolbar {
+  display: flex; align-items: center; gap: 9px; flex-wrap: wrap;
+  /* 中和 index.css 的 .toolbar(会议室底部悬浮工具栏: position:absolute + 位移居中 + 深色底) */
+  position: static; left: auto; bottom: auto; transform: none; background: none;
+  border-radius: 0; box-shadow: none; z-index: auto; max-width: none; padding: 0;
+}
+.plf .muted { color: var(--t3); }
+.plf .sec-t { font-size: 12px; font-weight: 600; color: var(--t2); letter-spacing: .3px; display: flex; align-items: center; gap: 7px; margin-bottom: 9px; }
+.plf .sec-t::before { content: ""; width: 3px; height: 12px; border-radius: 2px; background: var(--pri); }
+.plf .link-btn { background: none; border: none; padding: 2px 8px; font-size: 11.8px; color: var(--pri); cursor: pointer; font-weight: 500; border-radius: 10px; transition: .14s; }
+.plf .link-btn:hover { background: #edf2ff; }
+/* 行内「修改 / 保存 / 上传附件」这类文字按钮换成了 antd Button(type=link), 但 antd 的按钮
+   是按 controlHeight=32 排的盒子, 而它们都待在 align-items:center 的 flex 行里 —— 整行被撑到
+   32 高(原型 21), 每个小节标题下面都白多出 11px。这里按原型 .link-btn(实测 40x21 /
+   padding 2px 8px / 11.8px / 圆角 10 / 透明底 + hover #edf2ff)整条复刻, 交互仍是 antd 按钮。
+   注意别再在这些 Button 上写行内 style={{padding:0}} —— 行内样式优先级最高, 会把这里的
+   2px 8px 顶掉, 按钮缩成 24 宽、hover 的圆角药丸也没了地方(实测踩过)。 */
+.plf .ant-btn-link {
+  height: 21px; padding: 2px 8px; font-size: 11.8px; line-height: normal;
+  border: 0; border-radius: 10px; background: none; box-shadow: none;
+}
+.plf .ant-btn-link:hover { background: #edf2ff; }
+.plf .qa-i { position: relative; padding: 11px 0; border-bottom: 1px dashed var(--line-2); }
+/* 表格出席人员 hover 名单 */
+.plf .att-hold { position: relative; display: inline-block; }
+.plf .att-pop { position: absolute; top: calc(100% - 2px); left: 0; z-index: 50; min-width: 138px; background: #fff; border: 1px solid var(--line); border-radius: 9px; box-shadow: 0 12px 30px rgba(15, 26, 53, .16); padding: 8px 11px; opacity: 0; visibility: hidden; transform: translateY(4px); transition: .15s; pointer-events: none; }
+.plf .att-hold:hover .att-pop { opacity: 1; visibility: visible; transform: translateY(0); }
+.plf .att-pop .ap-hd { font-size: 10.6px; color: var(--t3); margin-bottom: 4px; }
+.plf .att-pop .ap-i { display: flex; align-items: center; gap: 7px; font-size: 11.6px; padding: 2.5px 0; white-space: nowrap; }
+.plf .att-pop .ap-i .role { color: var(--t3); font-size: 10.6px; margin-left: auto; padding-left: 10px; }
+.plf .qa-pop { position: absolute; top: calc(100% - 4px); left: 30px; z-index: 40; width: 440px; max-width: calc(100% - 44px); background: #fff; border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 14px 36px rgba(15, 26, 53, .16); padding: 12px 14px; opacity: 0; visibility: hidden; transform: translateY(6px); transition: .18s; pointer-events: none; }
+.plf .qa-i:hover .qa-pop { opacity: 1; visibility: visible; transform: translateY(0); pointer-events: auto; }
+.plf .qa-pop:before { content: ""; position: absolute; top: -5px; left: 24px; width: 9px; height: 9px; background: #fff; border-left: 1px solid var(--line); border-top: 1px solid var(--line); transform: rotate(45deg); }
+.plf .qa-pop-hd { display: flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 600; color: var(--pri); margin-bottom: 6px; }
+.plf .qa-pop-tx { font-size: 12.3px; color: #26303f; line-height: 1.75; }
+.plf .qa-pop-ref { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line-2); font-size: 11px; color: var(--t3); }
+.plf .qa-hint { cursor: help; border-bottom: 1px dotted var(--t3); }
+.plf .ask-btn { display: inline-flex; align-items: center; gap: 4px; padding: 4px 11px; font-size: 12px; font-weight: 500; color: var(--pri); background: #edf2ff; border: 1px solid #dbe6fb; border-radius: 14px; cursor: pointer; transition: .14s; white-space: nowrap; }
+.plf .ask-btn:hover { background: var(--pri); color: #fff; border-color: var(--pri); box-shadow: 0 3px 10px rgba(22, 80, 230, .25); }
+.plf .ask-btn svg { width: 12px; height: 12px; }
+.plf .empty { padding: 34px; text-align: center; color: var(--t3); font-size: 12.5px; }
+.plf .sect-hd { display: flex; align-items: center; gap: 9px; margin: 2px 0 11px; }
+.plf .sect-hd h2 { font-size: 14.5px; font-weight: 600; letter-spacing: -.2px; }
+.plf .sect-hd .sub { font-size: 11.6px; color: var(--t3); }
+.plf .sect-hd .sp { flex: 1; }
+
+/* fields / doc */
+.plf .flds { display: grid; grid-template-columns: repeat(2, 1fr); gap: 1px; background: var(--line-2); border: 1px solid var(--line-2); border-radius: 8px; overflow: hidden; }
+.plf .fld { background: #fff; padding: 9px 13px; min-width: 0; }
+.plf .fld .k { font-size: 11.5px; color: var(--t3); margin-bottom: 2px; }
+.plf .fld .v { font-size: 13px; color: var(--t1); word-break: break-word; }
+.plf .fld.full { grid-column: 1 / -1; }
+.plf .doc { background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 16px 18px; font-size: 13.4px; line-height: 1.92; color: #26303f; }
+.plf .doc p { margin-bottom: 10px; }
+.plf .doc p:last-child { margin-bottom: 0; }
+.plf .doc .hl { background: transparent; padding: 0; }
+.plf .doc h4 { font-size: 13px; margin: 14px 0 7px; color: var(--t1); }
+.plf .doc ul, .plf .doc ol { margin: 0 0 10px 20px; }
+.plf .doc[contenteditable="true"] { border-color: var(--pri-b); box-shadow: 0 0 0 3px var(--pri-s); }
+.plf .doc[contenteditable="true"]:focus { outline: none; }
+
+/* 详情页页签 */
+.plf .tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); padding: 0 4px; background: linear-gradient(#fff, #fcfdff); }
+.plf .tab {
+  padding: 10px 14px; font-size: 13px; color: var(--t2); cursor: pointer; border-bottom: 2px solid transparent;
+  margin-bottom: -1px; display: flex; align-items: center; gap: 6px; transition: .14s;
+  /* 中和 index.css 的 .tab(侧栏页签: padding 7px 10px + 圆角底色 + var(--muted) 灰字) */
+  border-radius: 0; background: transparent; position: static; white-space: normal;
+}
+.plf .tab:hover { color: var(--t1); background: transparent; }
+.plf .tab.on { color: var(--pri); border-bottom-color: var(--pri); font-weight: 600; background: transparent; }
+.plf .tab .c { font-size: 10.8px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 0 5px; line-height: 15px; color: var(--t3); }
+.plf .tab.on .c { background: var(--pri-s); border-color: var(--pri-b); color: var(--pri); }
+/* 页签换成 antd Tabs 后, 里面那枚计数徽标仍要长回原型的样子。Tabs 不 portal(不像
+   Select/DatePicker 会跑到 body 下), 所以 .plf 选得到 —— 有这一条就不必在每个页面
+   各写一份行内样式, 详情页与授权页共用同一枚徽标。 */
+.plf .ant-tabs-tab .c {
+  font-size: 10.8px; background: var(--panel-2); border: 1px solid var(--line);
+  border-radius: 8px; padding: 0 5px; line-height: 15px; color: var(--t3); margin-left: 6px;
+  display: inline-block; vertical-align: 1px;
+}
+.plf .ant-tabs-tab-active .c { background: var(--pri-s); border-color: var(--pri-b); color: var(--pri); }
+/* 上面那组 token 只管到了内衬、间距和配色, 原型 `.tabs` 这条**横满整行的容器**本身还有
+   两件事是 antd 不做的:
+   1) 白到 #fcfdff 的渐变底(页签条与内容区分层靠"渐变 + 那条线");
+   2) antd 给 nav 留了 16px 下外边距(默认 horizontalMargin), 于是页签条和内容区之间凭空
+      多一条白带。原型的 `.card > .tabs + .card-bd` 是紧挨着的, 所以清成 0;
+      同时原型 `.tabs` 有 padding:0 4px, 首个页签从卡片边往里 4px 起(实测 tab x=253、
+      tabs x=249), antd 的 nav 没这个内衬, 页签会紧贴边框, 照抄补上。
+   ⚠️ 那条 1px 分隔线**不能再自己补** border-bottom: antd v6 用 `.ant-tabs-nav::before`
+   (bottom:0 + border-bottom:colorSplit, 而 colorSplit 已在 antdTheme 里压成 --line) 画好了,
+   再写一条实边框就是上下两条线(实测页签条底下 2px 灰 + 选中态 3px)。
+   字号: 原型 `.tabs` 是 13.5(继承自 body), `.tab` 自己 13; antd 在 `.ant-tabs` 根写死 13,
+   会把整条链(含内容区)都截成 13, 所以根上回 13.5、页签上再压回 13。 */
+.plf .ant-tabs { font-size: 13.5px; }
+.plf .ant-tabs-nav { margin: 0; padding: 0 4px; background: linear-gradient(#fff, #fcfdff); }
+/* 但 antd v6 那条 ::before 取的是 colorBorderSecondary(本平台定成 --line-2 #eef1f6),
+   原型 `.tabs` 的 border-bottom 是 --line #e3e8f0 —— 实测差一档, 按回 --line。 */
+.plf .ant-tabs-nav::before { border-bottom-color: var(--line); }
+/* v6 的面板链是 body-holder > body > content, 没有 v5 的 content-holder(实测类名) */
+.plf .ant-tabs-body-holder { min-height: 0; }
+/* 原型的页签高度是"10 内衬 + 21 行高 + 2 下边框"= 43。antd 的页签没有那 2px
+   透明下边框(下划线是独立的 ink-bar), 于是页签只有 41 高、整条比原型矮 2px。
+   补上后 nav 由页签撑到 43, ink-bar 落在 bottom:0 → 覆盖最后 2 行, 与原型
+   `.tab.on` 那条 2px 边框逐像素重合(也正好盖住 ::before 的 1px 灰线)。
+   margin 必须连 `+ .ant-tabs-tab` 一起写: antd 给相邻页签用的是 **margin 简写**
+   (tabsHorizontalItemMargin = `0 0 0 2px`), 会把 margin-bottom/别的方向顶掉。 */
+.plf .ant-tabs-nav .ant-tabs-tab,
+.plf .ant-tabs-nav .ant-tabs-tab + .ant-tabs-tab {
+  margin: 0;
+  border-bottom: 2px solid transparent;
+  font-size: 13px;
+}
+.plf .ant-tabs-nav .ant-tabs-tab + .ant-tabs-tab { margin-left: 2px; }
+.plf .ant-tabs-tab-active .ant-tabs-tab-btn { font-weight: 600; }
+/* 页签标题后那枚计数在两个页面里不是同一种东西, 别硬套一条:
+   详情页用的是 `.c`(原型 `.tab .c`: padding 0 5 / 圆角 8 / 10.8px / t3, 选中态染主色);
+   授权页用的是 `.pill`(原型 1744 行直接写 pill + 行内 font-size:10.5/padding:0 6),
+   常态就是灰底灰字, **选中态也跟着变蓝**。所以这里只给 pill 补"与文字隔 6px"
+   (原型靠 .tab 的 flex gap:6, antd 的 tab-btn 不是 flex), 配色继续由 `.plf .pill` 管。 */
+.plf .ant-tabs-tab .pill { margin-left: 6px; }
+/* 授权页那排分类页签在原型里是"无边框版"(原型 1742 行给 .tabs 直接写了
+   padding:0;background:none;border-bottom:none)。原先用 `.g-tabs .tabs` 命中, 换成
+   antd Tabs 后那个类名不存在了 —— 这里既要去掉渐变底, 也要把 antd 自己那条
+   ::before 分隔线关掉, 并沿用原型 `.tab` 的 margin-bottom:-1(容器因此 42 高, 与原型一致)。 */
+.plf .g-tabs .ant-tabs-nav { padding: 0; background: none; }
+.plf .g-tabs .ant-tabs-nav::before { display: none; }
+.plf .g-tabs .ant-tabs-nav .ant-tabs-tab,
+.plf .g-tabs .ant-tabs-nav .ant-tabs-tab + .ant-tabs-tab { margin-bottom: -1px; }
+
+/* 转写原文 */
+.plf .tr-list { display: flex; flex-direction: column; gap: 2px; max-height: 520px; overflow-y: auto; padding: 2px; }
+.plf .tr-i { display: flex; gap: 11px; padding: 9px 11px; border-radius: 8px; cursor: pointer; transition: background .14s; }
+.plf .tr-i:hover { background: #f4f8ff; }
+.plf .tr-i.on { background: var(--pri-s); box-shadow: inset 0 0 0 1px var(--pri-b); }
+.plf .tr-t { flex: 0 0 46px; font-family: "SF Mono", Consolas, monospace; font-size: 11.4px; color: var(--t3); padding-top: 2px; font-variant-numeric: tabular-nums; }
+.plf .tr-sp { flex: 0 0 78px; }
+.plf .tr-nm { font-size: 11.8px; font-weight: 600; line-height: 1.3; }
+.plf .tr-meta { font-size: 10.4px; color: var(--t3); margin-top: 2px; }
+.plf .tr-x { flex: 1; font-size: 13px; line-height: 1.72; color: #26303f; min-width: 0; }
+.plf .tr-x em { font-style: normal; color: var(--t3); }
+
+/* 播放器 */
+.plf .player { display: flex; align-items: center; gap: 12px; padding: 11px 14px; background: linear-gradient(180deg, #f8faff, #fff); border: 1px solid var(--line); border-radius: 10px; }
+.plf .p-play { width: 34px; height: 34px; border-radius: 50%; background: var(--pri); color: #fff; display: flex; align-items: center; justify-content: center; flex: 0 0 34px; cursor: pointer; transition: .14s; }
+.plf .p-play:hover { background: var(--pri-d); transform: scale(1.04); }
+.plf .p-play svg { width: 15px; height: 15px; }
+.plf .p-cur { font-family: "SF Mono", Consolas, monospace; font-size: 11.6px; color: var(--t2); flex: 0 0 44px; font-variant-numeric: tabular-nums; }
+.plf .p-tot { flex: 0 0 44px; text-align: right; font-family: "SF Mono", Consolas, monospace; font-size: 11.6px; color: var(--t3); }
+.plf .p-track { flex: 1; height: 6px; background: #e6ebf4; border-radius: 3px; position: relative; cursor: pointer; min-width: 80px; }
+.plf .p-track i { position: absolute; left: 0; top: 0; bottom: 0; background: linear-gradient(90deg, #2a6bff, #5b8cff); border-radius: 3px; }
+.plf .p-track b { position: absolute; top: -3px; width: 12px; height: 12px; border-radius: 50%; background: #fff; border: 2px solid var(--pri); transform: translateX(-6px); box-shadow: 0 1px 4px rgba(21, 27, 43, .2); }
+.plf .p-rate { flex: 0 0 auto; border: 1px solid var(--line); background: #fff; border-radius: 6px; height: 26px; font-size: 11.6px; padding: 0 6px; cursor: pointer; }
+
+/* 纪要卡(列表/我创建的) */
+.plf .mcard { display: flex; gap: 13px; padding: 13px 15px; border: 1px solid var(--line); border-radius: 10px; background: #fff; cursor: pointer; transition: .15s; }
+.plf .mcard:hover { border-color: var(--pri-b); box-shadow: 0 4px 16px rgba(22, 80, 230, .09); transform: translateY(-1px); }
+.plf .mcard .rail { width: 3px; border-radius: 3px; flex: 0 0 3px; }
+.plf .mcard .tt { font-size: 13.6px; font-weight: 600; line-height: 1.5; margin-bottom: 5px; }
+.plf .mcard .sum { font-size: 12.2px; color: var(--t2); line-height: 1.7; margin-bottom: 8px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.plf .mcard .meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11.4px; color: var(--t3); }
+
+/* chat / AI */
+.plf .chat { display: flex; flex-direction: column; height: calc(100vh - 268px); min-height: 420px; }
+.plf .chat-log { flex: 1; overflow-y: auto; padding: 6px 2px 14px; display: flex; flex-direction: column; gap: 16px; }
+.plf .msg { display: flex; gap: 11px; max-width: 100%; }
+.plf .msg .av { width: 30px; height: 30px; border-radius: 8px; flex: 0 0 30px; display: flex; align-items: center; justify-content: center; font-size: 11.5px; font-weight: 600; }
+.plf .msg.ai .av { background: linear-gradient(135deg, #2a6bff, #6b9bff); color: #fff; }
+.plf .msg.me { flex-direction: row-reverse; }
+.plf .msg.me .av { background: #e6eaf2; color: var(--t2); }
+.plf .msg .bx { max-width: calc(100% - 90px); }
+.plf .msg .who { font-size: 11.3px; color: var(--t3); margin-bottom: 4px; }
+.plf .msg.me .who { text-align: right; }
+.plf .bub { background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 11px 14px; font-size: 13.2px; line-height: 1.82; box-shadow: var(--sd); }
+.plf .msg.me .bub { background: var(--pri); color: #fff; border-color: var(--pri); }
+.plf .bub h4 { font-size: 12.8px; margin: 10px 0 5px; color: var(--t1); }
+.plf .bub h4:first-child { margin-top: 0; }
+.plf .bub ul { margin: 2px 0 8px 17px; }
+.plf .bub li { margin-bottom: 3px; }
+.plf .cite { display: block; margin-top: 9px; padding-top: 9px; border-top: 1px dashed var(--line); font-size: 12px; }
+.plf .cite .ct { color: var(--t3); margin-bottom: 5px; font-size: 11.3px; }
+.plf .cite a { display: inline-flex; align-items: center; gap: 5px; margin: 0 6px 5px 0; padding: 3px 8px; border-radius: 6px; background: var(--pri-s); border: 1px solid var(--pri-b); color: var(--pri); font-size: 11.8px; cursor: pointer; }
+.plf .chat-in { border-top: 1px solid var(--line); padding-top: 12px; display: flex; gap: 9px; align-items: flex-end; }
+.plf .chat-in textarea { flex: 1; border: 1px solid var(--line); border-radius: 9px; padding: 9px 12px; resize: none; height: 42px; line-height: 1.5; font-size: 13.2px; }
+.plf .chat-in textarea:focus { border-color: var(--pri-b); box-shadow: 0 0 0 3px var(--pri-s); }
+.plf .typing { display: inline-flex; gap: 3px; }
+.plf .typing i { width: 5px; height: 5px; border-radius: 50%; background: var(--t3); animation: plf-blink 1s infinite; }
+.plf .typing i:nth-child(2) { animation-delay: .15s; }
+.plf .typing i:nth-child(3) { animation-delay: .3s; }
+@keyframes plf-blink { 0%, 60%, 100% { opacity: .28; } 30% { opacity: 1; } }
+
+/* dropzone */
+.plf .drop { border: 2px dashed #c6d3e8; border-radius: 12px; background: linear-gradient(180deg, #fafcff, #f3f7ff); padding: 28px 20px; text-align: center; transition: .16s; cursor: pointer; }
+.plf .drop:hover, .plf .drop.over { border-color: var(--pri); background: var(--pri-s); }
+.plf .drop .ic { width: 44px; height: 44px; border-radius: 12px; background: #fff; border: 1px solid var(--pri-b); display: flex; align-items: center; justify-content: center; margin: 0 auto 11px; color: var(--pri); }
+.plf .drop .ic svg { width: 21px; height: 21px; }
+.plf .file-i { display: flex; align-items: center; gap: 11px; padding: 9px 12px; border: 1px solid var(--line); border-radius: 8px; background: #fff; margin-bottom: 8px; }
+.plf .file-i .ic { width: 30px; height: 30px; border-radius: 7px; display: flex; align-items: center; justify-content: center; font-size: 10px; font-weight: 700; color: #fff; flex: 0 0 30px; }
+.plf .ic-doc { background: #2b579a; }
+.plf .ic-xls { background: #1d7044; }
+.plf .ic-md { background: #0d8f96; }
+
+/* 归档链路(纪要怎么进库弹窗的 5 步流程) */
+.plf .flow { display: flex; align-items: stretch; flex-wrap: wrap; }
+.plf .flow-n { flex: 1; min-width: 126px; background: #fff; border: 1px solid var(--line); border-radius: 9px; padding: 12px 12px 11px; text-align: center; position: relative; }
+.plf .flow-n .t { font-size: 12.6px; font-weight: 600; margin-bottom: 3px; }
+.plf .flow-n .d { font-size: 11px; color: var(--t3); line-height: 1.5; }
+.plf .flow-n .no { position: absolute; left: 50%; top: -9px; transform: translateX(-50%); width: 18px; height: 18px; border-radius: 50%; background: var(--pri); color: #fff; font-size: 10.5px; display: flex; align-items: center; justify-content: center; font-weight: 600; }
+.plf .flow-a { flex: 0 0 24px; display: flex; align-items: center; justify-content: center; color: #c3cddd; }
+.plf .flow-a svg { width: 15px; height: 15px; }
+
+/* modal(交互件请用 antd Modal, 见文件头第 3 条) */
+.plf .mask { position: fixed; inset: 0; background: rgba(15, 23, 41, .44); backdrop-filter: blur(2px); display: flex; align-items: center; justify-content: center; z-index: 80; padding: 24px; animation: plf-fade .16s; }
+.plf .modal {
+  background: #fff; border-radius: 14px; box-shadow: var(--sd-lg); width: 100%; max-width: 720px;
+  max-height: 88vh; display: flex; flex-direction: column; overflow: hidden;
+  /* 中和 index.css 的 .modal(快捷键弹窗: 固定 380px + 深色底 + 深色描边) */
+  height: auto; border: none;
+}
+.plf .modal-hd { padding: 15px 20px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 10px; }
+.plf .modal-hd h3 { font-size: 15px; font-weight: 600; }
+.plf .modal-hd .sp { flex: 1; }
+.plf .modal-bd { padding: 18px 20px; overflow-y: auto; flex: 1; }
+.plf .modal-ft { padding: 12px 20px; border-top: 1px solid var(--line); display: flex; gap: 9px; justify-content: flex-end; background: var(--panel-2); }
+.plf .x { width: 28px; height: 28px; border-radius: 7px; display: flex; align-items: center; justify-content: center; color: var(--t3); cursor: pointer; }
+.plf .x:hover { background: var(--panel-2); color: var(--t1); }
+.plf .fm { display: grid; grid-template-columns: 1fr 1fr; gap: 13px; }
+.plf .fm .f { display: flex; flex-direction: column; gap: 5px; }
+.plf .fm .f.full { grid-column: 1 / -1; }
+.plf .fm label { font-size: 12.2px; color: var(--t2); font-weight: 500; }
+.plf .fm .f .inp { width: 100%; }
+/* antd 版的表单控件(交互控件全面换成 antd 后, .inp 这条只服务剩下的手搓控件) */
+.plf .fm .fm-ctl { width: 100%; }
+.plf .note { background: var(--pri-s); border: 1px solid var(--pri-b); border-radius: 9px; padding: 11px 13px; font-size: 12.3px; color: #27407f; line-height: 1.75; }
+.plf .note b { color: var(--pri-d); }
+.plf .note-warn { background: var(--orange-s); border-color: #f2d9b3; color: #8a5a00; }
+
+/* toast(提示统一走 antd message, 这两组类仅为照抄结构时保留) */
+.plf .toasts { position: fixed; top: 16px; right: 16px; z-index: 99; display: flex; flex-direction: column; gap: 8px; }
+.plf .toast { background: #151b2b; color: #fff; border-radius: 9px; padding: 10px 15px; font-size: 12.8px; box-shadow: var(--sd-lg); display: flex; align-items: center; gap: 8px; animation: plf-slide .2s ease; max-width: 360px; }
+@keyframes plf-slide { from { opacity: 0; transform: translateX(14px); } to { opacity: 1; transform: none; } }
+.plf .toast .tk { width: 16px; height: 16px; border-radius: 50%; background: var(--green); display: flex; align-items: center; justify-content: center; flex: 0 0 16px; }
+.plf .toast .tk svg { width: 10px; height: 10px; color: #fff; }
+
+/* charts */
+.plf .bars { display: flex; flex-direction: column; gap: 9px; }
+.plf .bar-r { display: flex; align-items: center; gap: 10px; font-size: 12.3px; }
+.plf .bar-r .nm { width: 82px; flex: 0 0 82px; color: var(--t2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.plf .bar-r .tr { flex: 1; height: 8px; background: #eef1f6; border-radius: 4px; overflow: hidden; }
+.plf .bar-r .tr i { display: block; height: 100%; border-radius: 4px; }
+.plf .bar-r .vl { width: 46px; text-align: right; font-variant-numeric: tabular-nums; color: var(--t2); font-size: 12px; }
+.plf .legend { display: flex; gap: 13px; flex-wrap: wrap; font-size: 11.8px; color: var(--t2); }
+.plf .legend span { display: flex; align-items: center; gap: 5px; }
+.plf .legend i { width: 9px; height: 9px; border-radius: 3px; display: inline-block; }
+.plf .snote { font-size: 11.8px; color: var(--t3); line-height: 1.7; }
+
+/* 加载/失败态: 原型是纯演示数据没有这三种状态, 接真接口后每页都要用, 补在这里 */
+.plf .state-box { padding: 30px 16px; text-align: center; color: var(--t3); font-size: 12.5px; line-height: 1.8; }
+.plf .state-box .ico { font-size: 20px; color: #c3cddd; margin-bottom: 6px; }
+.plf .state-box.err { color: var(--red); }
+.plf .skeleton { background: linear-gradient(90deg, #f1f3f7 25%, #e8ecf3 37%, #f1f3f7 63%); background-size: 400% 100%; animation: plf-shimmer 1.3s ease infinite; border-radius: 8px; }
+@keyframes plf-shimmer { 0% { background-position: 100% 50%; } 100% { background-position: 0 50%; } }
+
+/* ---------- antd 弹层(portal 在 body 下, .plf 够不着) ----------
+ * 配色/圆角/字号已由 antdTheme.js 的 token 顺 context 带过去了, 这里只补 token
+ * 表达不了的"密度": 原型是紧凑界面(行高 26、单元格 24), antd 默认偏松。
+ * 命中的类名来自 antdTheme.js 的 POPUP_CLASS —— 新用一种会 portal 的控件时,
+ * 记得把 popupClassName/rootClassName 传上, 否则它只是"能看但比原型胖一圈"。 */
+.plf-pop .ant-select-item { min-height: 26px; padding: 3px 10px; font-size: 12.5px; line-height: 1.5; display: flex; align-items: center; }
+.plf-pop .ant-select-item-empty { min-height: 26px; padding: 6px 10px; font-size: 12px; }
+.plf-pop .ant-picker-panel { font-size: 12.5px; }
+.plf-pop .ant-picker-cell-inner { min-width: 24px; height: 24px; line-height: 24px; }
+.plf-pop .ant-picker-header { font-size: 13px; }
+.plf-pop .ant-dropdown-menu, .plf-pop .ant-popover-inner { font-size: 12.5px; }
