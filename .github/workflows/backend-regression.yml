@@ -96,12 +96,14 @@ jobs:
       - name: 兑换门槛 + 来源校验 + 快照认人
         run: node tests/test_portal_identity.mjs
 
-  # 录音归属(operator)。单独成 job 的理由: 这两条链路此前**全仓测试零命中**, 于是留下
-  # 两个静默回归 —— 列表接口漏读 ?operator 让他人录音元数据下发(前端客户端过滤把它
-  # 掩盖得看不出来), bulk-delete 全程无归属校验让任何人能给个 id 就删别人的录音。
+  # 录音的"会议级共享"边界。单独成 job 的理由: 这套规则横跨 egress-ctl / token-service /
+  # 前端三层, 任何一层都可以悄悄退回旧口径(多传一个 operator、漏判主持人、恢复客户端
+  # identity 二次过滤), 而端到端跑起来照样绿 —— 症状全是"少数据 / 权限变宽", 不报错。
+  # 前身 test_operator_scope.mjs 锁的是"仅发起人可见"这套旧规则, 产品口径 2026-10 已改
+  # 为跟随转写开关的会议级共享录音, 故由 test_recording_sharing.mjs 取代(手法相同)。
   # 测试用内存 store/S3 stub, 不需要 LiveKit/MinIO/SQL Server, 所以能进 CI。
-  recording-operator-scope:
-    name: 录音归属回归 (test_operator_scope.mjs)
+  recording-sharing:
+    name: 录音共享与转写联动回归 (test_recording_sharing.mjs)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -114,8 +116,8 @@ jobs:
           node-version: "22"
       - name: 安装依赖
         run: npm ci --no-audit --no-fund
-      - name: operator 列表过滤 + bulk-delete 归属校验
-        run: node tests/test_operator_scope.mjs
+      - name: 全员可见 + 无归属拦截 + 幂等启停 + 跨层源码契约
+        run: node tests/test_recording_sharing.mjs
 
   # 长跑状态回收 + 容量事件节流。都属于"跑几秒看不出来、跑几天才炸"的类别:
   # 只增不删的 Map 是确定性内存泄漏, closing 态占用名额会让全员切模型时集体失败。

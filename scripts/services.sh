@@ -24,6 +24,11 @@ SERVICES=(
   # gateway/egress-ctl, 它们跑在容器里, 于是 DB_HOST 写 host.docker.internal:18434 由这里
   # 代拨公司库。掉线的症状是"过一会儿所有查询报连不上库", 与 llm-proxy 同款, 故一并纳管。
   "db-relay|18434|$ROOT/infra/app|node db-relay.mjs"
+  # 宿主机侧门户兑票 TCP 中继: 生产门户后端在 192.168.65.86:9000 —— 与上面的公司库
+  # 同撞 Docker Desktop 占用的 192.168.65.0/24, 容器兑票 fetch 恒 "门户不可达: fetch
+  # failed"(表现为门户进来永远是匿名, 且前端静默不报错)。本机 token-service 的
+  # PORTAL_EXCHANGE_URL 指 host.docker.internal:18500 由这里代拨。
+  "portal-relay|18500|$ROOT/infra/app|env DB_RELAY_TARGET=192.168.65.86:9000 DB_RELAY_PORT=18500 node db-relay.mjs"
 )
 
 # 只取服务名(给"未知服务"的报错与校验用), 从 SERVICES 派生而非另写一份清单。

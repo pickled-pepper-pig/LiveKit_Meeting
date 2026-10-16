@@ -53,3 +53,17 @@
   没变就是浏览器跑了旧包（缓存/没强刷/服务没重建），不是代码问题。<!-- 本环境已多次
   在此绕圈：服务端确认在发新包、产物里也已是新逻辑，最后都是浏览器旧包。 -->
 
+## 7. 在宿主机直跑 e2e 测试的两个坑（不照做会得到假结论）
+
+- **必须带 `DB_HOST=127.0.0.1`。** `backend/*/.env` 里的 `DB_HOST=host.docker.internal`
+  是给**容器内**进程用的（SQL 中继监听在宿主机，容器靠该域名拨回来），宿主机进程解析不了它。
+  漏掉的表现是测试跑到连库那一步抛异常，而 `finally` 里带 `process.exit` 的脚本会**把异常吞掉**
+  ——只剩一行"结果: N passed"就退出，看着像通过。已在本机实发。
+  中继端口 `18434`（真库 `192.168.65.161:1433`）：`scripts/status.sh` 里 `db-relay` 须在跑。
+  正确姿势：`cd backend/egress-ctl && DB_HOST=127.0.0.1 node tests/test_xxx.mjs`。
+- **测权限的断言要压掉内部令牌。** `tests/lib/internal-auth.mjs` 会给打到 18890 的**每个**请求
+  注入真 `x-internal-token`，而 token-service 各把关函数的第一行就是该令牌的旁路
+  （`internalBearerOk`）。于是"某人不能做某事"这类断言会**永远显示通过**——它测的是旁路，
+  不是闸门。凡要证明真实浏览器视角下的权限判定，都得显式带上一个假的 `x-internal-token`
+  把注入压掉（两份 recording 测试里的 `NO_BYPASS` 常量即为此）。
+

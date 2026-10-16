@@ -312,7 +312,18 @@ probe "浏览器入口" "http://127.0.0.1:$FE_PORT/" 200
 # 直接裸调永远只能看到 401，看不出 LiveKit 通不通 —— 那才是这个探针真正要验的事。
 # 走到 409 才同时证明了三件事：token-service 能签、能验签、RoomServiceClient 真打到了 LiveKit。
 PROBE_ROOM="__deploy_probe__"
+# 入会收紧后 /api/token 带准入判定：既无门户 Cookie 又无邀请凭证的请求会被 403 挡掉，
+# 探针这类"凭空签一枚令牌验链路"的调用必须走内部令牌旁路。
+# 三个 .env 依次找（compose 注入源不止一处），取不到就当场说清楚该配什么 ——
+# 让它落到下面那句"未能签发令牌"，人就会去翻 LiveKit，而真相只是少配一行环境变量。
+PROBE_ITK="$(env_file_value backend/token-service/.env INTERNAL_TOKEN)"
+[ -z "$PROBE_ITK" ] && PROBE_ITK="$(appvar INTERNAL_TOKEN '')"
+[ -z "$PROBE_ITK" ] && PROBE_ITK="$(env_file_value .env INTERNAL_TOKEN)"
+if [ -z "$PROBE_ITK" ]; then
+  die "INTERNAL_TOKEN 未配置 —— 发布探针无法通过入会准入旁路（该旁路 fail-closed，生产必须配置）"
+fi
 probe_token="$(curl -s --max-time 10 -X POST -H 'content-type: application/json' \
+  -H "x-internal-token: $PROBE_ITK" \
   -d "{\"room\":\"$PROBE_ROOM\",\"identity\":\"deploy-probe\"}" \
   "http://127.0.0.1:$TKP/api/token" 2>/dev/null \
   | sed -nE 's/.*"token":"([^"]+)".*/\1/p')"
