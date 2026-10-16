@@ -15,6 +15,8 @@
 //
 // 放在 egress-ctl/tests 下(而非 token-service/tests): 本脚本要直接扮演浏览器端入会，
 // 需要 @livekit/rtc-node，而该依赖只装在 egress-ctl(token-service 侧靠 spawn audio_bot)。
+// /api/token 已带准入判定: 本脚本用随机房名 + 自报 identity, 靠内部令牌走旁路(见该 lib 注释)
+import "../../../tests/lib/internal-auth.mjs";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";

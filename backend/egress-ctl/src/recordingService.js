@@ -1,8 +1,14 @@
-// Phase 1-E - 会议录制服务 (混音音频 / 手动触发)
+// Phase 1-E - 会议录制服务 (混音音频 / 跟随会议级 AI 转写开关自动启停)
+//
+// 产品规则(2026-10 改): 录音不再是"每人一路、仅发起人可见"的私有操作, 而是**会议级共享资产**
+//   —— 由主持人在会议里开/关 AI 实时转写驱动(token-service 的 /api/room-state 负责联动,
+//   本服务只提供"起一路 / 停这一路"的能力), 整场混音同房间只有一路, 全员可见可试听。
+//   Recording.Operator 因此退化为审计字段: "是谁的开关触发了这一路", 不再参与可见性/权限判定。
 //
 // 机制:
 //   - POST /api/recording/start  -> RoomCompositeEgress(audioOnly, MP3) 落 MinIO,
-//     同时在 SQL Server Recording 表登记(recording)
+//     同时在 SQL Server Recording 表登记(recording); body.reuseActive=1 时同房间已在跑的
+//     那一路直接复用返回(自动启停要幂等), 缺省仍报 409
 //   - POST /api/recording/stop   -> stopEgress; 真正的收尾等 egress_ended webhook
 //   - egress_ended webhook       -> 写终态(completed/failed/aborted) + 文件路径/大小/时长
 //   - reconcile()                -> 状态机对账: webhook 丢了也能自愈(见方法注释)
@@ -210,35 +216,40 @@ export class RecordingService {
   }
 
   /**
-   * 录制归属校验: 录制是"每人一路"的私有操作, 只有发起人能停/听/删。
+   * 发起录制。
    *
-   * 两种放行是有意为之:
-   *   - operator 为空: 系统路径(结束会议收尾、历史页无令牌的操作)或内部运维口子,
-   *     没有可信身份可比, 交由调用方(token-service)在自己的层做权限判断;
-   *   - rec.operator 为空: 该列上线前的旧数据无归属, 若一律拒绝, 老录音会永久无人能动。
+   * `reuseActive=true`(会议级自动录音用): 房间已有真正在跑的一路(starting/recording)时
+   *   直接复用该行返回, 不再起第二路, 也不报 409。主持人反复开关 AI 转写会重复触发 start,
+   *   幂等是必须的。已在 stopping 的那路**不算**在跑 —— 它正在收尾落盘, 此时重开转写
+   *   必须起新一路, 否则表现为"转写在跑、录音静默没开"。
+   * `reuseActive=false`(默认, 手工/测试路径): 保持原有的 409 语义 ——
+   *   reconcile() 的自愈设计正是围绕"非终态行会挡住新录制"展开的(见其注释)。
+   *
+   * operator 只用于落库标注"是谁的开关触发了这路录音"(审计与界面展示), 不再参与归属校验:
+   *   录制是整场混音、全员可见的会议级资产, 权限判定在 token-service(谁能启停)。
    */
-  _assertOwner(rec, operator, action) {
-    if (!operator || !rec.operator) return;
-    if (rec.operator !== operator) {
-      throw Object.assign(
-        new Error(`该录制由 ${rec.operator} 发起，你无权${action}`),
-        { httpStatus: 403 }
-      );
-    }
-  }
-
-  async start({ room, title, operator }) {
+  async start({ room, title, operator, reuseActive = false } = {}) {
     if (!room) throw Object.assign(new Error("missing room"), { httpStatus: 400 });
     await this.ensureBucket();
-    // "每人一路": 同房间同一个人只能有一路进行中; 不同人各自独立(整场混音内容相同,
-    // 但发起/停止/可见性都归各自)。operator 缺失时退回房间级判定, 保持旧的安全兜底。
-    const active = await this.store.findActiveByRoom(room, operator ?? null);
+    const active = await this.store.findActiveByRoom(room);
     if (active) {
-      throw Object.assign(new Error(`你在此房间已有进行中录制 #${active.id} (${active.status})`), { httpStatus: 409 });
+      const running = active.status !== "stopping" ? active : null;
+      if (reuseActive && running) {
+        this.log(`[recording] START 跳过 #${running.id} room=${room}: 已有进行中录制 (${running.status})`);
+        return {
+          id: running.id, room, meetingId: running.meetingId ?? null,
+          egressId: running.egressId, filePath: running.filePath,
+          status: running.status, reused: true,
+        };
+      }
+      if (!reuseActive) {
+        throw Object.assign(new Error(`该房间已有进行中录制 #${active.id} (${active.status})`), { httpStatus: 409 });
+      }
+      // reuseActive 且只有一路 stopping: 等它收尾, 另起新一路
     }
-    // 对象 key 带上发起人: 同一秒内多人各自开录时, 仅靠时间戳会撞同一个 key
-    // (后启动的 egress 覆盖前一个的文件, 表现为"两个人的录音是同一份")。
-    const owner = safeRoomName(operator ?? "unknown");
+    // 对象 key 带上触发人: 同一秒内"上一路还在 stopping、新一路又起"时,
+    // 仅靠时间戳会撞同一个 key(后启动的 egress 覆盖前一个的文件)。
+    const owner = safeRoomName(operator ?? "auto");
     const key = `recordings/${safeRoomName(room)}/${new Date().toISOString().slice(0, 10)}-${Date.now()}-${owner}.mp3`;
     // RoomCompositeEgress: audioOnly + MP3 文件输出, 落盘走 egress 配置的默认 storage(MinIO)
     const info = await this.egress.startRoomCompositeEgress(
@@ -249,22 +260,24 @@ export class RecordingService {
     this._expectedKey.set(info.egressId, key);
     const meetingId = await this._currentMeetingId(room);
     const id = await this.store.create({ room, meetingId, egressId: info.egressId, filePath: key, title, operator });
-    this.log(`[recording] START #${id} room=${room} meeting=${meetingId ?? "-"} egress=${info.egressId} -> s3://${this.s3cfg.bucket}/${key}`);
+    this.log(`[recording] START #${id} room=${room} meeting=${meetingId ?? "-"} egress=${info.egressId} by=${operator ?? "-"} -> s3://${this.s3cfg.bucket}/${key}`);
     return { id, room, meetingId, egressId: info.egressId, filePath: key, status: "recording" };
   }
 
-  async stop({ room, egressId, operator }) {
+  /**
+   * 停止该房间进行中的录制(整场混音只有一路, 故按房间定位, 不认发起人)。
+   * 权限(是否允许停本场录音)由 token-service 判定, 本服务不再做归属校验。
+   */
+  async stop({ room, egressId } = {}) {
     let rec = null;
     if (egressId) rec = await this.store.findByEgressId(egressId);
-    // 按房间找"我这一路"的进行中录制: 不带 operator 会停掉别人的录制。
-    else if (room) rec = await this.store.findActiveByRoom(room, operator ?? null);
-    // 没有 active 记录时, 若该房间(本人)最新一条已是终态(egress_ended 先到), 也返回其状态而非 404
+    else if (room) rec = await this.store.findActiveByRoom(room);
+    // 没有 active 记录时, 若该房间最新一条已是终态(egress_ended 先到), 也返回其状态而非 404
     if (!rec && room) {
-      const mine = (await this.store.list({ room, limit: 50 })).filter((r) => !operator || !r.operator || r.operator === operator);
-      if (mine[0]) rec = mine[0];
+      const recent = await this.store.list({ room, limit: 1 });
+      if (recent[0]) rec = recent[0];
     }
     if (!rec) throw Object.assign(new Error("没有进行中的录制"), { httpStatus: 404 });
-    this._assertOwner(rec, operator, "停止");
     // 已是终态: 直接返回真实状态, 不再重复 stop
     if (["completed", "failed", "aborted"].includes(rec.status)) {
       return { id: rec.id, status: rec.status, note: "录制已结束" };
@@ -285,13 +298,12 @@ export class RecordingService {
    * 录制列表(轻量): 不签 presigned URL —— URL 只对"即将播放"的单条按需签
    * (GET /api/recordings/:id/url)。列表逐条签会让每次轮询/每次打开历史页
    * 都随 completed 条数线性做 S3 签名, 数据量一大就是明显的浪费。
-   * @param {{ room?: string, meetingId?: number, operator?: string, withUrl?: boolean }} [opts]
+   * @param {{ room?: string, meetingId?: number, withUrl?: boolean }} [opts]
    *   meetingId 透传给 store 做 SQL 层过滤(历史会议页按场次取录音)。
-   *   operator 透传给 store 做发起人过滤(录制仅发起人可见)。
    *   withUrl=true 仅留给测试/特殊场景验证 presign 链路, 默认 false。
    */
-  async list({ room, meetingId, operator, withUrl = false } = {}) {
-    const rows = await this.store.list({ room, meetingId, operator });
+  async list({ room, meetingId, withUrl = false } = {}) {
+    const rows = await this.store.list({ room, meetingId });
     for (const r of rows) {
       if (withUrl && r.status === "completed" && r.filePath) {
         try {
@@ -305,10 +317,14 @@ export class RecordingService {
     return rows;
   }
 
-  async getUrl(id, operator) {
+  /** 单行元数据(不含签名地址): 供上游做归属判定用, 见 index.mjs 的 GET /api/recordings/:id。 */
+  async get(id) {
+    return (await this.store.getById(Number(id))) ?? null;
+  }
+
+  async getUrl(id) {
     const rec = await this.store.getById(Number(id));
     if (!rec) throw Object.assign(new Error("recording not found"), { httpStatus: 404 });
-    this._assertOwner(rec, operator, "收听");
     if (rec.status !== "completed") {
       throw Object.assign(new Error(`录制状态为 ${rec.status}, 尚不可播放(completed 才有文件)`), { httpStatus: 409 });
     }
@@ -324,10 +340,9 @@ export class RecordingService {
    * 对象还在 MinIO 白占空间且没人知道"的孤儿文件。对象已不存在视为成功(幂等)。
    * 进行中的录制不允许删(egress 还在跑, 删了 webhook 收尾会找不到行), 必须先停止。
    */
-  async remove(id, operator) {
+  async remove(id) {
     const rec = await this.store.getById(Number(id));
     if (!rec) throw Object.assign(new Error("recording not found"), { httpStatus: 404 });
-    this._assertOwner(rec, operator, "删除");
     if (isRecordingLive(rec.status)) {
       throw Object.assign(
         new Error(`录制处于 ${rec.status}，请先停止录制再删除`),
@@ -360,27 +375,19 @@ export class RecordingService {
    * 进行中的录音(starting/recording/stopping)跳过并记进 skipped —— 批量删除会议场次
    * 时该类录音应由"结束会议"路径先收尾, 这里兜底不删, 避免删了 egress 还在写的文件。
    *
-   * operator 语义与单条 remove 完全一致(见 _assertOwner): 非空时只能删自己发起的。
-   * 这里刻意**不抛 403 而是记进 denied 列表** —— 一次批量可能混着别人的 id, 整批失败
-   * 会让"删自己那几条"这个正当诉求也办不成; 越权条目原样回报给调用方即可。
-   * operator 为空 = 历史页无令牌路径, 与单条删除同口径放行(token-service 已记审计)。
+   * 没有 operator/归属判定: 录音是会议级共享资产, 不再"谁录的谁删"。会中禁止删除这条规则
+   * 长在 token-service(会议是否仍在进行只有它查得到), 本服务只执行"删这一批 id"。
    *
    * @param {number[]} ids
-   * @param {string} [operator] 由 token-service 按验签身份注入
-   * @returns {Promise<{deleted:number, skipped:number[], denied:number[], failed:Array<{id:number, error:string}>}>}
+   * @returns {Promise<{deleted:number, skipped:number[], failed:Array<{id:number, error:string}>}>}
    */
-  async removeMany(ids, operator) {
+  async removeMany(ids) {
     const list = (Array.isArray(ids) ? ids : []).map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0);
-    const out = { deleted: 0, skipped: [], denied: [], failed: [] };
+    const out = { deleted: 0, skipped: [], failed: [] };
     for (const id of list) {
       try {
         const rec = await this.store.getById(id);
         if (!rec) { out.skipped.push(id); continue; } // 库行已不存在, 视为已删
-        if (operator && rec.operator && rec.operator !== operator) {
-          out.denied.push(id);
-          this.log(`[recording] BULK-DELETE #${id} 拒绝: 归属 ${rec.operator} != ${operator}`);
-          continue;
-        }
         if (isRecordingLive(rec.status)) { out.skipped.push(id); continue; } // 进行中, 交由结束会议收尾
         if (rec.filePath) {
           try {
@@ -404,8 +411,9 @@ export class RecordingService {
   /**
    * 停掉某房间的**全部**进行中录制(结束会议销毁房间前调用)。
    *
-   * 录制改成"每人一路"后, 同一房间可能同时有多路; 只停 TOP 1 会让其余几路被
-   * deleteRoom 连带掐断, 文件未落盘 => 那些人的录音永久丢失(对账只能标 failed)。
+   * 正常只有会议级自动录音那一路, 但仍要逐条停: 主持人关转写(推进到 stopping)后立刻
+   * 再开转写会另起一路, 于是短时间内同房间可能并存两路; 只停 TOP 1 会让另一路被
+   * deleteRoom 连带掐断, 文件未落盘 => 那段录音永久丢失(对账只能标 failed)。
    * @returns {Promise<{stopped:number}>}
    */
   async stopAllInRoom(room) {
@@ -429,16 +437,14 @@ export class RecordingService {
    * 对象不存在视为成功"的幂等语义。两条删除路径若各写一份, 失败恢复行为会分叉
    * (策略删失败的能不能重试、人工删失败的会不会被策略再动), 那是最难查的一类不一致。
    *
-   * operator 传空 = 系统路径: 保留期清理不是"某个人的删除动作", 归属校验没有
-   * 对应主体; 越权风险不存在(它只按时间圈定), 审计价值在于"这批日期前的录音
-   * 在某日被策略删除"—— 由本方法的日志与入口的 purge 状态承担。
+   * 审计价值在于"这批日期前的录音在某日被策略删除"—— 由本方法的日志与入口的 purge 状态承担。
    *
    * @returns {Promise<{scanned:number, deleted:number, skipped:number, failed:number, lastError:string}>}
    */
   async purgeExpired(retentionDays, limit = 500) {
     const rows = await this.store.listExpired(retentionDays, limit);
     if (!rows.length) return { scanned: 0, deleted: 0, skipped: 0, failed: 0, lastError: "" };
-    const r = await this.removeMany(rows.map((x) => x.id), undefined);
+    const r = await this.removeMany(rows.map((x) => x.id));
     return {
       scanned: rows.length,
       deleted: r.deleted,

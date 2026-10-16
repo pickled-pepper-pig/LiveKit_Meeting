@@ -6,6 +6,8 @@
 //
 // 前置: livekit + token-service(18890) + egress-ctl(18889) + mssql-dev
 // 用法: node tests/test_recording_meeting_link.mjs
+// /api/token 已带准入判定: 本脚本用随机房名 + 自报 identity, 靠内部令牌走旁路(见该 lib 注释)
+import "../../../tests/lib/internal-auth.mjs";
 import { spawn } from "node:child_process";
 import { readFileSync, existsSync } from "node:fs";
 import path from "node:path";

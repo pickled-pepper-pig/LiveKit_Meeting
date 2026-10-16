@@ -387,24 +387,27 @@ const server = createServer(async (req, res) => {
   }
 
   // ---- Phase 1-E: 录制控制 API ----
-  // POST /api/recording/start   body {room, title?, operator?}
-  //   operator 是录制发起人(token-service 验签 join token 后注入), 落库供标注"谁录的"。
+  // 录音是**会议级共享资产**(整场混音一路), 由主持人的 AI 转写开关经 token-service 联动启停;
+  // 本服务不判权限(谁能启停在 token-service), 也不按 operator 圈定可见性(全员可见)。
+  // POST /api/recording/start   body {room, title?, operator?, reuseActive?}
+  //   operator = 触发这路录音的人(验签身份), 只落库做审计标注。
+  //   reuseActive=true: 房间已有在跑的一路时复用返回而非 409(自动启停必须幂等)。
   if (req.method === "POST" && url.pathname === "/api/recording/start") {
     try {
-      const { room, title, operator } = await readJsonBody(req);
-      const result = await recording.start({ room, title, operator });
+      const { room, title, operator, reuseActive } = await readJsonBody(req);
+      const result = await recording.start({ room, title, operator, reuseActive: reuseActive === true || reuseActive === 1 || reuseActive === "1" });
       json(res, 200, result);
     } catch (err) {
       json(res, err.httpStatus ?? 500, { error: err.message });
     }
     return;
   }
-  // POST /api/recording/stop    body {room, operator?} 或 {egressId}
-  //   operator 传入时只停该发起人自己发起的录制(录制是每人一路的私有操作)。
+  // POST /api/recording/stop    body {room} 或 {egressId}
+  //   按房间停那一路(不认发起人): 录音已不是私有操作, 停错了也不存在"停掉别人的那一路"。
   if (req.method === "POST" && url.pathname === "/api/recording/stop") {
     try {
-      const { room, egressId, operator } = await readJsonBody(req);
-      const result = await recording.stop({ room, egressId, operator });
+      const { room, egressId } = await readJsonBody(req);
+      const result = await recording.stop({ room, egressId });
       json(res, 200, result);
     } catch (err) {
       json(res, err.httpStatus ?? 500, { error: err.message });
@@ -412,8 +415,8 @@ const server = createServer(async (req, res) => {
     return;
   }
   // POST /api/recording/stop-all  body {room}
-  //   结束会议销毁房间前用: 录制是"每人一路", 该房间可能同时有多路, 必须全部收尾,
-  //   否则 deleteRoom 会连带掐断其余几路、那些人的录音永久丢失。
+  //   结束会议销毁房间前用: 该房间可能并存多路(关转写→立刻开转写会另起一路),
+  //   必须全部收尾, 否则 deleteRoom 会连带掐断剩余那一路、那段录音永久丢失。
   if (req.method === "POST" && url.pathname === "/api/recording/stop-all") {
     try {
       const { room } = await readJsonBody(req);
@@ -424,59 +427,69 @@ const server = createServer(async (req, res) => {
     }
     return;
   }
-  // GET /api/recordings[?room=&meetingId=&operator=&withUrl=1]
+  // GET /api/recordings[?room=&meetingId=&withUrl=1]
   //   默认不签 downloadUrl(轻量列表); 试听/下载走 GET /api/recordings/:id/url 按需签。
-  //   ?operator= 由 token-service 按验签身份注入, 必须在 SQL 侧过滤: 录制是"每人一路"的
-  //   私有内容, 别人的 recording 行本身(发起时间/时长/发起人)就不该下发。此前本处理器
-  //   漏读该参数, 下游 store 的过滤能力完整但没人传, 界面又靠客户端二次过滤掩盖了泄漏。
+  //   没有 ?operator= 过滤: 录音跟随会议级转写自动产生, 本场所有成员都该看到同一份列表。
   if (req.method === "GET" && url.pathname === "/api/recordings") {
     try {
       const room = url.searchParams.get("room") ?? undefined;
       const mid = url.searchParams.get("meetingId");
       const meetingId = mid != null && mid !== "" ? Number(mid) : undefined;
       const withUrl = url.searchParams.get("withUrl") === "1";
-      const operator = url.searchParams.get("operator") || undefined;
-      json(res, 200, { recordings: await recording.list({ room, meetingId, operator, withUrl }) });
+      json(res, 200, { recordings: await recording.list({ room, meetingId, withUrl }) });
     } catch (err) {
       json(res, err.httpStatus ?? 500, { error: err.message });
     }
     return;
   }
-  // GET /api/recordings/:id/url -> presigned 试听/下载 URL
-  //   ?operator= 由 token-service 按验签身份注入: 录音仅发起人可听(空 = 无令牌的历史页路径)。
+  // GET /api/recordings/:id/url -> presigned 试听/下载 URL。
+  //   本服务不判"谁能听谁的录音": 它看不到门户会话, 也不做准入裁决。权限收口在
+  //   token-service(它按 id 反查本行归属的房间再判权, 见 GET /api/recordings/:id),
+  //   且本端口只在内网可达(见文件头的内部鉴权闸口)。
   const mUrl = url.pathname.match(/^\/api\/recordings\/(\d+)\/url$/);
   if (req.method === "GET" && mUrl) {
     try {
-      json(res, 200, await recording.getUrl(mUrl[1], url.searchParams.get("operator") || undefined));
+      json(res, 200, await recording.getUrl(mUrl[1]));
     } catch (err) {
       json(res, err.httpStatus ?? 500, { error: err.message });
     }
     return;
+  }
+  // GET /api/recordings/:id -> 单行元数据(**不含签名地址**)。
+  //   给 token-service 用: 它要在签出试听地址**之前**知道这条录音真正属于哪个房间,
+  //   才能判调用方有没有权限听。地址本身不含房间归属信息(filePath 里的房间名是被
+  //   safeRoomName 洗过的, 反推不可靠), 所以只能按 id 问一次库。
+  const mDel = url.pathname.match(/^\/api\/recordings\/(\d+)$/);
+  if (req.method === "GET" && mDel) {
+    try {
+      const rec = await recording.get(mDel[1]);
+      if (!rec) return json(res, 404, { error: "recording not found" });
+      return json(res, 200, { recording: rec });
+    } catch (err) {
+      return json(res, err.httpStatus ?? 500, { error: err.message });
+    }
   }
   // DELETE /api/recordings/:id -> 删除录制(含 MinIO 对象)。
-  //   ?operator= 由 token-service 按验签身份注入: 非空时做归属校验(只能删自己发起的)。
-  //   会中删除已改为"仅发起人可删"(录制是每人一路的私有内容, 主持人也不该删别人的),
-  //   历史页(房间已消失)无令牌 -> operator 为空 -> 放行 + 审计(由 token-service 决定)。
-  const mDel = url.pathname.match(/^\/api\/recordings\/(\d+)$/);
+  //   本服务不判"谁有权删": 会议进行中一律不许删(那条规则在 token-service, 它才查得到房间
+  //   是否还存在)。落到这里的都是会后清理/运维口子。
   if (req.method === "DELETE" && mDel) {
     try {
-      json(res, 200, await recording.remove(mDel[1], url.searchParams.get("operator") || undefined));
+      json(res, 200, await recording.remove(mDel[1]));
     } catch (err) {
       json(res, err.httpStatus ?? 500, { error: err.message });
     }
     return;
   }
-  // POST /api/recordings/bulk-delete body {ids: number[], operator?}
-  //   批量删除(历史页删整场会议时, 该场次名下的录音一起删; 以及"孤儿(仅录音)"行多选删除)。
-  //   operator 由 token-service 按验签身份注入 -> 逐条做归属校验(只能删自己发起的);
-  //   为空 = 历史页无令牌/结束会议的系统路径, 放行(归属无从可信识别, 审计由 token-service 记)。
+  // POST /api/recordings/bulk-delete body {ids: number[]}
+  //   批量删除(历史页删整场会议时, 该场次名下的录音一起删)。
+  //   无归属校验(录音是会议级资产); 进行中的条目跳过并记进 skipped。
   if (req.method === "POST" && url.pathname === "/api/recordings/bulk-delete") {
     try {
-      const { ids, operator } = await readJsonBody(req);
+      const { ids } = await readJsonBody(req);
       if (!Array.isArray(ids) || !ids.length) {
         throw Object.assign(new Error("missing ids"), { httpStatus: 400 });
       }
-      json(res, 200, await recording.removeMany(ids, operator || undefined));
+      json(res, 200, await recording.removeMany(ids));
     } catch (err) {
       json(res, err.httpStatus ?? 500, { error: err.message });
     }

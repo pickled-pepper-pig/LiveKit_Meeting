@@ -33,8 +33,18 @@ export const INTERNAL_TOKEN = (process.env.INTERNAL_TOKEN ?? "").trim();
 export const AUTH_HEADER = "x-internal-token";
 export const AUTH_QUERY = "internal_token";
 
-/** 需要带 token 的端口: 默认两个内部服务, spawn 出的隔离实例用 markInternalPort 追加 */
-const internalPorts = new Set(["18882", "18889"]);
+/**
+ * 需要带 token 的端口: 两个内部服务 + token-service。
+ *
+ * 18890 也在列是因为它的 /api/token 自入会收紧起带准入判定, 而回归脚本扮演的正是
+ * "既无门户 Cookie、也无邀请凭证"的那类调用方(随机房名 + 自报 identity)。让它们带上
+ * 内部令牌走旁路, 才能继续测这条链路**本身**的行为(令牌授予、主持人仲裁), 而不是每份
+ * 用例都得先造一套档案与门户会话。
+ * ⚠ 代价: INTERNAL_TOKEN 未配置时本模块完全透明(不注入 header), 而准入旁路是 fail-closed
+ * 的 —— 于是那批脚本会统一收到 403。看到 403 先查仓库根 .env 有没有 INTERNAL_TOKEN,
+ * 不要去怀疑权限判定写错了。
+ */
+const internalPorts = new Set(["18882", "18889", "18890"]);
 export function markInternalPort(port) {
   internalPorts.add(String(port));
 }

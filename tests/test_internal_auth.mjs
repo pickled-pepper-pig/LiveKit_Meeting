@@ -307,12 +307,24 @@ let tk = await start("tk-allow", TK, "src/index.js", TK_PORT, {
   const goodOpt = await fetch(`${TK_HTTP}/api/token`, { method: "OPTIONS", headers: { Origin: "https://meeting.example.internal" } });
   ok("白名单 Origin 预检 -> 204", goodOpt.status === 204);
   ok("白名单 Origin 回显自身", goodOpt.headers.get("access-control-allow-origin") === "https://meeting.example.internal");
-  // 无 Origin 头(服务端/命令行调用)不得被 CORS/鉴权拦截:
-  // 上游指向死端口 => 请求应正常进到路由并转发失败(502),
-  // 关键是绝不能是 403(被 CORS 拒)或 401(被误当成内部调用要鉴权)。
-  const noOrigin = await fetch(`${TK_HTTP}/api/meetings`);
-  ok("无 Origin 调用进到路由(未被 CORS/鉴权拦截)",
-    noOrigin.status !== 403 && noOrigin.status !== 401, `status=${noOrigin.status}`);
+  // 无 Origin 头(服务端/命令行调用)不得被 CORS 拦成 403:
+  // 上游指向死端口 => 请求应正常进到路由。
+  // 注意自录音读路径收口起, /api/recordings 与 /api/meetings **都**带身份闸门, 匿名请求
+  // 拿到的是 401 而不是从前的 200/502。这不影响本用例要钉的东西 —— 它盯的是"CORS 只负责
+  // 跨源, 不当鉴权用"(403 才是 CORS 拒的符号), 401 恰恰证明请求进到了路由里。
+  // 但正因两种 4xx 如今会混在一起, 下面额外把 401 的**来历**钉住: 必须是身份闸门报的,
+  // 不能哪天 CORS 改成"没 Origin 就 401"而这里悄悄绿灯。
+  const noOrigin = await fetch(`${TK_HTTP}/api/recordings`);
+  ok("无 Origin 调用进到路由(未被 CORS 拦成 403)",
+    noOrigin.status !== 403, `status=${noOrigin.status}`);
+  for (const [name, p] of [["历史列表", "/api/meetings"], ["录音列表", "/api/recordings"]]) {
+    const gated = await fetch(`${TK_HTTP}${p}`);
+    const gatedBody = await gated.json().catch(() => ({}));
+    ok(`${name}匿名 -> 401 且理由是缺身份(非 CORS)`,
+      gated.status === 401 && String(gatedBody.error ?? "").includes("身份")
+        && gated.headers.get("access-control-allow-origin") === null,
+      `status=${gated.status} error=${gatedBody.error ?? ""}`);
+  }
 }
 kill(tk);
 await sleep(300);

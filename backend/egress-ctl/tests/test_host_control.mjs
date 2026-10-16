@@ -4,6 +4,8 @@
 //
 // 与旧版差异: 操作者身份一律取自 Authorization 里的 join token(JWT sub),
 // body 里自报的 caller 已废弃。令牌经产品链路 /api/token 签发, bot 用同一枚令牌入会。
+// /api/token 已带准入判定: 本脚本用随机房名 + 自报 identity, 靠内部令牌走旁路(见该 lib 注释)
+import "../../../tests/lib/internal-auth.mjs";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
