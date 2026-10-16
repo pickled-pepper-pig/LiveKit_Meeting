@@ -27,9 +27,8 @@
 
 ## 3. 会中/历史问答是同一套共享实现
 
-- 输入卡/欢迎卡在 `frontend/src/meeting/QaShared.jsx`（`QaComposer`/`QaWelcome`），
-  SSE 请求封装在 `frontend/src/core/api/qa.js`（`askQaStream`）。
-  会中面板（MeetingRoom.jsx）与历史抽屉（MeetingHistory.jsx 的 QaTab）共用。
+- 输入卡/欢迎卡在 `frontend/src/meeting/QaShared.jsx`（`QaComposer`/`QaWelcome`），SSE 请求封装在 `frontend/src/core/api/qa.js`（`askQaStream`）。
+  会中面板（MeetingRoom.jsx）与纪要详情页的问答页签（MinuteDetailPage.jsx 的 QaTab）共用。
   **改问答交互只改这一处**，不要在任一调用方内联复制一份。
 - 发言人（speaker）是服务端过滤参数，不是提示词拼接；跨轮不沿用。
 

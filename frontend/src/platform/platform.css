@@ -190,7 +190,7 @@
    这页整屏只有一张表单卡, 灰底衬白卡的层次对它没意义, 贴左上角又像漏排版 —— 所以
    给它单独一套亮色底 + 轻微动效, 其余 6 页维持原型配色(只有 meta.light 的页面挂得上
    .main-light / .view-light, 见 PlatformShell)。
-   动效照搬入会页/历史页那套极光分层(见 index.css 的 .pj-wrap): 静态底(噪点 + 细网格 +
+   动效沿用旧入会卡片那套极光分层(关键帧 pj-aurora-a/b 在 index.css): 静态底(噪点 + 细网格 +
    顶部提亮 + 渐变) 之上叠两朵只动画 transform 的光斑; 但配色从"深空"翻成"白昼" ——
    底色仍是白到极浅蓝灰的渐变, 光斑只染四角, 中央(卡片所在处)保持最亮。 */
 .plf .main.main-light {
@@ -246,7 +246,7 @@
   .plf .main.main-light::before,
   .plf .main.main-light::after { animation: none; will-change: auto; }
 }
-/* 极光层 z-index:0, 内容必须抬到它上面(入会页的 .pj-card 同理用 z-index:1) */
+/* 极光层 z-index:0, 内容必须抬到它上面(亮底极光段同理用 z-index:1) */
 .plf .main.main-light > .view { position: relative; z-index: 1; }
 /* 上下都收 20px: 原来 28/40 那组值既不对称(卡片看着偏高半格), 又把 68px 白给了底部 ——
    这页的表单实测 770px 高, 在 1280×800 的窗口里正是靠这 68px 决定"要不要出现页面级滚动条"。

@@ -8,9 +8,9 @@
 // 参数口径沿用旧版 App.jsx:
 //   ?identity=  用户名(必填)。旧版正是"有 identity 才直达入会"的那条判定。
 //   ?transcribe=1  由「发起会议」建档页带来: 开会自动打开语音转文字(见下方 autoTranscribe)
-//   ?room=      房间号(必填)。由 /join 的表单提交写入, 或由邀请链接带进来。
+//   ?room=      房间号(必填)。由「发起 / 加入会议」页写入, 或由邀请链接带进来。
 //   ?name=      门户预填的用户名(旧版在入会页只回填; 到这里已决定进会, 故一并接受)
-// 任一必填项缺失 → 回 /join 并把原参数带回去, 让入会卡片按旧规则处理(锁定房间/回填名字)。
+// 任一必填项缺失 → 回「发起 / 加入会议」页并把房间号与凭证带回去, 由它的加入分段接着处理。
 // 绝不替用户编一个名字进会: 空/随机身份会让字幕说话人、主持人判定、录制归属全部错乱。
 //
 // 【为什么参数只读一次并冻结进 state】MeetingRoom 的进房 effect 依赖 [roomName, identity],
@@ -52,15 +52,18 @@ function resolveBootParams(fallbackSearch) {
   return { room, name, invite, transcribe };
 }
 
-/** 回入会页时把还有效的参数原样带回去, 让 JoinPage 按旧规则继续处理(锁定房间/回填名字) */
-function joinHref(room, invite) {
+/**
+ * 参数不全时的退路: 回平台的「发起 / 加入会议」页, 并把还有效的参数带过去。
+ * 房间号与凭证必须一起带回 —— 否则"链接进来 → 参数不全 → 退回开会页"这一跳会把受邀
+ * 身份丢掉, 用户在两页之间来回, 每一跳都要重新找主持人要链接。带上了, 开会页的加入
+ * 分段就是回填好的, 点一下「加入会议」即可。
+ */
+function newMeetingHref(room, invite) {
   const q = new URLSearchParams();
   if (room) q.set("room", room);
-  // 凭证要一起带回: 否则"参数不全 → 退回入会页 → 再点进去"这一跳会把受邀身份丢掉,
-  // 用户在两页之间来回, 每一跳都要重新找主持人要链接。
   if (invite) q.set("invite", invite);
   const qs = q.toString();
-  return `${PLATFORM_PATHS.join}${qs ? `?${qs}` : ""}`;
+  return `${PLATFORM_PATHS.newMeeting}${qs ? `?${qs}` : ""}`;
 }
 
 export default function MeetingPage() {
@@ -73,7 +76,7 @@ export default function MeetingPage() {
   const [boot] = useState(() => resolveBootParams(search));
   const ready = !!(boot.room && boot.name);
 
-  // 入会设备开关(与 JoinPage 同一份 localStorage): MeetingRoom 只在首挂载时取用
+  // 入会设备开关(与「发起 / 加入会议」页同一份 localStorage): MeetingRoom 只在首挂载时取用
   const [devices] = useState(() => {
     try {
       return {
@@ -86,8 +89,8 @@ export default function MeetingPage() {
   });
 
   // ---- 发版后自动换新代码: 会中只挂提示条, 绝不自动刷新 ----
-  // 会议进行中刷新会打断发言、丢未保存状态; 由用户点「立即更新」, 或离开会议回到创建页
-  // 后由 JoinPage 那份检查自动刷新(与旧版 view==='join' 才 reload 的口径一致)。
+  // 会议进行中刷新会打断发言、丢未保存状态; 由用户点「立即更新」, 或离开会议回到开会页
+  // 后由 NewMeetingPage 那份检查自动刷新(与旧版 view==='join' 才 reload 的口径一致)。
   const [updateReady, setUpdateReady] = useState(false);
   useEffect(() => {
     if (!ready) return undefined;
@@ -95,9 +98,9 @@ export default function MeetingPage() {
     return stop;
   }, [ready]);
 
-  // 参数不全: replace 回入会页(不该在历史里留一条进不去的 /meeting)
+  // 参数不全: replace 回开会页(不该在历史里留一条进不去的 /meeting)
   useEffect(() => {
-    if (!ready) navigate(joinHref(boot.room, boot.invite), { replace: true });
+    if (!ready) navigate(newMeetingHref(boot.room, boot.invite), { replace: true });
   }, [ready, boot.room, boot.invite, navigate]);
 
   // 会中把房间号同步进 URL(?room=)。

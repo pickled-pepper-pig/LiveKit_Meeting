@@ -1,8 +1,8 @@
 // livekit_meeting - 应用根(路由宿主)
 //
 // 原来的 App 是一个 view state 机(join | meeting | history | audit), 现在整个换成
-// 前端路由: `/` 是「会议纪要平台」工作台, 开会/入会退到 /meeting 与 /join 两条全屏路由,
-// 历史与审计作为 /history-legacy、/audit-legacy 暂留(平台详情页补齐后退役)。
+// 前端路由: `/` 是「会议纪要平台」工作台, 开会退到 /meeting 一条全屏路由,
+// 入会/建档由平台的「发起 / 加入会议」页(/new-meeting)承接。
 // 路由表与旧链接兼容口径分别在同目录的 platform/routes.jsx 与 core/legacyLinkCompat.js。
 //
 // 本组件只做三件全局性的事, 任何一件挪到页面里都会出问题:

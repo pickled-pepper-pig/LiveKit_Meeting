@@ -87,6 +87,11 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 | v2.4.0 | MINOR | 行为规则变更：同一时刻只允许一人共享 | ✓ |
 | v2.5.0 | ~~MINOR~~ | 全屏按钮改醒目+加文字 —— **实为 UI 打磨，应 PATCH** | ✗ 前缀误写 feat |
 | v2.5.1 | PATCH | 共享画面文字发糊：脱离 SDK 默认编码参数 | ✓ |
+| v2.6.0 | MINOR | 新增门户身份票兑换：消费 `?ticket=` + `/api/portal-identity` | ✓ |
+| v2.7.0 | MINOR | 兑换端点新增来源白名单校验（行为规则变更） | ✓ |
+| v2.8.0 | MINOR | 纪要管理平台化、附件直传签名、兑票会话 BFF | ✓ |
+| v2.9.0 | MINOR | 录音分享链路、入会准入收紧与邀请凭证、MiSans 全站字体 | ✓ |
+| v2.10.0 | MINOR | 兑换支持多入口号 `PORTAL_APP_KEYS`（换号缓冲）+ 修带票首屏匿名态 | ✓ |
 
 > v2.5.0 升多了，但按硬性约束**不重写已推版本**，保留。它的教训已写进上面的判定标准。
 
@@ -138,7 +143,8 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
    ```
 
 6. **部署到服务器**（现网在 **`192.168.65.86:/home/livekit-meeting`**，2026-10-09 从 192.0.3.56
-   整体迁来；命令细节与四条硬约束见 `docs/服务器更新流程.md` §0）：
+   整体迁来；命令细节与这几条硬约束（含镜像名旧拼写、必须 `--force-recreate`）见
+   `docs/服务器更新流程.md` §0）：
    ```bash
    # .86 无外网、无 git：不能 git pull、不能 --build。
    # 正确姿势 = 本机/能联网的机器构建 → docker save | ssh load → 在 .86 上 recreate。
@@ -146,6 +152,30 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
    ssh root@192.168.65.86 'cd /home/livekit-meeting/infra/app && docker compose up -d plain-frontend'
    #                          ^ 必须 cd 进 compose 目录：v2.27.1 从仓库根 -f 执行不加载 .env
    ```
+
+   > ⚠ **发后端/token-service 时代码改动"上去了但没生效"的三个静默坑（v2.10.0 一次全中）：**
+   >
+   > 1. **本机是 arm64，`.86` 是 x86_64。** 构建必须
+   >    `DOCKER_DEFAULT_PLATFORM=linux/amd64 docker compose build <服务>`；
+   >    默认构建出的 arm64 镜像 load 上去会 `exec format error`。
+   > 2. **同 tag 换镜像，`up -d` 不会重建容器。** 镜像内容变了但 tag 还是 `:local`
+   >    → compose 认为无需变动 → 容器里跑的仍是旧代码，且一切"健康"。
+   >    **发布必须写 `docker compose up -d --force-recreate <服务>`。**
+   > 3. **服务器上 compose 里的镜像名是旧拼写 `livikit-meeting/*`**（改名提交 `2394af6`
+   >    没同步到 `.86`）。本机 load 的是 `livekit-meeting/*` → 服务器按旧名找镜像，
+   >    找到的是迁移时那份老镜像 → 又是静默跑旧代码。
+   >    要么 load 后补 `docker tag livekit-meeting/X:local livikit-meeting/X:local`，
+   >    要么 rsync 服务器上的 `infra/app/docker-compose.yml`（后者顺带修好其它漂移）。
+   >
+   > 因此**验证不许看容器 `healthy`**（旧镜像也 healthy）。硬核对二选一：
+   > ```bash
+   > # a) 直接查运行中容器里的源码有没有本次的新符号
+   > ssh root@192.168.65.86 'docker exec livikit-app-token-service-1 grep -c PORTAL_APP_KEYS /app/backend/token-service/src/index.js'
+   > # b) 比对镜像 ID：docker inspect <容器> --format '{{.Image}}' 与 load 输出的 sha256
+   > ```
+   >
+   > 注意服务器上的**容器名/compose 项目名也还是旧拼写** `livikit-app-*`
+   > （`livikit-app-token-service-1`、`livikit-app-plain-frontend-1`），别按 `lm-*` 猜。
 
 7. **验证版本号真的生效**（必做，别只看容器 healthy）：
    ```bash

@@ -10,7 +10,7 @@
 //     主持人也不提交, 服务端按验签身份写入。本页的主持人栏只是展示。
 //   · 成功后跳 /meeting?room=<编号>&identity=<验签身份>。旧版要先停 /join 卡片确认
 //     名字那一步已删: 这里的 identity 来自服务端验签(不是用户手敲), 不存在当年
-//     "空身份入会错乱"的前提; 万一身份仍取不到, MeetingPage 自己会回退到 /join 兜底。
+//     "空身份入会错乱"的前提; 万一身份仍取不到, MeetingPage 自己会退回本页。
 //   · 麦克风/摄像头在本页就能拨, 拨的是 localStorage 里那一份(与 /join 同一键、MeetingPage
 //     首挂载时读的就是它), 所以"在这里关"与"进房后关"是同一个开关, 不是两套设置。
 //
@@ -22,9 +22,14 @@
 //     meta 给"请向主持人索取邀请链接", 涉密(none)与"查无此档"逐字同形。
 //   · 输入不以 SL- 开头时按房间号直接用(邀请链接里的那一串), 不浪费一次往返; 能不能进仍由
 //     服务端按 ?invite= 凭证与可见性判定, 本页不替它做决定。
+//   · 两段都在本页把 ?room=/?invite= 交给 /meeting: 旧入会卡片(能锁定房间、能显示"进行中")
+//     已随之删除, 名字取自服务端验签身份, 那张卡片上再没有需要人确认的东西。
+//
+// 【本页也承接邀请链接】?room=<房间号>&invite=<凭证> 与 ?code=<会议编号> 会切到加入分段并
+// 回填(见 readEntry): 主持人在会中点「邀请」复制的就是这种地址, 旧址 /join 也重定向到这里。
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Button, Checkbox, Input, Select, Tooltip } from "antd";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { startUpdateCheck } from "../../core/updateCheck.js";
 import { useMinutes } from "../MinutesContext.jsx";
 import { createMinute, fmtMDHM, fetchJoinTicket } from "../api.js";
@@ -49,9 +54,32 @@ const REQUIRED = [
  *  写死 8 位十六进制等于赌 gateway 的取号规则永不变, 变了就是"编号明明没错却进不去"。 */
 const CODE_PREFIX = /^sl-/i;
 
+/**
+ * 从地址栏读"这一次进来是想加入哪场会"。
+ * 三种写法都要认: 邀请链接在会中生成的是 ?room=<房间号>&invite=<凭证>, 旧址 /join 重定向
+ * 过来时参数原样保留, 而按档案号分享出去的是 ?code=SL-…。
+ * 凭证只在挂载瞬间读一次(与 MeetingPage 冻结 boot 同理): 它是一次性的入会意图,
+ * 不该随着后续的地址栏同步再被读第二遍。
+ */
+function readEntry(search) {
+  let code = "";
+  let invite = "";
+  try {
+    const q = new URLSearchParams(search);
+    code = (q.get("code") || q.get("room") || "").trim();
+    invite = q.get("invite") || "";
+  } catch {
+    /* 取不到 URL: 按"没有入会意图"处理, 停在发起分段 */
+  }
+  return { code, invite };
+}
+
 export default function NewMeetingPage() {
   const navigate = useNavigate();
+  const { search } = useLocation();
   const { companies, categories, dictLoading, identity, me } = useMinutes();
+
+  const [entry] = useState(() => readEntry(search));
 
   // 服务端身份优先, 退回门户/上次入会名字; "匿名"不是人名, 不该被当成主持人
   const suggestedName = identity && identity !== "匿名" ? identity : me && me !== "匿名" ? me : "";
@@ -73,15 +101,17 @@ export default function NewMeetingPage() {
   const [errors, setErrors] = useState({});
   const [fatal, setFatal] = useState("");
   const [submitting, setSubmitting] = useState(false);
-  // 同一页两件事: new = 建档并开场, join = 凭会议编号加入别人开场的会
-  const [mode, setMode] = useState("new");
-  const [join, setJoin] = useState({ code: "" });
+  // 同一页两件事: new = 建档并开场, join = 凭会议编号加入别人开场的会。
+  // 地址栏带了房间号/编号(邀请链接)时直接落在加入分段 —— 受邀的人是来开会的,
+  // 让他先看见一张建档表单等于要他自己想清楚该点上面哪颗圆钮。
+  const [mode, setMode] = useState(() => (entry.code ? "join" : "new"));
+  const [join, setJoin] = useState(() => ({ code: entry.code }));
   const [joinErrors, setJoinErrors] = useState({});
   // 查出来是"已结束的会"时的专属提示(与 fatal 分开: 这不是失败, 是不该让你进)
   const [ended, setEnded] = useState(null);
-  // 进房那一刻的麦克风/摄像头。读写的就是 /join 与 MeetingPage 那一份 localStorage
+  // 进房那一刻的麦克风/摄像头。读写的就是 MeetingPage 首挂载时取用的那一份 localStorage
   // (键一致、口径一致: 只有显式关过 "0" 才是关), 所以这里拨一下等于替用户预置好入会
-  // 设备, 而不是长出第三套平行设置 —— 进房后照旧随时可改。
+  // 设备, 而不是长出第二套平行设置 —— 进房后照旧随时可改。
   const [micOn, setMicOn] = useState(() => localStorage.getItem("lm_join_mic") !== "0");
   const [camOn, setCamOn] = useState(() => localStorage.getItem("lm_join_cam") !== "0");
 
@@ -93,9 +123,8 @@ export default function NewMeetingPage() {
   const toggleMic = () => setMicOn((v) => { localStorage.setItem("lm_join_mic", v ? "0" : "1"); return !v; });
   const toggleCam = () => setCamOn((v) => { localStorage.setItem("lm_join_cam", v ? "0" : "1"); return !v; });
 
-  // 发版后自动换新代码: 离会落点是本页(见 MeetingPage 的 onLeave), 旧版由 /join 卡片
-  // 承担这件事。刻意只在表单还空着时刷 —— 填到一半页面自己没了, 比代码旧一秒严重得多
-  // (同「历史页不自动刷新」的口径, 见 HistoryLegacyPage 注释)。
+  // 发版后自动换新代码: 离会落点是本页(见 MeetingPage 的 onLeave), 旧版由入会卡片
+  // 承担这件事。刻意只在表单还空着时刷 —— 填到一半页面自己没了, 比代码旧一秒严重得多。
   // 订阅只开一次: startUpdateCheck 发现新版回调后就停, 若把表单值放进依赖、每次键入都
   // 重订阅, 恰好会在"用户刚开始填"的瞬间把唯一一次刷新机会洗掉。表单现值走 ref 读。
   const formBlankRef = useRef(true);
@@ -182,14 +211,18 @@ export default function NewMeetingPage() {
         room = String(t?.room ?? "").trim();
         if (!room) throw Object.assign(new Error("该会议编号还没有对应的会议室，请向主持人索取邀请链接"), { status: 404 });
         if (t.invite) q.set("invite", t.invite);
+      } else if (code === entry.code && entry.invite) {
+        // 邀请链接里那串房间号 + 凭证: 换票是服务端按编号做的, 按房间号直用时要把手里的
+        // 凭证原样交下去 —— 裸 ?room= 从入会收紧起服务端不放行, 丢了它等于链接作废。
+        // 只在"没改过输入框"时才带: 改成另一间房后再带上一间的凭证, 服务端会拒,
+        // 而那句"该会议未对你开放"会被读成"主持人的链接是坏的"。
+        q.set("invite", entry.invite);
       }
-      // 整页跳转, 不用 navigate: 「受邀→房间锁定」看的是**文档首载那一刻**的 URL
-      // (见 JoinPage 文件头第 3 条)。SPA 内切过去 ?room= 不会被认成受邀 —— 房间名
-      // 不锁 🎲、按钮写成"创建会议"、刷新一回还会跳进一间随机新房。宁可白一下。
       q.set("room", room);
-      q.set("name", suggestedName);
-      window.location.assign(`${PLATFORM_PATHS.join}?${q}`);
-      // 成功路径不撤销 submitting: 页面马上就换了文档, 期间按钮不该再点一次
+      // 与发起段同一口径: 名字取服务端验签身份(提交前已确保非空), 直接交给会议室。
+      q.set("identity", suggestedName);
+      // replace: 进房后按后退不该回到这张填好的表单(旧版入会也不产生历史记录)
+      navigate(`${PLATFORM_PATHS.meeting}?${q}`, { replace: true });
     } catch (e) {
       // 409 = 服务端判定这场已散场(判据在台账里, 比前端拿详情字段自己猜可靠):
       // 仍然落到"这场会已结束"那块提示, 而不是混进泛化的红条 —— 用户下一步要做的事
@@ -204,7 +237,7 @@ export default function NewMeetingPage() {
       // 判权限的那一层说得准, 前端重抄一遍必然漂移。
       setFatal(e?.message || "加入失败，请稍后重试");
     }
-  }, [join, submitting, suggestedName]);
+  }, [entry, join, navigate, submitting, suggestedName]);
 
   // 文案取舍: 这屏是"填完就走"的表单, 只留在提交前必须看到的话。
   // 原来卡片顶那段"会议本体由自建会议系统承载、这里登记的是归属与类别…"的机制说明、

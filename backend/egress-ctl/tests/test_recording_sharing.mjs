@@ -309,10 +309,11 @@ function mkService(rows = []) {
   ok("录制面板没有手动启停入口",
     !/recording\/start|recording\/stop|onStartRecord|onStopRecord/.test(panel));
   ok("录制面板无删除按钮", !/rec-del/.test(panel));
-  // 历史页的删除框必须跟着服务端的 isHost 走, 不能自己按姓名猜主持人。
-  const hist = read("frontend", "src", "meeting", "MeetingHistory.jsx");
-  ok("历史页删除框以服务端 isHost 为准",
-    /canDeleteRow[\s\S]{0,160}?isHost/.test(hist) && !/r\.host === /.test(hist));
+  // 纪要管理库的删除入口必须跟着服务端的 isHost 走, 不能自己按姓名猜主持人
+  // (旧「历史会议」页已删除, 这条契约的落点从 MeetingHistory.jsx 移到了 LibraryPage.jsx)。
+  const lib = read("frontend", "src", "platform", "pages", "LibraryPage.jsx");
+  ok("纪要管理库删除入口以服务端 isHost 为准",
+    /row\.isHost/.test(lib) && !/r\.host === /.test(lib));
   const hook = read("frontend", "src", "meeting", "useRecording.js");
   ok("useRecording 不按 identity 过滤列表", !/r\.operator === /.test(hook));
   ok("useRecording 不再暴露 start/stop", !/const start = |const stop = /.test(hook));

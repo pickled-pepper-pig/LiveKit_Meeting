@@ -93,7 +93,7 @@ const AUDIO_CONSTRAINTS = {
   channelCount: 1,
 };
 
-// 会内「纪要」页签暂时隐藏: 展示形态未定稿前不对用户开放(与 JoinPage.jsx 的 SHOW_AUDIT_ENTRY 同一做法)。
+// 会内「纪要」页签暂时隐藏: 展示形态未定稿前不对用户开放(与此前隐藏审计入口同一做法)。
 // 只隐藏入口 —— NotesPanel、/api/meeting-ai* 链路、会中滚动摘要抽取(rollingSummary)全部照常运行,
 // 数据照常累积; 恢复时把此开关改回 true 重新构建即可, 之前抽出的决议/待办一条不丢。
 const SHOW_NOTES_ENTRY = false;
@@ -142,7 +142,7 @@ const EMPTY_SET = new Set();
 
 export default function MeetingRoom({ roomName, identity, invite: inviteToken = "", onLeave, micOn: micOnInit = true, camOn: camOnInit = true, autoTranscribe = false }) {
   // 会内跳平台纪要库用(旧「历史会议」入口的替代)。会议室始终渲染在 BrowserRouter 内,
-  // 因此这里可以安全用 hook; 不跳 /history-legacy 是为了不再把人引回将退役的界面。
+  // 因此这里可以安全用 hook; 会后回看一律落平台纪要库(旧「历史会议」界面已删除)。
   const navigate = useNavigate();
   // webAudioMix=false(SDK 默认值): 远端音频走 <audio> 元素直出, 由 RemoteAudioSink 显式挂载。
   // (若开启 webAudioMix, 元素会被强制静音并依赖 AudioContext, 是"没声音"的常见根因)

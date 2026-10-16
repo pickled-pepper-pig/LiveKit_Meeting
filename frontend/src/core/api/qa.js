@@ -1,6 +1,6 @@
 // 会议问答客户端(经 token-service /api/qa 代理 LLM)
 //
-// 会中面板(MeetingRoom)与历史抽屉(MeetingHistory)共用: 两处此前各自维护一份
+// 会中面板(MeetingRoom)与纪要详情页(MinuteDetailPage)共用: 两处此前各自维护一份
 // OpenAI SSE 解析(约 60 行逐字节相同的代码), 而 coverage 扩展字段的语义刚经历过
 // 变更 —— 双份解析意味着每次协议改动都要记得改两处。
 //

@@ -5,7 +5,7 @@
 // 没说话, 拿名单当发言人列表会让"总结某人的观点"问出一个空答案。两处各拉一次、各自
 // 抽一遍, 就会出现"转写页签里有 5 个人、问答页签的 / 菜单里只有 3 个"。
 //
-// 与历史抽屉(meeting/MeetingHistory.jsx)保持同一套字段容错口径: gateway 在不同版本里
+// 与旧历史抽屉保持同一套字段容错口径(那份界面已删除): gateway 在不同版本里
 // 用过 speaker / participant / speakerLabel 三种列名, 只认一个就会渲染出"unknown 发言人"。
 import { useMemo } from "react";
 import { getMeetingTranscript } from "../../core/api/recording.js";

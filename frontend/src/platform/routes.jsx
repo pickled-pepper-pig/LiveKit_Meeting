@@ -4,7 +4,7 @@
 // 话, 改一个路径就得全仓搜索, 而"跳错页"这种 bug 往往要到点下去才发现。
 // 需要带参数时用 PLATFORM_PATHS.xxx 拼, 不要复制字面量。
 import React from "react";
-import { Navigate, Route, Routes } from "react-router-dom";
+import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import PlatformShell from "./PlatformShell.jsx";
 import DashboardPage from "./pages/DashboardPage.jsx";
 import LibraryPage from "./pages/LibraryPage.jsx";
@@ -14,9 +14,6 @@ import AiSearchPage from "./pages/AiSearchPage.jsx";
 import GroupOverviewPage from "./pages/GroupOverviewPage.jsx";
 import GrantsPage from "./pages/GrantsPage.jsx";
 import MeetingPage from "../meeting/MeetingPage.jsx";
-import JoinPage from "../meeting/JoinPage.jsx";
-import HistoryLegacyPage from "../meeting/HistoryLegacyPage.jsx";
-import AuditLegacyPage from "../meeting/AuditLegacyPage.jsx";
 
 /**
  * AI 跨纪要检索暂未开放。关掉的是**入口**，不是实现：AiSearchPage、aiAsk 深链、后端的
@@ -58,26 +55,16 @@ export const PLATFORM_PATHS = {
   /** 查阅授权: ?tab=todo|mine|done */
   grants: "/grants",
   /**
-   * 发起/加入会议页: 平台外壳内的独立路由, 取代了早期的弹窗形态。
+   * 发起/加入会议页: 平台外壳内的独立路由, 取代了早期的弹窗形态与旧入会卡片。
    * 一页两件事(卡上方两颗圆钮切换), 刻意没有再拆一条「加入会议」导航: 两者都是填完就走的动作,
-   * 而真正进房前的一切(名字、设备预检、房间是否已在开会)只有 /join 那一张卡。
+   * 而名字与服务端验签身份同源, 不再需要一张卡片让人手敲一遍。
    * 建档成功后由页面自己跳 /meeting?room=<会议编号>&identity=<验签身份> 直接进房;
-   * 加入则由页面整页跳 /join?room=<编号换出的房间号>&name=<参会人>。
+   * 加入同理 —— 会议编号先在服务端换成房间号与入会凭证, 再带着验签身份进房。
+   * 邀请链接(?room=&invite=)与旧入会卡片地址都由本页承接(见 core/legacyLinkCompat.js)。
    */
   newMeeting: "/new-meeting",
   /** 现有开会界面(全屏, 不套平台侧栏) */
   meeting: "/meeting",
-  /**
-   * 入会卡片(全屏, 不套平台侧栏)。发起会议已不再经过这里 —— 但它是所有"进别人开场的会"
-   * 的必经之地: 邀请链接(?room=)落地、「加入会议」分段填会议编号换出的房间号、
-   * 以及 /meeting 拿不到身份时的回退屏(绝不让空身份进房,
-   * 否则字幕说话人、主持人判定、录音归属全部错乱)。
-   */
-  join: "/join",
-  /** 旧「历史会议」抽屉: 平台详情页补齐后退役(见 HistoryLegacyPage 注释) */
-  historyLegacy: "/history-legacy",
-  /** 审计日志: 门户日志中心的承接页, 同上暂留 */
-  auditLegacy: "/audit-legacy",
 };
 
 /**
@@ -137,6 +124,16 @@ export function resolvePageMeta(pathname) {
   return { title: "会议纪要平台", sub: "" };
 }
 
+/**
+ * `/join` 的旧址跳转: 查询参数必须原样带过去。
+ * 用 Navigate 的字符串 to 拼 search, 而不是写死目标 —— 参数在这里被裁掉,
+ * 症状是"点邀请链接进来, 会议编号是空的", 而链接本身看着完全正常。
+ */
+function LegacyJoinRedirect() {
+  const { search } = useLocation();
+  return <Navigate to={`${PLATFORM_PATHS.newMeeting}${search}`} replace />;
+}
+
 export function AppRoutes() {
   return (
     <Routes>
@@ -156,14 +153,16 @@ export function AppRoutes() {
         <Route path={PLATFORM_PATHS.newMeeting} element={<NewMeetingPage />} />
       </Route>
 
-      {/* 开会/入会: 全屏渲染, 绝不能套侧栏(会破坏 LiveKit 舞台的 100vh 布局) */}
+      {/* 开会: 全屏渲染, 绝不能套侧栏(会破坏 LiveKit 舞台的 100vh 布局) */}
       <Route path={PLATFORM_PATHS.meeting} element={<MeetingPage />} />
-      <Route path={PLATFORM_PATHS.join} element={<JoinPage />} />
 
-      {/* 旧地址兼容: /history 曾经是历史会议抽屉, 现在归管理库 */}
+      {/* 旧地址兼容: `/history` 与 `/history-legacy` 曾经是「历史会议」抽屉, 归管理库;
+          `/join` 那张入会卡片已删, 但散在微信/邮件里的 ?room=&invite= 链接仍会被点到 ——
+          原样带着查询参数改投「发起 / 加入会议」页, 由它回填加入分段(参数一丢就得重新要链接)。
+          审计日志(/audit-legacy)没有外部链接, 交给下面的兜底。 */}
       <Route path="/history" element={<Navigate to={PLATFORM_PATHS.library} replace />} />
-      <Route path={PLATFORM_PATHS.historyLegacy} element={<HistoryLegacyPage />} />
-      <Route path={PLATFORM_PATHS.auditLegacy} element={<AuditLegacyPage />} />
+      <Route path="/history-legacy" element={<Navigate to={PLATFORM_PATHS.library} replace />} />
+      <Route path="/join" element={<LegacyJoinRedirect />} />
 
       {/* 兜底: 手打错了不白屏, 回工作台(比 404 页有用, 因为平台只有这几页) */}
       <Route path="*" element={<Navigate to={PLATFORM_PATHS.dashboard} replace />} />

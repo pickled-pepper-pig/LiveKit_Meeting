@@ -9,7 +9,7 @@
 //   6. 邀请凭证的兑换端点属于「写动作」，匿名请求 401
 //   7. 「台账里没有这个房间」才等于新会议；正在开但**尚未建档**的场次不得默认放行
 //      （vis 在无 Minute 行时恒为 meta，光看 vis 会把闯会判成"新建"）
-//   8. 非 full 的列表行不再带 roomName —— 前端不经手门票，见 NewMeetingPage/JoinPage
+//   8. 非 full 的列表行不再带 roomName —— 前端不经手门票，见 NewMeetingPage
 //   9. 历史页那条链(/api/meetings、按 meetingId 的转写反查)同样不再带出房间名，
 //      且要求可识别身份；录音的 filePath 换成 playable 布尔
 //

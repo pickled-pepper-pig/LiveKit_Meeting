@@ -10,20 +10,24 @@
 // 而链接已经散在微信/邮件里, 没法回收。所以进 router 之前先按老口径认一遍地址。
 //
 // 【改写规则】
-//   ?identity= 有 → /meeting   旧版 `new URLSearchParams(...).get("identity") ? "meeting" : "join"`
-//   ?room=     有 → /join      旧版受邀模式: 停在入会卡片, 房间名与 🎲 锁定(🔒 房间已固定),
-//                              让用户先确认用户名和麦克风/摄像头再进会。
-//                              —— 这一条看着像"没直达会议", 但它是旧行为的原样搬迁: 直达
-//                              会让首次受邀的人以空身份进房, 字幕里的说话人名字就废了。
-//   ?name=     有 → /join      旧版只回填用户名、停在卡片(门户 qiankun 预填口径不变)。
-//   ?ticket= 单独有 → **不改写** `/` 就是平台工作台, 票由 main.jsx 在挂载 React 之前
-//                              统一兑换(见 core/portalIdentity.js 文件头的时序说明)。
-//        为什么这一条从"→ /join"改成"留在 /": 票的老用途只是"替入会卡片填个名字", 那是平台
-//        出现之前的形态。现在门户把人发进来要的正是纪要平台, 落在 /join 等于让人多走一次
+//   ?identity= 有 → /meeting      旧版 `new URLSearchParams(...).get("identity") ? "meeting" : "join"`
+//                                 那一支的等价物: 直达会议室(参数不全时由 MeetingPage 退回开会页)。
+//   ?room=     有 → /new-meeting  旧版停在那张入会卡片上确认名字与麦克风(🔒 房间已固定)。
+//                                 卡片已删: 名字与服务端验签身份同源, 没有可确认的了, 于是落到
+//                                 平台的「发起 / 加入会议」页 —— 它认这个 ?room=, 会把加入分段
+//                                 回填好, 点一下按钮就进房。少一步 vs 多一步, 结果都是同一间房。
+//   ?name=  单独有 → **不改写**   旧版用它回填卡片上的用户名。平台页的姓名一律取服务端验签
+//                                 身份(见 MinutesContext), 这个参数已无处可落; 而它的来源是门户
+//                                 qiankun 嵌入, 门户要的正是平台本身 —— 留在 `/` 就是工作台。
+//                                 与 room 同时出现时按 room 改写, 名字那一栏由验签身份接管。
+//   ?ticket= 单独有 → **不改写**  `/` 就是平台工作台, 票由 main.jsx 在挂载 React 之前
+//                                 统一兑换(见 core/portalIdentity.js 文件头的时序说明)。
+//        为什么这一条从"→ 入会卡片"改成"留在 /": 票的老用途只是"替入会卡片填个名字", 那是平台
+//        出现之前的形态。现在门户把人发进来要的正是纪要平台, 落在开会表单上等于让人多走一次
 //        「点击纪要平台」的中转; 而兑换本身与落在哪一页无关(/api/portal-identity 会写
 //        HttpOnly 会话 Cookie lm_portal, 之后每个 /api/platform/* 请求自动带上)。
-//        仍带 room/name/identity 时照旧改写: 那种链接的意图是开会, 不是看平台。
-//   以上都没有   → 不改写      `/` 就是平台工作台(这是本次唯一的产品变化)。
+//        仍带 room/identity 时照旧改写: 那种链接的意图是开会, 不是看平台。
+//   以上都没有   → 不改写        `/` 就是平台工作台(这是本次唯一的产品变化)。
 //
 // 【为什么用 replace 而不是 push】
 //   1) push 会在浏览器历史里留下"原始旧链接"这一条。用户进会之后按后退, 会退回
@@ -61,11 +65,11 @@ export function applyLegacyLinkCompat(href = window.location.href) {
   const q = url.searchParams;
   const has = (k) => !!q.get(k);
 
-  // 优先级照旧: identity 是"直达入会", room 只是"锁定房间", name 是"填名字"。
-  // 只带 ticket 时**不改写** —— 落在平台工作台由 MinutesContext 就地兑票换身份。
+  // 优先级照旧: identity 是"直达入会", room 是"进那间房"。
+  // 只带 name/ticket 时**不改写** —— 落在平台工作台由 MinutesContext 就地兑票换身份。
   let to = "";
   if (has("identity")) to = PLATFORM_PATHS.meeting;
-  else if (has("room") || has("name")) to = PLATFORM_PATHS.join;
+  else if (has("room")) to = PLATFORM_PATHS.newMeeting;
   if (!to) return null;
 
   // 参数原样带过去, 一个都不解释、不裁剪 —— 读取口径完全由目标页沿用旧版实现。
