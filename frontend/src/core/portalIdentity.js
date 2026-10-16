@@ -1,9 +1,9 @@
 // 门户(qiankun)身份票: 兑换、缓存与读取
 //
-// 为什么单独成模块: 原来这段逻辑长在 App.jsx 里, 而 App 拆成路由后 /join 与 /meeting
-// 两个页面都可能是"带票落地"的那一页(兼容层会把 /?ticket= 改写到其中之一)。票必须在
-// 任何人复制地址之前从 URL 里抹掉(它会进浏览器历史与截图), 所以两个页面都调用本 hook,
-// 由模块级闸门保证全进程只兑一次。
+// 为什么单独成模块: 原来这段逻辑长在 App.jsx 里, 而 App 拆成路由后 /meeting 与平台各页
+// 都可能是"带票落地"的那一页(兼容层只把仍带 room/identity 的旧地址改写走, 纯 ?ticket= 留在
+// `/`)。票必须在任何人复制地址之前从 URL 里抹掉(它会进浏览器历史与截图), 所以两条链路都
+// 调用本模块, 由模块级闸门保证全进程只兑一次。
 //
 // 【2026-10-16 起: 兑换必须早于 React 挂载 —— 见 main.jsx 里的 bootstrap】
 // 兑换成功那一刻服务端才登记会话并回 Set-Cookie: lm_portal(HttpOnly), 之后每个
@@ -31,9 +31,10 @@ let handledTicket = "";
 // 兑换在途/已完成的 promise: 全进程只有一条真实的兑换路径, 谁先调谁触发, 后来者复用
 let inflight = null;
 
-// 门户不可达时最多让首屏多等这么久就放弃(退回匿名态继续渲染)。
-// 宁可身份没认出来(用户还能刷新), 也不能因为一个不响的门户接口整页空白。
-const EXCHANGE_TIMEOUT_MS = 4000;
+// 首屏为这次兑换最多等待的时间。到点先渲染、请求继续在后台跑(见 bootstrapPortalIdentity)。
+// 取 4s 的依据: 本地实测一次 /api/portal-identity 往返约 140ms(假票, 走完整条 token-service
+// → 门户 → 回包的路径), 4s 是二十倍余量 —— 只有真出问题才会走到这一支。
+const MOUNT_BUDGET_MS = 4000;
 
 /** 兑换到的人员快照(PortalIdentity); 没兑过/隐私模式存不下都返回 null */
 export function readPortalIdentity() {
@@ -72,8 +73,9 @@ async function exchangeNow() {
     } catch { /* 改不动地址栏就不改, 兑换照旧 */ }
   }
 
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), EXCHANGE_TIMEOUT_MS);
+  // 刻意不挂 AbortController: 超时只该管"首屏还要不要继续等"(见 bootstrapPortalIdentity),
+  // 不该把这次兑换本身掐掉。掐掉的后果是门户偏慢时唯一一次兑换彻底没成 —— Cookie 没落下、
+  // 事件也不发, 用户只能刷新; 而让它跑完, 哪怕 4s 之后才回来, 事件仍会把 /me 刷成真名。
   try {
     const r = await fetch("/api/portal-identity", {
       method: "POST",
@@ -82,7 +84,6 @@ async function exchangeNow() {
       // 任何"凭据默认值"变动的环境里静悄悄丢 cookie
       credentials: "same-origin",
       body: JSON.stringify({ ticket }),
-      signal: ctrl.signal,
     });
     const j = await r.json().catch(() => null);
     if (!j?.userName) return ""; // 401(票过期) 或门户拒绝: 保持匿名态即可
@@ -96,9 +97,7 @@ async function exchangeNow() {
     try { window.dispatchEvent(new Event(PORTAL_IDENTITY_EVENT)); } catch { /* noop */ }
     return j.nickName || j.userName || "";
   } catch {
-    return ""; // 网络失败/超时/中止: 同样保持匿名态
-  } finally {
-    clearTimeout(timer);
+    return ""; // 网络失败/门户不可达: 同样保持匿名态
   }
 }
 
@@ -109,6 +108,27 @@ async function exchangeNow() {
 export function exchangePortalIdentity() {
   if (!inflight) inflight = exchangeNow().catch(() => "");
   return inflight;
+}
+
+/**
+ * 给 main.jsx 用的"挂载闸门": 等兑换 settles, 但最多只等 mountBudgetMs。
+ *
+ * 为什么要有这个预算: 闸门本身是对的(兑换早于首批读取, 才不会有"首屏匿名、刷新才对"),
+ * 但它把首屏压在了门户接口身上 —— 接口挂住就整页空白。所以到点就先渲染, 请求继续在后台跑,
+ * 回来后照常写快照 + 广播事件(身份那一路会自愈, 见 MinutesContext 的事件监听)。
+ * 没带票时 exchangePortalIdentity() 已经在同一刻兑现, 这个 race 不会额外等任何时间。
+ *
+ * 预算取 4s 的实测依据: 正常一次兑换从发出到落地约 140ms(假票实测, 同样要走完本服务到
+ * 门户的一个来回), 4s 已是二十倍余量 —— 只有真出问题才会走到这一支。
+ * @param {number} mountBudgetMs
+ * @returns {Promise<string>}
+ */
+export function bootstrapPortalIdentity(mountBudgetMs = MOUNT_BUDGET_MS) {
+  const p = exchangePortalIdentity();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(""), mountBudgetMs);
+    p.then((nm) => { clearTimeout(timer); resolve(nm); });
+  });
 }
 
 /**

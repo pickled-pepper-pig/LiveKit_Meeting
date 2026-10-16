@@ -4,7 +4,7 @@ import { BrowserRouter } from "react-router-dom";
 import "@livekit/components-styles";
 import App from "./App.jsx";
 import { applyLegacyLinkCompat } from "./core/legacyLinkCompat.js";
-import { exchangePortalIdentity } from "./core/portalIdentity.js";
+import { bootstrapPortalIdentity } from "./core/portalIdentity.js";
 import "./index.css";
 
 // 旧邀请链接(?room= / ?identity= / ?name= / ?ticket=)改写 —— 必须发生在 BrowserRouter
@@ -18,8 +18,9 @@ applyLegacyLinkCompat();
 // Cookie(lm_portal), 而平台一挂载就并发发首批读取(/me、字典、列表、统计)。放在组件里
 // 兑就是"兑换与读取同时在路上", 那批读取全部按匿名返回, 用户看到"没有用户凭证", 必须
 // 再手动刷新一次才对 —— 完整推演写在 core/portalIdentity.js 文件头。
-// 没有票(日常直接访问/刷新)时这个 promise 立刻兑现, 首屏不多等一个来回。
-exchangePortalIdentity().finally(() => {
+// 闸门带 4s 预算: 没票时立刻兑现(日常访问/刷新首屏不多等), 门户挂住时到点先渲染、
+// 兑换请求继续在后台跑, 回来后靠事件把身份那一路补正。
+bootstrapPortalIdentity().finally(() => {
   // 注意: 不使用 StrictMode —— 进房 effect 包含 getUserMedia/连接 LiveKit/启动链路A 等
   // 重副作用, StrictMode 的 dev 双挂载会重复请求麦克风与重复连接, 造成进房不稳定。
   // (门户票的一次性消费也靠这个前提兜底, 见 core/portalIdentity.js)
