@@ -6,12 +6,13 @@
 // (503 / 403 / 静默匿名), 不改变页面是否可用, 靠人肉验收必然漏。
 // 本文件把这些断言钉住, 并且不依赖真实门户: 兑换目标是本测试内起的假门户。
 //
-// 断言分五组:
+// 断言分六组:
 //   1. fail-closed 门槛(两项齐才启用; secret 不参与 —— 免凭证档下占位 secret 是历史包袱)
 //   2. 来源校验(免凭证登记后本端点唯一区分"自家前端/内网任意调用方"的信号)
 //   3. 成功链路: 档案原样透传 + 下发 lm_portal Cookie + secret 为空时**不发**那个头
 //   4. 快照认人: Cookie → /api/platform/me 的 viewer 取 nickName、管理员名单比对 userName 别名
 //   5. 门户拒绝的三种形态: 业务码 40101→401+portalCode(且不发 Cookie)、HTTP 5xx→502
+//   6. 多入口号并存(PORTAL_APP_KEYS): 门户换号时先上新号再摘旧号的那段缓冲怎么试、怎么收口
 //
 // 用法: cd backend/token-service && node tests/test_portal_identity.mjs
 // 全部使用隔离端口 + 假门户, 不依赖也不干扰 18890 上的实例, 也不需要 SQL Server。
@@ -47,7 +48,9 @@ setTimeout(() => { console.log("WATCHDOG timeout"); cleanup(); process.exit(2); 
 
 // ---------------- 假门户(兑换端点) ----------------
 // mode: ok | ticket(40101) | credential(401) | down(HTTP 500, 无 body.code)
-const portal = { mode: "ok", hits: [] };
+//       binding / unregistered —— 这两种**按 appKey 判定**(对应门户的 40102「票不是这个入口签的」
+//       与 40103「这个号门户没登记」), 用来验 PORTAL_APP_KEYS 逐个试号的逻辑。acceptKey = 哪号能兑出人
+const portal = { mode: "ok", hits: [], acceptKey: "meeting_summary" };
 const portalServer = createServer((req, res) => {
   let raw = "";
   req.on("data", (c) => (raw += c));
@@ -65,6 +68,16 @@ const portalServer = createServer((req, res) => {
     res.writeHead(200);
     if (portal.mode === "ticket") return res.end(JSON.stringify({ code: 40101, msg: "票据无效或已使用" }));
     if (portal.mode === "credential") return res.end(JSON.stringify({ code: 401, msg: "应用凭证无效" }));
+    if (portal.mode === "binding") {
+      return res.end(JSON.stringify(body.appKey === portal.acceptKey
+        ? { code: 200, msg: "操作成功", data: SNAPSHOT }
+        : { code: 40102, msg: "appKey 与票据绑定不符" }));
+    }
+    if (portal.mode === "unregistered") {
+      return res.end(JSON.stringify(body.appKey === portal.acceptKey
+        ? { code: 200, msg: "操作成功", data: SNAPSHOT }
+        : { code: 40103, msg: "应用未注册或未启用" }));
+    }
     res.end(JSON.stringify({ code: 200, msg: "操作成功", data: SNAPSHOT }));
   });
 });
@@ -88,6 +101,8 @@ async function startTk(label, env = {}) {
       ADMIN_IDENTITIES: "",
       PORTAL_EXCHANGE_URL: PORTAL_URL,
       PORTAL_APP_KEY: "meeting_summary",
+      // 必须一起钉死: 否则开发者 shell 里导出的 KEYS 会让"单值兼容"那几条断言测到别的东西
+      PORTAL_APP_KEYS: "",
       PORTAL_APP_SECRET: "",
       PORTAL_IDENTITY_ORIGINS: OUR_ORIGIN,
       ...env,
@@ -250,6 +265,85 @@ console.log("\n== 5. 兑换快照延长成短期会话(/me 认人) ==");
   const me = await (await fetch(`${TK_HTTP}/api/platform/me`, { headers: { Cookie: sid } })).json();
   ok("名单按 userName 命中(比对前归一大小写/空白) → isAdmin", me.isAdmin === true && me.role === "admin", JSON.stringify(me));
   kill(tk);
+  await sleep(400);
+}
+
+// ================= 6. 多入口号并存(PORTAL_APP_KEYS) =================
+// 防的是 2026-10-16 那次真事: 门户把「会议纪要」重建成新应用、入口号变成 meeting_summary_v1,
+// 而本服务 env 里还是旧号 → 兑换一律 401, 表现只是"用户名没自动填", 线上 anonymous 了几小时
+// 才被看见。有了多号就能"先上新号、过几天再摘旧号", 不必挑窗口两边同时改。
+console.log("\n== 6. 多个入口号并存(换号缓冲) ==");
+{
+  portal.mode = "binding"; portal.acceptKey = "meeting_summary_v1"; portal.hits.length = 0;
+  const tk = await startTk("multi-key", { PORTAL_APP_KEYS: "meeting_summary,meeting_summary_v1" });
+  const r = await exchange("t-8");
+  const j = await r.json().catch(() => ({}));
+  ok("票是新号签的、旧号写在前面 → 逐个试到命中, 仍兑出人", r.status === 200 && j.userName === "admin", `HTTP=${r.status}`);
+  ok("恰好两次门户请求且顺序按配置(不多试、不乱试)",
+    portal.hits.length === 2 && portal.hits[0].body.appKey === "meeting_summary" && portal.hits[1].body.appKey === "meeting_summary_v1",
+    JSON.stringify(portal.hits.map((h) => h.body.appKey)));
+  kill(tk);
+  await sleep(400);
+}
+{
+  // 全不命中时必须按**最后一个**失败形态原样透传: portalCode 是唯一能区分"号抄错了(40102)"
+  // 和"票过期了(40101)"的信号, 把它压成一个笼统 401 就等于回到这次的排查困境。
+  portal.mode = "binding"; portal.acceptKey = "someone_else"; portal.hits.length = 0;
+  const tk = await startTk("multi-key-miss", { PORTAL_APP_KEYS: "a,b" });
+  const r = await exchange("t-9");
+  const j = await r.json().catch(() => ({}));
+  ok("两个号都不是票的入口 → 401 + portalCode=40102", r.status === 401 && j.portalCode === 40102, JSON.stringify(j));
+  ok("试完配置的号就收口(不会敲第三次)", portal.hits.length === 2, `hits=${portal.hits.length}`);
+  kill(tk);
+  await sleep(400);
+}
+{
+  // 票本身无效与"用哪个号问"无关 → 只敲一次。放任逐号重试的后果是一张过期票打出 N 条门户
+  // 请求、还把门户口令限流(42901)提前撞出来, 那才是真的把小事变成大事。
+  portal.mode = "ticket"; portal.hits.length = 0;
+  const tk = await startTk("multi-key-dead-ticket", { PORTAL_APP_KEYS: "a,b,c" });
+  const r = await exchange("t-10");
+  const j = await r.json().catch(() => ({}));
+  ok("票无效(40101) → 401 且只敲门户一次(换号无意义)",
+    r.status === 401 && j.portalCode === 40101 && portal.hits.length === 1, `HTTP=${r.status} hits=${portal.hits.length}`);
+  kill(tk);
+  await sleep(400);
+}
+{
+  // 迁移后半程: 门户把旧号从白名单里摘了 → 返回 40103。此时必须继续试下一个号, 否则
+  // "两边不同时改"这个卖点就是假的。
+  portal.mode = "unregistered"; portal.acceptKey = "meeting_summary_v1"; portal.hits.length = 0;
+  const tk = await startTk("multi-key-old-gone", { PORTAL_APP_KEYS: "meeting_summary,meeting_summary_v1" });
+  const r = await exchange("t-11");
+  ok("旧号已被门户摘掉(40103) → 换下一个号仍兑出人", r.status === 200 && portal.hits.length === 2, `HTTP=${r.status} hits=${portal.hits.length}`);
+  kill(tk);
+  await sleep(400);
+}
+{
+  // 兼容: 只配老变量 PORTAL_APP_KEY 的部署(生产现在就是这样)必须与多值时代之前完全一致 ——
+  // 一次请求、一次命中; 而两个变量同时存在时显式的 KEYS 说话。
+  portal.mode = "binding"; portal.acceptKey = "meeting_summary"; portal.hits.length = 0;
+  const tk = await startTk("single-key", { PORTAL_APP_KEYS: "", PORTAL_APP_KEY: "meeting_summary" });
+  const r = await exchange("t-12");
+  ok("只配单值 PORTAL_APP_KEY → 行为不变(一次兑成)", r.status === 200 && portal.hits.length === 1, `HTTP=${r.status} hits=${portal.hits.length}`);
+  kill(tk);
+  await sleep(400);
+
+  portal.mode = "binding"; portal.acceptKey = "meeting_summary_v1"; portal.hits.length = 0;
+  const tk2 = await startTk("keys-wins", { PORTAL_APP_KEYS: "meeting_summary_v1", PORTAL_APP_KEY: "meeting_summary" });
+  const r2 = await exchange("t-13");
+  ok("KEYS 与单值同时配 → KEYS 优先(旧号根本没被发出去)",
+    r2.status === 200 && portal.hits.length === 1 && portal.hits[0].body.appKey === "meeting_summary_v1",
+    JSON.stringify(portal.hits.map((h) => h.body.appKey)));
+  kill(tk2);
+  await sleep(400);
+
+  portal.hits.length = 0;
+  const tk3 = await startTk("keys-empty", { PORTAL_APP_KEYS: " , , ", PORTAL_APP_KEY: "" });
+  const r3 = await exchange("t-14");
+  ok("KEYS 只有分隔符 → 视为未配置, 仍走 503(fail-closed)", r3.status === 503, `HTTP=${r3.status}`);
+  ok("未配置时一次都不敲门户", portal.hits.length === 0, `hits=${portal.hits.length}`);
+  kill(tk3);
   await sleep(400);
 }
 

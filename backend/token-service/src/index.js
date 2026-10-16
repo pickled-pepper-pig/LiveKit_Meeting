@@ -183,17 +183,36 @@ const PORT = Number(process.env.TOKEN_SERVICE_PORT ?? 18890); // 18881 留给 Li
 // ⚠ 本服务在容器里跑(infra/app/docker-compose.yml), 此处绝不能写 localhost:8080 ——
 //   那是容器自己。宿主机上的门户后端要用 http://host.docker.internal:<端口>/...
 const PORTAL_EXCHANGE_URL = (process.env.PORTAL_EXCHANGE_URL ?? "").trim();
-// PORTAL_APP_KEY 取的是门户那一侧的**入口标识**(portal_menu 分组行的 entry_id, 门户按它签票),
-// 不是应用标识 meeting —— 门户 2026-09-29 把会议纪要的入口号从 meeting-sys 改成了 meeting_summary,
-// 两边必须逐字相同, 否则兑换一律被拒("应用未注册或未启用"), 嵌入模式静默退化成匿名态。
-// 故意**不给默认值**: 配了错号的表现是 401「未注册」, 没配的表现是下面那句 503「未配置」——
-// 让报错和真实原因对齐, 比兜一个可能过期的号更好排查。
+// PORTAL_APP_KEY(S) 取的是门户那一侧的**入口标识**(portal_menu 分组行的 entry_id, 门户按它签票),
+// 不是应用标识 meeting_summary —— 这个号会被门户**换掉**且界面上创建后不可改: 09-29 从
+// meeting-sys 改成 meeting_summary, 10-16 门户把「会议纪要」重建为新应用后又换成 meeting_summary_v1。
+// 两边必须逐字相同, 否则兑换一律被拒、嵌入模式静默退化成匿名态。两种拒法值得分清:
+// 号在门户查无此入口 → portalCode=40103; 号有效但手上这张票是别的入口号签的 → 40102
+// 「appKey 与票据绑定不符」(40102 不烧票, 换对号仍可兑)。
+//
+// **PORTAL_APP_KEYS(逗号多值)是 10-16 加的换号缓冲**: 门户换号那一刻线上必然先 401, 而症状
+// 只是"用户名没自动填", 等发现时已经 anonymous 了好几小时。配成 `新号,旧号` 就能先让新号上线、
+// 观察几天再摘旧号, 不必挑窗口两边同时改。兑换时按配置顺序逐个试, 撞到"号相关"的拒法
+// (40102/40103/401)才换下一个 —— 票本身无效(40101)或门户故障时不重复敲门户。常态只配一个号,
+// 请求次数与单值时代完全一致。secret 仍只有一个: 多号并存期间这些号要么都免凭证、要么同 secret。
+// 两个变量都认, 显式的 KEYS 优先; 故意**不给默认值**: 配了错号的表现是 401, 没配的表现是
+// 下面那句 503「未配置」—— 让报错和真实原因对齐, 比兜一个可能过期的号更好排查。
 // 值写在 backend/token-service/.env（compose 的 env_file 会先读仓库根 .env 再读这份, 后者优先）。
-const PORTAL_APP_KEY = (process.env.PORTAL_APP_KEY ?? "").trim();
-// secret **可选**: 门户把 meeting_summary 登记成免凭证档(注册表里是裸 appKey), 该头门户不校验。
-// 早期这里要求三项齐(即必须配一个占位 secret), 表现是"照文档配完仍 503 未配置"—— 与门户口径
-// 不符, 已于 2026-10-14 放宽成两项。将来门户若给本入口改回 `appKey:appSecret`, 填上此值即可,
-// 非空才发头(见兑换处), 空则一个头都不带 —— 免凭证档下"不带头"才是准确的表现。
+const PORTAL_APP_KEYS = [
+  ...new Set(
+    String(
+      (process.env.PORTAL_APP_KEYS ?? "").trim() || (process.env.PORTAL_APP_KEY ?? "")
+    )
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+  ),
+];
+// secret **可选**: 门户把本入口登记成免凭证档(现值 meeting_summary_v1 走 portal_menu 自动登记,
+// 不在 env 名单里), 该头门户不校验。早期这里要求三项齐(即必须配一个占位 secret), 表现是
+// "照文档配完仍 503 未配置"—— 与门户口径不符, 已于 2026-10-14 放宽成两项。将来门户若给本入口
+// 改回 `appKey:appSecret`, 填上此值即可, 非空才发头(见兑换处), 空则一个头都不带 —— 免凭证档下
+// "不带头"才是准确的表现。
 const PORTAL_APP_SECRET = (process.env.PORTAL_APP_SECRET ?? "").trim();
 // ---- 兑换端点的来源校验白名单(接入方硬约束, 门户文档 §5) ----
 // 门户 2026-09-28 起把各家入口登记为**免凭证**: 兑换只认 appKey + 票, 多带的
@@ -2884,8 +2903,8 @@ async function handleRequest(req, res) {
     // fail-closed: 兑换地址与入口号缺一即拒。未配置的表现是前端拿不到身份、停在匿名态,
     // 而不是拿假票也能换出档案 —— 与 AUDIT_VIEW_TOKEN 的开关语义一致。
     // (appSecret 不在门槛里: 本入口门户按免凭证登记, 详见 PORTAL_APP_SECRET 注释)
-    if (!PORTAL_EXCHANGE_URL || !PORTAL_APP_KEY) {
-      return send(503, { error: "门户身份未配置(PORTAL_EXCHANGE_URL/PORTAL_APP_KEY)" });
+    if (!PORTAL_EXCHANGE_URL || !PORTAL_APP_KEYS.length) {
+      return send(503, { error: "门户身份未配置(PORTAL_EXCHANGE_URL/PORTAL_APP_KEY[S])" });
     }
     // 来源校验排在读 body 之前: 非自家前端的调用连"这张票有效吗"都不该被告知。
     // 门户把本入口登记为免凭证后, 这道校验是本端点唯一的一次防线(见上面白名单注释)。
@@ -2905,22 +2924,40 @@ async function handleRequest(req, res) {
     }
     const ticket = String(payload.ticket ?? "").trim();
     if (!ticket) return send(400, { error: "ticket is required" });
-    try {
-      const r = await fetch(PORTAL_EXCHANGE_URL, {
-        method: "POST",
-        // secret 非空才发这个头: 免凭证档下"根本不发"比"发一个占位值"更贴近真实契约
-        headers: {
-          "Content-Type": "application/json",
-          ...(PORTAL_APP_SECRET ? { "X-App-Secret": PORTAL_APP_SECRET } : {}),
-        },
-        body: JSON.stringify({ appKey: PORTAL_APP_KEY, ticket }),
-        signal: AbortSignal.timeout(8000),
-      });
-      const j = await r.json().catch(() => ({}));
+    // 按配置顺序逐个入口号试。常态只配一个号 → 只敲门户一次, 与单值时代完全一致;
+    // 多号并存只出现在门户换号的窗口期(见 PORTAL_APP_KEYS 注释)。
+    // 循环必然在最后一轮 return: 上面的 503 门槛保证 KEYS 非空, 而最后一轮 hasRetry 恒 false。
+    for (let i = 0; i < PORTAL_APP_KEYS.length; i++) {
+      const appKey = PORTAL_APP_KEYS[i];
+      // 只有"换个号才可能变好"的拒法才继续试: 40102 这张票是别的入口号签的、40103 这个号
+      // 门户已不认(旧号被摘掉后的形态)、401 该号是带凭证档而 secret 不对。
+      // 反过来, 票本身无效(40101)或门户故障时换号毫无意义 —— 不做无谓的重试, 免得一次
+      // 过期票打出 N 条门户请求、还把限流(42901)提前撞出来。
+      const hasRetry = i < PORTAL_APP_KEYS.length - 1;
+      let r, j;
+      try {
+        r = await fetch(PORTAL_EXCHANGE_URL, {
+          method: "POST",
+          // secret 非空才发这个头: 免凭证档下"根本不发"比"发一个占位值"更贴近真实契约
+          headers: {
+            "Content-Type": "application/json",
+            ...(PORTAL_APP_SECRET ? { "X-App-Secret": PORTAL_APP_SECRET } : {}),
+          },
+          body: JSON.stringify({ appKey, ticket }),
+          signal: AbortSignal.timeout(8000),
+        });
+        j = await r.json().catch(() => ({}));
+      } catch (e) {
+        console.error(`[portal-identity] 兑换异常: ${e.message}`);
+        return send(502, { error: `门户不可达: ${e.message}` });
+      }
       // 门户约定: HTTP 200 + body.code===200 才算成功, 档案在 data 里
       if (r.ok && j.code === 200 && j.data) {
         // 不记 ticket 本身(一次性凭证, 落日志等于留了一份可用副本)
-        console.log(`[portal-identity] 兑换成功 user=${j.data.userName} dept=${j.data.deptName ?? "-"}`);
+        console.log(
+          `[portal-identity] 兑换成功 user=${j.data.userName} dept=${j.data.deptName ?? "-"}`
+          + (PORTAL_APP_KEYS.length > 1 ? ` key=${appKey}` : ""),
+        );
         // 顺手把这份快照登记成一个短期会话, 供 /api/platform/* 还原 viewer(见
         // portalSessionPut 的注释)。刻意只在**兑换成功**时下发: 失败还发 Cookie 就是
         // 给探测者一个"这台服务认这个 Cookie"的信号, 也把匿名请求变成了带凭据请求。
@@ -2928,17 +2965,21 @@ async function handleRequest(req, res) {
         res.setHeader("Set-Cookie", portalSessionCookie(sid));
         return send(200, j.data);
       }
+      if (hasRetry && (j.code === 40102 || j.code === 40103 || j.code === 401)) {
+        console.warn(
+          `[portal-identity] 入口号 ${appKey} 被拒 portalCode=${j.code}, 试下一个`
+          + `(第 ${i + 1}/${PORTAL_APP_KEYS.length} 个)`,
+        );
+        continue;
+      }
       // 业务拒绝(40101票无效/40102 key不匹配/40103停用/42901限流) → 401 + portalCode 原样透传;
       // HTTP 层异常(5xx/网关页/解析不出 body) → 502: 那是门户侧故障, 不该和"票被拒"混为一谈
       if (j.code && r.ok) {
-        console.warn(`[portal-identity] 兑换被拒 portalCode=${j.code}`);
+        console.warn(`[portal-identity] 兑换被拒 portalCode=${j.code}${PORTAL_APP_KEYS.length > 1 ? ` (已试完 ${PORTAL_APP_KEYS.length} 个入口号)` : ""}`);
         return send(401, { error: "门户票据兑换失败", portalCode: j.code });
       }
       console.warn(`[portal-identity] 门户响应异常 http=${r.status} body.code=${j.code ?? "?"}`);
       return send(502, { error: `门户响应异常(HTTP ${r.status})` });
-    } catch (e) {
-      console.error(`[portal-identity] 兑换异常: ${e.message}`);
-      return send(502, { error: `门户不可达: ${e.message}` });
     }
   }
 
