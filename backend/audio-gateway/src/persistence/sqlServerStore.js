@@ -10,6 +10,7 @@
 //      保证实时字幕链路不受持久化故障影响(调用方 fire-and-forget 安全)。
 //   3) 与 sql/schema.sql / sql/init.sql 的 T-SQL 表结构一一对应。
 import sql from "mssql";
+import { randomBytes } from "node:crypto";
 // 决策/待办条目的入参归一化与去重键: 与 MemoryTranscriptStore 共用同一实现
 // (见 transcriptStore.js)。去重键必须共用 —— 两实现的去重口径不一致的话,
 // DB_ENABLED 一开一关就会看到两套不同的去重结果。
@@ -181,7 +182,8 @@ export function buildDDL(pfx) {
   `IF COL_LENGTH(N'dbo.${pfx}Recording', N'MeetingId') IS NOT NULL
      AND NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Recording_Meeting' AND object_id = OBJECT_ID(N'dbo.${pfx}Recording'))
      CREATE INDEX IX_Recording_Meeting ON dbo.${pfx}Recording (MeetingId, StartedAt);`,
-  // 历史页行集要 SELECT r.Operator 做"仅发起人可见"过滤, 而列不存在是编译期错误(整条语句失败)。
+  // 历史页行集仍 SELECT r.Operator(触发录音的人, 只作展示/审计, 不再参与可见性判定),
+  // 而列不存在是编译期错误(整条语句失败)。
   // 该列由 egress-ctl 建, 但表可能是本服务先建的(见上方幂等建表), 故这里同样幂等补列。
   `IF COL_LENGTH(N'dbo.${pfx}Recording', N'Operator') IS NULL
      ALTER TABLE dbo.${pfx}Recording ADD Operator NVARCHAR(128) NULL;`,
@@ -313,7 +315,7 @@ export function buildDDL(pfx) {
   //     接入后由 UserId 列补挂权威账号 —— 文本列保留, 否则历史授权会随迁移蒸发。
   // ===========================================================================
 
-  // Company (法人公司字典) —— 一篇纪要归属唯一一家法人单位, 页头「数据范围」按它收敛
+  // Company (集团组织字典) —— 一篇纪要只归属一家集团组织, 页头「数据范围」按它收敛
   `IF OBJECT_ID(N'dbo.${pfx}Company', N'U') IS NULL
    BEGIN
      CREATE TABLE dbo.${pfx}Company (
@@ -329,9 +331,16 @@ export function buildDDL(pfx) {
      );
      CREATE INDEX IX_Company_Status_Sort ON dbo.${pfx}Company (Status, SortOrder);
    END`,
+  // CodeRoot: 会议编号的业务编号根段(如 SL-20261015-874d95e1 的 SL)。字号是"这家公司对外
+  // 怎么自称"的口径, 只能人工配, 不从公司名猜。没配的取号时回落 SL(见 MINUTE_CODE_ROOT_FALLBACK)。
+  `IF COL_LENGTH(N'dbo.${pfx}Company', N'CodeRoot') IS NULL
+     ALTER TABLE dbo.${pfx}Company ADD CodeRoot NVARCHAR(8) NULL;`,
+  `UPDATE dbo.${pfx}Company SET CodeRoot = N'SL'
+   WHERE CompanyKey = N'silan_hq' AND (CodeRoot IS NULL OR LTRIM(RTRIM(CodeRoot)) = N'');`,
   // MeetingCategory (会议类别字典, 与公司正交)
-  //   CodePrefix: 业务编号中间那两位(JY-TK-202609-018 里的 TK)。放字典表而不是算出来,
-  //   是因为「取哪两个字母」是档案口径而非数据结构, 写死在代码里就没有回头路。
+  //   CodePrefix: 历史编号格式("JY-<类别>-<年月>-<序号>")的中间段, 该格式已于 2026-10-15
+  //   废弃(见 MINUTE_CODE_ROOT_FALLBACK 注释)。列与既有配置刻意保留: 删列会把口径历史抹掉,
+  //   而留着不影响任何现行逻辑。
   `IF OBJECT_ID(N'dbo.${pfx}MeetingCategory', N'U') IS NULL
    BEGIN
      CREATE TABLE dbo.${pfx}MeetingCategory (
@@ -347,7 +356,8 @@ export function buildDDL(pfx) {
      );
      CREATE INDEX IX_Category_Status_Sort ON dbo.${pfx}MeetingCategory (Status, SortOrder);
    END`,
-  // CodeSeq (业务编号发号器) —— (年月, 前缀) 一行, 取号走 UPDATE...OUTPUT 保证并发不重号。
+  // CodeSeq (业务编号发号器) —— 旧 "JY-<类别>-<年月>-<序号>" 格式的月度序号台账。
+  // 该格式已于 2026-10-15 废弃(新号见 MINUTE_CODE_ROOT_FALLBACK), 表保留只作历史参照, 不再读写。
   //   为什么不用 MAX(Code)+1: 两个会议同秒散会就会撞出同一个号, 而 Code 上是 UNIQUE 约束,
   //   症状是「第二篇归档静默失败」—— 正是最难查的那类竞态。
   `IF OBJECT_ID(N'dbo.${pfx}CodeSeq', N'U') IS NULL
@@ -367,8 +377,8 @@ export function buildDDL(pfx) {
      CREATE TABLE dbo.${pfx}Minute (
        Id            BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_Minute PRIMARY KEY,
        MeetingId     BIGINT        NOT NULL CONSTRAINT FK_Minute_Meeting REFERENCES dbo.${pfx}Meeting(Id),
-       Code          NVARCHAR(32)  NOT NULL CONSTRAINT UQ_Minute_Code UNIQUE,      -- JY-TK-202609-018
-       CompanyKey    NVARCHAR(32)  NULL,                                            -- NULL = 未确认分区(待归档)
+       Code          NVARCHAR(32)  NOT NULL CONSTRAINT UQ_Minute_Code UNIQUE,      -- SL-20261015-874d95e1
+       CompanyKey    NVARCHAR(32)  NULL,                                            -- NULL = 未确认集团组织(待归档)
        CategoryKey   NVARCHAR(32)  NULL,
        Dept          NVARCHAR(128) NULL,                                            -- 主办部门(建档时快照)
        Location      NVARCHAR(128) NULL,                                            -- 会议室/地点
@@ -504,7 +514,7 @@ export function buildDDL(pfx) {
 
 // ---------------------------------------------------------------------------
 // 字典种子数据: 只在表为空时插(幂等)。管理员后续可在界面上增删, 改了不会被覆盖。
-// 法人公司 5 家 + 会议类别 8 类取自平台原型 v1.0; CodePrefix 用于业务编号中段。
+// 集团组织 5 家 + 会议类别 8 类取自平台原型 v1.0; CodePrefix 用于业务编号中段。
 // ---------------------------------------------------------------------------
 function seedDdl(pfx) {
   const companies = [
@@ -591,6 +601,7 @@ DECLARE @rows TABLE (
   RoomName  NVARCHAR(128) NOT NULL,
   Title     NVARCHAR(256) NULL,
   Host      NVARCHAR(128) NULL,
+  HostEmp   NVARCHAR(64)  NULL,
   Status    NVARCHAR(16)  NOT NULL,
   StartedAt DATETIME2(3)  NOT NULL,
   EndedAt   DATETIME2(3)  NULL,
@@ -598,14 +609,14 @@ DECLARE @rows TABLE (
 );
 
 INSERT INTO @rows
-  SELECT N'meeting', m.Id, m.RoomName, m.Title, m.Host, m.Status, m.StartedAt, m.EndedAt,
+  SELECT N'meeting', m.Id, m.RoomName, m.Title, m.Host, m.HostEmployeeId, m.Status, m.StartedAt, m.EndedAt,
          N'm:' + CONVERT(NVARCHAR(32), m.Id)
   FROM dbo.${pfx}Meeting m
   WHERE (@from IS NULL OR m.StartedAt >= @from)
     AND (@to   IS NULL OR m.StartedAt <= @to)
     AND (@q    IS NULL OR m.RoomName LIKE @q OR m.Title LIKE @q)
   UNION ALL
-  SELECT N'orphan', NULL, o.RoomName, NULL, NULL, N'orphan', o.FirstAt, NULL, N'room:' + o.RoomName
+  SELECT N'orphan', NULL, o.RoomName, NULL, NULL, NULL, N'orphan', o.FirstAt, NULL, N'room:' + o.RoomName
   FROM (SELECT r.RoomName, MIN(r.StartedAt) AS FirstAt
           FROM dbo.${pfx}Recording r
           WHERE ${buildOrphanSql(pfx)}
@@ -619,6 +630,12 @@ SELECT COUNT(*) AS Total FROM @rows;
 
 -- 2) 当页行 + 派生计数
 SELECT r.Kind, r.MeetingId, r.RoomName, r.Title, r.Host, r.Status, r.StartedAt, r.EndedAt, r.RowKey,
+       -- 「这一行是不是我主持的」: 历史页据此决定要不要画多选删除框。它是**权限提示**而非
+       -- 闸门(闸门在 deleteMeetings 的 SQL 里), 但必须与网关里那几条同源: 前端自己拿
+       -- r.host 去等值比对姓名, 会出现"该有按钮的没有(重名/工号匹配)、点了才被告知无权"
+       -- 两种情况, 都比少一个框糟。见 buildMinuteScopeSql 的 IsHost(同一个写法)。
+       CASE WHEN r.Kind = N'orphan' THEN 0
+            ELSE (CASE WHEN ${personMatch("r.Host", "r.HostEmp")} THEN 1 ELSE 0 END) END AS IsHost,
        (SELECT COUNT(*) FROM dbo.${pfx}TranscriptSegment s WHERE s.MeetingId = r.MeetingId)        AS SegmentCount,
        -- 问答条数只用于抽屉 Tab 上"有没有东西可看"的计数。它同样必须在 SQL 侧算:
        -- 与 SegmentCount 同一条语句、同一批行, 才不会出现在别的页就把计数漏掉的问题。
@@ -632,7 +649,7 @@ FROM @rows r
 ORDER BY r.StartedAt DESC OFFSET @off ROWS FETCH NEXT @size ROWS ONLY;
 
 -- 3) 当页各行名下的录音(点开抽屉即可用, 历史页无需再拉全量录音)
---    RecOperator: 录制发起人, 供历史页做"仅发起人可见"过滤(早期行 NULL 时前端保留展示)
+--    RecOperator: 触发录音的那个人(本场录音全员可见, 该列只作展示与审计)
 SELECT p.RowKey, r.Id, r.RoomName, r.MeetingId, r.Status, r.FilePath, r.FileSize,
        r.DurationMs, r.Title, r.Error, r.Operator AS RecOperator,
        r.StartedAt AS RecStartedAt, r.EndedAt AS RecEndedAt
@@ -644,15 +661,12 @@ ORDER BY p.StartedAt DESC, r.StartedAt ASC;`;
 // 「会议纪要管理平台」: 纪要行集 + 可见性裁决(共用片段, 口径说明见 listMinuteRows)
 // ---------------------------------------------------------------------------
 
-// 业务编号 = <根>-<类别前缀>-<YYYYMM>-<序号3>, 例: JY-TK-202609-018。
-//   根段 JY 是"纪要"这类档案的档案室代号(档案口径, 不随类别变); 中段取自
-//   MeetingCategory.CodePrefix, 取不到时回落成 JY -> 会出现 JY-JY-202609-001 这种
-//   看着重复的编号。刻意不折叠成三段: 编号段数恒定, 门户那边才能按位解析;
-//   少一段比"难看"严重得多。
-const MINUTE_CODE_ROOT = "JY";
-// CodePrefix 缺失时的中段回落值(与根段同名, 见上)。放字典表之外是因为"字典表连一行
-// 都没配"也是常态, 那时也必须能出编号, 不能因为档案口径没配好就堵死建档入口。
-const MINUTE_CODE_FALLBACK_PREFIX = "JY";
+// 业务编号 = <集团组织根段>-<会议日期YYYYMMDD>-<随机8位>, 例: SL-20261015-874d95e1。
+//   根段取自 Company.CodeRoot(士兰总部=SL, 每家组织可配自己的字号); 没配回落 SL。
+//   日期段与随机段沿用 9 月那批历史纪要的口径(SL-<日期>-<hex8>), 2026-10-15 用户拍板
+//   回到该格式 —— 曾短暂改成 "JY-<类别>-<年月>-<月度序号>" 的档案号(依赖 CodeSeq 台账与
+//   类别 CodePrefix), 已废弃; 表与列都留着, 不再参与取号。
+const MINUTE_CODE_ROOT_FALLBACK = "SL";
 
 /**
  * 每行一个 vis ∈ full|meta|none 的判定。列表/详情/检索必须共用这一份表达式:
@@ -797,7 +811,11 @@ DECLARE @rows TABLE (
   ContentRev    INT            NULL,
   GeneratedAt   DATETIME2(3)   NULL,
   UpdatedAt     DATETIME2(3)   NULL,
-  Vis           NVARCHAR(8)    NOT NULL
+  Vis           NVARCHAR(8)    NOT NULL,
+  -- 「这一行是不是我主持的」: 列表页据此决定要不要画「删除」按钮。它是权限提示而非闸门
+  -- (闸门在 deleteMeetings 的 SQL 里, 用同一条 personMatch 复判), 但必须同源 —— 前端自己
+  -- 拿姓名去等值比对会出现"按钮该有没有、或点了才被告知无权", 两种都比少一个按钮糟。
+  IsHost        BIT            NOT NULL
 );
 
 INSERT INTO @rows
@@ -805,7 +823,8 @@ INSERT INTO @rows
          mn.Code, mn.CompanyKey, mn.CategoryKey, mn.Dept, mn.Location, mn.Recorder, mn.Creator,
          mn.Background, mn.AiSummary, mn.Keywords, mn.Visibility, mn.ContentSource, mn.GenStatus,
          mn.Archived, mn.ContentRev, mn.GeneratedAt, mn.UpdatedAt,
-         ${minuteVisExpr(pfx)}
+         ${minuteVisExpr(pfx)},
+         CASE WHEN ${personMatch("m.Host", "m.HostEmployeeId")} THEN 1 ELSE 0 END
   FROM dbo.${pfx}Meeting m
   LEFT JOIN dbo.${pfx}Minute mn ON mn.MeetingId = m.Id
   WHERE (@from IS NULL OR m.StartedAt >= @from)
@@ -822,7 +841,7 @@ INSERT INTO @rows
     AND (ISNULL(@role, N'') <> N'host'    OR ${personMatch("m.Host", "m.HostEmployeeId")})
     AND (ISNULL(@role, N'') <> N'mine'    OR ${personMatch("m.Host", "m.HostEmployeeId")}
          OR EXISTS (SELECT 1 FROM dbo.${pfx}MinuteAttendee ra WHERE ra.MinuteId = mn.Id AND ${personMatch("ra.Name", "ra.EmployeeId")}))
-    -- 「待归档」在本文件里只有这一个定义: 没有档案行 / 正文还没生成入库 / 公司或类别没确认。
+    -- 「待归档」在本文件里只有这一个定义: 没有档案行 / 正文还没生成入库 / 集团组织或类别没确认。
     -- role=pending(列表筛选) 与 @onlyPending(外部按此筛选) 必须逐字共用同一条谓词, 且
     -- platformStats 里的 PendingArchived 也必须同义 —— 之前 role 分支少了 Archived=0,
     -- 于是 KPI 说"待归档 36"、点进去列表只有 35 行,
@@ -843,7 +862,7 @@ INSERT INTO @rows
          OR EXISTS (SELECT 1 FROM dbo.${pfx}TranscriptSegment s
                      WHERE s.MeetingId = m.Id AND s.Text LIKE @kw));`;
 
-// 列表/统计/详情共用的派生计数(转写条数 / 说话人数 / 问答数 / 录音秒数 / 名单人数)。
+// 列表/统计/详情共用的派生计数(转写条数 / 说话人数 / 问答数 / 录音秒数 / 录音段数 / 名单人数)。
 // 全部用相关子查询在 SQL 侧算: 与 listHistoryRows 同一条理由 —— 整表捞进 JS 再统计
 // 会把"不在当页的行"漏掉, 而派生计数恰好是分页列表上那些角标。
 //
@@ -853,25 +872,38 @@ INSERT INTO @rows
 // 名单列(midExpr)单独给: 列表上"未建档的行"没有 MinuteId, 名单人数必须按 r.MinuteId
 // (NULL -> 0)算, 详情则按 mn.Id 算。两边写成一份表达式, 才不会各错一半。
 //
-// audioSec 的归属条件抄的是 buildBelongsSql 的 meeting 分支(MeetingId 精确命中,
+// 一场纪要"名下的录音"—— audioSec(累计秒)与 recCount(段数)共用的**唯一一份**归属谓词。
+// 做成片段而不是两处各抄一遍子查询, 是因为这两个数会在同一个单元格里并存
+// (「分 3 段录制 · 覆盖会议 62%」): 口径一旦漂开, 症状就是"时长 0 却有 3 段"或
+// "3 段但累计 90 分钟"这种前端无法自证的矛盾行 —— 它只能挑一个信, 而挑哪个都错。
+// 归属条件抄的是 buildBelongsSql 的 meeting 分支(MeetingId 精确命中,
 // 或早期录音 MeetingId 为 NULL 时退回"同房间 + 落在场次时间窗 ±60s"): 只按 MeetingId
 // 算会让 egress-ctl 补列之前那批录音恒为 0 秒, 表现为"明明有录音, 时长显示 0"。
-const minuteDerivedCols = (pfx, a, midExpr, mtgExpr = `${a}.Id`) => `
+// Status 只认 completed(段数也沿用这一条, 不额外放宽到 running): 进行中的那一路既没有
+// 落定的 DurationMs 也没有可播文件, 计入段数会得到一个点开对不上文件数的 N。
+const minuteRecordingScopeSql = (pfx, a, mtgExpr) => `
+         FROM dbo.${pfx}Recording x
+         WHERE x.Status = N'completed'
+           AND (x.MeetingId = ${mtgExpr}
+                OR (x.MeetingId IS NULL AND x.RoomName = ${a}.RoomName
+                    AND x.StartedAt >= DATEADD(second, -60, ${a}.StartedAt)
+                    AND x.StartedAt <= DATEADD(second, 60,
+                          ISNULL(${a}.EndedAt, DATEADD(hour, 24, ${a}.StartedAt)))))`;
+
+const minuteDerivedCols = (pfx, a, midExpr, mtgExpr = `${a}.Id`) => {
+  const rec = minuteRecordingScopeSql(pfx, a, mtgExpr);
+  return `
        (SELECT COUNT(*) FROM dbo.${pfx}TranscriptSegment s
          WHERE s.MeetingId = ${mtgExpr})                                    AS TranscriptCount,
        (SELECT COUNT(DISTINCT s.Speaker) FROM dbo.${pfx}TranscriptSegment s
          WHERE s.MeetingId = ${mtgExpr})                                    AS SpeakerCount,
        (SELECT COUNT(*) FROM dbo.${pfx}MeetingQa q
          WHERE q.MeetingId = ${mtgExpr})                                    AS QaCount,
-       (SELECT ISNULL(SUM(x.DurationMs), 0) / 1000 FROM dbo.${pfx}Recording x
-         WHERE x.Status = N'completed'
-           AND (x.MeetingId = ${mtgExpr}
-                OR (x.MeetingId IS NULL AND x.RoomName = ${a}.RoomName
-                    AND x.StartedAt >= DATEADD(second, -60, ${a}.StartedAt)
-                    AND x.StartedAt <= DATEADD(second, 60,
-                          ISNULL(${a}.EndedAt, DATEADD(hour, 24, ${a}.StartedAt)))))) AS AudioSec,
+       (SELECT ISNULL(SUM(x.DurationMs), 0) / 1000${rec})                   AS AudioSec,
+       (SELECT COUNT(*)${rec})                                              AS RecCount,
        (SELECT COUNT(*) FROM dbo.${pfx}MinuteAttendee ta
-         WHERE ta.MinuteId = ${midExpr})                                   AS AttendeeCount`;
+         WHERE ta.MinuteId = ${midExpr})                                    AS AttendeeCount`;
+};
 
 // 单篇纪要的定位条件: 允许用 Code、Minute.Id 或 Meeting.Id 三种钥匙。
 // 放宽到三种不是偷懒: 平台列表上既有 code 也有 meetingId(未编号的存量行只有后者),
@@ -1665,7 +1697,7 @@ export class SqlServerTranscriptStore {
    *   from/to: 本地日边界的毫秒时间戳; q: 房间名/标题模糊词(调用方负责加 %)
    * @returns {Promise<{total: number, rows: Array}>}
    */
-  async listHistoryRows({ page = 1, pageSize = 10, from = null, to = null, q = null } = {}) {
+  async listHistoryRows({ page = 1, pageSize = 10, from = null, to = null, q = null, viewer = null, viewerEmployeeId = null } = {}) {
     return this._run(async (pool) => {
       const size = Math.min(200, Math.max(1, Math.floor(pageSize)));
       const off = Math.max(0, (Math.floor(page) || 1) - 1) * size;
@@ -1675,7 +1707,12 @@ export class SqlServerTranscriptStore {
         .input("size", sql.Int, size)
         .input("from", sql.DateTime2, from == null ? null : new Date(from))
         .input("to", sql.DateTime2, to == null ? null : new Date(to))
-        .input("q", sql.NVarChar, q);
+        .input("q", sql.NVarChar, q)
+        // IsHost 用的 personMatch 依赖这两个参数; 它自己也说了"缺绑 = SQL 报错而非静默放宽"。
+        // 调用方没给身份时两者为 NULL, personMatch 整体 UNKNOWN -> CASE 走 ELSE 0, 即
+        // "谁都不是主持人"、一行都不给删除框。这正是要的方向: 身份缺席时宁可不画按钮。
+        .input("viewer", sql.NVarChar(128), clip(viewer, 128))
+        .input("viewerEmployeeId", sql.NVarChar(64), clip(viewerEmployeeId, 64));
       const rs = (await req.query(buildListHistorySql(this.pfx))).recordsets;
       const [totalRs, rowRs, recRs] = [rs[0], rs[1], rs[2]];
 
@@ -1711,6 +1748,9 @@ export class SqlServerTranscriptStore {
           roomName: row.RoomName,
           title: row.Title,
           host: row.Host ?? null,
+          // 服务端算好的"这一行是我主持的"(见 buildListHistorySql 的 IsHost);
+          // 历史页据此决定要不要画多选删除框, 与 /api/meetings/delete 的闸门同源。
+          isHost: !!row.IsHost,
           status: row.Status,
           startedAt: row.StartedAt,
           endedAt: row.EndedAt,
@@ -1778,21 +1818,55 @@ export class SqlServerTranscriptStore {
    * 读查询(录音 id / 存在性)一并放进事务, 保证"报给调用方的 recordingIds"与"实际删掉
    * 的场次"是同一个快照 —— 否则并发下会报出属于另一场会议的录音 id。
    *
-   * @param {number[]} meetingIds
-   * @returns {Promise<{ok:boolean, deleted:number, recordingIds:number[], notFound:number[]}|null>}
+   * @returns {Promise<{ok:boolean, deleted:number, recordingIds:number[], notFound:number[], forbidden:number[]}|null>}
    *   recordingIds: 这些场次名下的录音 id(供 egress-ctl 删 MinIO 文件);
-   *   notFound: 库里不存在的场次 id(调用方据此报"部分失败")。库不可用时返回 null。
+   *   notFound: 库里不存在的场次 id; forbidden: 存在但**不是删除人主持**的场次 id(一行没删)。
+   *   库不可用时返回 null。
+   *
+   * **只有该场主持人能删** —— 归属判定复用与 vis / role=host 同一条 personMatch 片段
+   * (工号两边都有就按工号, 任一边缺席回落姓名), 不在这里另写一套"姓名相等就算主持人"。
+   * 判定必须写在 SQL 里、并与删除落在**同一个事务**: 先查一遍再删一遍会留出竞态窗口,
+   * 而这条语句删的是不可恢复的物理行。删除人由 token-service 从验签身份传来 ——
+   * 本服务不自己认身份, 但也绝不因为"没给身份"就退化成全删: 两个参数都缺时 personMatch
+   * 整体为 UNKNOWN, CASE 落 ELSE 0, 于是匿名调用删不掉任何东西(fail-closed)。
+   *
+   * @param {number[]} meetingIds
+   * @param {{viewer?: string, employeeId?: string}} [opts] 可信删除人
    */
-  async deleteMeetings(meetingIds) {
+  async deleteMeetings(meetingIds, opts = {}) {
     const ids = (Array.isArray(meetingIds) ? meetingIds : [])
       .map((n) => Number(n))
       .filter((n) => Number.isFinite(n) && n > 0);
-    if (!ids.length) return { ok: true, deleted: 0, recordingIds: [], notFound: [] };
+    if (!ids.length) return { ok: true, deleted: 0, recordingIds: [], notFound: [], forbidden: [] };
+    const viewer = String(opts.viewer ?? "").trim().slice(0, 128) || null;
+    const employeeId = String(opts.employeeId ?? "").trim().slice(0, 64) || null;
     return this._run(async (pool) => {
       const tx = new sql.Transaction(pool);
       await tx.begin();
       try {
-        // 1) 受影响录音 id(供 egress-ctl 删 MinIO 文件)。表可能不存在(egress-ctl 未初始化),
+        // 1) 存在性 + 主持人归属。@hv/@hve 两个都缺时 personMatch 整体为 UNKNOWN,
+        //    CASE 落到 ELSE 0 —— 也就是"匿名调用删不掉任何东西", 这正是我们要的默认。
+        const exists = new Set();
+        const owned = new Set();
+        const er = await new sql.Request(tx)
+          .input("hv", sql.NVarChar(128), viewer)
+          .input("hve", sql.NVarChar(64), employeeId)
+          .query(`
+            SELECT m.Id, CASE WHEN ${personMatch("m.Host", "m.HostEmployeeId", "@hv", "@hve")} THEN 1 ELSE 0 END AS Mine
+              FROM dbo.${this._tbl('Meeting')} m WHERE m.Id IN (${ids.join(",")});`);
+        for (const r of er.recordset) {
+          exists.add(Number(r.Id));
+          if (Number(r.Mine) === 1) owned.add(Number(r.Id));
+        }
+        const allow = ids.filter((n) => owned.has(n));
+        const notFound = ids.filter((n) => !exists.has(n));
+        const forbidden = ids.filter((n) => exists.has(n) && !owned.has(n));
+        if (!allow.length) {
+          await tx.commit(); // 什么都没改, commit 只为干净收尾
+          return { ok: true, deleted: 0, recordingIds: [], notFound, forbidden };
+        }
+        const inList = allow.join(",");
+        // 2) 受影响录音 id(供 egress-ctl 删 MinIO 文件)。表可能不存在(egress-ctl 未初始化),
         //    此时 Recording 查询编译期会失败 —— 用 OBJECT_ID 保护, 没有录音表就当 0 条。
         const recIds = [];
         const recTableExists = await new sql.Request(tx)
@@ -1801,40 +1875,30 @@ export class SqlServerTranscriptStore {
           const qr = await new sql.Request(tx)
             .query(`
               SELECT Id FROM dbo.${this._tbl('Recording')}
-              WHERE MeetingId IN (${ids.join(",")}) AND MeetingId IS NOT NULL;`);
+              WHERE MeetingId IN (${inList}) AND MeetingId IS NOT NULL;`);
           for (const r of qr.recordset) recIds.push(Number(r.Id));
         }
-        // 2) 确认存在哪些场次(用于 notFound 报告; 不存在的场次不报错)
-        const exists = new Set();
-        const er = await new sql.Request(tx)
-          .query(`SELECT Id FROM dbo.${this._tbl('Meeting')} WHERE Id IN (${ids.join(",")});`);
-        for (const r of er.recordset) exists.add(Number(r.Id));
         // 3) 级联删除: 先子表后主表(依赖 FK 顺序)。IN 列表已由 ids 过滤成纯数字, 无注入面。
         for (const tbl of ["MeetingParticipant", "TranscriptSegment", "MeetingDecision", "MeetingTodo", "MeetingQa", "MeetingChat", "MeetingRollingSummary"]) {
           await new sql.Request(tx)
-            .query(`DELETE FROM dbo.${this._tbl(tbl)} WHERE MeetingId IN (${ids.join(",")});`);
+            .query(`DELETE FROM dbo.${this._tbl(tbl)} WHERE MeetingId IN (${inList});`);
         }
         // 3b) 平台侧子表(会议纪要管理平台): Minute 挂在 Meeting 上, 另外四张挂在 Minute 上。
         // 必须**先删孙、再删子、最后删主** —— 漏掉任何一张, FK 会让整个事务回滚, 症状是
         // "历史页删不掉已经归档过的那几场", 而报错只有一句"与 FK_AG_Minute 发生冲突",
         // 看不出是级联清单少了一行。(这组表是后加的, 上面的清单写得比它早。)
-        const minuteIdsSql = `SELECT Id FROM dbo.${this._tbl('Minute')} WHERE MeetingId IN (${ids.join(",")})`;
+        const minuteIdsSql = `SELECT Id FROM dbo.${this._tbl('Minute')} WHERE MeetingId IN (${inList})`;
         for (const tbl of ["AccessGrant", "AccessRequest", "Attachment", "MinuteAttendee"]) {
           await new sql.Request(tx)
             .query(`DELETE FROM dbo.${this._tbl(tbl)} WHERE MinuteId IN (${minuteIdsSql});`);
         }
         await new sql.Request(tx)
-          .query(`DELETE FROM dbo.${this._tbl('Minute')} WHERE MeetingId IN (${ids.join(",")});`);
+          .query(`DELETE FROM dbo.${this._tbl('Minute')} WHERE MeetingId IN (${inList});`);
         const dr = await new sql.Request(tx)
-          .query(`DELETE FROM dbo.${this._tbl('Meeting')} OUTPUT deleted.Id WHERE Id IN (${ids.join(",")});`);
+          .query(`DELETE FROM dbo.${this._tbl('Meeting')} OUTPUT deleted.Id WHERE Id IN (${inList});`);
         await tx.commit();
         const deleted = dr.recordset.length;
-        return {
-          ok: true,
-          deleted,
-          recordingIds: recIds,
-          notFound: ids.filter((n) => !exists.has(n)),
-        };
+        return { ok: true, deleted, recordingIds: recIds, notFound, forbidden };
       } catch (e) {
         await tx.rollback().catch(() => {});
         throw e;
@@ -2338,25 +2402,40 @@ export class SqlServerTranscriptStore {
   }
 
   /**
-   * 某一场的问答记录(历史会议页回看), 按发生顺序返回。
+   * 某一场的问答记录, 按发生顺序返回。
+   *
+   * 可见性(2026-10-15 起收紧, 与工作台「我的问答留档」同一口径):
+   *   - 传 opts.viewer(由 token-service 从验签身份转来, 浏览器不可伪造): 只返回本人
+   *     提问的行(Actor 按姓名精确匹配, 与 qaHistory 同款 —— 该表没有工号列);
+   *     **匿名提问的行谁都不返回**(Actor 为空串, 匹配不上任何人)。
+   *   - 不传 viewer: 返回全场 —— 仅限服务端内部消费(如 AI 提问的上下文注入要知道
+   *     "这场会已经问过什么", 按人过滤会让模型误接已被同事问过的问题)。
+   *     因此浏览器可达的路由必须带 actor, 见 token-service /api/qa-history。
    * @returns {Promise<{meetingId:number, roomName:string, items:Array}|null>}
    *   场次不存在返回 null(与 getMeetingAi 一致); DB 不可用返回 null。
    */
-  async listQa(meetingId) {
+  async listQa(meetingId, opts = {}) {
     const mid = Number(meetingId);
+    const viewer = String(opts.viewer ?? "").trim();
     return this._run(async (pool) => {
       const m = await pool
         .request()
         .input("id", sql.BigInt, mid)
         .query(`SELECT Id, RoomName FROM dbo.${this._tbl('Meeting')} WHERE Id = @id;`);
       if (!m.recordset.length) return null;
+      // 只按姓名精确匹配(与工作台 qaHistory 同一口径): MeetingQa 没有工号列(提问落库时
+      // 只存了验签名字), 不能套 personMatch —— 引用不存在的列会整条 SQL 报错。
       const qs = await pool
         .request()
         .input("id", sql.BigInt, mid)
+        .input("qv", sql.NVarChar(128), viewer || null)
         .query(`
-          SELECT Id, Actor, ActorKnown, Question, Answer, SpeakerFilter, ContextSegs,
-                 TotalSegs, CoveredFromMs, CreatedAt
-          FROM dbo.${this._tbl('MeetingQa')} WHERE MeetingId = @id ORDER BY Id;`);
+          SELECT q.Id, q.Actor, q.ActorKnown, q.Question, q.Answer, q.SpeakerFilter,
+                 q.ContextSegs, q.TotalSegs, q.CoveredFromMs, q.CreatedAt
+          FROM dbo.${this._tbl('MeetingQa')} q
+          WHERE q.MeetingId = @id
+            ${viewer ? "AND q.Actor = @qv" : ""}
+          ORDER BY q.Id;`);
       return {
         meetingId: mid,
         roomName: m.recordset[0].RoomName,
@@ -2385,11 +2464,14 @@ export class SqlServerTranscriptStore {
    * 还在后面"留预期, 与 HISTORY_MAX 同一套截断语义)。
    * 房间从未开过 → items 空数组(不是 null: "没问过"是正常答案, 库挂了才走 _run 的 null)。
    */
-  async listQaByRoom(room) {
+  async listQaByRoom(room, opts = {}) {
+    // 与 listQa 同一可见性口径: 带 viewer → 只返回本人(防 ?room= 绕过 meetingId 的按人过滤)
+    const viewer = String(opts.viewer ?? "").trim();
     return this._run(async (pool) => {
       const qs = await pool
         .request()
         .input("room", sql.NVarChar(128), String(room))
+        .input("qv", sql.NVarChar(128), viewer || null)
         .query(`
           SELECT TOP (500)
                  q.Id, q.MeetingId, m.StartedAt AS MeetingStartedAt,
@@ -2398,6 +2480,7 @@ export class SqlServerTranscriptStore {
           FROM dbo.${this._tbl('MeetingQa')} q
           JOIN dbo.${this._tbl('Meeting')} m ON m.Id = q.MeetingId
           WHERE m.RoomName = @room
+            ${viewer ? "AND q.Actor = @qv" : ""}
           ORDER BY q.CreatedAt DESC;`);
       // SQL 侧取最近的 500 条(DESC), 返回前翻回升序与 listQa 的"按发生顺序"一致
       const items = qs.recordset.map((r) => ({
@@ -2640,68 +2723,44 @@ export class SqlServerTranscriptStore {
   // =========================================================================
 
   /**
-   * 发一个业务编号(建档时一次性, 之后永不回收/重排)。
+   * 发一个业务编号(建档时一次性, 之后永不回收/重排)。格式见 MINUTE_CODE_ROOT_FALLBACK 注释:
+   * <公司根段>-<会议日期YYYYMMDD>-<随机8位hex>。
    *
-   * Period 取自**会议开始时间**而不是服务器当天: 周一早上补录上周五的会, 按"今天"取年月
-   * 会把它串进下一个月的序号段, 档案号与会议时间对不上 —— 而档案号是可能已经印在公文上的
-   * 东西, 事后没法改。Period 必须在 SQL 侧算(CONVERT(...,112)): 在 JS 里拿 Date 拼 YYYYMM
-   * 会跟着进程时区漂, 同一场会在 UTC 机器与东八区机器上取到不同月份。
+   * 日期取**会议开始时间**而不是服务器当天: 周一早上补录上周五的会, 按"今天"取号会让档案号
+   * 与会议时间对不上 —— 档案号是可能印在公文上的东西, 事后没法改。同时在 SQL 侧换算成北京
+   * 时间(CONVERT 前 +480 分钟): StartedAt 存的是 UTC, 不做这步的话 0~8 点开的晚会记成前一天。
    *
-   * 取号必须单语句原子。用 MAX(Code)+1 的话, 同一秒归档两场会算出同一个号, 而 Code 上有
-   * UNIQUE 约束 -> 第二篇 INSERT 直接失败, 症状是"归档静默少一篇"(最难查的那类竞态)。
-   * 这里走 UPDATE 内自增并回读(行锁里完成), 0 行才插首行; INSERT 撞主键说明另一个会话
-   * 刚建了同一 (Period,Prefix), 回退再 UPDATE 一次即可。WITH (SERIALIZABLE) 是给"首行还不
-   * 存在"那种情况补一个范围锁, 否则两个会话会同时走到 INSERT, 其中一个必然失败。
-   *
-   * 没有用 UPDATE...OUTPUT INSERTED.LastNo: 它与"SET @n = ..."同时写会多出一个结果集,
-   * 而 @n 已经是同一个值 —— 多一个结果集只会让 recordsets 的下标更难读。
-   * @returns {Promise<string>} 形如 JY-TK-202609-018; 取不到时抛错(由 _run 兜成 null)
+   * 随机段替代了旧的 CodeSeq 月度序号台账: hex8 的日号段空间(42 亿)下, 建档前先查重
+   * (UQ_Minute_Code 兜底)已足够; 序号台账反而有"改期会议串号"的口径问题。
+   * @returns {Promise<string>} 形如 SL-20261015-874d95e1; 取不到时抛错(由 _run 兜成 null)
    */
-  async _nextMinuteCode(pool, meetingId, categoryKey) {
+  async _newMinuteCode(pool, meetingId, companyKey) {
     const meta = await pool
       .request()
       .input("mid", sql.BigInt, meetingId)
-      .input("ck", sql.NVarChar(32), clip(categoryKey, 32))
-      .input("fallback", sql.NVarChar(8), MINUTE_CODE_FALLBACK_PREFIX)
+      .input("ck", sql.NVarChar(32), clip(companyKey, 32) || null)
+      .input("fallback", sql.NVarChar(8), MINUTE_CODE_ROOT_FALLBACK)
       .query(`
-        SELECT CONVERT(CHAR(6), m.StartedAt, 112) AS Period,
-               -- 空串与 NULL 同等对待: CodePrefix 在字典表里是可空列, 管理员清空一格
-               -- 不该让建档从此报错。截到 8 是列宽, 大写是让同一类别不要配出 tk/TK 两段号。
-               UPPER(ISNULL(NULLIF(LTRIM(RTRIM(c.CodePrefix)), N''), @fallback)) AS Prefix
+        SELECT CONVERT(CHAR(8), DATEADD(MINUTE, 480, m.StartedAt), 112) AS DayKey,
+               -- 归属集团组织取的是**建档入参**(CompanyKey 挂在 Minute 上, 取号时纪要还不存在)。
+               -- 空串/查无此公司 => JOIN 无行, 与 NULL 同等回落 SL, 不该堵死建档入口。
+               -- 大写 + 截 8 是列宽: 同一公司别配出 sl/SL 两段号。
+               UPPER(ISNULL(NULLIF(LTRIM(RTRIM(c.CodeRoot)), N''), @fallback)) AS Root
         FROM dbo.${this._tbl('Meeting')} m
-        LEFT JOIN dbo.${this._tbl('MeetingCategory')} c ON c.CategoryKey = @ck
+        LEFT JOIN dbo.${this._tbl('Company')} c ON c.CompanyKey = @ck
         WHERE m.Id = @mid;`);
     const row = meta.recordset[0];
-    if (!row?.Period) throw new Error(`取号失败: 场次 ${meetingId} 不存在`);
-    const r = await pool
-      .request()
-      .input("p", sql.NVarChar(6), String(row.Period))
-      .input("x", sql.NVarChar(8), String(row.Prefix).slice(0, 8))
-      .query(`
-        SET NOCOUNT ON;
-        DECLARE @n INT;
-        UPDATE dbo.${this._tbl('CodeSeq')} WITH (SERIALIZABLE)
-           SET @n = LastNo = LastNo + 1
-         WHERE Period = @p AND Prefix = @x;
-        IF @@ROWCOUNT = 0
-        BEGIN
-          BEGIN TRY
-            INSERT INTO dbo.${this._tbl('CodeSeq')} (Period, Prefix, LastNo) VALUES (@p, @x, 1);
-            SET @n = 1;
-          END TRY
-          BEGIN CATCH
-            UPDATE dbo.${this._tbl('CodeSeq')} WITH (SERIALIZABLE)
-               SET @n = LastNo = LastNo + 1
-             WHERE Period = @p AND Prefix = @x;
-          END CATCH
-        END
-        SELECT @n AS No;`);
-    const no = Number(r.recordset?.[0]?.No);
-    if (!Number.isFinite(no) || no <= 0) {
-      throw new Error(`取号失败: period=${row.Period} prefix=${row.Prefix}`);
+    if (!row?.DayKey) throw new Error(`取号失败: 场次 ${meetingId} 不存在`);
+    const prefix = `${String(row.Root).slice(0, 8)}-${row.DayKey}-`;
+    for (let i = 0; i < 5; i++) {
+      const code = (prefix + randomBytes(4).toString("hex")).slice(0, 32);
+      const dup = await pool
+        .request()
+        .input("c", sql.NVarChar(32), code)
+        .query(`SELECT 1 AS X FROM dbo.${this._tbl('Minute')} WHERE Code = @c;`);
+      if (!dup.recordset.length) return code;
     }
-    // 序号补足 3 位: 超过 999 时不再补零而是自然进位(档案号段宁可变宽也不能回头重用旧号)
-    return `${MINUTE_CODE_ROOT}-${row.Prefix}-${row.Period}-${String(no).padStart(3, "0")}`.slice(0, 32);
+    throw new Error(`取号失败: ${prefix}xxxxxx 连续 5 次撞号`);
   }
 
   /**
@@ -2789,7 +2848,7 @@ export class SqlServerTranscriptStore {
         return { ok: true, id: minuteId, code: exist.recordset[0].Code, meetingId, created: false };
       }
 
-      const code = await this._nextMinuteCode(pool, meetingId, e.categoryKey);
+      const code = await this._newMinuteCode(pool, meetingId, e.companyKey);
       const ins = await pool
         .request()
         .input("mid", sql.BigInt, meetingId)
@@ -2995,7 +3054,7 @@ export class SqlServerTranscriptStore {
                  CASE WHEN r.Vis = N'meta' THEN NULL ELSE r.AiSummary END   AS AiSummary,
                  CASE WHEN r.Vis = N'meta' THEN NULL ELSE r.Keywords END    AS Keywords,
                  r.Visibility, r.ContentSource, r.GenStatus, r.Archived, r.ContentRev,
-                 r.GeneratedAt, r.UpdatedAt, r.Vis,
+                 r.GeneratedAt, r.UpdatedAt, r.Vis, r.IsHost,
                  ${minuteDerivedCols(this.pfx, "r", "r.MinuteId", "r.MeetingId")}
           FROM @rows r
           WHERE r.Vis <> N'none'
@@ -3034,8 +3093,10 @@ export class SqlServerTranscriptStore {
       meetingId: Number(row.MeetingId),
       minuteId: row.MinuteId != null ? Number(row.MinuteId) : null,
       code: row.Code ?? null,
-      // 无标题回退房间名: 与历史页同口径(Title 是预留列, 多数存量场次为 NULL)
-      title: row.Title ?? row.RoomName,
+      // 会议主题只用 Title(人工在建档表单手写的权威值)。**不再回退房间名**:
+      // RoomName 是给链路/LiveKit 用的技术标识(j6nf96414u 这种随机串), 当标题展示既看不懂
+      // 也检索不到, 且已确认后续不再维护 —— 没填主题就是"未命名", 由前端给出占位。
+      title: row.Title ?? null,
       roomName: row.RoomName,
       host: row.Host ?? null,
       status: row.Status,
@@ -3062,12 +3123,85 @@ export class SqlServerTranscriptStore {
       speakerCount: Number(row.SpeakerCount ?? 0),
       qaCount: Number(row.QaCount ?? 0),
       audioSec: Number(row.AudioSec ?? 0),
+      // 录音段数: 与 audioSec 同一条归属谓词(见 minuteRecordingScopeSql), 所以"0 秒 0 段"
+      // 永远同时成立。前端列表页据此说"分 N 段录制", 不再靠 audioSec 反推段数。
+      recCount: Number(row.RecCount ?? 0),
       attendeeCount: Number(row.AttendeeCount ?? 0),
       // 与 keywords 同一条区分: null = 无权读(meta), [] = 读了, 确实没名单
       // (未建档的"待归档"行没有 MinuteId, 自然也没有名单)
       attendees: full ? attendees ?? [] : null,
       vis: row.Vis,
+      // 服务端算好的"这行是我主持的"(见 buildMinuteScopeSql 的 IsHost), 列表页据此画删除按钮
+      isHost: !!row.IsHost,
     };
+  }
+
+  /**
+   * 「这间会议室谁能进」的裁决 —— 入会签发令牌前的唯一判据来源。
+   *
+   * 为什么必须新写一个端点、不能复用详情接口: 详情的钥匙是 Code / Minute.Id / Meeting.Id,
+   * 而入会时刻浏览器手里只有**房间名**(邀请链接 ?room=)。用房间名去列表里筛再挑一行, 既
+   * 要把列表的行集按 room 开放(那是另一条泄露面), 又要处理"同名房间有多场"的取值问题。
+   *
+   * 三条刻意的设计:
+   *   1) vis 复用 minuteVisExpr —— 与列表/详情**同一份**判定。另写一遍迟早出现
+   *      "纪要库说你能看正文、入会说你不能进"(或反向: 能进不能看, 或更糟的能看不该进)。
+   *   2) 默认取该房间**最新一场**(ORDER BY Id DESC), 因为入会进的就是最新那场;
+   *      传入 meetingId 时改为按那一场取 —— 删录音是按具体某条录音的场次判归属的,
+   *      同名房间复用后再按房间判, 等于让这一场的主持人删得掉上一场(别人主持)的录音。
+   *   3) 那间房从未开过(查不到 Meeting 行)时回 found=false 而非 404: 这是"主持人正在开
+   *      一场新会"的正常形态 —— 令牌必须在 Meeting 行存在之前就能签出来(签到 LiveKit
+   *      connect 之前, gateway 一个字节都还没收到)。是否放行由调用方按"可信身份"决定。
+   *
+   * @returns {Promise<{found:false}|{found:true,room,meetingId,code,minuteExists,host,
+   *                    status,active,vis,isHost}>} null = 库不可用
+   */
+  async getRoomAccess(room, { viewer = null, viewerEmployeeId = null, isAdmin = false, meetingId = null } = {}) {
+    const key = clip(room, 128);
+    if (!key && meetingId == null) return { error: "room is required", httpStatus: 400 };
+    const mid = Number(meetingId);
+    return this._run(async (pool) => {
+      const req = pool
+        .request()
+        .input("room", sql.NVarChar(128), key)
+        .input("viewer", sql.NVarChar(128), clip(viewer, 128))
+        .input("viewerEmployeeId", sql.NVarChar(64), clip(viewerEmployeeId, 64))
+        .input("isAdmin", sql.Int, isAdmin ? 1 : 0)
+        // 钥匙可以是房间名(入会那一刻只有它), 也可以是具体场次 id(删录音时上游已经按 id
+        // 反查过归属)。给 id 时按 id 取那一行 —— 房间名会被复用, 同名房间的**上一场**可能
+        // 是另一个主持人, 只按房间判就等于让本场主持人能删掉别人那场的录音。
+        .input("meetingId", sql.BigInt, Number.isFinite(mid) && mid > 0 ? mid : null);
+      const rs = await req
+        .query(`
+          SELECT TOP (1)
+                 m.Id AS MeetingId, m.RoomName, m.Host, m.Status,
+                 mn.Id AS MinuteId, mn.Code, mn.Visibility,
+                 ${minuteVisExpr(this.pfx)} AS Vis,
+                 CASE WHEN ${personMatch("m.Host", "m.HostEmployeeId")} THEN 1 ELSE 0 END AS IsHost
+          FROM dbo.${this._tbl('Meeting')} m
+          LEFT JOIN dbo.${this._tbl('Minute')} mn ON mn.MeetingId = m.Id
+          WHERE m.Id = @meetingId OR (@meetingId IS NULL AND m.RoomName = @room)
+          ORDER BY m.Id DESC;`);
+      const row = rs.recordset[0];
+      if (!row) return { found: false };
+      return {
+        found: true,
+        room: String(row.RoomName),
+        meetingId: Number(row.MeetingId),
+        code: row.Code ?? null,
+        minuteExists: row.MinuteId != null,
+        host: row.Host ?? null,
+        status: row.Status ?? null,
+        active: row.Status === "active",
+        // 未建档的房间按 minuteVisExpr 会落到 ELSE='meta'; 这里原样透出, 由调用方结合
+        // minuteExists/found 判断(见上面的设计说明 3)。
+        vis: row.Vis,
+        // 「这人是不是这一场的主持人」: 与 vis / role=host / deleteMeetings 同一条
+        // personMatch, 所以不会出现"列表里算他主持、删除时说他无权"的错位。
+        // 放这里而不是让调用方拿 host 去 JS 里比姓名: 工号那半边的匹配语义只存在于 SQL。
+        isHost: !!row.IsHost,
+      };
+    });
   }
 
   /**
@@ -3161,7 +3295,7 @@ export class SqlServerTranscriptStore {
         minuteExists: minuteId != null,
         code: row.Code ?? null,
         roomName: row.RoomName,
-        title: row.Title ?? row.RoomName,
+        title: row.Title ?? null,
         host: row.Host ?? null,
         // 主持人工号(门户 employee_id, 验签写入或脚本回填; 回填不到 = null 只能按姓名对)
         hostEmployeeId: row.HostEmployeeId ?? null,
@@ -3198,6 +3332,10 @@ export class SqlServerTranscriptStore {
         speakerCount: Number(row.SpeakerCount ?? 0),
         qaCount: Number(row.QaCount ?? 0),
         audioSec: Number(row.AudioSec ?? 0),
+        // 详情刻意不透出派生列 RecCount(尽管 minuteDerivedCols 会把它带进结果集): 下面
+        // recordings[] 就是逐段清单, 段数 = 它的长度。同一份响应里并放两个段数(一个 COUNT、
+        // 一个数组)迟早会对不上, 而对不上时没人知道该信哪个 —— 详情有真清单就只给真清单,
+        // 计数列只服务拿不到清单的列表页。
         attendeeCount: Number(row.AttendeeCount ?? 0),
         attendees: (rs[0] ?? []).map((a) => ({
           id: Number(a.Id),
@@ -3644,7 +3782,7 @@ export class SqlServerTranscriptStore {
         id: Number(r.Id),
         minuteId: Number(r.MinuteId),
         code: r.Code ?? null,
-        title: r.Title ?? r.RoomName,
+        title: r.Title ?? null,
         roomName: r.RoomName,
         host: r.Host ?? null,
         companyKey: r.CompanyKey ?? null,
@@ -3953,7 +4091,7 @@ export class SqlServerTranscriptStore {
           id: Number(g.Id),
           minuteId: Number(g.MinuteId),
           code: g.Code,
-          title: g.Title ?? g.RoomName,
+          title: g.Title ?? null,
           grantee: g.Grantee,
           grantedBy: g.GrantedBy,
           reason: g.Reason ?? null,
@@ -4240,7 +4378,7 @@ export class SqlServerTranscriptStore {
         ...inMeeting.recordset.map((x) => ({
           id: Number(x.Id), at: x.CreatedAt, question: x.Question, answer: x.Answer,
           // 会中提问只涉及当场那一篇; 未建档的场次没有 Minute 行, refs 就是空数组
-          refs: x.Code ? [{ code: x.Code, title: x.Title ?? x.RoomName, companyKey: x.CompanyKey ?? null, vis: x.Vis }] : [],
+          refs: x.Code ? [{ code: x.Code, title: x.Title ?? null, companyKey: x.CompanyKey ?? null, vis: x.Vis }] : [],
         })),
         ...inMinute.recordset.map((x) => ({
           id: Number(x.Id), at: x.CreatedAt, question: x.Question, answer: x.Answer,
@@ -4270,7 +4408,7 @@ export class SqlServerTranscriptStore {
         items: rows.map((r) => {
           // 会中来源的 ref 已在上面备好; 跨纪要来源的要把手上的档案号换成目录信息
           const raw = r.refs ?? (r.codes ?? []).map((c) => byCode.get(c)).filter(Boolean).map((x) => ({
-            code: x.Code, title: x.Title ?? x.RoomName, companyKey: x.CompanyKey ?? null, vis: x.Vis,
+            code: x.Code, title: x.Title ?? null, companyKey: x.CompanyKey ?? null, vis: x.Vis,
           }));
           return {
             question: r.question,
@@ -4288,7 +4426,7 @@ export class SqlServerTranscriptStore {
   }
 
   /**
-   * 概览页聚合(总量/本周新增/待归档/平均时长/公司分布/类别分布/近 6 个月趋势)。
+   * 概览页聚合(总量/本周新增/待归档/平均时长/集团组织分布/类别分布/近 6 个月趋势)。
    *
    * 筛选与权限**复用 listMinuteRows 的同一份行集 SQL**(buildMinuteScopeSql):
    * 概览显示 15 篇而列表只有 12 行, 用户看到的就是"平台在骗人", 这类口径分裂
@@ -4318,7 +4456,7 @@ export class SqlServerTranscriptStore {
           SELECT COUNT(*) AS Total,
                  SUM(CASE WHEN r.StartedAt >= @weekStart THEN 1 ELSE 0 END) AS WeekNew,
                  -- 「待归档」的唯一口径, 与 buildMinuteScopeSql 里 role=pending / @onlyPending
-                 -- 那两条谓词逐字同义: 没有档案行 / 正文还没生成入库 / 公司或类别没确认。
+                 -- 那两条谓词逐字同义: 没有档案行 / 正文还没生成入库 / 集团组织或类别没确认。
                  -- 三处少写任一项, 概览卡片与点进去的列表就会差一行, 而这是用户最先发现的那种错。
                  SUM(CASE WHEN r.MinuteId IS NULL OR r.Archived = 0
                            OR r.CompanyKey IS NULL OR r.CategoryKey IS NULL THEN 1 ELSE 0 END) AS PendingArchived,
@@ -4356,7 +4494,7 @@ export class SqlServerTranscriptStore {
         avgDurationSec: Number.isFinite(Number(kpi.AvgDurationSec)) ? Math.round(Number(kpi.AvgDurationSec)) : 0,
         byCompany: (rs[1] ?? []).map((x) => ({
           companyKey: x.CompanyKey || null,
-          name: x.Name || "未确认分区",
+          name: x.Name || "未确认集团组织",
           count: Number(x.Cnt),
         })),
         byCategory: (rs[2] ?? []).map((x) => ({
@@ -4369,7 +4507,7 @@ export class SqlServerTranscriptStore {
     }, null);
   }
 
-  /** 公司字典(只给启用中的, 按 SortOrder) */
+  /** 集团组织字典(只给启用中的, 按 SortOrder) */
   async listCompanies() {
     return this._run(async (pool) => {
       const r = await pool

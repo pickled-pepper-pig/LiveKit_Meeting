@@ -555,7 +555,9 @@ function pathSeg(raw, max = 64) {
 // 平台端点的路径前缀(见下方路由块)。用来在 DB_ENABLED=false 时统一回 503。
 // qa-history 也在列: 它读的是 MinuteQa/MeetingQa 里只有 SQL 实现才有的聚合,
 // 内存实现根本没这些方法 —— 漏登记就是一次 TypeError 打崩进程(见路由块注释)。
-const PLATFORM_PATH_RE = /^\/(minute|minutes|minute-qa|qa-history|access-requests|access-grants|attachments|platform-stats|companies|categories)(\/|$)/;
+// room-access 同理(只有 SQL 实现有 getRoomAccess), 且它是入会签令牌的前置查询:
+// 漏登记的后果不是 503, 而是"本机演示模式下一旦有人入会就把网关带崩"。
+const PLATFORM_PATH_RE = /^\/(minute|minutes|minute-qa|qa-history|access-requests|access-grants|attachments|platform-stats|companies|categories|room-access)(\/|$)/;
 
 const httpServer = createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
@@ -775,6 +777,11 @@ const httpServer = createServer(async (req, res) => {
     const q = kw ? `%${kw.replace(/[[\]%]/g, (c) => `[${c}]`)}%` : null;
     const { total, rows } = await transcriptStore.listHistoryRows({
       page: cur, pageSize: size, from: ts(url.searchParams.get("from")), to: ts(url.searchParams.get("to")), q,
+      // 身份由 token-service 从可信来源(join token 验签 / 门户会话)附加, 不是浏览器自报:
+      // 本端口只在内网可达, 且行上的 isHost 只是"画不画删除框"的提示, 真正的闸门在
+      // /meeting/delete 的事务里。两者共用同一条 personMatch, 所以不会互相打脸。
+      viewer: qpStr(url, "viewer", 128),
+      viewerEmployeeId: qpStr(url, "viewerEmployeeId", 64),
     });
     json(200, { total, page: cur, pageSize: size, rows });
     return;
@@ -998,13 +1005,19 @@ const httpServer = createServer(async (req, res) => {
       // 同给 meetingId 时以 meetingId 为准(调用方拿到了权威场次 id 就不会想要更宽的结果)。
       const meetingId = Number(url.searchParams.get("meetingId"));
       if (Number.isFinite(meetingId) && meetingId > 0) {
-        const qa = await transcriptStore.listQa(meetingId);
+        // actor 有两种来路(与 x-actor 同一内部信任约定): 服务端内部消费(提问上下文注入)
+        // 不传 → 全场口径; token-service 的浏览器路由必传验签身份 → 只看本人。
+        const viewer = String(url.searchParams.get("actor") || req.headers["x-actor"] || "").trim();
+        const qa = await transcriptStore.listQa(meetingId, { viewer });
         if (!qa) return json(404, { error: `meeting ${meetingId} not found` });
         return json(200, qa);
       }
       const room = String(url.searchParams.get("room") ?? "").trim();
       if (room) {
-        const qa = await transcriptStore.listQaByRoom(room);
+        // viewer 来路与 meetingId 分支相同: 浏览器路由必传(只看本人), 内部消费不传(全场)
+        const qa = await transcriptStore.listQaByRoom(room, {
+          viewer: String(url.searchParams.get("actor") || req.headers["x-actor"] || "").trim(),
+        });
         if (!qa) return json(503, { error: "store unavailable" });
         return json(200, qa);
       }
@@ -1111,11 +1124,15 @@ const httpServer = createServer(async (req, res) => {
     return json(200, { ok: true, written });
   }
 
-  // ---- 历史页批量删除会议场次 ----
-  // 由 token-service 转发(鉴权+审计在那边)。本端点只做持久层的级联删除:
-  //   body { meetingIds: number[] }
-  // 返回 { ok, deleted, recordingIds, notFound } —— recordingIds 是受影响录音的 id,
+  // ---- 历史页/管理库删除会议场次 ----
+  // 由 token-service 转发(认身份与审计在那边)。本端点只做持久层的级联删除:
+  //   body { meetingIds: number[], actor: string, actorEmployeeId?: string }
+  // 返回 { ok, deleted, recordingIds, notFound, forbidden } —— recordingIds 是受影响录音的 id,
   // 调用方(token-service)需再转 egress-ctl 删 MinIO 文件, 否则录音文件残留。
+  //
+  // actor 是**必填**的: 「只有主持人能删」这条规则的落地处就在持久层的 SQL 里(与删除同一个
+  // 事务, 见 deleteMeetings)。这里把缺 actor 直接顶回去, 是为了堵住"内部端点被当成免检通道"
+  // 的用法 —— 少这一句, 任何拿到 internal token 的脚本传个空身份就能全删。
   if (url.pathname === "/meeting/delete" && req.method === "POST") {
     let body;
     try {
@@ -1127,10 +1144,12 @@ const httpServer = createServer(async (req, res) => {
       .map((n) => Number(n))
       .filter((n) => Number.isFinite(n) && n > 0);
     if (!ids.length) return json(400, { error: "meetingIds is required" });
+    const viewer = String(body?.actor ?? "").trim();
+    if (!viewer) return json(400, { error: "actor is required (仅该场主持人可删)" });
     // 这里刻意**不**挂正文触发: 删除是"这场会不要了", 紧接着去生成它的正文等于把刚删的
     // 东西再写回台账(而且是一次真金白银的 LLM 调用)。兜底扫描也不会误捞 —— 它按 Meeting
     // JOIN Minute 取数, 场次行已随级联删除消失。
-    const res = await transcriptStore.deleteMeetings(ids);
+    const res = await transcriptStore.deleteMeetings(ids, { viewer, employeeId: String(body?.actorEmployeeId ?? "").trim() });
     if (!res) return json(503, { ok: false, error: "store unavailable" });
     return json(200, res);
   }
@@ -1404,6 +1423,27 @@ const httpServer = createServer(async (req, res) => {
     return json(405, { error: "method not allowed" });
   }
 
+  // ---- 5.1 房间准入裁决(入会签发令牌前问的一句"这人能进吗") ----
+  //   GET /room-access?room=&viewer=&viewerEmployeeId=&isAdmin=1
+  //         -> 200 {found:false} (那间房从未开过) | 200 {found:true,vis,isHost,...} | 400 | 503
+  //   可选 &meetingId=N: 改按**具体某一场**裁决(删录音用)。房间名会被复用, 同名房间上一场
+  //         可能是另一个主持人, 只按房间判就给"本场主持人删掉别人那场"留了口子。
+  // 存在的理由: 入会时刻浏览器只有房间名, 而详情接口的钥匙是 Code/Minute.Id/Meeting.Id。
+  // 让 token-service 用"房间名去列表里筛"来判准入, 就等于给列表再加一条按 room 开放的入口
+  // —— 那正是本端点要避免的泄露面。vis 与列表/详情共用 minuteVisExpr, 口径只有一处。
+  if (url.pathname === "/room-access" && req.method === "GET") {
+    const room = qpStr(url, "room", 128);
+    const midRaw = Number(url.searchParams.get("meetingId"));
+    const meetingId = Number.isFinite(midRaw) && midRaw > 0 ? Math.floor(midRaw) : null;
+    if (!room && !meetingId) return json(400, { error: "room is required" });
+    return reply(await transcriptStore.getRoomAccess(room, {
+      viewer: qpStr(url, "viewer", 128),
+      viewerEmployeeId: qpStr(url, "viewerEmployeeId", 64),
+      isAdmin: qpBool(url, "isAdmin"),
+      meetingId,
+    }));
+  }
+
   // ---- 6. 正文生成的抢占 / 回写 / 名单合并 ----
   //   POST /minute/:code/gen-claim      -> 200 {claimed,code,meetingId,attempts,currentStatus}
   //        claimed:false 也回 200(不是 409): 这里的"抢不到"是**预期内的让路** ——
@@ -1481,7 +1521,7 @@ const httpServer = createServer(async (req, res) => {
   }
 
   // ---- 8. 已放行的查阅权: 查询 / 撤销 ----
-  //   GET    /access-grants?code=JY-TK-202609-018   或   ?grantee=张三
+  //   GET    /access-grants?code=SL-20261015-874d95e1   或   ?grantee=张三
   //            -> 200 {grants[](含 effective: 授权行是否仍在有效期内)}
   //   DELETE /access-grants?code=&grantee=&operator=
   //            -> 200 {ok,deleted,grant} | 400 | 503

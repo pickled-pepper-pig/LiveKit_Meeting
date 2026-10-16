@@ -376,21 +376,31 @@ class MemoryTranscriptStore {
   }
 
   /**
-   * 删除一场或多场会议 —— 与 SqlServerTranscriptStore.deleteMeetings 同构。
+   * 删除一场或多场会议 —— 与 SqlServerTranscriptStore.deleteMeetings 同构(**含主持人闸门**)。
    * 内存模式录音始终在 SQL(本实现拿不到 Recording 表), 故 recordingIds 恒空,
    * 由调用方按 DB 模式走 egress-ctl 删 MinIO 文件; 其余场次名下数据本级联清空。
+   *
+   * 闸门在这里也必须立住: 内存实现是 DB_ENABLED=false 时的默认实现, 少写这行就等于
+   * "本地/演示环境任何人都能删任何场" —— 权限不能只在 SQL 那条路上生效。
+   * 场次记录只有姓名列(没有 HostEmployeeId), 所以这里只能按姓名比, 与 SqlServer 版的
+   * "工号优先"是同一条规则在缺工号时的回落分支。
+   *
    * @param {number[]} meetingIds
-   * @returns {Promise<{ok:boolean, deleted:number, recordingIds:number[], notFound:number[]}>}
+   * @param {{viewer?: string, employeeId?: string}} [opts] 可信删除人; 缺省 = 一行都不删
+   * @returns {Promise<{ok:boolean, deleted:number, recordingIds:number[], notFound:number[], forbidden:number[]}>}
    */
-  async deleteMeetings(meetingIds) {
+  async deleteMeetings(meetingIds, opts = {}) {
     const ids = (Array.isArray(meetingIds) ? meetingIds : [])
       .map((n) => Number(n))
       .filter((n) => Number.isFinite(n) && n > 0);
+    const viewer = String(opts.viewer ?? "").trim();
     const notFound = [];
+    const forbidden = [];
     let deleted = 0;
     for (const id of ids) {
       const m = this.meetingLog.find((x) => x.id === id);
       if (!m) { notFound.push(id); continue; }
+      if (!viewer || String(m.host ?? "").trim() !== viewer) { forbidden.push(id); continue; }
       // 子数据桶按 meetingId 键存, 逐个清(segments 按 room 存, 需按 meetingId 过滤删)
       this.decisions.delete(id);
       this.todos.delete(id);
@@ -408,7 +418,7 @@ class MemoryTranscriptStore {
       if (idx >= 0) this.meetingLog.splice(idx, 1);
       deleted++;
     }
-    return { ok: true, deleted, recordingIds: [], notFound };
+    return { ok: true, deleted, recordingIds: [], notFound, forbidden };
   }
 
   /**
@@ -416,7 +426,7 @@ class MemoryTranscriptStore {
    * 录音行(dbo.Meet_Recording)始终在 SQL 里, 内存模式下拿不到, 因此不产出"仅录音"行、
    * rows[].recordings 恒为空。DB_ENABLED=false 只是无 DB 的演示环境, 不做双份实现。
    */
-  async listHistoryRows({ page = 1, pageSize = 10, from = null, to = null, q = null } = {}) {
+  async listHistoryRows({ page = 1, pageSize = 10, from = null, to = null, q = null, viewer = null } = {}) {
     const size = Math.min(200, Math.max(1, Math.floor(pageSize) || 10));
     const cur = Math.max(1, Math.floor(page) || 1);
     const kw = q ? q.replace(/^%|%$/g, "").toLowerCase() : null;
@@ -438,6 +448,9 @@ class MemoryTranscriptStore {
         roomName: m.roomName,
         title: m.title ?? null,
         host: m.host ?? null,
+        // 同 SQL 侧的 IsHost(见 buildListHistorySql), 但内存模式没有工号那一半,
+        // 只能按姓名比 —— 与 deleteMeetings 在这边的口径保持一致(那边也只比姓名)。
+        isHost: !!viewer && m.host === viewer,
         status: m.status,
         startedAt: m.startedAt,
         endedAt: m.endedAt ?? null,
@@ -616,14 +629,20 @@ class MemoryTranscriptStore {
   }
 
   /** 某一场的问答记录; 场次不存在返回 null(与 getMeetingAi 一致) */
-  async listQa(meetingId) {
+  async listQa(meetingId, opts = {}) {
     const mid = Number(meetingId);
     const m = this.meetingLog.find((x) => x.id === mid);
     if (!m) return null;
+    // 与 SqlServerStore.listQa 同构的可见性: 带 viewer → 只返回本人提问(匿名行谁都不给),
+    // 不带 → 全场(仅服务端内部消费)。内存版没有工号体系, 只按姓名精确比对。
+    const viewer = String(opts.viewer ?? "").trim();
+    const items = (this.qa.get(mid) ?? [])
+      .filter((r) => !viewer || String(r.actor ?? "").trim() === viewer)
+      .map((r) => ({ ...r }));
     return {
       meetingId: mid,
       roomName: m.roomName,
-      items: (this.qa.get(mid) ?? []).map((r) => ({ ...r })),
+      items,
     };
   }
 
@@ -633,11 +652,14 @@ class MemoryTranscriptStore {
    * 月在这个房间问过什么"要跨场次聚合。房间从未开过返回 items 空数组(不是 null ——
    * "没问过"是正常答案, "库挂了"才是错误, 两者不该共用一个信号)。
    */
-  async listQaByRoom(room) {
+  async listQaByRoom(room, opts = {}) {
+    // 与 SqlServerStore.listQaByRoom 同构的可见性: 带 viewer → 只返回本人(防 room 口径绕过)
+    const viewer = String(opts.viewer ?? "").trim();
     const ms = this.meetingLog.filter((x) => x.roomName === room);
     const items = [];
     for (const m of ms) {
       for (const r of this.qa.get(m.id) ?? []) {
+        if (viewer && String(r.actor ?? "").trim() !== viewer) continue;
         items.push({ ...r, meetingId: m.id, meetingStartedAt: m.startedAt });
       }
     }

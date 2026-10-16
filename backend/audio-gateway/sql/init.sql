@@ -151,7 +151,8 @@ GO
 -- Recording 的三个后补列(与 egress-ctl / gateway 运行期 DDL 同一迁移, 谁先跑都幂等):
 --   MeetingId  录制所属场次(历史页按场次取录音); 无 FK, 跨服务解耦
 --   UpdatedAt  对账用的"最后推进时刻", 陈旧判定靠它(SQL 端 DATEDIFF)
---   Operator   录制发起人; 历史页"仅发起人可见"过滤要 SELECT 它, 列不存在是**编译期**
+--   Operator   触发录音的人(会议级共享录音仅作展示/审计, 不再参与可见性过滤);
+--              历史页行集要 SELECT 它, 列不存在是**编译期**
 --              错误(整条语句失败), 所以这张表哪怕由别人先建, 本脚本也必须补齐
 IF COL_LENGTH(N'dbo.Meet_Recording', N'MeetingId') IS NULL
     ALTER TABLE dbo.Meet_Recording ADD MeetingId BIGINT NULL;
@@ -340,8 +341,8 @@ GO
 -- 共同口径(与 sqlServerStore.js 的 buildDDL 完全同构, 运行时以那份为准):
 --   * 只增不改: 上面 10 张会议表的列一律不动, 平台维度全部挂在新表上。
 --     存量会议没有 Meet_Minute 行时按「待归档」展示, **不做回填** —— 回填等于给
---     一场没人确认过公司/类别的会议编造归档属性, 之后所有统计口径都不可信。
---   * 字典用 Key(NVARCHAR) 而非自增 Id 外键: 公司/类别是业务语义标识, 门户组织数据
+--     一场没人确认过集团组织/类别的会议编造归档属性, 之后所有统计口径都不可信。
+--   * 字典用 Key(NVARCHAR) 而非自增 Id 外键: 集团组织/类别是业务语义标识, 门户组织数据
 --     到位后要拿它直接对号。故本段不建 FK 到字典表(允许先插字典后建表, 也便于 DBA 评审)。
 --   * 人名列(Recorder/Creator/Grantee/Requester)在身份体系接入前存自报 identity,
 --     接入后用 MinuteAttendee.UserId 等列补挂权威账号; 文本列刻意保留, 否则历史授权
@@ -350,8 +351,8 @@ GO
 -- ============================================================================
 
 -- ----------------------------------------------------------------------------
--- 11. 法人公司字典 (Company)
---     一篇纪要归属唯一一家法人单位; 页头「数据范围」切换器按它收敛所有页面。
+-- 11. 集团组织字典 (Company)
+--     一篇纪要只归属一家集团组织; 页头「数据范围」切换器按它收敛所有页面。
 --     5 家初始值取自平台原型; 后续可增可停用(Status), 不改代码。
 -- ----------------------------------------------------------------------------
 IF OBJECT_ID(N'dbo.Meet_Company', N'U') IS NULL
@@ -363,6 +364,7 @@ BEGIN
         Color       NVARCHAR(16)        NULL,                    -- 前端标签前景色(设计令牌, 非业务数据)
         BgColor     NVARCHAR(16)        NULL,
         Description NVARCHAR(256)       NULL,
+        CodeRoot    NVARCHAR(8)         NULL,                    -- 会议编号根段(士兰总部=SL; 空=取号时回落 SL)
         SortOrder   INT                 NOT NULL CONSTRAINT DF_Company_Sort DEFAULT 0,
         Status      NVARCHAR(16)        NOT NULL CONSTRAINT DF_Company_Status DEFAULT N'active', -- active/disabled
         CreatedAt   DATETIME2(3)        NOT NULL CONSTRAINT DF_Company_Created DEFAULT SYSUTCDATETIME()
@@ -373,8 +375,9 @@ GO
 
 -- ----------------------------------------------------------------------------
 -- 12. 会议类别字典 (MeetingCategory)
---     CodePrefix: 业务编号中段两个字母(JY-TK-202609-018 里的 TK)。放字典表而不是
---     在代码里按类别名推导, 是因为「取哪两个字母」属档案口径, 写死就没有回头路。
+--     CodePrefix: 旧编号格式("JY-<类别>-<年月>-<序号>")的中段, 该格式已于 2026-10-15
+--     废弃(现行编号 = <公司 CodeRoot>-<YYYYMMDD>-<随机8位>, 见 sqlServerStore 的
+--     _newMinuteCode)。列保留只作历史参照, 不再参与取号。
 -- ----------------------------------------------------------------------------
 IF OBJECT_ID(N'dbo.Meet_MeetingCategory', N'U') IS NULL
 BEGIN
@@ -394,7 +397,8 @@ END
 GO
 
 -- ----------------------------------------------------------------------------
--- 13. 业务编号发号器 (CodeSeq)
+-- 13. 业务编号发号器 (CodeSeq) —— 旧 JY 档案格式的月度序号台账, 已废弃(现行走随机段,
+--     不再读写本表)。表保留只作历史参照。
 --     (年月, 前缀) 一行, 取号走 UPDATE ... OUTPUT 保证并发不重号。
 --     为什么不用 MAX(Code)+1: 两场会同秒归档会算出同一个号, 而 Minute.Code 上有 UNIQUE
 --     约束, 症状是「第二篇归档静默失败」—— 最难查的那类竞态。
@@ -428,7 +432,7 @@ BEGIN
         Id            BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_Minute PRIMARY KEY,
         MeetingId     BIGINT        NOT NULL CONSTRAINT FK_Minute_Meeting REFERENCES dbo.Meet_Meeting(Id),
         Code          NVARCHAR(32)  NOT NULL CONSTRAINT UQ_Minute_Code UNIQUE,
-        CompanyKey    NVARCHAR(32)  NULL,                       -- NULL = 未确认分区(待归档)
+        CompanyKey    NVARCHAR(32)  NULL,                       -- NULL = 未确认集团组织(待归档)
         CategoryKey   NVARCHAR(32)  NULL,
         Dept          NVARCHAR(128) NULL,                       -- 主办部门(建档时快照)
         Location      NVARCHAR(128) NULL,                       -- 会议室/地点
