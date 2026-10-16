@@ -49,11 +49,11 @@ function readScope() {
 }
 
 export function MinutesProvider({ children }) {
-  // 顺手把 URL 上可能残留的门户票消费掉(兑换完即从地址栏抹掉): 兼容层只在根路径
-  // 改写地址, 门户若哪天直接链到 /library?ticket=…, 没有人接就会把票一直留在地址栏里
-  // —— 票自 2026-10-01 起是 12h 可复用的, 出现在截图/浏览器历史/复制的链接里就不再是
-  // "60 秒后自动作废"的小事。兑换成功会广播事件, 下面的监听据此把 me 从"匿名"刷成真名。
-  // 与 /join、/meeting 里的调用不冲突(模块级闸门只兑一次)。
+  // 门户票在 React 挂载之前就已兑换掉(见 main.jsx), 所以这里挂这个 hook 不再是为了兑票,
+  // 只是"接住结果": 万一那次兑换是超时之后才回来的, 这里仍能补一次显示名。
+  // 真正的身份事实来源是下面的 /api/platform/me —— 服务端凭那次兑换登记的会话 Cookie
+  // (lm_portal)认人, 浏览器里的快照只当展示兜底。与 /join、/meeting 里的调用不冲突
+  // (模块级闸门只兑一次)。
   usePortalIdentity();
 
   const [companies, setCompanies] = useState([]);

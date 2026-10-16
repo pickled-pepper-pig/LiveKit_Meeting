@@ -227,9 +227,11 @@ export default function NewMeetingPage() {
           纯图标钮必须给出文字说明, 所以说明挂在 Tooltip 上而不是 native title: 后者
           要悬停约一秒才出、样式与字号不受平台主题控制, 而且这里的两句话要说清"选完
           之后这一步会发生什么"(建档进会议室 / 用编号入会), 不只是一个名字。
-          aria-label 照留 —— Tooltip 的浮层是给眼睛的, 读屏软件认的是属性。 */}
+          aria-label 照留 —— Tooltip 的浮层是给眼睛的, 读屏软件认的是属性。
+          朝上弹(placement="top"): 这两颗钮就在卡片上沿, 往下弹会盖住卡片标题与第一批字段,
+          而那正是悬停时最不该挡住的地方。 */}
       <div className="nm-modes" role="group" aria-label="会议方式">
-        <Tooltip title="发起新会议：登记归属与类别，建档后直接进入会议室" placement="bottom">
+        <Tooltip title="发起新会议：登记归属与类别，建档后直接进入会议室" placement="top">
           <button
             type="button"
             className={`nm-mode${mode === "new" ? " on" : ""}`}
@@ -240,7 +242,7 @@ export default function NewMeetingPage() {
             <Icon name="cam" />
           </button>
         </Tooltip>
-        <Tooltip title="加入会议：填入会议编号，以参会人身份进入会议室" placement="bottom">
+        <Tooltip title="加入会议：填入会议编号，以参会人身份进入会议室" placement="top">
           <button
             type="button"
             className={`nm-mode${mode === "join" ? " on" : ""}`}
