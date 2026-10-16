@@ -15,7 +15,7 @@
 import { AccessToken, RoomServiceClient, DataPacket_Kind, TokenVerifier } from "livekit-server-sdk";
 import { ProxyAgent } from "undici";
 import { createServer } from "node:http";
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { randomUUID, randomBytes, createHmac, timingSafeEqual } from "node:crypto";
 import { readFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
@@ -202,9 +202,10 @@ const PORTAL_APP_SECRET = (process.env.PORTAL_APP_SECRET ?? "").trim();
 // "谁捡到一张泄漏的票, POST 到本端口就能换出那个用户的身份档案" —— 而票会出现在
 // iframe 首载 URL 里, 泄漏面比想象中大(日志、误粘贴、第三方脚本读 location.search)。
 // 取值 = 用户实际访问本系统用的 scheme://host(页面与 /api 同源, 经 plain-frontend 反代):
-//   9444 是门户 iframe 用的地址, 18443 是直连生产入口, 18080 是本机/服务器自测。
-// 9444 的主机是 **192.168.65.86**(2026-10-09 门户与会议整体从 .25 搬到 .86; 默认值里那份
-// .25 是搬机前的地址, 留着会让生产上的每一次兑换静默 403 —— 症状只是"用户名没自动填")。
+//   9444 是门户 iframe 用的地址, 18443 是直连生产入口, 18080 是本机/服务器自测,
+//   18173 是 vite dev server(frontend/vite.config.js 固定端口; 有 mkcert 证书时是
+//   https, 证书缺失退化为 http, 两种都要放行 —— 漏配的症状与漏配 9444 同款:
+//   开发机上每一次兑换静默 403, "用户名没自动填")。
 // 换对外域名改这个环境变量即可, 不必动代码。
 // 刻意不拿 Host 头比对: 反代把 host 改写成了 localhost:18890(见 plain-frontend.cjs), 比了恒假。
 // 用 `||` 而非 `??`: 把变量配成空串= 用内置默认, 不是"关掉校验"—— 白名单为空会让
@@ -212,6 +213,7 @@ const PORTAL_APP_SECRET = (process.env.PORTAL_APP_SECRET ?? "").trim();
 const PORTAL_IDENTITY_ORIGINS = (
   (process.env.PORTAL_IDENTITY_ORIGINS ?? "").trim()
   || "https://192.168.65.86:9444,https://dify.silan.com:18443,http://localhost:18080,http://127.0.0.1:18080"
+    + ",http://localhost:18173,https://localhost:18173,http://127.0.0.1:18173,https://127.0.0.1:18173"
 )
   .split(",")
   .map((s) => s.trim().toLowerCase())
@@ -236,8 +238,12 @@ const portalSessions = new Map(); // sessionToken -> { userName, nickName, deptN
 
 /**
  * 门户角色数组的净化: 只收字符串元素、逐个 trim 限长、总量封顶。
- * 这份 roles 会参与 isAdmin 判定(见 platformActor), 所以宁可清洗得死板一点:
  * 门户约定 roles 是 role_key 列表(超管为 "admin"), 出现别的形状就是契约变了。
+ *
+ * ⚠ 这份 roles **不参与** isAdmin 判定, 也**不**随 /api/platform/me 下发 —— 本系统的管理员
+ *   只认 ADMIN_IDENTITIES 名单。它留在快照里只是为了让"兑票结果"这份外部数据在本服务内
+ *   保持完整(便于诊断与日后做一次**显式评审过**的角色映射), 不是授权凭据。
+ *   别照这个字段名把"门户 admin 即本系统管理员"的等价加回去 —— 理由写在 platformActor 里。
  */
 function sanitizeRoles(v) {
   return Array.isArray(v)
@@ -263,8 +269,9 @@ function portalSessionPut(snap) {
     // 工号是门户里唯一可信的人键(user_name 会重名, nick_name 当前无重复但无保证)。
     // 存进快照后, 建档/审批等写入点据此把工号一并落库, 读侧权限据此按工号判人。
     employeeId: String(snap?.employeeId ?? "").trim().slice(0, 64),
-    // 角色(兑票结果的一部分, 浏览器经手不了内容): roles 含 "admin" 即门户超级管理员,
-    // platformActor 据此给 isAdmin=1 —— 超管可看全库所有人的纪要(无需再进姓名白名单)。
+    // 角色(兑票结果的一部分, 浏览器经手不了内容): roles 含 "admin" 即门户超级管理员。
+    // 只是**存起来备查**, 不参与本系统的 isAdmin 判定, 也不随 /api/platform/me 下发 ——
+    // 门户超管不自动等于会议平台管理员, 理由写在 platformActor 里 isAdmin 那段。
     roles: sanitizeRoles(snap?.roles),
     at: now,
   });
@@ -543,9 +550,11 @@ function saveChat(e) {
 }
 
 // ---- Phase 5: 审计日志查看口令 ----
-// 为什么不是"验 join token + 身份白名单": 本服务的 /api/token 本身无鉴权(任何人都能
-// 为任意 identity 签一枚合法令牌), 用它当访问凭证等于没有门槛 —— 攻击者自签一枚就绕过。
-// 唯一诚实的做法是先假定本服务在 SSO(Phase 5-B)之前没有可信身份, 改用一个独立的共享口令。
+// 为什么不是"验 join token + 身份白名单": join token 不能当访问凭证。它是**入会**凭据,
+// 且 identity 由申请人自报 —— /api/token 虽有准入判定(见 admissionOfJoin), 但拿到邀请
+// 凭证的人仍能把 identity 写成任何名字, 台账不可用时更是只校验"有没有门户身份"。
+// 用它当审计门槛, 等于把"我是管理员"这句话交给浏览器说。
+// 唯一诚实的做法是先假定本服务给不出可信身份, 改用一个独立的共享口令。
 //
 // 未配置 => 审计查询功能整体禁用(fail-closed)。刻意不是"默认开放":
 // 查得到"谁删了录音"这件事本身就有价值, 不该在没人显式决策时就能被读到。
@@ -591,9 +600,10 @@ function uaFamily(ua) {
  *
  * 为什么本服务此前不需要"入站鉴权"这个函数: INTERNAL_TOKEN 在这里只用于**出站**
  * (gwFetch 调 gateway / egress-ctl)。而 /metrics 是本服务第一个"带运营数据、又不该
- * 给浏览器读"的入站端点 —— 面向浏览器的 /api/token 等接口全都零鉴权(门槛只是"知道
- * 房间名")。若 /metrics 也跟着零鉴权, 任何摸到 :18890 的人都能看到问答量、LLM 失败率、
- * 有多少会议在录。敏感度与 gateway 的 /metrics 同级, 故同样放在鉴权之后。
+ * 给浏览器读"的入站端点 —— 面向浏览器的接口里只有 /api/token 在自入会收紧后带准入判定
+ * (见 admissionOfJoin), 其余端点(如 /api/room-state、/api/recordings)仍靠各自令牌把关。
+ * /metrics 谁都不该读: 它暴露问答量、LLM 失败率、有多少会议在录。
+ * 敏感度与 gateway 的 /metrics 同级, 故同样放在鉴权之后。
  */
 function internalOk(req) {
   if (!INTERNAL_TOKEN) return true; // 未配置 => 本机开发模式, 与 gateway 行为一致
@@ -693,6 +703,373 @@ async function verifyJoinToken(req, room) {
   return id && id.room === room ? id : null; // 跨房 token 不通用
 }
 
+// ===========================================================================
+// 入会准入(邀请凭证 + 房间可见性)
+//
+// 为什么要有这一段: /api/token 此前对任何人裸签 `{room, identity}` —— 门槛只是"知道房间名"。
+// 而房间名曾经随纪要列表一起下发给全体登录用户(见 shapeMinuteRow 的 roomName 收口), 于是
+// "任何同事都能走进别人的会议室"是可达的。本段把签发从"知道门票"改成"证明有权进"。
+//
+// 四种合法来路(顺序即优先级, 见 admissionOfJoin):
+//   内部令牌旁路 → 已在会中续期 → 主持人邀请凭证 → 该场 vis=full → 未建档房间+可信身份
+// ===========================================================================
+
+// 邀请凭证的签名密钥: 默认复用 API_SECRET(LiveKit 服务端那对), 允许独立轮换。
+// 刻意留空兜底而不 fail-closed 报错: 与 INTERNAL_TOKEN 一致 —— 未配置时退回本机开发。
+const INVITE_SECRET = (process.env.INVITE_SECRET ?? "").trim() || API_SECRET;
+const INVITE_TTL_SEC = clampNum(process.env.INVITE_TTL_SEC, 12 * 3600, 60, 7 * 24 * 3600);
+
+/** 数值型 env 的安全解析: 非法/越界一律取默认(和 clampInt 同口径, 不因手滑配崩签发) */
+function clampNum(raw, dflt, min, max) {
+  const n = Number(String(raw ?? "").trim());
+  if (!Number.isFinite(n)) return dflt;
+  return Math.min(max, Math.max(min, Math.trunc(n)));
+}
+
+/**
+ * 签一枚房间级邀请凭证: `<base64url(json)>.<hmac>`。
+ *
+ * 为什么不用 LiveKit AccessToken 承载邀请: 那把令牌本身就够连进房间, 一旦被转发/落进
+ * 聊天记录就是"免登录直入"; 而本凭证只能换回一枚**按受邀人身份签发**的令牌, 谁用都能
+ * 在审计里看到是谁(门户验签身份), 且 TTL 独立可控。
+ * 为什么是无状态自签而非内存句柄: 邀请链接要经微信/邮件在**服务重启后**仍然可用,
+ * 内存表(portalSessions)撑不过重启, 而"重启后同事点不开主持人上午发的链接"会被当成事故。
+ * 为什么不是"一次性": 主持人复制一次链接往往发给整组人, 单次消费会把功能做成逐个私发。
+ * 因此语义是**短时、房间级、可复用**, 撤销只能靠过期或换密钥。
+ */
+function issueInvite(room, inviter) {
+  const payload = Buffer.from(
+    JSON.stringify({
+      r: String(room).slice(0, 128),
+      i: String(inviter ?? "").slice(0, 128),
+      e: Math.floor(Date.now() / 1000) + INVITE_TTL_SEC,
+      n: randomBytes(8).toString("hex"),
+    })
+  ).toString("base64url");
+  const sig = createHmac("sha256", INVITE_SECRET).update(payload).digest("base64url");
+  return `${payload}.${sig}`;
+}
+
+/**
+ * 验签邀请凭证并核对房间。返回 { inviter, expiresAt } 或 null(格式错/签名不符/过期/跨房)。
+ * 签名比较走常数时间: 这里比对的是攻击者可任意构造的字符串, 用 === 会把"逐字节猜签名"
+ * 变成一条可行的旁路(虽然 HMAC 实际不可行, 但成本只是一个 timingSafeEqual)。
+ */
+function verifyInvite(token, room) {
+  const t = String(token ?? "").trim();
+  const dot = t.lastIndexOf(".");
+  if (dot <= 0 || dot === t.length - 1) return null;
+  const payload = t.slice(0, dot);
+  const sig = t.slice(dot + 1);
+  const want = createHmac("sha256", INVITE_SECRET).update(payload).digest("base64url");
+  const a = Buffer.from(sig);
+  const b = Buffer.from(want);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
+  let body;
+  try {
+    body = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+  } catch {
+    return null;
+  }
+  if (!body || typeof body !== "object") return null;
+  if (String(body.r ?? "") !== String(room ?? "")) return null; // 跨房不通用
+  const exp = Number(body.e);
+  if (!Number.isFinite(exp) || exp * 1000 <= Date.now()) return null;
+  return { inviter: String(body.i ?? ""), expiresAt: exp * 1000 };
+}
+
+/**
+ * 问 gateway: 这个房间对这个人是什么可见性。
+ * 三种状态必须分开, 因为降级方向不同:
+ *   ok          正常裁决
+ *   unavailable 台账根本不可用(DB 挂 / 本机 DB_ENABLED=false 内存模式)
+ *   error       其它(4xx 等, 说明调用本身有问题)
+ *
+ * unavailable 时的取舍(重要): **降级为"要求可信身份"而非一律拒绝**。
+ * 一律拒绝的后果是"数据库抖一下, 全公司开不了会" —— 本系统对持久层故障的既有口径一直是
+ * 降级不阻断(正文生成失败留 pending 兜底、审计落库失败只记 error)。而放开的那一步是有底线的:
+ * 仍然要求门户验签身份或邀请凭证, 匿名裸签在任何分支下都过不去。
+ * 每次降级都打 warn + 记审计, 使"准入被跳过"这件事在日志里看得见。
+ */
+async function roomAccessOf(room, actor, meetingId = null) {
+  const qs = platformQs(actor, new URLSearchParams(), { room, meetingId: meetingId ?? undefined });
+  try {
+    const r = await gwPlatform(`/room-access?${qs.toString()}`, { timeout: 5000 });
+    if (r.status === 200 && r.data && typeof r.data === "object") return { state: "ok", access: r.data };
+    if (r.status === 503) return { state: "unavailable" };
+    return { state: "error", status: r.status, error: String(r.data?.error ?? "") };
+  } catch (e) {
+    console.warn(`[admission] room-access 查询异常 room=${room}: ${e.message}`);
+    return { state: "unavailable", error: e.message };
+  }
+}
+
+/**
+ * 入会准入的**旁路**判定: 只有真正出示了正确 INTERNAL_TOKEN 才算。
+ *
+ * 刻意不复用上面的 internalOk —— 那个函数在 INTERNAL_TOKEN 未配置时返回 true(本机开发
+ * 便利), 而这条旁路若继承该默认, 后果是"漏配一个环境变量的生产服务器, 入会准入静默退回
+ * 人人可裸签", 且症状是"一切正常"。准入相关的开关一律 fail-closed。
+ */
+function internalBearerOk(req) {
+  if (!INTERNAL_TOKEN) return false;
+  const h = req.headers[AUTH_HEADER];
+  const presented = Array.isArray(h) ? h[0] : typeof h === "string" ? h : "";
+  if (!presented) return false;
+  const a = Buffer.from(presented);
+  const b = Buffer.from(INTERNAL_TOKEN);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+/**
+ * 「这个请求能不能进这间房」的唯一裁决。返回 { ok, via, identity } 或 { ok:false, status, error }。
+ *
+ * 顺序即优先级, 前三条都不需要查台账(省一次内网往返, 且台账故障时这三类人不受影响):
+ *   internal  内网脚本/发布探针/回归用例(须显式带 INTERNAL_TOKEN)
+ *   renew     已经在会中(手里握着本房间的合法 join token) —— 刷新、断线重连、令牌到期续签
+ *   invite    主持人邀请凭证有效
+ * 之后才问台账:
+ *   member    该场对本人的 vis=full(主持人 / 名单内 / 已授权 / 公开 / 管理员)
+ *   new       那间房**从来没有过场次**(台账里查无此房) => 放行, 但**要求可信身份**
+ *   degraded  台账不可用 => 降级为"要求可信身份"(理由见 roomAccessOf)
+ *
+ * ⚠ "没有档案"绝不等于"可以进": 会议在散会前常常**还没有 Minute 行**(建档只发生在平台
+ *   发起或散会生成时), 此时 vis 无从计算。若把它当成 new 放行, 就等于"任何登录用户知道
+ *   房间名就能闯进正在开的会" —— 正是本轮收紧要堵的那个洞。
+ *   因此 new 只认 `found === false`: **台账里存在这个房间的任意场次**(哪怕已 ended 且从未
+ *   建档)都必须走 vis=full 或邀请凭证。主持人不会被这一支误伤 —— minuteVisExpr 的第一条
+ *   人形匹配就是 `m.Host`, 他在未建档的场次上照样拿到 vis=full(走 member)。
+ *
+ * 身份口径: 除 internal/renew/invite 三种来路外, identity **一律取验签结果**, 不接受请求体
+ * 自报 —— 自报身份会把字幕说话人、主持人判定、录制归属全部变成可伪造的。
+ */
+async function admissionOfJoin(req, { room, bodyIdentity, invite, actor }) {
+  if (internalBearerOk(req)) {
+    return { ok: true, via: "internal", identity: bodyIdentity || "internal-probe" };
+  }
+
+  const renewed = await verifyJoinToken(req, room);
+  if (renewed?.identity) return { ok: true, via: "renew", identity: renewed.identity };
+
+  const invited = verifyInvite(invite, room);
+  if (invited) {
+    const who = actor.viewer || bodyIdentity || "";
+    if (!who) return { ok: false, status: 400, error: "邀请链接有效, 但需要一个可识别的入会名称" };
+    return { ok: true, via: "invite", identity: who, inviter: invited.inviter, inviteExp: invited.expiresAt };
+  }
+
+  if (!actor.viewer) {
+    return {
+      ok: false,
+      status: 403,
+      error: "入会需要门户登录身份或主持人邀请链接; 仅凭会议号或房间名不能进入",
+    };
+  }
+
+  const acc = await roomAccessOf(room, actor);
+  if (acc.state === "ok") {
+    const a = acc.access ?? {};
+    if (a.found && a.vis === "full") return { ok: true, via: "member", identity: actor.viewer };
+    if (a.found) {
+      // 台账里**有**这个房间 = 那是块有主的场地, 一律要求 vis=full 或邀请凭证。四种情形:
+      //   正在开且未建档    vis 恒为 meta(没有名单可比), 但它绝不是"空房间"
+      //   已结束且未建档    原主持人重开自己的会 => vis=full(认 m.Host); 旁人 => meta
+      //   已建档不开放      meta(普通会) / none(涉密)
+      // ⚠ 判据不能只看 minuteExists/active: 实测过"ended 且无 Minute 行"的场次若落到下面
+      //   的 new, 就成了"任何人拿历史页里的旧房名都能占住那间房重开一场"。
+      // 话术: none 与"查无档案"的场次连"存在这间会议室"都不确认(与 requireReadable 同口径),
+      // 只有确有档案的 meta 才承认它存在并指路去要邀请。
+      return {
+        ok: false,
+        status: 403,
+        error:
+          a.minuteExists && a.vis !== "none"
+            ? "该会议未对你开放, 请向主持人索取邀请链接(或请主持人把你加入参会名单)"
+            : "无法加入该会议",
+      };
+    }
+    // 走到这里 = 台账里根本没有这个房间名: 全新场地, 可信身份即可开一场。
+    return { ok: true, via: "new", identity: actor.viewer };
+  }
+  if (acc.state === "unavailable") {
+    return { ok: true, via: "degraded", identity: actor.viewer };
+  }
+  console.error(`[admission] room-access 返回异常 room=${room}: HTTP ${acc.status} ${acc.error}`);
+  return { ok: false, status: 503, error: "暂时无法校验入会权限, 请稍后重试" };
+}
+
+/**
+ * 「这个调用方能不能读这间房留下来的录音」。
+ *
+ * 判据与 admissionOfJoin 同源, 但语义不同, 所以刻意不复用它:
+ *   - 不放行 invite: 邀请凭证是"来开会"的授权, 不等于"事后可以反复取这场的音频"。
+ *     散会后要听的人应当本来就在参会名单里(生成纪要时会把真实入会者并进去) => vis=full。
+ *   - 没有 new 这一支: 有录音说明这间房开过会, 台账里必然有行, 判不出归属就是没权限。
+ * 三条来路:
+ *   internal  内网脚本/发布探针(回归脚本靠这条继续跑)
+ *   token     手里握着**本房间**的有效 join token —— 本场成员(含刚散会还没过期的人),
+ *             这一条只是本地验签, 不打内网, 所以会中每 5s 轮询列表不会变成每 5s 查一次库
+ *   member    台账里该场对本人 vis=full(主持人 / 名单内 / 已授权 / 公开会 / 管理员)
+ * 台账不可用时**放行**, 与入会侧同一个降级方向(宁可少挡, 别把本场成员关在门外)。
+ */
+async function mayReadRoomMedia(req, room, actor) {
+  const r = String(room ?? "").trim();
+  if (!r) return false;
+  if (internalBearerOk(req)) return true;
+  if (await verifyJoinToken(req, r)) return true;
+  if (!actor.viewer) return false;
+  const acc = await roomAccessOf(r, actor);
+  if (acc.state === "unavailable") return true;
+  if (acc.state !== "ok") {
+    console.error(`[recording] room-access 返回异常 room=${r}: HTTP ${acc.status} ${acc.error}`);
+    return false;
+  }
+  return (acc.access?.vis ?? "") === "full";
+}
+
+/**
+ * 按录音 id 反查它**真正属于哪一场**(egress-ctl 的内部元数据接口, 不含签名地址)。
+ *
+ * 为什么不能拿调用方 query 里的 ?room= 当判据: 试听/删除都是按 id 操作的, 攻击者把 id
+ * 配上一个自己有权限的房名, 就能借那道权限签走(甚至删掉)别人那场的音频。也不能从
+ * filePath 里的目录名反推 —— 那是 safeRoomName 洗过的(连字符/大小写/中文都被改写),
+ * 映射不是一一对应的。
+ *
+ * meetingId 一并带出是给删除用的: 房间名会被复用, 同名房间上一场可能是另一个主持人,
+ * 删录音必须按**这一条录音所属的那一场**判归属, 只按房间判就留了口子。
+ *
+ * @returns {Promise<{room:string,meetingId:number|null}|{status:number,error:string}>}
+ */
+async function recordingOwnerOf(id) {
+  let r;
+  try {
+    r = await gwFetch(`${EGRESS_CTL_HTTP}/api/recordings/${encodeURIComponent(id)}`, {
+      signal: AbortSignal.timeout(8000),
+    });
+  } catch (e) {
+    return { status: 502, error: `录制服务不可用: ${e.message}` };
+  }
+  const data = await r.json().catch(() => null);
+  if (r.status === 404) return { status: 404, error: "录音不存在" };
+  if (!r.ok) return { status: 502, error: `录制服务返回 HTTP ${r.status}` };
+  const room = String(data?.recording?.roomName ?? "").trim();
+  // 查不到归属就一律不发地址: 宁可让调用方看到"读不到", 也不能默认放行。
+  // 真出现这种行说明库里有孤儿数据(录音行没有房间), 那是数据问题, 该在这里暴露出来。
+  if (!room) return { status: 409, error: "该录音缺少房间归属, 无法校验播放权限" };
+  const mid = Number(data?.recording?.meetingId);
+  return {
+    room,
+    meetingId: Number.isFinite(mid) && mid > 0 ? mid : null,
+    // 录制发起人: 由服务端在启动录制时按**验签后的身份**写入(见 /api/recording/start 与
+    // 转写开关联动那两条路), 浏览器改不了。没有场次的录音只能靠它认归属, 见下面。
+    operator: String(data?.recording?.operator ?? "").trim() || null,
+  };
+}
+
+/**
+ * 「这个调用方能不能**删**这条录音」。门槛与 mayReadRoomMedia **同为 vis=full**
+ * (该场主持人 / 参会名单内 / 公开会 / 被授权者 / 门户超管), 差异只剩两处, 都是刻意的:
+ *   1) 台账不可用时**拒绝并回 503**, 不像读路径那样降级放行。读路径降级是为了"别把本场
+ *      成员锁在自己刚开的会外面"; 删除不可恢复, 拿"库查不到"当放行理由两边都站不住。
+ *   2) 台账答不出归属时回落到录音行自己的 Operator(见下), 而不是直接拒。
+ *
+ * ⚠ vis=full 比 /api/meetings/delete 的"仅该场主持人"**宽**, 这是一条已知的不对称:
+ *   同场成员现在能删走本场录音, 却删不掉那场会议。是用户明确拍的口径(2026-10), 不是漏改。
+ *   带来的实际后果有两个, 换人时容易被忘掉:
+ *     - isAdmin(即写在 ADMIN_IDENTITIES 名单里的人)可以删任意一场的录音;
+ *     - Visibility='open' 的会让**任何有身份的人**都能删。
+ *   要收回主持人口径: 把下面那次判定从"看 vis"改成"看同一份 access 里的 isHost"即可
+ *   (isHost 与 vis 同源于 personMatch, 见 sqlServerStore.getRoomAccess)。
+ *
+ * @param {{room:string,meetingId:number|null,operator:string|null}} owner recordingOwnerOf 的结果
+ * @returns {Promise<{ok:true}|{ok:false,status:number,error:string}>}
+ */
+async function mayDeleteRoomMedia(req, owner, actor) {
+  if (internalBearerOk(req)) return { ok: true };
+  // 到这一步还没有 viewer 的, 上面就该被 401 挡下; 这里再兜一次, 不给"空串比中空 host"的机会。
+  if (!actor.viewer) return { ok: false, status: 401, error: "需要可识别的身份才能删除录音" };
+  const acc = await roomAccessOf(owner.room, actor, owner.meetingId);
+  if (acc.state === "unavailable") {
+    return { ok: false, status: 503, error: "权限台账暂不可用，为避免误删本次删除未执行，请稍后重试" };
+  }
+  if (acc.state !== "ok") {
+    console.error(`[recording] room-access 返回异常 room=${owner.room}: HTTP ${acc.status} ${acc.error}`);
+    return { ok: false, status: 502, error: "权限校验失败，本次删除未执行" };
+  }
+  if (acc.access?.found) return acc.access.vis === "full"
+    ? { ok: true }
+    : { ok: false, status: 403, error: "只有本场成员(主持人或参会名单内)可以删除本场录音" };
+  // 台账里查不到这一场 —— 两种真实来源: 走运维口子手工起的录音从未注册 Meeting 场次,
+  // 或场次已被删。这时唯一还能指向某个具体人的可信数据就是 Operator(服务端写的),
+  // 拿它兜一层, 否则"没开 AI 转写的会"就永远删不掉自己的录音(只剩等保留策略清理)。
+  // 注意这只在台账**答不出**时启用; 台账说"有这场而你 vis≠full"时绝不回落到这里。
+  if (owner.operator && owner.operator === actor.viewer) return { ok: true };
+  return { ok: false, status: 403, error: "无法确认你是本场录音的发起人，删除未执行" };
+}
+
+/**
+ * 删除录音的公共把关(单条与批量都走这里)。**返回 true 表示已经写好拒绝响应, 调用方必须
+ * 立即停止; 返回 false 表示放行。**
+ *
+ * ⚠ 返回值必须是自造的布尔, 绝不能图省事写成 `return send(...)` 再把调用方的真值判断当闸门:
+ *   本文件里每个 `send` 都是**无返回值**的箭头函数, `return send(403, ...)` 交出去的是
+ *   undefined —— 于是 `const denied = await deny(); if (denied) return;` 永远不成立,
+ *   403 响应发完之后**照旧往下删**。这条已经真实发生过(非主持人的删除请求回了 403
+ *   却把录音删掉了), 而它极难从响应状态码上看出来: 调用方拿到的就是 403。
+ *
+ * 两步的顺序是"先会中、后权限": 会议还活着时删除**对任何人**都不该发生, 这条规则与身份
+ * 无关, 所以先答它; 而且两个分支都回 403, 换过来也不会给调用方多透一个可枚举的信号。
+ *
+ * 拒绝要落审计(与读路径的拒绝相反, 那边刻意只打日志): 删除被拒是"有人试图毁掉内容"的
+ * 事实, 频次又远低于轮询, 不会把审计表埋掉。真删成时的那条由调用方在转发后补记。
+ *
+ * @param {(code:number,obj:object)=>void} send
+ * @param {{live?:Map<string,any>,access?:Map<string,any>}} [cache] 批量删除时跨条复用的
+ *   两份查询结果(见下): 一次删 20 条同场录音不该打 20 次 LiveKit 与 20 次台账。
+ * @returns {Promise<boolean>} true = 已拒绝(响应已发出)
+ */
+async function denyRecordingDelete(req, owner, actor, send, action, target, cache = {}) {
+  const liveCache = cache.live ?? new Map();
+  const accCache = cache.access ?? new Map();
+  let meta;
+  if (liveCache.has(owner.room)) {
+    meta = liveCache.get(owner.room);
+  } else {
+    try {
+      meta = await readRoomMeta(new RoomServiceClient(LIVEKIT_API_URL, API_KEY, API_SECRET), owner.room);
+    } catch (e) {
+      // LiveKit 不可达**不能**当成"房间已消失"而放行 —— 那样断一次网就开一道门(与旧版一致回 409)
+      send(409, { error: `校验失败: ${e.message}` });
+      return true;
+    }
+    liveCache.set(owner.room, meta);
+  }
+  if (meta) {
+    send(403, { error: "会议进行中不允许删除本场录音，请在会议结束后到历史页处理" });
+    return true;
+  }
+
+  const accKey = `${owner.room}|${owner.meetingId ?? ""}`;
+  let verdict = accCache.get(accKey);
+  if (!verdict) {
+    verdict = await mayDeleteRoomMedia(req, owner, actor);
+    accCache.set(accKey, verdict);
+  }
+  if (verdict.ok) return false;
+  audit(req, {
+    action,
+    room: owner.room,
+    target,
+    detail: `拒绝: ${verdict.error}`,
+    result: "denied",
+    actor: actor.viewer,
+    actorKnown: Boolean(actor.viewer),
+  });
+  send(verdict.status, { error: verdict.error });
+  return true;
+}
+
+
 /** 取 LiveKit 房间 metadata(解析失败按空对象); 房间不存在返回 null */
 async function readRoomMeta(rsc, room) {
   const rooms = await rsc.listRooms([room]);
@@ -733,8 +1110,9 @@ const LIVE_RECORDING_STATUSES = new Set(["starting", "recording", "stopping"]);
  *
  * 为什么必须: 录制是 RoomCompositeEgress, 绑在房间上。房间销毁会连带掐断 egress,
  * 若文件还没落盘就销毁, 这段录音就永久丢了(对账也只会标 failed)。
- * 录制已改为"每人一路", 同一房间可能同时有多路, 故走 stop-all 一次停干净
- * (原先的 /api/recording/stop 只停该房间任意一路, 会漏掉其余人的录音)。
+ * 现在正常只有"跟随转写开关"的那一路在跑, 但仍走 stop-all 一次停干净:
+ * 旧模型(每人一路)留下的多路历史行、以及极端情况下并发留下的 stopping 中之路,
+ * 都不能被"只停一路"漏掉 —— 漏掉的那路会随房间销毁永久丢音。
  *
  * 容错: egress-ctl 不可用(404/网络失败/超时)一律不阻塞结束会议 —— 录制收尾有
  * webhook 与对账兜底, 结束会议本身不该因录制服务抖动而失败。
@@ -790,6 +1168,45 @@ async function stopRecordingBeforeDeleteRoom(room) {
     await new Promise((r) => setTimeout(r, 1000));
   }
   return { hadRecording: true, settled: false };
+}
+
+/**
+ * 会议级自动录音: 录音跟随 AI 实时转写开关启停(开转写=开录音, 关转写=停录音)。
+ *
+ * 为什么做在服务端而不是前端: aiTranscribe 是**会议级**共享状态, 每个客户端都会因
+ * RoomMetadataChanged 收到同一个值。联动放前端就得解决"谁的这一次切换才算数"——
+ * 全员都会跑一遍 start, 靠 409 去重既刷错误提示、又让最后一个收敛的客户端决定归属。
+ * 而开关变更本来就必须经本服务写房间元数据(唯一的收口点), 在这里顺手驱动 egress-ctl
+ * 就天然只有一次调用、一个触发人。
+ *
+ * 权限(只有主持人的开关算数)由调用方判定, 见 /api/room-state 里的 isHost。
+ *
+ * 容错: 录音起不来**不能**让转写开关失败。转写是主链路(字幕/纪要), 录音是附件;
+ * 元数据此刻已经写下去了, 回滚开关只会让"字幕在跑但界面显示没开"更糟。
+ * 因此这里只返回结果, 由前端把失败原样 toast 出来。
+ *
+ * @param {"start"|"stop"} action
+ * @returns {Promise<{action:string, ok:boolean, status?:string, error?:string}>}
+ */
+async function driveRecording({ action, room, operator }) {
+  try {
+    const r = await gwFetch(`${EGRESS_CTL_HTTP}/api/recording/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      // reuseActive: 主持人反复开关转写会重复投递 start; 房间已有在跑的那一路时
+      // egress-ctl 复用返回而非 409(否则每开一次都弹一条"已有进行中录制")。
+      body: JSON.stringify(action === "start" ? { room, operator, reuseActive: true } : { room }),
+      signal: AbortSignal.timeout(20000),
+    });
+    const d = await r.json().catch(() => ({}));
+    // 关转写时本场从没起过录音(egress-ctl 回 404 "没有进行中的录制"): 目标状态本就达成
+    if (r.ok || (action === "stop" && r.status === 404)) {
+      return { action, ok: true, status: d.status };
+    }
+    return { action, ok: false, error: d?.error || `egress-ctl HTTP ${r.status}` };
+  } catch (e) {
+    return { action, ok: false, error: e.message };
+  }
 }
 
 const server = createServer((req, res) => {
@@ -935,7 +1352,9 @@ async function handleRequest(req, res) {
   }
 
   if (url.pathname === "/api/token" && req.method === "POST") {
-    // body: { room: string, identity: string }
+    // body: { room: string, identity?: string, invite?: string }
+    //   identity 是**候选**显示名, 不是可信输入: 除内网旁路/会中续期/邀请三种来路外,
+    //   最终写进令牌的 identity 一律取验签结果(见 admissionOfJoin 的身份口径说明)。
     let body = "";
     for await (const chunk of req) body += chunk;
     let payload = {};
@@ -945,12 +1364,46 @@ async function handleRequest(req, res) {
       payload = {};
     }
 
-    const room = String(payload.room ?? "").trim();
-    const identity = String(payload.identity ?? "").trim();
-    if (!room || !identity) {
+    const room = String(payload.room ?? "").trim().slice(0, 128);
+    const bodyIdentity = String(payload.identity ?? "").trim().slice(0, 128);
+    if (!room) {
       res.writeHead(400, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "room and identity are required" }));
+      res.end(JSON.stringify({ error: "room is required" }));
       return;
+    }
+
+    // ---- 准入判定: 从"知道房间名就能进"改成"证明有权进才签" ----
+    const actor = await platformActor(req);
+    const adm = await admissionOfJoin(req, {
+      room,
+      bodyIdentity,
+      invite: payload.invite,
+      actor,
+    });
+    if (!adm.ok) {
+      // 拒绝必须留痕: 否则"有人拿脚本猜房间名"与"权限判定误伤真人"在日志里长得一模一样,
+      // 出事后既无法定性, 也没法判断该收紧哪一支。
+      audit(req, {
+        action: "join.deny",
+        room,
+        actor: bodyIdentity || actor.viewer || null,
+        detail: `status=${adm.status}${actor.viewer ? ` viewer=${actor.viewer}` : " anonymous"}`,
+        result: "denied",
+      });
+      console.warn(`[token] 拒绝入会签发 room=${room} via-deny status=${adm.status}`);
+      res.writeHead(adm.status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: adm.error ?? "无权进入该会议室" }));
+      return;
+    }
+
+    const identity = String(adm.identity ?? "").trim().slice(0, 128);
+    if (!identity) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "identity is required" }));
+      return;
+    }
+    if (adm.via === "degraded") {
+      console.warn(`[token] ⚠ 准入降级签发(台账不可用) room=${room} identity=${identity}: 仅校验收了"须可信身份"`);
     }
 
     // 主持人授予(乐观): 房间无 host => 本次签发即主持人 token(见 shouldGrantAdmin)
@@ -988,6 +1441,18 @@ async function handleRequest(req, res) {
     // 入会即一次会议活动。记在签发成功后: 失败(缺参/房间读不到)不该算活动,
     // 否则"有人拿脚本狂试房间名"会被误记成系统在被人使用。
     metrics.lastJoinAt = Date.now();
+    // 「谁进了哪间房、凭什么进的」是本次收紧的核心留痕。
+    // renew(会中令牌到期重签)刻意不记: 那是同一个人继续留在房里, 一次 6h TTL 的重签
+    // 不该在审计里长得像"有人新入会一次"; 真新入会一定会以 invite/member/new 的身份出现。
+    if (adm.via !== "renew") {
+      audit(req, {
+        action: "join.grant",
+        room,
+        actor: identity,
+        actorKnown: adm.via !== "internal" && adm.via !== "invite",
+        detail: `via=${adm.via}${adm.inviter ? ` inviter=${adm.inviter}` : ""}`,
+      });
+    }
     // 免 CA 隧道(localhost 纯 HTTP)客户端无法用 wss(证书不可信), 由 plain-frontend 转发时
     // 带上 X-Livekit-Insecure: 1, 这里改回明文 ws 直连 LiveKit
     const serverUrl =
@@ -1033,6 +1498,8 @@ async function handleRequest(req, res) {
   //   claimHost: 主持人声明, 先到先得(房间已有 host 则不覆盖)。
   //   必须验签 join token 且 token identity === claimHost: 此前任何人都能把 host 声明成
   //   任意名字(冒名顶替主持人只需先抢注), 现在只能代表自己声明。
+  //   aiTranscribe: 除写元数据外还**驱动本场录音自动启停**(true=开录, false=停录),
+  //   但该联动只认主持人 —— 见下方 driveRecording 的双条件判定。
   // 房间内所有客户端通过 RoomEvent.RoomMetadataChanged 实时同步(含之后入会者)。
   if (url.pathname === "/api/room-state" && req.method === "POST") {
     let body = "";
@@ -1177,6 +1644,36 @@ async function handleRequest(req, res) {
         if (typeof meta.spkVoiceprint !== "boolean" && typeof payload.seed.spkVoiceprint === "boolean") meta.spkVoiceprint = payload.seed.spkVoiceprint;
       }
       await rsc.updateRoomMetadata(room, JSON.stringify(meta));
+      // ---- 录音跟随转写开关(只认主持人) ----
+      // 判定必须放在上面 claimHost 之后: 主持人"入会即开转写"的那一次请求同时带
+      // claimHost 与 aiTranscribe, 早判会因 meta.host 尚未写入而漏掉这次联动。
+      // admin ∧ host === identity 是系统里统一的主持人双条件(见 /api/moderate)。
+      //
+      // 只看 payload.aiTranscribe(客户端显式改开关)而不看合并后的 meta.aiTranscribe:
+      // resetSwitches 会把新轮的开关强制写成 false, 那是清残留、不是"主持人关掉了转写",
+      // 据此去停录音会在断线重连/刷新时误伤正在录的那一路。
+      let recordingOut = null;
+      if (typeof payload.aiTranscribe === "boolean" && auth.admin && meta.host === auth.identity) {
+        recordingOut = await driveRecording({
+          action: payload.aiTranscribe ? "start" : "stop",
+          room,
+          operator: auth.identity,
+        });
+        audit(req, {
+          action: payload.aiTranscribe ? "recording.start" : "recording.stop",
+          room,
+          target: `meeting:${room}`,
+          detail: recordingOut.ok
+            ? `自动联动 AI 转写开关${payload.aiTranscribe ? "开启" : "关闭"}${recordingOut.status ? ` (${recordingOut.status})` : ""}`
+            : `自动联动失败: ${recordingOut.error}`,
+          result: recordingOut.ok ? "ok" : "fail",
+          actor: auth.identity,
+          actorKnown: true,
+        });
+        if (!recordingOut.ok) {
+          console.error(`[room-state] 录音自动${payload.aiTranscribe ? "开启" : "停止"}失败 room=${room}: ${recordingOut.error}`);
+        }
+      }
       // roomCreatedAt: 房间创建时刻(ISO)。房间因 empty_timeout 销毁后重建即刷新,
       // 与 meta.host/sessionStart 是否残留无关 —— 是"本轮会议"最权威、全员一致的分界,
       // 前端据此把"本房间录音"限定到本轮(同名房间复用不再携带上一场录音)。
@@ -1189,6 +1686,8 @@ async function handleRequest(req, res) {
         // freshRound/meetingId: 前端据此在新一轮开始时重拉历史(修正入会并发拉到的旧场次)
         freshRound: openedNew,
         ...(newMeetingId != null ? { meetingId: newMeetingId } : {}),
+        // recording: 本次开关引发的自动录音结果(null = 未联动, 因为改开关的不是主持人)
+        ...(recordingOut ? { recording: recordingOut } : {}),
         ...meta,
       });
     } catch (e) {
@@ -1339,16 +1838,20 @@ async function handleRequest(req, res) {
     }
   }
 
-  // ---- 会议录制(代理 egress-ctl, 录制是"每人一路"的私有操作) ----
+  // ---- 会议录制(代理 egress-ctl; 录音是**会议级共享资产**) ----
   // 浏览器只与 token-service 同源通信, 由本服务转发到 egress-ctl(:18889):
-  //   POST /api/recording/start|stop  -> 验签 join token 后注入 operator, 各自只管自己那一路
-  //   GET  /api/recordings[?room]     -> 会中带令牌时只返回本人发起的录制
-  //   GET  /api/recordings/:id/url    -> 同上, 仅发起人可试听
-  // 转发时透传 egress-ctl 的原始状态码与 JSON(409 已有录制 / 404 无进行中等语义由前端处理)。
+  //   POST /api/recording/start|stop  -> 仅主持人; 正常路径下前端**不再调它**
+  //       (录音跟随主持人的 AI 转写开关在 /api/room-state 里自动启停), 保留是给
+  //       运维/自动化与"联动失败时人工补一路"的逃生口, 口径与自动联动完全一致。
+  //   GET  /api/recordings[?room]     -> 本场全员可见(不再按发起人过滤); 需可信身份 + 该房读取权
+  //   GET  /api/recordings/:id/url    -> 本场全员可试听; 归属按**录音自己的房间**判定, 不信自报
+  //   DELETE /api/recordings/:id      -> 需可信身份 + 对该场 vis=full; 会议进行中一律 403(会中不删录音)
+  //   POST   /api/recordings/bulk-delete -> 同上, 逐条判权且 all-or-nothing
+  // 转发时透传 egress-ctl 的原始状态码与 JSON(404 无进行中 / 409 已有录制等语义由前端处理)。
   //
-  // operator 一律由本服务按验签身份注入, 绝不采信请求里自报的 operator/caller。
-  // 拿不到令牌(历史会议页 —— 不在会中, 没有 join token)时不注入, 退回该接口原有语义:
-  // 房间已消失则放行并记审计。这是"无可信身份可校验"的取舍, 由 Phase 5-B(session)关闭。
+  // 旧模型是"每人一路的私有录制"(全员可启停 + 只认发起人可见/可听/可删), 那套 operator
+  // 注入与归属校验已随产品规则一并移除: 现在录音由主持人的转写开关统一产生, 再按 Operator
+  // 圈可见性会让成员看不见本场录音。Operator 列仍写库, 只作"谁触发的"审计标注。
   if (url.pathname.startsWith("/api/recording")) {
     const send = (code, obj) => {
       res.writeHead(code, { "Content-Type": "application/json" });
@@ -1360,9 +1863,8 @@ async function handleRequest(req, res) {
     let payload = {};
     try { payload = JSON.parse(body || "{}"); } catch { payload = {}; }
 
-    // 启停: 全员可操作(录制是整场混音, 任何成员发起内容都一样) —— 但身份必须验签,
-    // 用于落库标注"谁录的"(operator)与审计。权限边界在归属而非入口: 试听/删除
-    // 只认发起人本人(见下方 DELETE 分支与 egress-ctl 的 _assertOwner)。
+    // 启停: 与"主持人开关转写才联动录音"同一条权限线 —— 只有主持人能动本场录音。
+    // 客户端自报的 caller/operator 一律丢弃; operator 换成验签身份纯为落库审计。
     const isControl =
       req.method === "POST" &&
       (url.pathname === "/api/recording/start" || url.pathname === "/api/recording/stop");
@@ -1375,93 +1877,139 @@ async function handleRequest(req, res) {
       if (!room) return send(400, { error: "room is required" });
       const auth = await verifyJoinToken(req, room);
       if (!auth) return send(401, { error: "需要有效的会议令牌" });
+      const meta = await readRoomMeta(new RoomServiceClient(LIVEKIT_API_URL, API_KEY, API_SECRET), room)
+        .catch(() => null);
+      if (!auth.admin || meta?.host !== auth.identity) {
+        return send(403, { error: "只有主持人可以启停本场录音" });
+      }
       controlActor = auth.identity;
       // room 之外的控制字段透传; 旧客户端可能仍带 caller, 一并丢弃(不参与鉴权)。
-      // operator 由本服务按验签身份注入 —— 前端自报的 operator 不可信, 直接覆盖。
       const { caller: _drop, operator: _op, ...rest } = payload;
       forwardBody = { ...rest, operator: auth.identity };
     }
 
-    // 删除: DELETE /api/recordings/:id?room=
-    //   录制是"每人一路"的私有内容 -> 会中删除只认发起人本人(不再限主持人):
-    //   带 join token(会中删除): 取验签身份注入 operator, 由 egress-ctl 的归属校验判定
-    //     "只能删自己发起的"(非发起人删别人的会拿 403);
-    //   不带 token 但房间仍在(历史页删进行中会议的录音): 403 —— 会议进行中必须回会议室
-    //     由发起人在会中删除, 不能让页面用自报身份绕过;
-    //   不带 token 且房间已消失(历史页删已结束会议的录音): 无从可信识别访问者, 放行但记
-    //     审计(ActorKnown=0) —— 由 Phase 5-B(session)关闭, 本步只覆盖"会中"场景。
+    // 删除: DELETE /api/recordings/:id
+    //   收口前这条只问了一句"会开完了没", **完全不看是谁**: 拿别人的录音 id 配一个已经
+    //   不存在的房间名(?room= 是调用方自报的), 护栏就当"会散了"放行 —— 等于任何摸到
+    //   18890 的人都能逐个 id 清空全库录音。现在四道, 顺序即理由:
+    //     1) 身份   匿名一律 401(与读路径同一句问法)
+    //     2) 归属   房间与场次一律按 id 从库里反查(recordingOwnerOf), 自报的 ?room= 不再参与
+    //     3) 会中   那间房还活着就一律 403(不分身份: 误删等于删掉全场的录音)
+    //     4) 权限   对该场 vis=full(mayDeleteRoomMedia; 台账不可用回 503, 不降级放行)
     const mDel = url.pathname.match(/^\/api\/recordings\/(\d+)$/);
     let delAudit = null;
-    // 转发给 egress-ctl 的最终 URL: 默认原样; 只读接口与"会中删除"会改写 query 注入 operator。
-    // 提到 DELETE 分支之前声明 —— 删除分支需要写它, 而它在只读注入逻辑之前执行。
+    // 转发给 egress-ctl 的最终 URL: 默认原样; 删除链路重写为不带自报 room 的路径。
     let forwardUrl = req.url;
     if (req.method === "DELETE" && mDel) {
-      const room = String(url.searchParams.get("room") ?? "").trim();
-      let note = "无 join token 且房间已消失(历史录音), 未校验";
-      const auth = room ? await verifyJoinToken(req, room) : null;
-      let delActor = null;
-      let delActorKnown = false;
-      let meta = null;
-      if (room) {
-        try {
-          meta = await readRoomMeta(new RoomServiceClient(LIVEKIT_API_URL, API_KEY, API_SECRET), room);
-        } catch (e) {
-          // LiveKit 不可达不能当"房间已消失"放行(与旧版一致回 409)
-          return send(409, { error: `校验失败: ${e.message}` });
-        }
+      const actor = await platformActor(req);
+      if (!actor.viewer && !internalBearerOk(req)) {
+        return send(401, { error: "需要可识别的身份(门户登录或入会令牌)才能删除录音" });
       }
-      if (auth && meta) {
-        // 会议进行中: 必须带有效令牌, 身份透传给 egress-ctl 做归属校验(只能删自己录的)。
-        note = `会中删除, 归属校验交由 egress-ctl(${auth.identity})`;
-        delActor = auth.identity;
-        delActorKnown = true;
-        forwardUrl = `${url.pathname}?${new URLSearchParams({ ...Object.fromEntries(url.searchParams), operator: auth.identity })}`;
-      } else if (!auth && meta) {
-        return send(403, { error: "会议进行中，请在会议室内由录音发起人删除本场录音" });
-      }
-      // 403 分支在上面已经 return, 不会走到这里 —— 所以落到这里的删除要么校验通过,
-      // 要么就是历史录音的"无从校验"路径(ActorKnown=0 如实标出)。
-      // 原先这里是一行 console.log(全系统唯一的"审计"), 已由统一审计通道取代。
+      const owner = await recordingOwnerOf(mDel[1]);
+      if (owner.error) return send(owner.status, { error: owner.error });
+      if (await denyRecordingDelete(req, owner, actor, send, "recording.delete", mDel[1])) return;
       delAudit = {
         action: "recording.delete",
-        room: room || null,
+        room: owner.room,
         target: `recording:${mDel[1]}`,
-        detail: note,
-        actor: delActor,
-        actorKnown: delActorKnown,
+        detail: `会议已结束; 归属场次=${owner.meetingId ?? "无(按发起人判定)"}`,
+        actor: actor.viewer,
+        actorKnown: Boolean(actor.viewer),
       };
+      // 不带原 query 转发: ?room= 已经证明"信它就等于没这道闸门", 留着只会让人以为上游会看。
+      forwardUrl = url.pathname;
     }
 
-    // 只读接口(列表 / 试听): 注入可信发起人, 由 egress-ctl 在 SQL 侧只返回本人那几路。
-    // 用 readIdentity 而非 verifyJoinToken —— 列表/试听本就是按 query 里的 room 取数,
-    // 不要求令牌房间与之匹配(历史页 room 也可能指向已消失的房间); 而注入 operator 后
-    // 最坏情况也只是"拿到自己在别的房间的录音", 别人的数据不会下发。
-    // 客户端自带的 operator 一律丢弃, 否则前端可以随便改个身份绕过归属过滤。
+    // 只读接口(列表 / 试听): 不再注入 operator 做归属过滤 —— 本场录音全员可见可听。
+    // 但客户端传来的 operator 仍要丢弃: 留着它只会让 egress-ctl 收到一个无意义的参数,
+    // 且哪天有人恢复"按 operator 过滤"时, 前端自报身份就能左右过滤结果。
+    //
+    // 闸门(收口前这里是**零鉴权**: 匿名 GET 直接回全库录音, id 又是自增整数,
+    // 挨个试就能把别人会议的音频签出来 —— 与"知道房间名才能进"是同一类漏洞):
+    //   列表  必须带 ?room= 且对该房有读取权; 不接受无房间的"全库列举"
+    //   试听  按 id 反查该录音**真正的**归属房, 再判权; 不信调用方自报的 ?room=
+    // 判定用 mayReadRoomMedia(join token / 台账 vis=full / 内部令牌), 不用 admissionOfJoin
+    // —— 邀请凭证是"来开会"的授权, 不该等于"事后可反复取这场的音频"。
     const isList = req.method === "GET" && url.pathname === "/api/recordings";
-    const isUrl = req.method === "GET" && /^\/api\/recordings\/\d+\/url$/.test(url.pathname);
+    const mUrl = req.method === "GET" ? url.pathname.match(/^\/api\/recordings\/(\d+)\/url$/) : null;
+    const isUrl = Boolean(mUrl);
+    // 只读链路最终判定用的房间: 后面的响应裁剪与日志都要用它, 提到外层。
+    let mediaRoom = "";
     if (isList || isUrl) {
-      const who = await readIdentity(req);
       const q = new URLSearchParams(url.search);
       q.delete("operator");
-      if (who) q.set("operator", who.identity);
+      // withUrl 是上游"逐条 presign"的旋钮, 等于在列表里直接塞满可播放地址。
+      // 地址一旦随列表发出去就不再经过任何判定(而且会按 completed 条数线性做 S3 签名),
+      // 所以浏览器侧一律不给带 —— 试听只能按 id 走 :id/url 那一条被把关的路。
+      q.delete("withUrl");
+      mediaRoom = String(q.get("room") ?? "").trim();
+      const actor = await platformActor(req);
+      const internal = internalBearerOk(req);
+      // 顺序有意: 先问"你是谁", 再问"你要哪一间"。匿名请求若先撞到"缺 room"或"录音不存在",
+      // 就等于从状态码里学到了本接口的参数形状与 id 空间 —— 那正是枚举的前半程。
+      if (!actor.viewer && !internal) {
+        return send(401, { error: "需要可识别的身份(门户登录或入会令牌)才能读取录音" });
+      }
+      if (isUrl) {
+        const found = await recordingOwnerOf(mUrl[1]);
+        if (found.error) return send(found.status, { error: found.error });
+        mediaRoom = found.room;
+        q.delete("room"); // 转发的 :id/url 不吃 room, 少一个可能被上游重新启用的参数
+      }
+      // 「不带房间 = 全库列举」只对浏览器侧禁; 内部令牌本来就是运维/回归的口子
+      // (它直连 egress-ctl 也一样能拖全库, 在这里装严格没有意义)。
+      // 注: 前端 listRecordings 永远带 room, 走不到这一支。
+      if (!mediaRoom && !internal) {
+        return send(400, { error: "查询录音需要带 ?room=(录音按房间归属, 不提供全库列举)" });
+      }
+      if (mediaRoom && !(await mayReadRoomMedia(req, mediaRoom, actor))) {
+        // 不打审计表: 会中面板每 5~15s 轮询一次, 令牌过期/权限变更时会瞬间刷屏,
+        // 把真正要查的那几条(谁删了录音)埋掉。留服务端日志足够定位。
+        console.warn(`[recording] 拒绝读取 room=${mediaRoom} viewer=${actor.viewer || "(匿名)"} source=${actor.source || "none"}`);
+        return send(403, { error: "你没有收听本场录音的权限(仅主持人与参会成员可听)" });
+      }
       const qs = q.toString();
       forwardUrl = url.pathname + (qs ? `?${qs}` : "");
     }
 
-    // 批量删除(历史页"孤儿(仅录音)"行多选删除): POST /api/recordings/bulk-delete
-    //   body {ids}。原先本分支既不在 isControl 也不在 isList/isUrl 里, 请求体被原样
-    //   转发、既不注入身份也不做归属校验, 而 egress-ctl 的 removeMany 也不校验 ——
-    //   注释里写的"权限由 token-service 校验"当时并不成立, 任何人给个 id 就能删别人的
-    //   录音 + MinIO 文件。现在与单条 DELETE 同口径: 身份由本服务按验签结果注入,
-    //   由 egress-ctl 逐条判定"只能删自己发起的"。
-    //   客户端自报的 operator 一律丢弃(与启停/只读分支一致), 否则改个身份就能绕过过滤。
+    // 批量删除: POST /api/recordings/bulk-delete  body {ids}
+    //   与单条 DELETE 同一套闸门(见上面的四条), 区别只在"逐条判、且 all-or-nothing":
+    //     - ids 里每一条都按自己的 id 反查归属再判权 —— 自报的 room 同样不参与。
+    //       否则"夹带一条别人的录音"就能跟着整批一起被删掉。
+    //     - 任何一条不过, 整批不做任何删除并原样回该条的错误。"删掉能删的那半、剩下的
+    //       悄悄失败"是最难核对的一种结果, 宁可让调用方重发一次。
+    //   结束会议时的级联删除走内部端口直连 egress-ctl, 不经过这里。
     const isBulk = req.method === "POST" && url.pathname === "/api/recordings/bulk-delete";
-    let bulkActor = null;
     if (isBulk) {
-      const who = await readIdentity(req);
-      const { operator: _op, caller: _c, ...rest } = payload;
-      bulkActor = who?.identity ?? null;
-      forwardBody = bulkActor ? { ...rest, operator: bulkActor } : rest;
+      const actor = await platformActor(req);
+      if (!actor.viewer && !internalBearerOk(req)) {
+        return send(401, { error: "需要可识别的身份(门户登录或入会令牌)才能删除录音" });
+      }
+      const ids = (Array.isArray(payload.ids) ? payload.ids : []).map(Number).filter(Number.isFinite);
+      if (!ids.length) return send(400, { error: "ids is required" });
+      const cache = { live: new Map(), access: new Map() };
+      const owners = [];
+      for (const id of ids) {
+        const owner = await recordingOwnerOf(String(id));
+        if (owner.error) return send(owner.status, { error: `录音 ${id}: ${owner.error}` });
+        if (await denyRecordingDelete(
+          req, owner, actor, (code, obj) => send(code, { ...obj, failedId: id }),
+          "recording.bulk_delete", `recordings:${id}`, cache,
+        )) return;
+        owners.push(owner);
+      }
+      // room 取这批的真实归属(已通过同一间房的校验); 混房间的批量删除按第一间的房记审计,
+      // 具体每条的 target 在上面被拒时已单独落过, 事后能对上号。
+      const { operator: _op, caller: _c, room: _r, ...rest } = payload;
+      forwardBody = rest;
+      delAudit = {
+        action: "recording.bulk_delete",
+        room: owners[0].room,
+        target: `recordings:${ids.join(",")}`,
+        detail: `会议已结束; ${owners.length} 条按各自归属场次逐条验过权`,
+        actor: actor.viewer,
+        actorKnown: Boolean(actor.viewer),
+      };
     }
 
     const target = EGRESS_CTL_HTTP + forwardUrl;
@@ -1479,20 +2027,9 @@ async function handleRequest(req, res) {
       // 审计记"转发后的真实结果": 上游 409(已有录制)/404(无进行中)同样是发生过一次
       // 尝试的事实 —— 只记成功会漏掉"谁在什么时候试过但没成功"这半个问题。
       const result = r.ok ? "ok" : "fail";
-      if (delAudit) audit(req, { ...delAudit, result });
-      else if (isBulk) {
-        // 批量删录音是不可恢复操作, 原先整条路径无任何审计(只有 /api/meetings/delete
-        // 走 meeting.delete 时会记一笔)。与单条 recording.delete 同口径留痕。
-        audit(req, {
-          action: "recording.bulk_delete",
-          room: null,
-          target: `recordings:${(Array.isArray(payload.ids) ? payload.ids : []).join(",")}`,
-          detail: `上游 HTTP ${r.status}`,
-          result,
-          actor: bulkActor,
-          actorKnown: Boolean(bulkActor),
-        });
-      } else if (isControl) {
+      // 单条删与批量删都走 delAudit(两条都带 room 校验, 到这里的必定是"会议已结束")
+      if (delAudit) audit(req, { ...delAudit, detail: `${delAudit.detail}; 上游 HTTP ${r.status}`, result });
+      else if (isControl) {
         audit(req, {
           action: url.pathname === "/api/recording/start" ? "recording.start" : "recording.stop",
           room: String(payload.room ?? "") || null,
@@ -1504,7 +2041,13 @@ async function handleRequest(req, res) {
         });
       }
       res.writeHead(r.status, { "Content-Type": "application/json" });
-      res.end(text || JSON.stringify({ error: `egress-ctl 返回空响应 (HTTP ${r.status})` }));
+      // 只读链路的响应要过一遍裁剪(剥 roomName / filePath / downloadUrl, 换成 playable)。
+      // 只在上游成功时裁: 4xx/5xx 的 error 载荷里没有录音行, 硬解析会把上游原文弄丢。
+      let out = text;
+      if ((isList || isUrl) && r.ok) {
+        out = shapeRecordingRead(isList ? "list" : "url", text) ?? text;
+      }
+      res.end(out || JSON.stringify({ error: `egress-ctl 返回空响应 (HTTP ${r.status})` }));
     } catch (e) {
       console.error(`[recording] 转发失败 ${req.method} ${url.pathname}: ${e.message}`);
       return send(502, { error: `录制服务不可用: ${e.message}` });
@@ -1567,7 +2110,12 @@ async function handleRequest(req, res) {
         const data = await r.json().catch(() => ({}));
         if (!r.ok) return send(r.status === 404 ? 404 : 502, { error: data?.error ?? `gateway HTTP ${r.status}` });
         const segments = pick(data);
-        return send(200, { room: data.room, meetingId: data.meetingId, meeting: data.meeting ?? null, count: segments.length, segments });
+        // 按 meetingId 查时不回显房间名(见 stripRoomName): 调用方手里只有一个自增 id,
+        // 响应里的 room 就成了**凭 id 反查门票**的那道门 —— 列表侧刚剥掉的东西不该在这还回去。
+        return send(200, {
+          room: room || null, meetingId: data.meetingId, meeting: stripRoomName(data.meeting),
+          count: segments.length, segments,
+        });
       }
       const r = await gwFetch(`${GATEWAY_HTTP}/transcript?room=${encodeURIComponent(room)}`, {
         signal: AbortSignal.timeout(5000),
@@ -1576,41 +2124,73 @@ async function handleRequest(req, res) {
       const data = await r.json().catch(() => ({}));
       const segments = pick(data);
       // meeting(当前场次 id/startedAt)一并透传: 前端录制面板用它把"本房间录音"
-      // 限定到本场会议, 复用房间名的新场次不再携带上一场的录音
-      return send(200, { room, meeting: data.meeting ?? null, count: segments.length, segments });
+      // 限定到本场会议, 复用房间名的新场次不再携带上一场的录音。
+      // roomName 同样摘掉 —— 这里的 room 是调用方自己报的, 不必再替他复述一遍。
+      return send(200, { room, meeting: stripRoomName(data.meeting), count: segments.length, segments });
     } catch (e) {
       console.error(`[transcript-history] 拉取失败 room=${room} meeting=${meetingId}: ${e.message}`);
       return send(502, { error: `转写历史不可用: ${e.message}` });
     }
   }
 
-  // ---- 历史会议列表(代理 audio-gateway /meetings, 全员可看) ----
-  // 无参数: { meetings: [{ id, roomName, title, status, startedAt, endedAt, segmentCount }] }
+  // ---- 历史会议列表(代理 audio-gateway /meetings) ----
+  // 无参数: { meetings: [{ id, title, status, startedAt, endedAt, segmentCount }] }
   // 带分页参数(?page=&pageSize=&from=&to=&q=): { total, page, pageSize, rows: [...] }
   //   —— 会议场次与"仅录音"房间的混排行集, 排序/分页/孤儿判定都在 gateway 的 SQL 里做。
-  // 这里只做 query 透传, 不参与语义(参数含义见 gateway /meetings)。
+  //
+  // 这一层自入会收紧起做两件事, 不再是纯透传:
+  //   1. 身份闸门(匿名 401)。此前它"全员可看"连可信身份都不要求 —— 任何摸到 :18890
+  //      或走 plain-frontend 同源代理的人都能列出全公司每场会议的标题、主持人、时间线。
+  //   2. 剥掉门票与内部路径(见 stripHistoryTicket)。
+  // 为什么不在 gateway 侧按 vis 三档收口: /meetings 的行集是 Meeting + 无档录音房间的
+  // 混排(listHistoryRows), 那一套 SQL 里根本没有 Minute 概念, 逐行问一遍 room-access
+  // 会变成一页 50 次内网往返。而历史页的产品口径本来就是"会开完了才进这里", 全文级
+  // 的可见性判定归平台纪要库(/api/platform/minutes), 两件事不必在这一条链上合起来做。
   if (url.pathname === "/api/meetings" && req.method === "GET") {
+    const send = (code, obj) => {
+      res.writeHead(code, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(obj));
+    };
+    const actor = await platformActor(req);
+    // 内部令牌同样是一条合法来路(与 mayReadRoomMedia / admissionOfJoin 一致): 回归脚本、
+    // 运维取数都走 18890 同源入口, 它们没有门户会话也没有 join token。
+    // 少了这一支, "带 x-internal-token 的调用方"会被自己的闸门挡在门外 —— 表现为
+    // 脚本里"列表 0 场"这种最难查的假空态。
+    if (!actor.viewer && !internalBearerOk(req)) {
+      return send(401, { error: "需要可识别的身份(门户登录或入会令牌); 匿名请求不能查看会议列表" });
+    }
+    // 转发时把**验过签的身份**附加上去(gateway 据此算行上的 isHost → 前端才知道哪些行
+    // 该画删除框)。浏览器自报的 viewer/viewerEmployeeId/isAdmin 一律先删: 那两个参数
+    // 只能来自 platformActor, 否则任何人都能在 query 里写 isAdmin=1 让每一行都"是我主持的"。
+    const q = new URLSearchParams(url.search);
+    for (const k of ["viewer", "viewerEmployeeId", "isAdmin", "companyScope"]) q.delete(k);
+    for (const [k, v] of platformQs(actor, q)) q.set(k, v);
     try {
-      const r = await gwFetch(`${GATEWAY_HTTP}/meetings${url.search}`, { signal: AbortSignal.timeout(8000) });
+      const r = await gwFetch(`${GATEWAY_HTTP}/meetings?${q.toString()}`, { signal: AbortSignal.timeout(8000) });
       const data = await r.json().catch(() => ({}));
-      res.writeHead(r.ok ? 200 : 502, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(r.ok ? data : { error: data?.error ?? `gateway HTTP ${r.status}` }));
+      if (!r.ok) return send(502, { error: data?.error ?? `gateway HTTP ${r.status}` });
+      const out = { ...data };
+      if (Array.isArray(out.rows)) out.rows = out.rows.map(stripHistoryTicket);
+      if (Array.isArray(out.meetings)) out.meetings = out.meetings.map(stripHistoryTicket);
+      return send(200, out);
     } catch (e) {
       console.error(`[meetings] 拉取失败: ${e.message}`);
-      res.writeHead(502, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: `会议列表不可用: ${e.message}` }));
+      return send(502, { error: `会议列表不可用: ${e.message}` });
     }
-    return;
   }
 
-  // ---- 历史页批量删除会议场次(整场连数据一起删) ----
+  // ---- 删除会议场次(整场连数据一起删): 仅该场主持人 ----
   // body: { meetingIds: number[] }
-  // 历史页没有 join token(用户不在会中), 无法验签身份 —— 但删除是破坏性动作, 不能
-  // 因此放行。与单条录音删除的历史路径一致: 房间已消失(已结束会议)无从校验主持人,
-  // 放行但记审计(ActorKnown=0 如实标注); 这里不区分单个房间, 直接按"无可信身份"处理,
-  // 因为调用方(历史页)本就不持有任何房间的 token。
-  // 流程: 1) 验签身份(有则记审计 actor) -> 2) 转 gateway 级联删会议数据 -> 3) 用返回的
-  //       recordingIds 转 egress-ctl 删 MinIO 文件。两步都成功才算"整场删除完成"。
+  // 权限口径(2026-10 收紧, 之前这条通道对任何调用方放行、只把 ActorKnown=0 记进审计):
+  //   删一场 = 物理删掉转写/纪要正文/出席名单/查阅授权/问答留档 + MinIO 里的录音文件,
+  //   不可恢复。所以"谁删"必须是**可信身份**，且该场主持人只有一个人能删 ——
+  //   可信身份有两条来路: 会中的 join token, 或从门户进来的会话 Cookie(platformActor)。
+  //   两条都没有 → 401, 不再像以前那样"记一笔无主审计然后照删"。
+  //   管理员也不豁免: 产品口径就是"只有主持人"。
+  // 流程: 1) 认身份(401 闸门) -> 2) 转 gateway 级联删(主持人闸门在它的事务里)
+  //       -> 3) 用返回的 recordingIds 转 egress-ctl 删 MinIO 文件。
+  // 旧「历史会议」抽屉的批量删除走的就是这条通道, 因此它同样受此约束(浏览器会自动带上
+  // 门户 Cookie; 完全没有身份时删不掉, 提示改从平台的纪要管理库操作)。
   if (url.pathname === "/api/meetings/delete" && req.method === "POST") {
     const send = (code, obj) => {
       res.writeHead(code, { "Content-Type": "application/json" });
@@ -1624,18 +2204,40 @@ async function handleRequest(req, res) {
       .map((n) => Number(n))
       .filter((n) => Number.isFinite(n) && n > 0);
     if (!ids.length) return send(400, { error: "meetingIds is required" });
-    // 身份: 历史页通常无 token; 有则记真实 actor, 无则 ActorKnown=0(与单条录音删除同口径)
-    const who = await readIdentity(req);
+    // 「只有该场主持人能删」—— 身份在这里认(join token 或门户会话 Cookie 两条来路),
+    // 但**判定不在这里做**: 把 viewer/employeeId 一起交给 gateway, 由它在删除所在的同一个
+    // 事务里用 personMatch 复判(见 sqlServerStore.deleteMeetings)。在这里比一遍、那里再删
+    // 一遍的写法会留下竞态; 而"完全不在 SQL 里判、只信这里"又会让内部端点变成免检通道。
+    // 管理员不在豁免之列: 这条规则按产品口径就是"只有主持人"。
+    const actor = await platformActor(req);
+    if (!actor.viewer) {
+      return send(401, { error: "请先从门户进入平台（或删除时携带有效入会身份）：只有该场主持人能删除会议" });
+    }
     try {
-      // 1) 级联删会议数据(gateway 持久层)
+      // 1) 级联删会议数据(gateway 持久层, 主持人闸门在那边的 SQL 内)
       const r = await gwFetch(`${GATEWAY_HTTP}/meeting/delete`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ meetingIds: ids }),
+        body: JSON.stringify({ meetingIds: ids, actor: actor.viewer, actorEmployeeId: actor.employeeId ?? "" }),
         signal: AbortSignal.timeout(15000),
       });
       const d = await r.json().catch(() => ({}));
       if (!r.ok) return send(r.status === 503 ? 503 : 502, { error: d?.error ?? `gateway HTTP ${r.status}` });
+      const forbidden = Array.isArray(d.forbidden) ? d.forbidden.map(Number) : [];
+      // 一场都没删成且原因是"不是您主持的" —— 这才是真正的拒绝(403), 不能回 200 让前端
+      // 把"没删掉"当成成功而把行从列表里抹掉。
+      if (!Number(d.deleted) && forbidden.length) {
+        audit(req, {
+          action: "meeting.delete",
+          room: null,
+          target: `meeting:${forbidden.join(",")}`,
+          detail: `拒绝: 仅该场主持人可删(请求 ${ids.length} 场, 其中 ${forbidden.length} 场非本人主持)`,
+          result: "denied",
+          actor: actor.viewer,
+          actorKnown: true,
+        });
+        return send(403, { error: "只有该场主持人可以删除这场会议", forbidden });
+      }
       // 2) 删该场次名下的录音(含 MinIO 文件); 无录音则跳过
       let recResult = null;
       const recIds = Array.isArray(d.recordingIds) ? d.recordingIds : [];
@@ -1655,12 +2257,17 @@ async function handleRequest(req, res) {
         action: "meeting.delete",
         room: null,
         target: `meeting:${ids.join(",")}`,
-        detail: recIds.length
-          ? `删除 ${d.deleted} 场会议 + ${recIds.length} 段录音(egress 删 ${recResult?.deleted ?? 0} 条, 失败 ${recResult?.failed?.length ?? 0} 条)`
-          : `删除 ${d.deleted} 场会议(无录音)`,
+        detail: [
+          recIds.length
+            ? `删除 ${d.deleted} 场会议 + ${recIds.length} 段录音(egress 删 ${recResult?.deleted ?? 0} 条, 失败 ${recResult?.failed?.length ?? 0} 条)`
+            : `删除 ${d.deleted} 场会议(无录音)`,
+          // 部分成功也要留痕: 请求 3 场删掉 2 场这种事, 事后只按"成功"那条日志查是查不到的
+          ...(forbidden.length ? [`其中 ${forbidden.length} 场非本人主持未删: ${forbidden.join(",")}`] : []),
+          ...(Array.isArray(d.notFound) && d.notFound.length ? [`${d.notFound.length} 场不存在`] : []),
+        ].join("; "),
         result: "ok",
-        actor: who?.identity ?? null,
-        actorKnown: Boolean(who),
+        actor: actor.viewer,
+        actorKnown: true,
       });
       return send(200, { ...d, recordingResult: recResult });
     } catch (e) {
@@ -1711,17 +2318,26 @@ async function handleRequest(req, res) {
   // 总结看不见"这种无法解释的割裂。
   // 也刻意**不写审计**: 与问答态的 transcript-history 同理(见其注释), 高频只读浏览
   // 记进去只会把真正要查的那几条淹没; 发起问答本身已经有 qa.ask 一条。
+  //
+  // 可见性(2026-10-15 收紧): 问答是**个人数据** —— 只返回提问者本人的行, 同事即便能看
+  // 这场纪要也看不到彼此问过什么(与工作台「我的问答留档」同一口径)。身份取验签来路
+  // (join token / 门户会话), 认不出可信身份直接 401 —— 绝不能放行匿名, 否则拿
+  // ?meetingId= 挨个猜就把全公司的提问捞走了。带 actor 后 gateway 走按人过滤的分支
+  // (它另有"不传 actor=全场"的口径, 只供提问上下文注入这类服务端内部消费)。
   if (url.pathname === "/api/qa-history" && req.method === "GET") {
     const send = (code, obj) => {
       res.writeHead(code, { "Content-Type": "application/json" });
       res.end(JSON.stringify(obj));
     };
+    const actor = await platformActor(req).catch(() => null);
+    if (!actor?.viewer) return send(401, { error: "请先从门户进入平台（或携带入会身份）后查看问答留档" });
     const meetingId = String(url.searchParams.get("meetingId") ?? "").trim();
     const roomQ = String(url.searchParams.get("room") ?? "").trim();
     if (!/^\d+$/.test(meetingId) && !roomQ) return send(400, { error: "meetingId or room is required" });
-    const qs = /^\d+$/.test(meetingId)
+    const who = `actor=${encodeURIComponent(actor.viewer)}`;
+    const qs = (/^\d+$/.test(meetingId)
       ? `meetingId=${encodeURIComponent(meetingId)}`
-      : `room=${encodeURIComponent(roomQ)}`;
+      : `room=${encodeURIComponent(roomQ)}`) + `&${who}`;
     try {
       const r = await gwFetch(`${GATEWAY_HTTP}/qa?${qs}`, {
         signal: AbortSignal.timeout(8000),
@@ -1961,6 +2577,22 @@ async function handleRequest(req, res) {
     // 值得留痕(与导出同源)。身份在组装上下文之前就读好 —— 组装失败也要知道是谁在问。
     const who = await readIdentity(req);
 
+    /**
+     * 留档归属(actor)另算一条, 不直接复用上面的 `who`。
+     *
+     * `who` 只认 join token, 而 join token 是**入会**凭证: 会中必然有, 会后从平台进来的人必然没有。
+     * 可 MeetingQa.Actor 这个字段的真正用途是给**读侧**过滤 —— /api/qa-history 用 platformActor
+     * 认身份(门户会话 Cookie 优先、join token 兜底), 再把 actor= 下推给 gateway。写侧只认 join
+     * token 的话, 在平台「提问」页签问出的记录会以 ActorKnown=0 入库, 随即被读侧那条 actor 条件
+     * 滤掉, 表现为"答是答出来了, 但问答记录里永远没有它", 并且库里堆起一批谁也认领不走的孤儿行。
+     * 写与读必须用同一个身份口径, 所以这里按读侧的口径补认一次门户身份。
+     */
+    // 只在真要落库时才补认一次身份: 门户 Cookie 拿不到时会退化成再验一遍 join token,
+    // 那是白做的活 —— 而它排在流式第一个 token 之前, 会把"不落库"的历史页问答整体拖慢一截。
+    const qaActor = persist
+      ? who?.identity ?? (await platformActor(req).catch(() => null))?.viewer ?? null
+      : null;
+
     // ---- 取上下文(经 gateway /qa-context 一次取全) ----
     // speaker 必须在这里就交给 gateway: 过滤(以及 totalSegs/tailTotal 的分母)在 SQL
     // 侧做。先按全场取尾巴再自己筛, 会让「观点总结 · Alice」实际只覆盖她最后几句话,
@@ -2096,8 +2728,8 @@ async function handleRequest(req, res) {
             meetingId: ctx.meetingId ?? (meetingId || null),
             question,
             answer: answer.text,
-            actor: who?.identity ?? null,
-            actorKnown: Boolean(who),
+            actor: qaActor,
+            actorKnown: Boolean(qaActor),
             speakerFilter: speaker || null,
             contextSegs: answer.coverage.coveredSegs,
             totalSegs: answer.coverage.totalSegs,
@@ -2135,8 +2767,8 @@ async function handleRequest(req, res) {
           meetingId: ctx.meetingId ?? (meetingId || null),
           question,
           answer: answer.text,
-          actor: who?.identity ?? null,
-          actorKnown: Boolean(who),
+          actor: qaActor,
+          actorKnown: Boolean(qaActor),
           speakerFilter: speaker || null,
           contextSegs: answer.coverage.coveredSegs,
           totalSegs: answer.coverage.totalSegs,
@@ -2230,8 +2862,12 @@ async function handleRequest(req, res) {
     const meetingId = Number(payload.meetingId) || 0;
     const room = String(payload.room ?? "").trim();
     if (!code && !meetingId && !room) return send(400, { error: "code or meetingId is required" });
+    // source=manual 是给「批量回填历史纪要」的运维脚本用的: 只有 manual 才会把过长的旧背景
+    // 判为待压缩(见 compileMinuteInput 与 finishMinuteGen 的 manual+过长 条件)。散会即时触发
+    // 与兜底扫描都不带这个字段, 依旧走 auto —— 自动生成永远没资格覆盖人工填的背景。
+    const source = payload.source === "manual" ? "manual" : "auto";
 
-    const r = await runMinuteGeneration({ code, meetingId, room });
+    const r = await runMinuteGeneration({ code, meetingId, room, source });
     const preClaimFail = r.ok === false && (r.status === 400 || r.status === 404);
     return send(preClaimFail ? r.status : 200, r);
   }
@@ -3059,32 +3695,35 @@ const isOk = (s) => s >= 200 && s < 300;
 const normIdent = (v) => String(v ?? "").trim().toLowerCase();
 
 /**
- * 平台请求的可信身份。**只**从两个来源推导:
- *   - join token 验签出的 identity(会中/刚散会那段时间最准);
- *   - 门户身份快照(portalSessionGet, 生产嵌入模式下的常态)。
+ * 平台请求的可信身份。**只**从两个来源推导, 且有明确的优先级:
+ *   1) 门户身份快照(portalSessionGet) —— 服务端验签回来的 SSO 身份, 有它就用它;
+ *   2) join token 验签出的 identity —— 仅在**没有**门户会话时兜底(旧 /join 卡片
+ *      进来的用户等)。
+ * 为什么门户必须优先: join token 里的 identity 是"那场会入会时自报的显示名", 签发后
+ * 6h 内一直有效, 且前端离会后会保留(sessionStorage, 历史页验签归属要用)。不排优先级的
+ * 实际事故: 用户上午用测试名"Alice"开过会, 下午从门户带票进来(会话是真人魏楚洁),
+ * 平台每个请求都捎着 Alice 的 token → 工作台问候、"我主持的"、可见范围全体按 Alice 算,
+ * 真人的纪要一篇都看不见。自报名不可能比验签过的 SSO 快照更可信。
  * query 与 body 里的 viewer/isAdmin/operator/requester 一律不进这里 —— 见文件头。
  */
 async function platformActor(req) {
-  const id = await readIdentity(req);
-  let viewer = id?.identity ?? "";
+  let viewer = "";
   let alias = ""; // 同一自然人的另一个可信标识(门户的 userName / nickName 是两个值)
   let employeeId = ""; // 工号只有门户验签快照才给得出; join token 的 identity 只是自报姓名
-  let portalAdmin = false; // 兑票快照 roles 含 "admin" => 门户超级管理员(见 portalSessionPut)
   let source = "";
-  if (viewer) {
-    source = "token";
+  const snap = portalSessionGet(req);
+  if (snap) {
+    // nickName 优先: 门单(MinuteAttendee.Name)与 Meeting.Host 存的是入会时输入的
+    // 显示名, 拿登录号 userName 去比对会把真人判成"不在场" —— 那是最容易漏测的一种
+    // 权限错(表现为"我参加的会还要申请查阅")。
+    viewer = snap.nickName || snap.userName || "";
+    alias = snap.nickName ? snap.userName : "";
+    employeeId = snap.employeeId || "";
+    source = "portal";
   } else {
-    const snap = portalSessionGet(req);
-    if (snap) {
-      // nickName 优先: 门单(MinuteAttendee.Name)与 Meeting.Host 存的是入会时输入的
-      // 显示名, 拿登录号 userName 去比对会把真人判成"不在场" —— 那是最容易漏测的一种
-      // 权限错(表现为"我参加的会还要申请查阅")。
-      viewer = snap.nickName || snap.userName || "";
-      alias = snap.nickName ? snap.userName : "";
-      employeeId = snap.employeeId || "";
-      portalAdmin = (snap.roles ?? []).includes("admin");
-      source = "portal";
-    }
+    const id = await readIdentity(req);
+    viewer = id?.identity ?? "";
+    if (viewer) source = "token";
   }
   viewer = String(viewer).trim().slice(0, 128);
   const names = [viewer, alias].map(normIdent).filter(Boolean);
@@ -3092,9 +3731,21 @@ async function platformActor(req) {
     viewer: viewer || null,
     // 工号与 viewer 同性质(可信、不可自报), 缺席就是空 —— gateway 侧会回落姓名匹配
     employeeId: employeeId || null,
-    // 两条来路: 门户兑票 roles 含 admin(生产常态), 或姓名在 ADMIN_IDENTITIES 白名单
-    // (join token 来源没有角色可用)。名单为空且非门户超管 => 恒 false(fail-closed)
-    isAdmin: portalAdmin || (names.length > 0 && names.some((n) => ADMIN_IDENTITIES.includes(n))),
+    // 管理员**只有一条来路**: ADMIN_IDENTITIES 名单(与 viewer 及门户别名逐一比对, 均已归一)。
+    //
+    // 这里曾并着第二条"门户 roles 含 admin 即管理员"(portalAdminSnapshot 那套), 撤掉的理由:
+    //   1) 与本服务对外登记的契约冲突 —— .env.example 明写「留空 = 谁都不是管理员
+    //      (fail-closed)」, 理由是"给默认值的后果是多了一个没人知道的管理员"。跨体系自动
+    //      授权让那份配置不再说真话: 名单留空时线上其实仍有管理员, 只是不在任何配置里。
+    //   2) 权限语义不可跨系统平移。门户的 admin 管的是门户的用户/菜单/部门, 不天然等于
+    //      能处置全公司的会议内容 —— 尤其 vis=full 现在同时是**录音删除门槛**, 那条等价
+    //      等于把门户超管直升成"能删掉任意一场录音"的人, 破坏性且无从申诉。
+    //   3) 现实代价为零: 部署里 ADMIN_IDENTITIES 已含门户超管的登录号, 他要的"看全库"
+    //      通过名单一样拿到, 只是这个授予动作变得可见、可审计。
+    // 门户角色并没有被当成授权, 但仍**存**在快照里备查(它也不随 /api/platform/me 下发):
+    // 想给谁管理员, 就往名单里加一行并重启 —— 这正是契约设计的动作, 让它保持唯一入口。
+    // join token 来源没有角色可用, 也只能走这条名单(它本来就不该有别的后门)。
+    isAdmin: names.length > 0 && names.some((n) => ADMIN_IDENTITIES.includes(n)),
     source,
   };
 }
@@ -3262,7 +3913,7 @@ async function readPlatformBody(req, send) {
 
 // ---------------- shape*: gateway 列名 -> 前端契约 ----------------
 
-/** 公司字典: companyKey/description/bgColor -> key/desc/bg(前端 api.js 逐字在用) */
+/** 集团组织字典: companyKey/description/bgColor -> key/desc/bg(前端 api.js 逐字在用) */
 function shapeCompany(c) {
   return {
     key: c.companyKey ?? c.key ?? "",
@@ -3290,6 +3941,78 @@ function durationMinOf(startedAt, endedAt) {
   const e = endedAt == null ? NaN : new Date(endedAt).getTime();
   if (!Number.isFinite(s) || !Number.isFinite(e) || e < s) return 0;
   return Math.round((e - s) / 60000);
+}
+
+/** 摘掉一个对象上的 roomName(gateway 的 _mapMeeting / 明细行都带它), 其余字段原样透传。 */
+function stripRoomName(row) {
+  if (!row || typeof row !== "object") return row ?? null;
+  const { roomName, ...rest } = row;
+  return rest;
+}
+
+/**
+ * 录音行 -> 浏览器可见的行。
+ * roomName 不发(它就是入会门票); filePath 也不发 —— 它形如 `recordings/<房间名>/<时间戳>-<人>.mp3`,
+ * 只删 roomName 等于把房间名藏在路径里照样发出去。两者换成一个 playable 布尔:
+ * 浏览器要试听是按 id 走 /api/recordings/:id/url, 拿着路径本身既没用也不该拿。
+ * downloadUrl 一并剥: 上游支持 ?withUrl=1 逐条签好地址, 那是内部/运维旋钮(转发时已删该参数,
+ * 这里再兜一层, 免得哪天有人从别的口子把 withUrl 带回来)。
+ */
+function stripRecordingTicket(r) {
+  if (!r || typeof r !== "object") return r;
+  const { roomName, filePath, downloadUrl, ...rest } = r;
+  return { ...rest, playable: String(r.status ?? "") === "completed" && Boolean(filePath) };
+}
+
+/**
+ * 录音只读接口(list / url)的响应裁剪。解析不出预期结构时返回 null, 由调用方原样透传
+ * —— 与其把一个看不懂的响应拍平成空列表(前端会显示"本场没有录音", 于是故障被伪装成
+ * 正常空态), 不如把原文发出去让它在控制台里报错。
+ *
+ * @param {"list" | "url"} kind
+ * @returns {string | null} 裁剪后的 JSON 文本
+ */
+function shapeRecordingRead(kind, text) {
+  let data;
+  try { data = JSON.parse(text); } catch { return null; }
+  if (!data || typeof data !== "object") return null;
+  if (kind === "list") {
+    if (!Array.isArray(data.recordings)) return null;
+    return JSON.stringify({ ...data, recordings: data.recordings.map(stripRecordingTicket) });
+  }
+  if (typeof data.url !== "string") return null;
+  // 试听响应里唯一要摘的是 filePath —— 它内含房间名; url/id/status/ttlSec 正是播放器要用的。
+  const { filePath, ...rest } = data;
+  return JSON.stringify(rest);
+}
+
+/**
+ * 历史列表行 -> 下发给浏览器的行: 把「门票」与内部存储路径摘掉。
+ *
+ * 房间名就是入会地址, 所以它和 join token 是同一类东西 —— 谁拿到就能试着进。列表页
+ * 既不需要显示它, 也不需要拿它去取任何东西(录音试听按 id 签、抽屉里的转写/问答/聊天
+ * 按 meetingId 取), 于是这里一律不发。gateway 侧保持原样: 它是内网层, 收口只做在这一层。
+ *
+ * orphan 行的 RowKey 是 `room:<房间名>`, 不改写就等于把房间名换个字段名又发一遍;
+ * 换成稳定摘要(同房间恒等, 前端拿它做 React key 与抽屉定位, 不解析其内容)。
+ */
+function stripHistoryTicket(row) {
+  if (!row || typeof row !== "object") return row;
+  const out = { ...stripRoomName(row) };
+  if (typeof row.key === "string" && row.key.startsWith("room:")) {
+    out.key = `orphan:${createHmac("sha256", API_SECRET).update(row.key.slice(5)).digest("hex").slice(0, 16)}`;
+  }
+  if (Array.isArray(row.recordings)) {
+    // filePath 是对象存储里的内部路径, 对浏览器毫无用处(签名按 id 走), 而且它**按房间名
+    // 分目录**(recordings/<房名>/<时间戳>-<人>.mp3) —— 只删 roomName 等于把房名藏在路径里
+    // 照样发出去。摘掉路径的同时必须把"这条能不能播"替出来, 否则整列录音变灰。
+    out.recordings = row.recordings.map((r) => {
+      if (!r || typeof r !== "object") return r;
+      const { roomName, filePath, ...rest } = r;
+      return { ...rest, playable: String(r.status ?? "") === "completed" && Boolean(filePath) };
+    });
+  }
+  return out;
 }
 
 /**
@@ -3326,8 +4049,17 @@ function shapeMinuteRow(row, actor, mineIds) {
       ? row.attendees.map((a) => ({ name: a?.name ?? "", role: a?.role === "host" ? "host" : "attendee" }))
       : null,
     myRole,
+    // "这行是我主持的": gateway 在列表 SQL 里用 personMatch(姓名+工号双路)算好(见
+    // sqlServerStore.buildMinuteScopeSql 的 IsHost)。管理库据此画删除按钮。不复用
+    // myRole —— 它按姓名单路比对口径较旧, 而删除闸门在 SQL 里复判的正是 IsHost 这套。
+    isHost: row.isHost === true,
     transcriptCount: Number(row.transcriptCount) || 0,
     audioSec: Number(row.audioSec) || 0,
+    // 录音段数: 会中反复开关「语音转文字」会在 Recording 里留下多行。gateway 用与 audioSec
+    // **同一条归属谓词**算出这个数(见 sqlServerStore.minuteRecordingScopeSql), 所以
+    // "0 秒却有 3 段"这种自相矛盾的行不可能出现。列表页据此直说"分 N 段录制", 不再拿
+    // audioSec 与会议时长的比值去猜段数(那套反推在多次开关时给出的文案是错的)。
+    recCount: Number(row.recCount) || 0,
     qaCount: Number(row.qaCount) || 0,
     summary: row.aiSummary ?? null,
     keywords: Array.isArray(row.keywords) ? row.keywords : [],
@@ -3336,7 +4068,11 @@ function shapeMinuteRow(row, actor, mineIds) {
     // —— 以下为详情页/后续页面要用的稳定标识(前端按需取, 不参与现有渲染) ——
     meetingId: row.meetingId ?? null,
     minuteId: row.minuteId ?? null,
-    roomName: row.roomName ?? null,
+    // 房间名 = 入会门票, 只在 full 时下发(见 admissionOfJoin 的说明)。
+    // 曾经这里是裸透传: 于是"扫一眼纪要库列表"就能拿到别人正在开的会议室地址。
+    // 界面不展示它(列表标题刻意不回退房间名、详情 meta 行隐藏归属), 所以收掉零副作用,
+    // 唯一使用者是「加入会议」的编号兑换 —— 它已改走 join-ticket。
+    roomName: full ? row.roomName ?? null : null,
     endedAt: row.endedAt ?? null,
     status: row.status ?? null,
     host: row.host ?? null,
@@ -3527,10 +4263,10 @@ async function buildPlatformStats(actor, sp) {
     visibleFull += await countFullBeyondFirstPage(actor, sp, visibleR.data, items.length);
   }
 
-  // 分布图的颜色只存在于字典里(聚合结果只有 key/name/count), 而"未确认分区"这一栏
+  // 分布图的颜色只存在于字典里(聚合结果只有 key/name/count), 而"未确认集团组织"这一栏
   // 在 gateway 侧是被 GROUP BY 出来的**空串行**(CompanyKey IS NULL, 存量会议全落在这里):
-  // 它必须拿中性色而不是任何一家公司的颜色 —— 上色成某家的颜色, 图上就会出现"这家
-  // 公司有一坨没人认领的会", 那是会让人去追问的假信号。
+  // 它必须拿中性色而不是任何一家组织的颜色 —— 上色成某家的颜色, 图上就会出现"这家
+  // 组织有一坨没人认领的会", 那是会让人去追问的假信号。
   const companyColor = dictColorMap(companiesR, "companies", "companyKey");
   const categoryColor = dictColorMap(categoriesR, "categories", "categoryKey");
   if (!isOk(companiesR.status)) degraded.push(`byCompany-color(HTTP ${companiesR.status})`);
@@ -3636,6 +4372,10 @@ async function countFullBeyondFirstPage(actor, sp, firstPageData, firstPageRows)
  * 允许 img 就等于允许一个带外请求(阅读者是谁, 一次 1x1 的 src 就回传了)。
  */
 const MINUTE_ALLOWED_TAGS = new Set(["p", "h4", "ul", "li", "strong", "span"]);
+// span 只放行这些 class: hl=AI 标的关键数字/结论; fs-lg/fs-sm=正文行内编辑的加大/减小字号
+// (2026-10-15 随工具栏加入)。必须枚举而不是"任意 class 都留": 正文里能带任意 class 名,
+// 等于允许内容方反向劫持前端以后新增的任何样式类。
+const MINUTE_SPAN_CLASSES = new Set(["hl", "fs-lg", "fs-sm"]);
 /** 整段(含内容)丢弃的标签: 只剥标签会把代码变成"看得见的正文" */
 const MINUTE_STRIP_WITH_CONTENT = "script|style|iframe|object|embed|link|meta|svg|math|form|input|button|template";
 
@@ -3649,7 +4389,8 @@ function escapeTextNode(s) {
  * 依赖, 为一个"已知形状的骨架"引整套 DOM(还要赌它的宽松模式不被畸形输入绕过)不划算。
  *
  * 立场是**默认丢弃**: 认不出的标签一律只保留其文本内容, 属性一律不带过(唯一例外是
- * span 的 class, 且取值只能是 hl)。模型被注入后刷出 <img onerror=...> 也只是少个标签。
+ * span 的 class, 且取值只能是 MINUTE_SPAN_CLASSES 名单内)。模型被注入后刷出
+ * <img onerror=...> 也只是少个标签。
  *
  * 三条容易漏的真实坑, 都在这份实现里:
  *   1) 注释与 CDATA 先整段删 —— <!-- --><script> 这类历史绕过全靠这一步;
@@ -3706,11 +4447,11 @@ function sanitizeMinuteHtml(raw) {
     } else if (name === "span") {
       const cls = /\bclass\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(m[2] ?? "");
       const v = (cls?.[1] ?? cls?.[2] ?? cls?.[3] ?? "").trim().toLowerCase();
-      if (v !== "hl") continue; // 没有 hl 的 span 不带任何语义, 连标签一起丢
+      if (!MINUTE_SPAN_CLASSES.has(v)) continue; // 名单外的 span 不带任何语义, 连标签一起丢
       // 必须把 class 一起放行: 提示词就是让模型用 <span class="hl"> 标关键数字/结论,
       // 前端按 .hl 上底色。这里若退化成裸 <span>, 清洗"通过"了但高亮全丢,
       // 表现是"纪要里那些重点一个都没标出来", 而内容看起来完全正常 —— 没人会怀疑清洗层。
-      out.push('<span class="hl">');
+      out.push(`<span class="${v}">`);
       stack.push(name);
       if (selfClosed) closeTop(name);
       continue;
@@ -3767,13 +4508,14 @@ JSON 结构：
 {
   "content": "纪要正文，HTML",
   "aiSummary": "一句话摘要，不超过 80 字，纯文本，不要出现标签",
-  "background": "会议背景，1 句",
+  "background": "会议背景，两句话以内",
   "keywords": ["关键词", "……"]
 }
 
-content 只写纪要内容本身，最多两个小节，各以一个 <h4> 开头，确实没有内容的小节整节省略：
-<h4>结论与待办</h4><ul><li>每条一句话，写"定了什么"或"谁做什么（期限）"，不写"讨论了"</li></ul>
-<h4>讨论要点</h4><ul><li>每个议题一条，每条不超过 40 字，只留有信息量的过程结论</li></ul>
+content 是纪要唯一正文，**所有条目的文字合计尽量不超过 150 字**(小标题不计)。最多两个小节，各以一个 <h4> 开头，确实没有内容的小节整节省略：
+<h4>结论与待办</h4><ul><li>至多 5 条，每条一句话(不超过 20 字)，写"定了什么"或"谁做什么（期限）"，不写"讨论了"</li></ul>
+<h4>讨论要点</h4><ul><li>至多 3 条，每条不超过 20 字，只留有信息量的过程结论</li></ul>
+装不下时**删条目**，而不是把每条写长：会议越长、议题越多，越只保留全局性的结论，单点技术细节与重复表述一律不写。
 不要写"会议概况"这类小节(时间、主持人、参会人已有台账)，也不要写"其他/风险/下次安排"这类兜底小节。
 
 HTML 白名单：只允许 <p> <h4> <ul> <li> <strong> 与 <span class="hl">(hl 只用来标关键数字、日期、结论)。
@@ -3783,9 +4525,25 @@ HTML 白名单：只允许 <p> <h4> <ul> <li> <strong> 与 <span class="hl">(hl 
 1. 只写输入里实际出现的事实。人名、数字、日期、型号一律照原文，不得推断、补全或换算。
 2. 没达成的事不能进"结论与待办"；"再看看""回头同步"这类直接不写。
 3. 转写来自实时语音识别，有断句破碎与同音错字：可以顺句，不能改义。拿不准的专有名词保留原文。
-4. keywords 取 3-6 个，每个不超过 12 字，是这篇纪要的主题词(项目名、器件名、议题类别)，不是"会议/讨论"这类空词。
-5. background：输入里【会议背景】已有内容时**原样返回那句话**(不要改写、不要扩写)；标注为"空"时才按会议内容补写一句。
-6. 不复述原话、不写"讨论热烈/一致同意/圆满成功"这类无信息量的话。content 全文控制在 400 字以内，能短则短。`;
+4. keywords 至多 3 个，每个不超过 12 字，是这篇纪要的主题词(项目名、器件名、议题类别)，不是"会议/讨论"这类空词。
+   转写由语音识别生成，专名里混着同音错听词：keywords 只收你**确信含义正确**的词 —— 与上方术语表能对上、
+   或上下文里反复印证过的。拿不准的词宁缺毋滥直接不收(少给一两个没有任何问题)，
+   更不许把疑似错听词自行"修正"成别的词再收进来。
+5. background：输入里【会议背景】已有内容时**原样返回那句话**(不要改写、不要扩写)；
+   标注为"空"或"旧稿过长已废弃"时，按会议内容另写新背景 —— **两句话以内**，只概括议题与目的，
+   不复述结论细节(那是正文的事)、不罗列决策内容。
+6. 不复述原话、不写"讨论热烈/一致同意/圆满成功"这类无信息量的话；同一件事不能既进
+   "结论与待办"又进"讨论要点"。字数按 content 那条预算执行：转写原文短就写得更短，
+   原文长、议题多可以略多写一两条，但不能成倍超出去。`;
+
+/**
+ * 背景是否「旧长文」: 句末标点 >2 个, 或整段 >100 字。
+ * 2 句以内的正常背景都不会命中; 命中即按"该被压缩"处理(判取材与判回写共用同一口径)。
+ */
+function bgIsOverlong(s) {
+  const t = String(s ?? "");
+  return (t.match(/[。！？；]/g) || []).length > 2 || t.length > 100;
+}
 
 /** 取该场的转写原文(只留链路A: 链路B 是 AEC 对照用的 Fake, 混进来就是假发言) */
 async function fetchTranscriptForGen({ meetingId, room }) {
@@ -3814,7 +4572,7 @@ async function fetchTranscriptForGen({ meetingId, room }) {
  * 问答超预算可以退回"只用摘要 + 最近原文"并如实标注覆盖范围(用户能据此判断答案偏在哪),
  * 而纪要少了一半内容却标着"生成成功", 事后没人看得出来 —— 所以块数超上限直接判失败。
  */
-async function compileMinuteInput({ code, meetingId, meta, segments, summaries, decisions, todos, deadlineAt }) {
+async function compileMinuteInput({ code, meetingId, meta, segments, summaries, decisions, todos, deadlineAt, source = "auto" }) {
   const tail = (v) => (Date.now() > v ? "生成超时(已达本轮硬截止), 提前终止取材" : "取材失败");
   const facts = [
     `【档案号】${code || "(未编号)"}`,
@@ -3822,7 +4580,7 @@ async function compileMinuteInput({ code, meetingId, meta, segments, summaries, 
     meta.roomName ? `【房间名】${meta.roomName}` : "",
     `【开始时间】${meta.startedAt || "未知"}`,
     meta.endedAt ? `【结束时间】${meta.endedAt}` : "【结束时间】未结束",
-    meta.companyName ? `【归属公司】${meta.companyName}` : "",
+    meta.companyName ? `【归属集团组织】${meta.companyName}` : "",
     meta.categoryName ? `【会议类别】${meta.categoryName}` : "",
     meta.host ? `【主持人】${meta.host}` : "",
     meta.attendees?.length
@@ -3832,7 +4590,10 @@ async function compileMinuteInput({ code, meetingId, meta, segments, summaries, 
     meta.location ? `【地点】${meta.location}` : "",
     meta.recorder ? `【记录人】${meta.recorder}` : "",
     meta.background
-      ? `【会议背景】${meta.background}`
+      ? (source === "manual" && bgIsOverlong(meta.background)
+        // 不给模型照抄的机会: 旧长文直接不进输入, 要求按内容重写(回写侧 manual+过长 会覆盖旧值)
+        ? "【会议背景】(旧稿过长已废弃: 请据会议内容另写至多 2 句的新背景)"
+        : `【会议背景】${meta.background}`)
       : "【会议背景】(空)",
   ].filter(Boolean).join("\n");
 
@@ -3887,8 +4648,11 @@ async function compileMinuteInput({ code, meetingId, meta, segments, summaries, 
  * @returns {Promise<object>} 交给 /internal/generate-minute 与「重新生成」两条调用路径共用,
  *   保证"散会自动触发"与"人工点重新生成"跑的是**同一份**代码(两套必然漂开: 历史上
  *   自动出稿能看、手动重生成把 HTML 洗坏那类事故就是这么来的)。
+ * @param {"auto"|"manual"} source "manual"=用户点「重新生成」。唯一允许它改写既有
+ *   长背景的理由: 提示词要求背景至多 2 句, 旧稿的长段落只有人工重生成时模型才会
+ *   给出压缩版; 散会自动触发依旧不碰(人工填写的背景 AI 没有资格覆盖)。
  */
-async function runMinuteGeneration({ code, meetingId, room }) {
+async function runMinuteGeneration({ code, meetingId, room, source = "auto" }) {
   const key = String(code ?? "").trim() || String(meetingId ?? "").trim();
   if (!key) return { ok: false, status: 400, error: "code or meetingId is required" };
 
@@ -3964,6 +4728,7 @@ async function runMinuteGeneration({ code, meetingId, room }) {
       decisions: Array.isArray(aiR.data?.decisions) ? aiR.data.decisions : [],
       todos: Array.isArray(aiR.data?.todos) ? aiR.data.todos : [],
       deadlineAt,
+      source,
     });
 
     // ---- 3) 一次 LLM 调用产出多件套(沿用 /internal/summarize 的立场: 同一批内容
@@ -3994,7 +4759,7 @@ async function runMinuteGeneration({ code, meetingId, room }) {
     const keywords = (Array.isArray(parsed.obj.keywords) ? parsed.obj.keywords : [])
       .map((k) => String(k ?? "").trim().slice(0, 40))
       .filter(Boolean)
-      .slice(0, 6);
+      .slice(0, 3); // 与提示词第 4 条同一口径: 模型多给了也硬截到 3
     const wrote = await gwPlatform(`/minute/${probe}/gen-result`, {
       method: "POST",
       body: { ok: true, content, aiSummary: aiSummary || undefined, keywords },
@@ -4003,15 +4768,23 @@ async function runMinuteGeneration({ code, meetingId, room }) {
     if (!isOk(wrote.status) || wrote.data?.ok === false) {
       throw Object.assign(new Error(wrote.data?.error ?? `正文回写失败 HTTP ${wrote.status}`), { status: 503 });
     }
-    // background 只在原本为空时补写: updateMinuteContent 对"传了的列"才 SET,
-    // 而记录人手工填过的背景属于人工判断, 一次自动生成没有资格覆盖它。
+    // background 两种情况才写: ① 原本为空(补写); ② 手动重新生成且旧稿过长(压缩覆盖)。
+    // 记录人手工填的 1-2 句背景属于人工判断, 自动生成没有资格改写它。
     const bg = String(parsed.obj.background ?? "").trim().slice(0, 1000);
-    if (!meta.background && bg) {
-      await gwPlatform(`/minute/${probe}`, {
+    const writeBg = Boolean(bg && (!meta.background || (source === "manual" && bgIsOverlong(meta.background))));
+    if (writeBg) {
+      const bgPut = await gwPlatform(`/minute/${probe}`, {
         method: "PUT",
         body: { background: bg, updatedBy: "ai-generate" },
         timeout: 8000,
       });
+      // 与合并名单同款: 背景是附属信息, 失败不回滚正文, 但必须留痕 ——
+      // 没有这行日志时"背景压缩没生效"只能靠肉眼比对生产数据来定位(已踩过)。
+      if (!isOk(bgPut.status)) {
+        console.warn(`[minute-gen] code=${realCode} 背景回写失败(正文已落库): HTTP ${bgPut.status} ${bgPut.data?.error ?? ""}`);
+      }
+    } else if (source === "manual" && meta.background) {
+      console.log(`[minute-gen] code=${realCode} 背景保持原样: 模型给${bg ? `${bg.length}字` : "空"}, 原${String(meta.background).length}字(未过长或模型未产出)`);
     }
     // 名单合并(把该场实际入会过的采集端并进门单): 门单是权限判定的基准集合,
     // 漏一个真人的代价是"他读不到自己参加的会"。失败不影响正文, 只打日志。
@@ -4064,7 +4837,7 @@ async function runMinuteGeneration({ code, meetingId, room }) {
 const PLATFORM_QA_SYSTEM_PROMPT = `你是企业会议纪要库的检索问答助手。输入是按问题召回的若干篇纪要(或其摘要/片段)，请只依据这些材料回答。
 
 要求：
-1. 每条结论后面标注来源档案号，形如「(JY-TK-202609-018)」；材料里没有依据的话不要编。
+1. 每条结论后面标注来源档案号，形如「(SL-20261015-874d95e1)」；材料里没有依据的话不要编。
 2. 材料之间结论冲突时，把两边的说法与各自的档案号都列出来，并说明以较新的一场为准需要额外确认。
 3. 材料里没有提到、或某篇被标注为「仅目录」而没有正文时，明确说这部分材料缺失 —— 说不知道比编一个答案有用。
 4. 用 Markdown 组织答案(小标题 + 列表)，控制在 600 字以内，不复述整段材料。
@@ -4289,6 +5062,75 @@ async function handlePlatform(req, res, url) {
     return send(200, built.stats);
   }
 
+  // ---- 入会凭证(邀请链接 / 编号换门票) ----
+  //   POST /api/platform/rooms/:room/invite        -> 200 {room,invite,expiresIn}
+  //   POST /api/platform/minutes/:code/join-ticket -> 200 {room,invite,expiresIn}
+  //
+  // 这两个端点是"前端不再经手门票"的落点: 浏览器过去靠**列表里的 roomName**入会, 于是
+  // 一次目录浏览就把门票摊开给全体登录用户。现在房间名只能从这两条**带权限判定**的路
+  // 换出来, 且换的同时附上一枚邀请凭证 —— 后续 /api/token 因此能凭凭证放行, 不必再猜
+  // 请求者的身份归属。
+  //
+  // 为什么邀请权比入会权宽(vis=full 而不是"仅主持人"): 名单内的参会者拉自己组里的人进来
+  // 是常态, 而"必须由主持人转发"会把链接卡在一个人的剪贴板里。代价可控: full 的人本来
+  // 就能进这间房, 他放进来的人还会以 invite=xxx 的身份留在审计里。
+  if (p.startsWith("/api/platform/rooms/") && p.endsWith("/invite") && method === "POST") {
+    if (!needActor()) return;
+    const room = decodeURIComponent(p.slice("/api/platform/rooms/".length, -"/invite".length))
+      .replace(/[^\w.\-]/g, "")
+      .slice(0, 128);
+    if (!room) return send(400, { error: "room is required" });
+    const acc = await roomAccessOf(room, actor);
+    // 台账不可用时不签: 邀请凭证等于"发门票", 判不准归属就不发 —— 与入会侧的降级方向
+    // 刻意相反(那边少挡会误伤真人开不了会, 这边多放会主动扩大准入面)。
+    if (acc.state !== "ok") {
+      return send(503, { error: "暂时无法校验会议归属, 请稍后重试" });
+    }
+    const a = acc.access ?? {};
+    // 只在"这个房间已有场次"时要求 full: 全新房间(台账里没有行)放行, 否则发起人连自己
+    // 要开的会都邀请不了。而**正在开却还没建档**的场次也在这里被挡住 —— 它的 vis 是
+    // meta(没有 Minute 行可比名单), 若按"仅 minuteExists 才判"就等于任何登录用户都能替
+    // 别人的进行中会议发门票; 房主不受影响, 因为 minuteVisExpr 认 m.Host => full。
+    if (a.found && a.vis !== "full") {
+      return send(403, { error: "仅该会议的参会成员可以生成邀请链接" });
+    }
+    const invite = issueInvite(room, actor.viewer);
+    audit(req, { action: "invite.issue", room, actor: actor.viewer, actorKnown: true, detail: `ttl=${INVITE_TTL_SEC}s` });
+    return send(200, { room, invite, expiresIn: INVITE_TTL_SEC });
+  }
+
+  // 「加入会议」输编号: 服务端把 编号 -> 房间 这一步吃掉, 并且只有本来就能进的人才换得出票。
+  // 换不出票时的话术刻意分两种: 涉密(none)与不存在同形(不确认存在), 普通会(meta)才提示去要链接。
+  if (p.match(/^\/api\/platform\/minutes\/[^/]+\/join-ticket$/) && method === "POST") {
+    if (!needActor()) return;
+    const code = decodeURIComponent(p.split("/")[4]).replace(/[^\w.\-]/g, "").slice(0, 64);
+    const d = await gwPlatform(`/minute/${encodeURIComponent(code)}?${platformQs(actor, sp, {}).toString()}`, { timeout: 8000 });
+    if (!isOk(d.status)) return replyUpstream(send, d);
+    if (d.data?.vis !== "full") {
+      audit(req, { action: "join.deny", room: null, target: code, actor: actor.viewer, detail: "join-ticket vis!=full", result: "denied" });
+      return send(403, {
+        error:
+          d.data?.vis === "none"
+            ? `未找到会议编号 ${code}`
+            : "该会议未对你开放，请向主持人索取邀请链接",
+      });
+    }
+    const room = String(d.data?.roomName ?? "").trim();
+    if (!room) return send(404, { error: `会议编号 ${code} 还没有对应的会议室(会议尚未开始或已结束)` });
+    // 已散场的会不发票: 票等于"放行重开那间房", 往一场已归档的会的房间里再开一路录音是
+    // 污染档案, 不是走错了门。判据取台账的 Meeting.Status —— 原先这一步在前端读详情字段
+    // 自己判, 于是"能不能加入"同时由服务端权限与客户端两个来源决定。
+    if (String(d.data?.status ?? "").toLowerCase() === "ended") {
+      return send(409, {
+        error: `会议编号 ${code} 的这场会已于 ${String(d.data?.endedAt ?? "").slice(0, 16)} 结束，请到纪要库回看`,
+        endedAt: d.data?.endedAt ?? null,
+      });
+    }
+    const invite = issueInvite(room, actor.viewer);
+    audit(req, { action: "invite.issue", room, target: code, actor: actor.viewer, actorKnown: true, detail: "via=join-ticket" });
+    return send(200, { room, invite, expiresIn: INVITE_TTL_SEC });
+  }
+
   // ---- 纪要列表 ----
   if (p === "/api/platform/minutes" && method === "GET") {
     // 左边的键是 **gateway 的参数名**, 右边读的是**对外的正名**(见 spFilter):
@@ -4418,10 +5260,15 @@ async function handlePlatform(req, res, url) {
           actorKnown: Boolean(actor.viewer),
         });
       }
+      // 房间名 = 入会门票, 与列表同源收口(见 shapeMinuteRow 的 roomName): meta 行只给目录,
+      // 不给"走进那间会议室的地址"。上面那段 none 的注释里"房间名照样返回"从此不再成立。
+      const masked = d.vis !== "full";
+      const minute = { ...d, durationMin: durationMinOf(d.startedAt, d.endedAt), hostName: d.host ?? null };
+      if (masked) minute.roomName = null;
       return send(200, {
-        minute: { ...d, durationMin: durationMinOf(d.startedAt, d.endedAt), hostName: d.host ?? null },
+        minute,
         vis: d.vis ?? "meta",
-        contentMasked: d.vis !== "full",
+        contentMasked: masked,
       });
     }
     if (method === "PUT") {
@@ -4497,7 +5344,7 @@ async function handlePlatform(req, res, url) {
     // 抢占在 runMinuteGeneration 内部完成, 抢不到就是 {skipped:true, claimed:false}。
     // 对浏览器同样回 200 而不是 409: 见 gateway gen-claim 的注释 —— 把"别人正在生成"
     // 报成错误, 前端就会重试, 而重试的正是刚让开的那个任务(结果是两个人抢同一篇, 白烧两份 LLM)。
-    const gen = runMinuteGeneration({ code: mine.data?.code ?? code, meetingId: mine.data?.meetingId ?? null, room: mine.data?.roomName ?? "" });
+    const gen = runMinuteGeneration({ code: mine.data?.code ?? code, meetingId: mine.data?.meetingId ?? null, room: mine.data?.roomName ?? "", source: "manual" });
     const raced = await Promise.race([
       gen,
       new Promise((r) => setTimeout(() => r(null), MINUTE_GEN_WAIT_MS)),

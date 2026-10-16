@@ -10,6 +10,8 @@
 //
 // 与旧版差异: 特权接口不再接受 body 里自报的 caller, 一律要求 Authorization: Bearer <join token>
 // (identity 取自 JWT sub)。因此本测试先经 /api/token 拿真实令牌, 再带着令牌调用。
+// /api/token 已带准入判定: 本脚本用随机房名 + 自报 identity, 靠内部令牌走旁路(见该 lib 注释)
+import "../../../tests/lib/internal-auth.mjs";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";

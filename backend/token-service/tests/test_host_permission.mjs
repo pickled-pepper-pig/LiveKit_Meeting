@@ -8,6 +8,8 @@
 //
 // 用法: node backend/token-service/tests/test_host_permission.mjs
 // 前置: livekit-server(18880) + token-service(18890) 已启动
+// /api/token 已带准入判定: 本脚本用随机房名 + 自报 identity, 靠内部令牌走旁路(见该 lib 注释)
+import "../../../tests/lib/internal-auth.mjs";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -120,25 +122,42 @@ try {
   ok("越权调用未改动房间状态(无 ended)", metaAfterAbuse.ended !== true && metaAfterAbuse.host === "Host",
     JSON.stringify(metaAfterAbuse));
 
-  // 录制启停**不在**主持人权限之列: 它是"每人一路"的私有操作(录的是本人本就能
-  // 实时听到的整场混音), 不影响他人 -> 全员可操作。这里用带 caller=Host 的 guest
-  // 令牌发请求, 验的是本文件不变式 2 的另一半: 落库 operator 取验签身份(Guest),
-  // 自报的 caller(Host) 无效。无令牌仍必须 401。
+  // ---- 2b. 录音: 会议级资产, 启停权归主持人(2026-10 改) ----
+  // 旧口径是"每人一路、全员可自录", 故当年这里断言的恰好相反(Guest 启录 200)。
+  // 现在录音跟随**会议级** AI 转写开关自动启停, 一次启停影响全场 -> 必须只有主持人算数:
+  //   * 手动启停端点仍保留(运维/兜底), 但普通成员 403、无凭据 401;
+  //   * 落库 operator 取验签身份, 自报 caller 无效(本文件不变式 2 的另一半);
+  //   * 会中一律禁止删除本场录音。
   r = await call("POST", "/api/recording/start", { room: ROOM, caller: "Host" }, guestToken);
-  ok("Guest 令牌启动录制 -> 200(全员可录)", r.status === 200, `status=${r.status} ${r.json.error || ""}`);
-  const guestRecId = r.json.id;
-  // 必须在 stop 之前取列表: 无令牌 GET 才回全量(带令牌会按 operator 过滤),
-  // 而本文件要验的正是"别人那一路的归属列落成了什么"。
-  // 走 18890 同源入口而非直连 18889: 本文件不加载 .env, 没有 INTERNAL_TOKEN。
-  const guestRow = ((await call("GET", `/api/recordings?room=${ROOM}`)).json.recordings ?? [])
-    .find((x) => x.id === guestRecId);
-  ok("落库 operator=Guest(自报 caller=Host 无效)", guestRow?.operator === "Guest",
-    `operator=${guestRow?.operator}`);
-  if (guestRecId) await call("POST", "/api/recording/stop", { room: ROOM }, guestToken);
-  // 等 egress_ended 落定再开主持人那一路, 避免两路 RoomComposite 抢同一个 egress worker
-  await sleep(3000);
+  ok("Guest 令牌启动录制 -> 403(仅主持人可动全场录音)", r.status === 403, `status=${r.status} ${r.json.error || ""}`);
   r = await call("POST", "/api/recording/start", { room: ROOM });
   ok("无令牌启动录制 -> 401", r.status === 401, `status=${r.status} ${r.json.error || ""}`);
+
+  r = await call("POST", "/api/recording/start", { room: ROOM, caller: "SomeoneElse" }, hostToken);
+  ok("主持人启动录制 -> 200", r.status === 200, `status=${r.status} ${r.json.error || ""}`);
+  const hostRecId = r.json.id;
+  // 走 18890 同源入口而非直连 18889: 本文件不加载 .env, 没有 INTERNAL_TOKEN。
+  // 无令牌 GET 现在**照样**回全量 —— 本场录音全员可见, 不再按 operator 过滤。
+  const hostRow = ((await call("GET", `/api/recordings?room=${ROOM}`)).json.recordings ?? [])
+    .find((x) => x.id === hostRecId);
+  ok("落库 operator=Host(自报 caller=SomeoneElse 无效)", hostRow?.operator === "Host",
+    `operator=${hostRow?.operator}`);
+
+  r = await call("DELETE", `/api/recordings/${hostRecId}?room=${ROOM}`, undefined, hostToken);
+  ok("会议进行中删除录音 -> 403", r.status === 403, `status=${r.status} ${r.json.error || ""}`);
+
+  // ---- 2c. 转写开关 → 录音联动: 只有主持人的开关会驱动录音 ----
+  // 这里不断言 recording.ok(本文件前置没起 egress-ctl/MinIO 时它可能为 false),
+  // 只锁住"该不该触发"这半边权限: 响应里出现 recording 字段 = 服务端去驱动了录音。
+  r = await call("POST", "/api/room-state", { room: ROOM, aiTranscribe: true }, guestToken);
+  ok("Guest 改转写开关 -> 开关本身可广播但不动录音", r.status === 200 && r.json.recording === undefined,
+    JSON.stringify({ s: r.status, rec: r.json.recording }));
+  r = await call("POST", "/api/room-state", { room: ROOM, aiTranscribe: true }, hostToken);
+  ok("主持人开转写 -> 服务端联动录音(响应回传 recording)", r.status === 200 && !!r.json.recording,
+    JSON.stringify(r.json.recording));
+  // 关掉转写 = 停录, 且幂等重开不该冒出第二路(reuseActive)
+  await call("POST", "/api/room-state", { room: ROOM, aiTranscribe: false }, hostToken);
+  await sleep(3000); // 等 egress_ended 落定, 避免下一路 RoomComposite 抢同一个 egress worker
 
   // ---- 3. 主持人正常路径仍然可用 ----
   r = await call("POST", "/api/moderate", { room: ROOM, target: "Guest", muteAudio: true }, hostToken);

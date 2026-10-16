@@ -225,6 +225,23 @@ console.log("\n== 5. 兑换快照延长成短期会话(/me 认人) ==");
   await sleep(400);
 }
 {
+  // 防的就是"把跨体系自动授权加回来"这一种回退: 假门户给的角色明明是 admin, 名单里写的
+  // 却是别人 —— 此时他必须**不是**管理员。门户的 admin 管的是门户的用户/菜单, 不天然等于
+  // 能管全公司的会议内容(vis=full 现在还是录音删除门槛, 自动等价等于给门户超管开了删任意
+  // 录音的口子)。要授予就往名单里加一行, 让这个动作可见。
+  const tk = await startTk("me-portal-admin-not-listed", { ADMIN_IDENTITIES: "zhangsan" });
+  const r = await exchange("t-6b");
+  const sid = (setCookies(r).find((c) => c.startsWith("lm_portal=")) ?? "").split(";")[0];
+  const me = await (await fetch(`${TK_HTTP}/api/platform/me`, { headers: { Cookie: sid } })).json();
+  ok("门户 roles=admin 但不在名单里 → 仍不是管理员(名单是唯一权威)",
+    me.isAdmin === false && me.role === "member", JSON.stringify({ isAdmin: me.isAdmin, role: me.role }));
+  // 注: /me 的 portal 只回显 userName/nickName/deptName, 刻意不含 roles —— 假门户确实给了
+  // roles:["admin"](见第 1 组"档案字段原样透传"), 而这里 isAdmin 仍是 false, 两件事合起来
+  // 就说明 roles 只被存下、没被当授权用。
+  kill(tk);
+  await sleep(400);
+}
+{
   // 名单里写的是门户的 userName(登录号), 而 viewer 用的是 nickName —— 别名比对必须命中,
   // 否则表现是"名单里明明有他, 界面上还是普通成员"。
   const tk = await startTk("me-admin-list", { ADMIN_IDENTITIES: " admin " });
