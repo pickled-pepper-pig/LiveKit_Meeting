@@ -18,6 +18,16 @@ import JoinPage from "../meeting/JoinPage.jsx";
 import HistoryLegacyPage from "../meeting/HistoryLegacyPage.jsx";
 import AuditLegacyPage from "../meeting/AuditLegacyPage.jsx";
 
+/**
+ * AI 跨纪要检索暂未开放。关掉的是**入口**，不是实现：AiSearchPage、aiAsk 深链、后端的
+ * 检索问答接口都原样留着，恢复时只改这一个布尔即可。
+ *
+ * 之所以做成一处而不是各页各自 if: 这个功能有三个门(侧栏导航、/ai 路由、纪要详情页
+ * 问答页签里的提问框)。只藏侧栏的话，从详情页点「提问」还是会落到一个侧栏里查无此页
+ * 的页面，用户会以为是自己点错了。
+ */
+export const AI_SEARCH_ENABLED = false;
+
 export const PLATFORM_PATHS = {
   /** 工作台(平台首页) */
   dashboard: "/",
@@ -48,15 +58,19 @@ export const PLATFORM_PATHS = {
   /** 查阅授权: ?tab=todo|mine|done */
   grants: "/grants",
   /**
-   * 发起会议(建档)页: 平台外壳内的独立路由, 取代了早期的弹窗形态。
-   * 建档成功后由页面自己跳 /meeting?room=<会议编号>&identity=<验签身份> 直接进房。
+   * 发起/加入会议页: 平台外壳内的独立路由, 取代了早期的弹窗形态。
+   * 一页两件事(卡上方两颗圆钮切换), 刻意没有再拆一条「加入会议」导航: 两者都是填完就走的动作,
+   * 而真正进房前的一切(名字、设备预检、房间是否已在开会)只有 /join 那一张卡。
+   * 建档成功后由页面自己跳 /meeting?room=<会议编号>&identity=<验签身份> 直接进房;
+   * 加入则由页面整页跳 /join?room=<编号换出的房间号>&name=<参会人>。
    */
   newMeeting: "/new-meeting",
   /** 现有开会界面(全屏, 不套平台侧栏) */
   meeting: "/meeting",
   /**
-   * 入会卡片(全屏, 不套平台侧栏)。发起会议已不再经过这里 —— 它只剩兜底职责:
-   * 邀请链接(?room=)落地、以及 /meeting 拿不到身份时的回退屏(绝不让空身份进房,
+   * 入会卡片(全屏, 不套平台侧栏)。发起会议已不再经过这里 —— 但它是所有"进别人开场的会"
+   * 的必经之地: 邀请链接(?room=)落地、「加入会议」分段填会议编号换出的房间号、
+   * 以及 /meeting 拿不到身份时的回退屏(绝不让空身份进房,
    * 否则字幕说话人、主持人判定、录音归属全部错乱)。
    */
   join: "/join",
@@ -67,22 +81,32 @@ export const PLATFORM_PATHS = {
 };
 
 /**
- * 侧栏(原型第 999-1009 行的 NAV, 分组语义原样保留; g=分组标题)
- * 与原型唯一的出入: 「发起会议」也成了一条普通导航项。原型把它做成了侧栏顶部那颗
- * 渐变大按钮(.side-new), 但建档早已升格为独立路由页, 一个"页"配一颗专属按钮反而让它
- * 看起来不像导航目的地 —— 现在与工作台同款式, 高亮/进场都由 NavLink 统一管。
+ * 侧栏(原型第 999-1009 行的 NAV, 分组语义基本原样保留; g=分组标题)
+ * 与原型的两处出入:
+ *   1) 「发起会议」也成了一条普通导航项。原型把它做成了侧栏顶部那颗渐变大按钮(.side-new),
+ *      但建档早已升格为独立路由页, 一个"页"配一颗专属按钮反而让它看起来不像导航目的地
+ *      —— 现在与工作台同款式, 高亮/进场都由 NavLink 统一管。
+ *   2) 它单独占一组「会议」, 不再挤在「纪要中心」里(理由见该项上方注释)。
  * adminOnly: 该模块的分母是"当前范围的全库", 普通成员看不到 —— 隐藏由服务端算好的
- * isAdmin 决定(见 MinutesContext), 不在这里按名字猜角色。
+ * isAdmin 决定(见 MinutesContext), 不在这里按名字猜角色。空分组由 PlatformShell 的
+ * visibleNav 连带丢掉, 所以这里可以放心按语义分组。
  */
 export const NAV = [
+  // 纪要中心在最前: 默认落地页(工作台 `/`)就落在这一组里, 侧栏第一组与进来看到的那一页
+  // 对齐 —— 第一组空着不亮、亮的是下面某一组, 会让人以为自己是"从别处进来的"。
   { g: "纪要中心" },
-  // 建档页也是一等导航项(它曾是侧栏顶部那颗醒目的大按钮, 现在与工作台同款式同排版)。
-  // 放在最前是因为它是这一组的入口动作: 发起 → 开完 → 在工作台/管理库里看纪要。
-  { key: "newMeeting", label: "发起会议", icon: "cam", path: PLATFORM_PATHS.newMeeting },
   { key: "dashboard", label: "工作台", icon: "dash", path: PLATFORM_PATHS.dashboard },
   { key: "library", label: "纪要管理库", icon: "lib", path: PLATFORM_PATHS.library },
+  { g: "会议" },
+  // 「去开会」是个动作, 「看纪要」是另一件事, 所以各自一组; 它排在查阅之后, 因为绝大多数
+  // 人进来是查纪要, 发起会议是少数时刻。
+  // 这一项管两个方向(页内圆钮切换: 发起新会议 / 加入会议), 所以标签必须同时说出口 ——
+  // 只写「发起会议」时, 受邀来开会的人在侧栏里找不到自己那扇门, 只能等主持人发链接。
+  { key: "newMeeting", label: "发起 / 加入会议", icon: "cam", path: PLATFORM_PATHS.newMeeting },
   { g: "智能检索" },
-  { key: "ai", label: "AI 跨纪要检索", icon: "ai", path: PLATFORM_PATHS.ai },
+  // off = 暂未开放(见文件上方 AI_SEARCH_ENABLED)。留着这一项而不是删掉, 是为了让分组
+  // 语义与原型对齐: 恢复时只翻开关, 不用回来补导航定义和上面的组标题。
+  { key: "ai", label: "AI 跨纪要检索", icon: "ai", path: PLATFORM_PATHS.ai, off: !AI_SEARCH_ENABLED },
   { g: "数据洞察" },
   { key: "overview", label: "集团概览", icon: "chart", path: PLATFORM_PATHS.overview, adminOnly: true },
   { g: "权限与协作" },
@@ -101,7 +125,7 @@ const PAGE_TITLE = {
   // 给 .view 挂 view-light, 样式见 platform.css 的「亮底极光」段与 peripherals.css 的 nm-*)。
   // 建档是一屏填完就走的表单, 不是要长期盯的列表/看板, 原型那套灰底衬白卡对它没意义,
   // 反而让表单看起来像嵌在后台里 —— 只有这一页开, 其余 6 页维持原型配色。
-  newMeeting: { title: "发起会议", sub: "登记归属与类别，建档后直接进入会议室", light: true },
+  newMeeting: { title: "发起 / 加入会议", sub: "新建一场并登记归属，或凭会议编号加入已开场的会议", light: true },
   minutes: { title: "纪要详情", sub: "" },
 };
 
@@ -121,7 +145,12 @@ export function AppRoutes() {
         <Route path={PLATFORM_PATHS.dashboard} element={<DashboardPage />} />
         <Route path={PLATFORM_PATHS.library} element={<LibraryPage />} />
         <Route path={`${PLATFORM_PATHS.minutes}/:code`} element={<MinuteDetailPage />} />
-        <Route path={PLATFORM_PATHS.ai} element={<AiSearchPage />} />
+        {/* 未开放时 /ai 直接退回工作台(而不是留一条"能敲地址进去"的暗道): 侧栏已经没有
+            这一项, 让人从 URL 摸进去只会看到一个导航里查无此页的孤立页面。 */}
+        <Route
+          path={PLATFORM_PATHS.ai}
+          element={AI_SEARCH_ENABLED ? <AiSearchPage /> : <Navigate to={PLATFORM_PATHS.dashboard} replace />}
+        />
         <Route path={PLATFORM_PATHS.overview} element={<GroupOverviewPage />} />
         <Route path={PLATFORM_PATHS.grants} element={<GrantsPage />} />
         <Route path={PLATFORM_PATHS.newMeeting} element={<NewMeetingPage />} />

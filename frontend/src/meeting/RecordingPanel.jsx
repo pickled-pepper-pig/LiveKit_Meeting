@@ -1,28 +1,37 @@
-// 录制面板(侧边栏 panel="recording" 的内容)
+// 录制面板(侧边栏 panel="recording" 的内容) —— 只读展示
 //
-// 上半区: 当前进行中的录制 + 启停按钮
-// 下半区: 本人的录制列表, completed 内嵌 <audio> 试听 + 下载
+// 上半区: 本场是否正在录制 + 这一路计时 + 本场累计(段数/总时长)
+// 下半区: 本场录音分段列表, completed 段内嵌 <audio> 试听 + 下载
 //
-// 录制是"每人一路"的私有操作: 同房间每个人各自开各自的(内容都是整场混音),
-// 面板/顶栏胶囊只反映本人那一路, 列表也只列本人发起的录制 —— 服务端按验签身份过滤,
-// 别人的录制行根本不会下发。
+// 这里没有「开始/停止录制」按钮, 也没有删除按钮。录音跟随**会议级 AI 实时转写开关**
+// 自动启停(主持人开转写=开录, 关转写=停录), 由服务端在写房间元数据的那一次请求里联动;
+// 会中不提供删除(误删等于删掉全场的录音)。
+//
+// 列表是会议级的: 本场录音所有成员都看得到、都可试听。
+// 但它**不是整场只有一路**: 每开一次「语音转文字」就起一路 egress, 关掉即落盘存成一段,
+// 于是主持人反复开关会在同一场次下留下多段录音。这里按 startedAt 正序渲染并标「第 N 段」
+// (sortRecordings 收口顺序 —— 后端 /api/recordings 是 DESC, 不排就会和历史抽屉段号对不上);
+// 进行中的那一路同样参与编号, 且因为开始时间最晚, 永远排在最后一段, 段数增长时前面的号不变。
+// 每行的「👤 某某」表示的是谁的开关触发了这一段, 不再表示"这是谁的私有录音"。
 //
 // presigned URL: 列表接口不返回 downloadUrl; 每行进入可视区才按需签一条
 // (useSignedAudioUrl), 播放失败(链接过期)点"重新获取"重签。
 //
-// 删除: 二次确认后删除记录 + MinIO 文件; 进行中的录音不提供删除(后端也会拒)。
-// 删除权与录制权一致 = 仅发起人: 列表里本就只有本人的录音, 故每行都给删除按钮
-// (token-service 注入验签身份 -> egress-ctl 做归属校验, 前端不做二次判定)。
-import React, { useEffect, useState } from "react";
-import ConfirmDialog from "./ConfirmDialog.jsx";
+// 「这一段能不能播」只看服务端给的 playable(见 core/api/recording.js 的 isPlayable):
+// 列表行已不再下发 filePath —— 那个对象存储路径按房间名分目录, 发给浏览器等于把入会门票
+// 换个字段名再发一遍。试听是按 id 走 /api/recordings/:id/url, 那条路由会先判调用方是不是
+// 本场成员, 再签地址。
+import React, { useEffect, useMemo, useState } from "react";
 import useSignedAudioUrl from "./useSignedAudioUrl.js";
 import {
   REC_STATUS,
   fmtClock,
   fmtSize,
   fmtShortTime,
-  fmtTime,
+  isPlayable,
   isRecordingLive,
+  sortRecordings,
+  sumDurationSec,
 } from "../core/api/recording.js";
 
 const toneVar = (tone) =>
@@ -33,49 +42,26 @@ const toneVar = (tone) =>
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** 删除确认框里展示的关键信息, 让操作对象明确到"哪一段录音" */
-export function RecordingBrief({ rec }) {
-  return (
-    <div className="confirm-rec">
-      <div><b>{fmtTime(rec.startedAt)}</b></div>
-      <div className="hint">
-        房间 {rec.roomName}
-        {rec.title ? ` · ${rec.title}` : ""}
-        {rec.durationMs != null ? ` · 时长 ${fmtClock(rec.durationMs)}` : ""}
-        {rec.fileSize ? ` · ${fmtSize(rec.fileSize)}` : ""}
-      </div>
-    </div>
-  );
-}
-
-function RecordingRow({ rec, canDelete, onDelete, deleting }) {
+function RecordingRow({ rec, segNo }) {
   const conf = REC_STATUS[rec.status] ?? { label: rec.status, tone: "muted" };
-  const playable = rec.status === "completed" && !!rec.filePath;
+  const playable = isPlayable(rec);
   const { ref, url, error: urlErr, loading: loadingUrl, reload, markFailed } = useSignedAudioUrl({ id: rec.id, playable });
 
   return (
     <div ref={ref} className={`rec-row${isRecordingLive(rec.status) ? " live" : ""}`}>
       <div className="rec-row-head">
         <span className="rec-dot" style={{ background: toneVar(conf.tone) }} />
+        {/* 段号 = 正序下标 + 1, 与顶部「本场已录 N 段」、侧栏 tab 角标同一口径 */}
+        <span className="rec-seg">第 {segNo} 段</span>
         <b>{fmtShortTime(rec.startedAt)}</b>
         <span className="rec-meta">
           {rec.title ? `${rec.title} · ` : ""}
           {rec.durationMs != null ? fmtClock(rec.durationMs) : conf.label}
           {rec.fileSize ? ` · ${fmtSize(rec.fileSize)}` : ""}
         </span>
-        {/* 录制发起人: 旧数据 operator 为 NULL(当时未记录), 标"未知" */}
-        <span className="rec-operator" title="录制发起人">{rec.operator ? `👤 ${rec.operator}` : "未知录制人"}</span>
+        {/* 触发这一段录音的人(旧数据 operator 为 NULL, 标"未知") */}
+        <span className="rec-operator" title="开启转写触发录音的人">{rec.operator ? `👤 ${rec.operator}` : "未知"}</span>
         <span className="rec-status" style={{ color: toneVar(conf.tone) }}>{conf.label}</span>
-        {canDelete && !isRecordingLive(rec.status) && (
-          <button
-            className="rec-del"
-            title="删除这段录音（含录音文件，不可恢复）"
-            disabled={deleting}
-            onClick={() => onDelete(rec)}
-          >
-            删除
-          </button>
-        )}
       </div>
 
       {playable && (
@@ -113,37 +99,11 @@ function RecordingRow({ rec, canDelete, onDelete, deleting }) {
   );
 }
 
-/**
- * 待删除确认状态: 由调用方持有(target + 处理函数), 面板与历史页共用同一交互。
- */
-export function DeleteRecordingDialog({ target, busy, onConfirm, onCancel }) {
-  if (!target) return null;
-  return (
-    <ConfirmDialog
-      title="删除录音"
-      confirmText="确认删除"
-      danger
-      busy={busy}
-      onConfirm={onConfirm}
-      onCancel={onCancel}
-    >
-      <p>确定要删除这段录音吗？录音文件会一并删除，<b>不可恢复</b>。</p>
-      <RecordingBrief rec={target} />
-    </ConfirmDialog>
-  );
-}
-
 export default function RecordingPanel({
   active,
   elapsedMs,
   recordings,
-  busy,
-  pendingDelete,
-  onStart,
-  onStop,
-  onDelete,
-  onCancelDelete,
-  onConfirmDelete,
+  aiTranscribe,
   onRefresh,
 }) {
   // 手动刷新反馈: 按钮转圈+文案变化、列表短暂置灰、完成后一行"已更新"提示。
@@ -160,10 +120,9 @@ export default function RecordingPanel({
     // 失败(refresh 内部已 toast 并返回 null)时不报"已更新", 避免与错误提示矛盾
     if (res) {
       const hidden = res.total - res.shown;
-      // hidden 含两类: 上一场残留 + 同房间别人发起的录制 —— 不细分, 统一说"未显示"
       setRefreshMsg(hidden > 0
-        ? `已更新 · 我的录音 ${res.shown} 条(另有 ${hidden} 条未显示)`
-        : `已更新 · 我的录音 ${res.shown} 条`);
+        ? `已更新 · 本场录音 ${res.shown} 条(另有 ${hidden} 条属于更早的会议)`
+        : `已更新 · 本场录音 ${res.shown} 条`);
     }
   };
   useEffect(() => {
@@ -171,57 +130,70 @@ export default function RecordingPanel({
     const t = setTimeout(() => setRefreshMsg(""), 4000);
     return () => clearTimeout(t);
   }, [refreshMsg]);
+
+  // 分段统一正序(第 1 段在最上)。不在这里收口就会跟着后端 DESC 渲染成"最新在上",
+  // 段号也会和历史抽屉/纪要详情里的同一段对不上。
+  const segments = useMemo(() => sortRecordings(recordings), [recordings]);
+  // 累计时长: 已完成段用服务端落盘的 durationMs; 进行中那一路还没有这个字段,
+  // 用顶部同一份 elapsedMs 补上 —— stopping 期间它是定格值, 不会出现"停止后时长还在涨"。
+  // 计入进行中这段是为了和「本场已录 N 段」的 N 对齐(N 含这一路, 只算已完成段会少一段)。
+  const totalSec = useMemo(
+    () => sumDurationSec(segments.filter((r) => r.id !== active?.id)) + (active ? elapsedMs / 1000 : 0),
+    [segments, active, elapsedMs],
+  );
+
   return (
     <div className="rec-panel">
-      {/* 当前录制 + 启停 */}
+      {/* 当前录制状态(无按钮: 启停由 AI 转写开关驱动) */}
       <div className={`rec-current${active ? " on" : ""}`}>
         <div className="rec-current-row">
-          {active ? (
-            <>
-              <div className="rec-current-main">
-                <span
-                  className={`rec-dot${active.status === "stopping" ? "" : " pulse"}`}
-                  style={{ background: active.status === "stopping" ? "var(--warn)" : "var(--danger)" }}
-                />
-                <b>{active.status === "stopping" ? "正在停止，等待落盘…" : "正在录制"}</b>
-                <span className="rec-clock">{fmtClock(elapsedMs)}</span>
-              </div>
-              <button
-                className="danger rec-btn"
-                disabled={busy || active.status === "stopping"}
-                title="停止录制"
-                onClick={onStop}
-              >
-                {active.status === "stopping" ? "处理中…" : "⏹ 停止"}
-              </button>
-            </>
-          ) : (
-            <>
-              <div className="rec-current-main">
-                <span className="rec-dot" style={{ background: "var(--muted)" }} />
-                <b>当前未在录制</b>
-              </div>
-              <button
-                className="primary rec-btn"
-                disabled={busy}
-                title="开始录制本次会议音频"
-                onClick={onStart}
-              >
-                {busy ? "处理中…" : "⏺ 开始录制"}
-              </button>
-            </>
-          )}
+          <div className="rec-current-main">
+            <span
+              className={`rec-dot${active && active.status !== "stopping" ? " pulse" : ""}`}
+              style={{
+                background: active
+                  ? (active.status === "stopping" ? "var(--warn)" : "var(--danger)")
+                  : "var(--muted)",
+              }}
+            />
+            <b>
+              {!active
+                ? "当前未在录制"
+                : active.status === "stopping" ? "正在停止，等待落盘…" : "正在录制"}
+            </b>
+            {active ? <span className="rec-clock">{fmtClock(elapsedMs)}</span> : null}
+          </div>
+        </div>
+        {/* 整场只有一路的旧文案已经过期: 反复开关转写会留下多段, 只看"这一路"会低估
+            本场实际录了多少。这里给一个跨段的累计口径(与下方列表段数一致)。 */}
+        {segments.length > 0 && (
+          <div className="hint-sub">
+            本场已录 {segments.length} 段 · 累计 {fmtClock(totalSec * 1000)}
+          </div>
+        )}
+        <div className="hint">
+          {active
+            // 反过来(在录但转写已关)也要说清: 成员改动转写开关不影响录音, 于是会出现
+            // "字幕停了、录音还在写"的错配。不写出来, 主持人会以为关转写就等于关录音。
+            ? (aiTranscribe
+              ? "录音跟随本场的 AI 实时转写：主持人关闭转写即停止录制并落盘。"
+              : "AI 转写已关闭，但本场录音仍在进行（转写开关被非主持人改动时不影响录音）。请主持人开关一次「AI 实时转写」即可停止并落盘。")
+            : aiTranscribe
+              // 转写在跑却没有录音 = 联动没成功(egress 起不来 / 改开关的不是主持人),
+              // 说清楚而不是留一个看起来一切正常的"未录制"。
+              ? "AI 转写已开启，但本场没有进行中的录音。录音由主持人的转写开关触发，若非主持人开启，请让主持人重新开关一次「AI 转写」。"
+              : "开启「AI 实时转写」后本场会自动开始录音，关闭即停止；无需单独操作录制。"}
         </div>
       </div>
 
-      {/* 本人的录制列表 */}
+      {/* 本场录音分段列表(全员可见, 按开始时间正序: 第 1 段在最上) */}
       <div className="rec-list-head">
-        <span>我的录音</span>
+        <span>本场录音</span>
         <button
           className={`rec-refresh${refreshing ? " spinning" : ""}`}
           onClick={doRefresh}
           disabled={refreshing}
-          title="立即重新拉取我的录音列表"
+          title="立即重新拉取本场录音列表"
         >
           <svg className="rec-refresh-ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden="true">
             <path d="M20 11a8 8 0 1 0-2.3 6" />
@@ -232,27 +204,14 @@ export default function RecordingPanel({
       </div>
       {refreshMsg && <div className="rec-refresh-hint">{refreshMsg}</div>}
       {recordings.length === 0 ? (
-        <div className="hint">还没有你的录音。点「开始录制」后，会议全部音频会混音存成 MP3；其他成员各自录制的内容不会出现在这里。</div>
+        <div className="hint">本场还没有录音。开启「AI 实时转写」后自动开始录制，关闭即落盘存成一段；反复开关会留下多段。会议音频混音存成 MP3，会中全员都能在这里试听与下载。</div>
       ) : (
         <div className={`rec-list${refreshing ? " refreshing" : ""}`}>
-          {recordings.map((r) => (
-            <RecordingRow
-              key={r.id}
-              rec={r}
-              canDelete
-              deleting={pendingDelete?.id === r.id}
-              onDelete={onDelete}
-            />
+          {segments.map((r, i) => (
+            <RecordingRow key={r.id} rec={r} segNo={i + 1} />
           ))}
         </div>
       )}
-
-      <DeleteRecordingDialog
-        target={pendingDelete}
-        busy={busy}
-        onConfirm={onConfirmDelete}
-        onCancel={onCancelDelete}
-      />
     </div>
   );
 }

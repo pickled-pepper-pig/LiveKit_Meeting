@@ -4,19 +4,247 @@
  * 两边同时写就是互相覆盖。CSS 一旦被 import 就是全局的(与 JS 的模块作用域不同),
  * 所以这里每条规则都挂在 .detail-page 这个只属于本页的根类下。
  *
- * 这里只剩"页签布局"一条: 原型问答页签靠内联 style 把卡片拉成 flex 列(第 1585 行),
- * 而本平台是"打开过的页签常驻挂载、只藏不卸"(见 MinuteDetailPage 的渲染注释),
- * 内联 display:none 已经由 JS 写在每个 .tab-pane 上。问答浮层(.qa-pop)、留档行
- * (.qa-i)、播放器(.player/.p-*)、附件行(.file-i)这些样式全在 platform.css 里,
- * 本页不再补任何 .qa-* 浅色化 —— 就地流式问答已经从这一页移除, 输入框是原生 .inp。
+ * 这里只有"页签布局与卡片高度"这一组: 本平台是"打开过的页签常驻挂载、只藏不卸"
+ * (见 MinuteDetailPage 的渲染注释), 隐藏态由 antd 自己的 .ant-tabs-content-hidden 决定,
+ * 所以本页的高度链一律写在 CSS 里, JSX 侧不再夹带任何行内 flex(原先那套只给问答页签
+ * 补高度的 QA_* 行内样式已并入这里)。问答浮层(.qa-pop)、留档行(.qa-i)这些样式在
+ * platform.css 里; 「问答」页签复用会中组件带来的 .qa-* 浅色化在 peripherals.css §①,
+ * 本页只补布局(见文末 .ask-*), 不再重复配色。
  */
 
-/* 问答页签的卡片撑出下限高度, 让底部输入条贴到卡片下沿而不是浮在半空(原型 1585 行的
- * display:flex 内联样式的等价物)。.tab-pane 是"只藏不卸"的页签容器: 隐藏态由行内
- * display:none 决定, 行内样式优先级高于本文件, 所以这里的 flex 只会作用到当前可见的
- * 那一屏 —— 不需要再去匹配 [style] 之类的脆弱选择器。 */
-.plf .detail-page .card-flex { display: flex; flex-direction: column; min-height: 460px; }
-.plf .detail-page .card-flex > .card-bd { flex: 1; display: flex; flex-direction: column; }
-.plf .detail-page .card-flex > .card-bd > .tab-pane {
-  flex: 1; display: flex; flex-direction: column; min-height: 0;
+/* ---------- 左栏页签卡: 定高 = 页面剩余高度, 内容在卡内滚 ----------
+ * 诉求: 三个页签切来切去, 左侧这块卡片的高度都要一样, 并把当前页面剩下的高度吃满;
+ * 右栏两张卡按内容自然高度排(它们各自带行内 flex:0 0 auto, 不受这里的拉伸影响)。
+ *
+ * ⚠ 这里必须是"定高 + 卡内滚", 不能是 min-height: 纪要正文动辄好几屏, 用 min-height
+ * 撑的话卡片高度就等于内容高度 —— 实测正文那一屏把 .page 顶到 918px(视口只给 822),
+ * 卡片底边被顶出视口, 切到问答屏又缩回去, 三个页签高度照样不一样。只有把卡片钉死在
+ * 视口剩余高度上、让正文自己在卡体里滚, 三个页签才会等高。
+ * 问答留档的悬停浮层曾经是这里的主要顾虑(absolute 往下弹会被裁在容器下沿),
+ * 现在它由 antd Popover portal 到 body、弹在行的右侧, 不再受这层滚动容器约束。
+ *
+ * 高度链: .view(PlatformShell 的滚动容器, 定高) > .page > .grid > .card > Tabs > 卡体(滚动)。
+ * .page 的定高与"收掉底部 60px 死区"都由 platform.css 的 .page-fit 骨架负责(本页根类名上
+ * 同时挂了它), 这里不再重复声明 —— 那份骨架实测过: 底部内边距只能从 .view 收, 往页面
+ * 尺寸上加回去反而会让每页都恒定多出 42px 的页面级滚动条。
+ * .grid 必须显式写 flex —— platform.css 给 .grid 的是 flex:0 0 auto(原型那些看板页靠它
+ * 不拉伸), 而那份文件有并行任务在改, 这里只在本页范围内覆盖。
+ * min-height:0 在这条链上每一环都要写: flex 项默认 min-height:auto 会被内容顶开, 于是
+ * "定高"失效、又变回内容多高卡片就多高。
+ */
+/* 页面根的定高与 flex 列: 见 platform.css 的 `.plf .view > .page.page-fit`(本页根挂的是
+   `page detail-page page-fit`), 不在这里抄第二份。 */
+/* 页头卡、密级/重生成提示条、播放器都不参与拉伸, 剩余高度整块留给页签那一行 */
+.plf .detail-page > .card { flex: 0 0 auto; }
+/* ⚠ align-content 管的是"行在容器内", align-items 管的是"项在行内" —— 两者都会把
+ * 撑满的动作掐死在各自的轴上。platform.css 给 .grid 写的是 align-content:start,
+ * 它把唯一那条 auto 行按内容高钉在容器顶部, 行下方全是自由空间, 卡片 flex 再对也没用。 */
+.plf .detail-page > .grid.g-2-1 { flex: 1 1 auto; min-height: 0; align-content: stretch; }
+
+/* 卡片拉成 flex 列后, 高度还要穿过 antd Tabs 的四层壳才落到页签卡体上:
+ *   .ant-tabs > .ant-tabs-body-holder > .ant-tabs-body > .ant-tabs-content > .card-bd
+ * antd 只给 holder 写了 flex:auto/min-height:0(body、content 都没高度), 而 body-holder
+ * 连语义化 styles 入口都没有 → 这一串只能按类名选。
+ * ⚠ content 必须排除 -hidden: 切走的页签靠 .ant-tabs-content-hidden{display:none} 隐藏,
+ * 下面这些的优先级更高, 漏了排除会让三个页签同时显示出来。
+ * 链只铺到页签的卡体(.card-bd)为止, 不再往里铺 .tab-pane: 正文各段之间靠相邻 margin
+ * 合并出间距, 把它们的容器改成 flex 列会让上下 margin 各自生效、间距凭空变大。
+ * 300px 是矮屏兜底: 页头 + 播放器把视口吃满时, 卡片不该塌成一条, 宁可让 .view 整页滚。 */
+.plf .detail-page .card-flex { display: flex; flex-direction: column; min-height: 300px; }
+.plf .detail-page .card-flex > .ant-tabs { flex: 1 1 auto; min-height: 0; }
+.plf .detail-page .card-flex .ant-tabs-body-holder,
+.plf .detail-page .card-flex .ant-tabs-body { display: flex; flex-direction: column; }
+.plf .detail-page .card-flex .ant-tabs-body { flex: 1 1 auto; min-height: 0; }
+.plf .detail-page .card-flex .ant-tabs-content:not(.ant-tabs-content-hidden) {
+  flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column;
+}
+/* 整条链上唯一真正出滚动条的一层 */
+.plf .detail-page .card-flex .ant-tabs-content:not(.ant-tabs-content-hidden) > .card-bd {
+  flex: 1 1 auto; min-height: 0; overflow-y: auto;
+}
+/* 问答屏是个 flex 列(留档列表在上、提问入口在下): 内容不足一屏时也要占满卡体,
+ * 输入条才贴得到卡片下沿。写 100% 而不是 flex:1 —— 它上面的 .card-bd 是滚动容器,
+ * 直接 flex 会让它缩到内容高。 */
+.plf .detail-page .card-flex .pane-fill {
+  display: flex; flex-direction: column; min-height: 100%;
+}
+/* platform.css 给 .tr-list 写了 max-height:520 + 自滚(那是没有卡内滚动时的办法)。
+ * 现在卡体本身就是滚动层, 再套一层滚动条就是"鼠标停在列表上滚哪一层"这种破事,
+ * 而且屏幕比 520 高时列表下方还会空出一截。所以在本页放开高度, 统一由卡体滚。 */
+.plf .detail-page .tr-list { max-height: none; overflow-y: visible; }
+/* 转写屏的工具条(双模型/声纹/导出) 在卡体滚动容器内置顶悬浮。
+   这里的"上下左右各扩 16px"针对的是**内层** .tab-pane.card-bd 的 padding(见 JSX 那段 DOM 说明)。
+   ⚠ 外层滚动卡体的 16px 上内边距是这条缝的另一半, 而 CSS 补不了: sticky 元素爬不出自己包含块
+   (内层卡体)的 padding box, 外层那 16px 就是它的天花板 —— 滚起来时正文会在那 16px 里露出半行。
+   所以那一半由 JSX 侧的 BD_STYLE_TRANS 把外层上内边距归零解决(两边必须一起看, 少一边就还是漏)。 */
+.plf .detail-page .tr-bar {
+  position: sticky; top: 0; z-index: 4;
+  margin: -16px -16px 9px; padding: 10px 16px;
+  background: var(--panel); border-bottom: 1px solid var(--line-2);
+}
+/* 无混音录音的场次(PCM 只转写 / 各段未落定): 转写行点不动, 就不该长得像能点。
+   platform.css 的 .tr-i 给了 cursor:pointer + 蓝色 hover, 这里按同一套信号收回去。 */
+.plf .detail-page .tr-i.no-jump { cursor: default; }
+.plf .detail-page .tr-i.no-jump:hover { background: transparent; }
+/* ---------- 「当前正在播的那一句」 ----------
+ * platform.css 的 .tr-i.on 只有淡蓝底 + 1px 内描边, 在三四十行的正文里几乎认不出来 —— 而它
+ * 和 :hover 的底色只差一档, 鼠标划过哪句都像"正在播哪句"。这里补三样不依赖颜色的信号:
+ * 左侧实心条、时间列转主色加粗、正文压深。播放中/暂停用同一套高亮(暂停时停在哪句仍然要说清),
+ * 区别只在 .tr-eq 那三根竖条动不动。
+ * 滚动定位: .tr-i 上的 scroll-margin 是给顶部那条 sticky 工具栏(约 44px)让位, 否则自动跟随
+ * 滚过去时当前句正好被工具栏盖掉半行 —— 它是吸顶的, 不会跟着内容滚走。 */
+.plf .detail-page .tr-i { position: relative; scroll-margin: 46px 0 24px; }
+.plf .detail-page .tr-i.on {
+  background: rgba(42, 107, 255, .09);
+  box-shadow: inset 0 0 0 1px var(--pri-b);
+}
+.plf .detail-page .tr-i.on::before {
+  content: ""; position: absolute; left: 0; top: 7px; bottom: 7px; width: 3px;
+  border-radius: 0 3px 3px 0; background: linear-gradient(180deg, #2a6bff, #5b8cff);
+}
+.plf .detail-page .tr-i.on .tr-t,
+.plf .detail-page .tr-i.on .tr-nm { color: var(--pri); }
+.plf .detail-page .tr-i.on .tr-t { font-weight: 600; }
+.plf .detail-page .tr-i.on .tr-x { color: #16203a; }
+/* 三根竖条: 用 scaleY 而不是改 height(那会每帧重排), transform-origin 在底才像电平表。
+   暂停时冻住而不是拆掉 —— 拆了会让人以为"标记没了 = 播完了?" */
+.plf .detail-page .tr-eq {
+  display: inline-flex; align-items: flex-end; gap: 2px; height: 9px;
+  margin-left: 6px; vertical-align: -1px;
+}
+.plf .detail-page .tr-eq i {
+  width: 2px; height: 100%; border-radius: 1px; background: var(--pri);
+  transform-origin: bottom; animation: tr-eq .95s ease-in-out infinite;
+}
+.plf .detail-page .tr-eq i:nth-child(2) { height: 72%; animation-delay: .16s; }
+.plf .detail-page .tr-eq i:nth-child(3) { height: 46%; animation-delay: .32s; }
+.plf .detail-page .tr-eq:not(.go) i { animation-play-state: paused; opacity: .45; }
+@keyframes tr-eq { 0%, 100% { transform: scaleY(.35); } 50% { transform: scaleY(1); } }
+/* 「跟随播放」开关: 靠右贴边, 不抢导出那类主角位; 关掉后点它 = 同时找回当前句 */
+.plf .detail-page .tr-bar .follow { margin-left: auto; cursor: pointer; user-select: none; }
+.plf .detail-page .tr-bar .follow.on { color: var(--pri); border-color: var(--pri-b); background: var(--pri-s); }
+/* 页签上的呼吸点: 录音还在播, 但这一屏看不见当前句(切去改正文了) —— 没有它就只能靠
+   "播放器还在最上面"间接推断, 而播放器多半已经滚出视口了。 */
+.plf .detail-page .ant-tabs-tab .tab-live {
+  display: inline-block; width: 6px; height: 6px; margin-left: 5px; border-radius: 50%;
+  background: var(--pri); vertical-align: 2px; animation: tab-live 1.6s ease-in-out infinite;
+}
+@keyframes tab-live {
+  0%, 100% { opacity: .35; box-shadow: 0 0 0 0 rgba(42, 107, 255, .34); }
+  50% { opacity: 1; box-shadow: 0 0 0 3px rgba(42, 107, 255, 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .plf .detail-page .tr-eq i { animation: none; }
+}
+
+/* ---------- 「问答」页签(当场提问)的布局 ----------
+ * 配色一律沿用 peripherals.css §① 与 index.css 的 .qa-*, 这里只解决两件事:
+ * 1) 会话列表吃掉 pane-fill 剩下的全部高度, 输入卡才贴到卡片下沿(与「我的问答」同一条链);
+ *    滚动条仍只在 .card-bd 那一层, 列表自己不滚(见文件头那段"定高 + 卡内滚")。
+ * 2) 轮次之间加分隔线。历史抽屉用的是 .hist-qa 那条规则, 但它是"历史抽屉"的命名空间,
+ *    平台这边借过来就会让人以为本页依赖抽屉的样式 —— 照同一意图在页内写一条。
+ *    首轮不画: 它上面就是页签条的下边框, 再叠一条就成了双线。 */
+.plf .detail-page .ask-log { flex: 1 1 auto; min-height: 0; padding-bottom: 12px; }
+.plf .detail-page .ask-log .qa-turn + .qa-turn {
+  margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line-2);
+}
+/* 每轮开头那行灰字(时间 · 仅某人 · 基于 N 条转写): index.css 里对应的是抽屉的
+   .hist-qa-meta, 本页不引那个类名, 用 .muted + 这里三个尺寸。 */
+.plf .detail-page .ask-meta { display: block; margin-bottom: 7px; font-size: 11.5px; }
+
+/* ---------- 播放轴: 一整条 = 这场会议的时间, 实心块 = 真的录到了声音 ----------
+ * platform.css 给的 .p-track 是"一条灰槽 + 一根从左端铺过来的进度条(.p-track i)", 那背后
+ * 是"整场只有一份音频"的模型。分段录音下这个模型会撒谎: 进度条铺到 60% 并不代表"这场会过完
+ * 60%", 只代表"累计听完了 60% 的录音", 段间没录的那些分钟被抹平了。
+ * 所以这里不再复用 .p-track, 换成自建的一套语义: .p-slot 是底槽(斜纹=空洞), 每个 .p-seg
+ * 是一段录音**在会议时间轴上的真实位置**(left/width 由内联样式给), 段内的 <em> 才是已播进度。
+ * 用斜纹而不是纯灰: 纯灰看起来像"还没加载出来的骨架", 斜纹才像"这里没有东西可看"。
+ *
+ * 命中区与视觉分离: 眼睛看到的槽只有 8px, 但 .p-rail 一直是 28px 高、子元素全部
+ * pointer-events:none。原版本 16px 的槽既要当画布又要当事件目标, 手指/鼠标稍有偏移就
+ * 点不中, 这是"滑动交互很差"的另一半原因(前一半在 jsx: 不在 pointermove 里 seek)。
+ * 选择器一律四段类名, 才压得过 platform.css 又不用写 !important。 */
+.plf .detail-page .player.p-row {
+  padding: 4px 2px 0; background: none; border: 0; border-radius: 0; gap: 12px;
+}
+.plf .detail-page .p-main { flex: 1; display: flex; align-items: center; gap: 10px; min-width: 0; }
+.plf .detail-page .p-rail {
+  position: relative; flex: 1; min-width: 120px; height: 28px; cursor: pointer;
+  touch-action: none; outline: none;
+}
+.plf .detail-page .p-rail.off { cursor: not-allowed; }
+.plf .detail-page .p-rail .p-slot,
+.plf .detail-page .p-rail .p-seg {
+  position: absolute; top: 50%; height: 8px; margin-top: -4px; border-radius: 999px;
+  pointer-events: none; transition: height .14s ease, margin-top .14s ease;
+}
+.plf .detail-page .p-rail .p-slot {
+  left: 0; right: 0;
+  background: repeating-linear-gradient(135deg, #e6ebf4 0 4px, #f4f7fc 4px 8px);
+  box-shadow: inset 0 0 0 1px rgba(21, 27, 43, .05);
+}
+.plf .detail-page .p-rail .p-seg {
+  background: rgba(42, 107, 255, .2);
+  box-shadow: inset 0 0 0 1px rgba(42, 107, 255, .3);
+  overflow: hidden;
+}
+.plf .detail-page .p-rail .p-seg em {
+  position: absolute; left: 0; top: 0; bottom: 0;
+  background: linear-gradient(90deg, #2a6bff, #5b8cff);
+}
+/* 当前在播的那一段描一圈外发光: 段多而挤时, 只看填充比例分不出"现在在哪一段" */
+.plf .detail-page .p-rail .p-seg.on {
+  box-shadow: inset 0 0 0 1px var(--pri), 0 0 0 3px rgba(42, 107, 255, .14);
+}
+/* hover / 拖拽时槽与分段一起长高: 让人一眼看出"这条东西可以抓" */
+.plf .detail-page .p-rail:hover .p-slot,
+.plf .detail-page .p-rail:hover .p-seg,
+.plf .detail-page .p-rail.scrub .p-slot,
+.plf .detail-page .p-rail.scrub .p-seg { height: 12px; margin-top: -6px; }
+/* 悬停竖线: 松手会落在哪儿, 在按下去之前就该看见 */
+.plf .detail-page .p-rail .p-ghost {
+  position: absolute; top: 50%; width: 2px; height: 18px; margin-top: -9px;
+  transform: translateX(-1px); border-radius: 2px;
+  background: rgba(42, 107, 255, .45); pointer-events: none;
+}
+.plf .detail-page .p-rail .p-knob {
+  position: absolute; top: 50%; width: 14px; height: 14px; margin-top: -7px;
+  transform: translateX(-7px); border-radius: 50%; background: #fff;
+  border: 2px solid var(--pri); box-shadow: 0 1px 5px rgba(21, 27, 43, .24);
+  pointer-events: none; transition: width .14s, height .14s, margin-top .14s, transform .14s;
+}
+.plf .detail-page .p-rail:hover .p-knob { width: 16px; height: 16px; margin-top: -8px; transform: translateX(-8px); }
+.plf .detail-page .p-rail.scrub .p-knob {
+  width: 18px; height: 18px; margin-top: -9px; transform: translateX(-9px);
+  box-shadow: 0 2px 10px rgba(42, 107, 255, .42);
+}
+.plf .detail-page .p-rail:focus-visible .p-knob {
+  box-shadow: 0 0 0 4px rgba(42, 107, 255, .22), 0 1px 5px rgba(21, 27, 43, .24);
+}
+/* 读数气泡: 时间 + 这一秒到底有没有录音(空档会说明松手后跳到第几段)。
+ * 两行而不是一行, 是为了让它窄到 90px 以内 —— 单行的"3:10 · 未录音 · 松手跳到第 2 段"
+ * 在轴两端会横着捅出卡片。往上只探 6px: 播放器是本页第一张卡, 但再高就会盖住上方 banner。 */
+.plf .detail-page .p-rail .p-tip {
+  position: absolute; bottom: calc(100% - 6px); transform: translateX(-50%); z-index: 20;
+  padding: 3px 8px; border-radius: 6px; background: rgba(21, 27, 43, .93); color: #fff;
+  font-size: 11px; line-height: 1.5; white-space: nowrap; pointer-events: none;
+  font-variant-numeric: tabular-nums; box-shadow: 0 4px 14px rgba(21, 27, 43, .24);
+}
+.plf .detail-page .p-rail .p-tip em { display: block; font-style: normal; font-size: 10.5px; color: #aeb8cc; }
+/* 轴下那一行: 左边「第 N 段」筹码(直达入口), 右边用与轴上同两种颜色的色块标出各自的量。
+ * "空洞"这件事不该只靠颜色让人猜, 也不该再用一整段文字复述 —— 色块 + 一个数字就够。 */
+.plf .detail-page .p-meta {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px;
+  margin-top: 8px; padding-left: 2px; font-size: 11.2px; color: var(--t3);
+}
+.plf .detail-page .p-meta .p-sum {
+  margin-left: auto; display: inline-flex; align-items: center; gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
+.plf .detail-page .p-meta .lg { width: 16px; height: 6px; border-radius: 999px; }
+.plf .detail-page .p-meta .lg.seg { background: linear-gradient(90deg, #2a6bff, #5b8cff); }
+.plf .detail-page .p-meta .lg.hole {
+  margin-left: 8px;
+  background: repeating-linear-gradient(135deg, #e6ebf4 0 3px, #f4f7fc 3px 6px);
+  box-shadow: inset 0 0 0 1px rgba(21, 27, 43, .07);
 }

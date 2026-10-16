@@ -3,8 +3,35 @@
  *   + 演讲者模式(主画面模糊铺满 + 右侧 filmstrip) / 画廊模式 切换
  *   + 底部悬浮胶囊工具栏 + ⋯ 菜单 + 快捷键弹窗 + 右侧滑出面板(字幕/聊天/参会者)
  */
+
+/* ---- 全站统一字体: MiSans(小米混合脚本) ----
+ * 与 silan-portal 门户共用同一套子集字重(400/500/600/700, 约 2.8 万汉字 + 拉丁 + 全角符号,
+ * 保留 tnum 等宽数字特性)。本应用被门户以 iframe 内嵌, 是独立文档、共享不到门户主应用注册的
+ * @font-face, 故字体文件必须随本 dist 自带一份(public/fonts/, 由 vite publicDir 原样拷到根)。
+ * 许可: MiSans 允许免费商用, 要求"在软件中特别注明使用了 MiSans 字体"——本注释即注明。 */
+@font-face {
+  font-family: 'MiSans';
+  src: url('/fonts/MiSans-400.woff2') format('woff2');
+  font-weight: 400; font-style: normal; font-display: swap;
+}
+@font-face {
+  font-family: 'MiSans';
+  src: url('/fonts/MiSans-500.woff2') format('woff2');
+  font-weight: 500; font-style: normal; font-display: swap;
+}
+@font-face {
+  font-family: 'MiSans';
+  src: url('/fonts/MiSans-600.woff2') format('woff2');
+  font-weight: 600; font-style: normal; font-display: swap;
+}
+@font-face {
+  font-family: 'MiSans';
+  src: url('/fonts/MiSans-700.woff2') format('woff2');
+  font-weight: 700; font-style: normal; font-display: swap;
+}
+
 :root {
-  font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-family: 'MiSans', -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   --bg: #040404;
   --stage: #000000;
   --panel: #1c2024;
@@ -25,6 +52,15 @@
 }
 
 * { box-sizing: border-box; }
+
+/* 表单控件默认走 UA 的系统字体、会跳出 MiSans —— 统一继承页面字体 */
+button, input, select, textarea, optgroup { font-family: inherit; }
+
+/* 会中界面(LiveKit 组件)同步用 MiSans: components-styles 的 [data-lk-theme=default]
+   定义了 --lk-font-family: system-ui…; 本条加载顺序在其后、特异性同级, 覆盖生效。 */
+[data-lk-theme] {
+  --lk-font-family: 'MiSans', -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+}
 
 body {
   margin: 0;
@@ -1315,43 +1351,17 @@ kbd {
 .chat-form input { flex: 1; }
 
 /* ---------- 会议问答 (AI听记 风格) ---------- */
-.qa-spk-chip {
-  padding: 5px 12px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--panel-2);
-  color: var(--fg);
-  font-size: 12.5px;
-}
-.qa-spk-chip:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
-.qa-spk-chip:disabled { opacity: .6; cursor: default; }
-
-/* 欢迎卡: 会议AI 介绍 + 快捷指令行 */
-.qa-welcome {
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  background: var(--panel-2);
-  padding: 14px;
-}
-.qa-welcome-hi { font-size: 13.5px; line-height: 1.65; color: var(--fg); }
-.qa-quick {
-  display: block;
-  width: 100%;
-  text-align: left;
-  margin-top: 10px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid transparent;
-  background: rgba(0, 0, 0, .28);
-  color: var(--fg);
-  font-size: 13px;
-  cursor: pointer;
-}
-button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
-.qa-quick:disabled { opacity: .6; cursor: default; }
-.qa-quick-sub { display: block; margin-top: 3px; color: var(--muted); font-size: 11.5px; }
-.qa-quick-off { color: var(--muted); cursor: default; }
-.qa-spk-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 9px; }
+/* 空态问候卡: 一句居中大字 + 一行能力说明, 不带按钮。
+   刻意不自带边框 —— 它永远坐在一个已经有边框的面板里(会中侧栏 / 历史抽屉 / 详情页问答页签),
+   再套一层就是"框中框"。能问什么由输入卡那颗 chip 与「/ 指定发言人」承担。 */
+.qa-welcome { padding: 4px 2px 0; }
+.qa-welcome-hi { text-align: center; font-size: 20px; font-weight: 600; line-height: 1.4; color: var(--fg); }
+.qa-welcome-sub { margin-top: 7px; text-align: center; font-size: 12.5px; line-height: 1.6; color: var(--muted); }
+/* 会话列表是撑满高度的 flex 列, 空态只有一张卡时它会顶在最上面、下面空一大片。
+   用 auto 外边距在当前可用高度里垂直居中: 一旦有真实对话(内容比剩余高度长)auto 边距
+   自然归零回到顶部, 不必让 JS 去判断"这是不是空态"。
+   只挂在 .qa-msgs 的直接子节点上: 会中侧栏的欢迎卡不在 .qa-msgs 里, 那里没有可居中的余量。 */
+.qa-msgs > .qa-welcome { margin: auto 0; }
 
 /* 对话流: 提问右气泡 / 回答左侧卡片 */
 .qa-msgs { display: flex; flex-direction: column; }
@@ -1952,6 +1962,12 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
 .rec-row.live { border-color: rgba(203, 39, 45, .4); }
 .rec-row-head { display: flex; align-items: center; gap: 7px; font-size: 12.5px; min-width: 0; }
 .rec-row-head b { font-weight: 600; white-space: nowrap; }
+/* 分段序号(第 N 段): 与时间戳区分层级 —— 段号是这一行的"身份", 时间是次要说明,
+   所以弱色小字放在加粗时间之前。tabular-nums 让多段列表里数字对齐不抖。 */
+.rec-row-head .rec-seg {
+  flex: none; font-size: 11.5px; color: var(--muted);
+  white-space: nowrap; font-variant-numeric: tabular-nums;
+}
 .rec-row-head .rec-meta {
   color: var(--muted); font-size: 12px;
   flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -1976,14 +1992,8 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   margin-top: 7px; color: var(--warn); font-size: 12px;
 }
-.rec-del {
-  margin-left: auto; flex: none;
-  padding: 3px 10px; font-size: 12px;
-  background: transparent; color: var(--danger);
-  border: 1px solid var(--danger); border-radius: 6px;
-}
-.rec-del:hover { background: var(--danger); color: #fff; }
-.rec-del:disabled { opacity: .5; }
+/* .rec-* 里不再有删除按钮的样式: 录音改为跟随 AI 转写开关的会议级共享资产,
+   会中与会后都不提供单条删除(见 RecordingPanel.jsx 与 MeetingHistory.jsx 的 RecordingItem)。 */
 
 /* 二次确认弹窗 */
 .confirm-modal { width: 360px; }
@@ -2179,7 +2189,8 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
 .hist-table.audit-table td.audit-detail { text-align: left; font-size: 12px; color: var(--muted); }
 .audit-target {
   display: inline-block; margin-right: 6px; padding: 0 6px;
-  font-family: ui-monospace, monospace; font-size: 11.5px; color: var(--fg);
+  font-size: 11.5px; color: var(--fg);
+  font-variant-numeric: tabular-nums;
   background: var(--panel-2); border: 1px solid var(--border); border-radius: 4px;
 }
 .audit-detail-text {
@@ -2199,7 +2210,7 @@ button.qa-quick:hover:not(:disabled) { border-color: var(--accent); }
 }
 .hist-status.active { color: var(--danger); border-color: rgba(203, 39, 45, .5); }
 .hist-status.orphan { color: var(--warn); border-color: rgba(242, 201, 76, .45); }
-.hist-room { color: var(--muted); font-size: 12px; font-family: ui-monospace, monospace; }
+.hist-room { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 
 /* 详情抽屉: 右侧滑出, 独占一列。遮罩必须比抽屉低, 又必须高于页面内容 */
 .hist-mask { position: fixed; inset: 0; z-index: 99; background: rgba(0, 0, 0, .55); }

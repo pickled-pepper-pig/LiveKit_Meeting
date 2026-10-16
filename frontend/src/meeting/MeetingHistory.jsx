@@ -12,7 +12,6 @@ import { useNavigate } from "react-router-dom";
 // 迁移提示条跳平台纪要库用(路径集中定义在 routes.jsx, 本页不写字面量)
 import { PLATFORM_PATHS } from "../platform/routes.jsx";
 import silanLogo from "../assets/silan.png";
-import { DeleteRecordingDialog } from "./RecordingPanel.jsx";
 import ConfirmDialog from "./ConfirmDialog.jsx";
 import Markdown from "./Markdown.jsx";
 import useSignedAudioUrl from "./useSignedAudioUrl.js";
@@ -25,16 +24,14 @@ import {
    fmtDuration,
   fmtShortTime,
   fmtSize,
+  isPlayable,
   getMeetingTranscript,
   getMeetingQa,
   getMeetingChat,
   getMeetingAi,
   updateMeetingAiItem,
-  isRecordingLive,
   listMeetingHistory,
-  removeRecording,
   deleteMeetings,
-  removeRecordings,
 } from "../core/api/recording.js";
 import { askQaStream } from "../core/api/qa.js";
 import { message } from "../core/ui/message.jsx";
@@ -64,7 +61,7 @@ const drawerHint = (text, warn) => (
 //
 // 拆成 TranscriptTab 是为了让外层 MeetingBody 只当 Tab 外壳: 「转写」与「问答」两组
 // 内容不共享任何状态, 各自独立挂载也让转写↔录音联动的十几个 hook 不被问答 Tab 连带执行。
-function TranscriptTab({ meeting, recordings, onDelete }) {
+function TranscriptTab({ meeting, recordings }) {
   const meetingId = meeting.id;
   const [state, setState] = useState({ loading: true, error: null, segments: [] });
   const [exporting, setExporting] = useState(false);
@@ -86,9 +83,11 @@ function TranscriptTab({ meeting, recordings, onDelete }) {
   }, [meetingId]);
 
   const segments = state.segments;
-  // 可联动的录音必须已 completed 且有文件
+  // 可联动的录音: 服务端只给 playable 布尔(房间名与对象存储路径都不再下发, 见
+  // token-service 的 stripHistoryTicket)。别拿 filePath 判 —— 那个字段已经不在这个响应里,
+  // 真去读它会让整列录音变灰。
   const playableRecs = useMemo(
-    () => (recordings ?? []).filter((r) => r.status === "completed" && !!r.filePath),
+    () => (recordings ?? []).filter((r) => r.playable),
     [recordings]
   );
 
@@ -165,9 +164,10 @@ function TranscriptTab({ meeting, recordings, onDelete }) {
     setExportError(null);
     try {
       const d = await getMeetingTranscript(meetingId, true, true);
+      // 不再传 room: 房间名是入会门票, 服务端已从这条链上剥干净(d.room 恒为空),
+      // 导出的抬头与文件名改用主题(见 core/transcript/export.js)。
       exportTranscript({
         segments: d.segments ?? [],
-        room: d.room ?? meeting.roomName,
         title: meeting.title ?? null,
         meetingId,
         startedAt: meeting.startedAt ?? null,
@@ -210,7 +210,6 @@ function TranscriptTab({ meeting, recordings, onDelete }) {
             <RecordingItem
               key={r.id}
               rec={r}
-              onDelete={onDelete}
               active={activeRec?.id === r.id}
               registerAudio={registerAudio}
               onDuration={onDuration}
@@ -276,7 +275,7 @@ function TranscriptTab({ meeting, recordings, onDelete }) {
  */
 const SHOW_NOTES_ENTRY = false;
 
-function MeetingBody({ meeting, recordings, chatCount, onDelete }) {
+function MeetingBody({ meeting, recordings, chatCount }) {
   const [tab, setTab] = useState("transcript");
   // 「问答记录」只看当场存档(主持人创建会议到结束期间落在该 MeetingId 下的已落库问答)。
   // 本次抽屉内在「问答」页签问出的轮次刻意**不**并进来 —— 记录页回答的是"这场会上
@@ -345,7 +344,7 @@ function MeetingBody({ meeting, recordings, chatCount, onDelete }) {
         )}
       </div>
       {tab === "transcript" && (
-        <TranscriptTab meeting={meeting} recordings={recordings} onDelete={onDelete} />
+        <TranscriptTab meeting={meeting} recordings={recordings} />
       )}
       {/* QaTab 刻意常驻挂载(display 切换而非条件渲染): 会话内轮次与**在飞的流式轮次**
           都不能因切页签而丢。display:contents 让外层 div 在可见时不产生盒子,
@@ -380,9 +379,9 @@ function QaTab({ meetingId }) {
   // 进行中的一轮: null = 没有提问在飞。流式期间不进 asked(避免每帧重渲染列表),
   // 单独渲染在列表尾部; 完成后并入 asked 并清空。
   const [asking, setAsking] = useState(null);
-  // 本场转写规模与发言人(供欢迎卡"基于 N 条转写"与"观点总结"选人, 与会中问答同源口径)。
+  // 本场发过言的人(供输入卡的「/ 指定发言人」, 与会中问答同源口径)。
   // 发言人是服务端 filter 参数, 必须取自转写段而非"出现在过的人"。
-  const [context, setContext] = useState({ count: 0, speakers: [] });
+  const [context, setContext] = useState({ speakers: [] });
   const listRef = useRef(null);
   const askingRef = useRef(null);
   askingRef.current = asking;
@@ -391,7 +390,7 @@ function QaTab({ meetingId }) {
     let alive = true;
     setAsked([]);
     setAsking(null);
-    // 拉全量转写取发言人与条数(问答上下文由服务端自组装, 这里只用于展示口径)
+    // 拉全量转写取发言人(问答上下文由服务端自组装, 这里只给输入卡的 / 用)
     getMeetingTranscript(meetingId, true)
       .then((d) => {
         if (!alive) return;
@@ -404,9 +403,9 @@ function QaTab({ meetingId }) {
           const w = whoOf(s);
           if (!seen.has(w)) { seen.add(w); speakers.push(w); }
         }
-        setContext({ count: segs.length, speakers });
+        setContext({ speakers });
       })
-      .catch(() => { /* 条数/发言人拿不到不阻塞提问 */ });
+      .catch(() => { /* 发言人拿不到不阻塞提问(只是 / 没有候选) */ });
     return () => { alive = false; };
   }, [meetingId]);
 
@@ -466,12 +465,7 @@ function QaTab({ meetingId }) {
     <>
       {asked.length === 0 && !asking ? (
         <div className="qa-msgs hist-qa hist-scroll" ref={listRef}>
-          <QaWelcome
-            count={context.count}
-            speakers={context.speakers}
-            busy={!!asking}
-            onAsk={ask}
-          />
+          <QaWelcome />
         </div>
       ) : (
         <div className="qa-msgs hist-qa hist-scroll" ref={listRef}>
@@ -828,9 +822,11 @@ function TranscriptList({ segments, cues, activeRec, activeIndex, coveringRecs, 
 // 四个回调全给默认空实现: "仅有录音、无转写"的仅录音行里没有转写可联动,
 // 是直接裸渲染本组件的(见抽屉的 orphan 分支), 不给默认值就会在 <audio> 挂载时
 // 调 undefined 而整页崩掉。
+//
+// 不提供删除: 录音是本场共享的会议级资产, 当前产品口径是会中/会后都不单独删录音
+// (要清就走"删整场会议", 或直接等保留策略自动清理)。
 function RecordingItem({
   rec,
-  onDelete,
   active,
   registerAudio = () => {},
   onDuration = () => {},
@@ -838,7 +834,10 @@ function RecordingItem({
   onPlaying = () => {},
 }) {
   const conf = REC_STATUS[rec.status] ?? { label: rec.status, tone: "muted" };
-  const playable = rec.status === "completed" && !!rec.filePath;
+  // 可播判据走共享的 isPlayable(两条录音列表都由服务端给出 playable, 不再下发 filePath):
+  // 本页录音行来自 /api/meetings, 会中面板的行来自 /api/recordings —— 同一个函数, 两处
+  // 不会各写一份而悄悄分叉。
+  const playable = isPlayable(rec);
   const { ref, url, error: err, loading, reload, markFailed } = useSignedAudioUrl({ id: rec.id, playable });
 
   return (
@@ -851,18 +850,9 @@ function RecordingItem({
           {rec.durationMs != null ? fmtClock(rec.durationMs) : conf.label}
           {rec.fileSize ? ` · ${fmtSize(rec.fileSize)}` : ""}
         </span>
-        {/* 录制发起人: 旧数据 operator 为 NULL(当时未记录), 标"未知" */}
-        <span className="rec-operator" title="录制发起人">{rec.operator ? `👤 ${rec.operator}` : "未知录制人"}</span>
+        {/* 开启转写触发这段录音的人(旧数据 operator 为 NULL(当时未记录), 标"未知") */}
+        <span className="rec-operator" title="开启转写触发录音的人">{rec.operator ? `👤 ${rec.operator}` : "未知"}</span>
         <span style={{ color: toneVar(conf.tone) }}>{conf.label}</span>
-        {onDelete && !isRecordingLive(rec.status) && (
-          <button
-            className="rec-del"
-            title="删除这段录音（含录音文件，不可恢复）"
-            onClick={() => onDelete(rec)}
-          >
-            删除
-          </button>
-        )}
       </div>
       {playable && (
         <div className="rec-player">
@@ -932,11 +922,11 @@ export function rangeBounds(range, from, to) {
   return [-Infinity, Infinity];
 }
 
-/** 行展示派生: 服务端返回的行是"会议场次"或"仅录音房间"两种, 表格/抽屉共用同一套口径 */
-const rowTitle = (r) => r.title || r.roomName;
-// 是否有"标题 + 房间名"两截信息可展示。Title 目前是预留列(恒 NULL, Phase 4 AI 纪要才填),
-// 没标题时标题列就退化成房间名, 再补一遍括号等于把同一个名字写两遍。
-const rowHasTitle = (r) => !!r.title && r.title !== r.roomName;
+/** 行展示派生: 服务端返回的行是"会议场次"或"仅录音"两种, 表格/抽屉共用同一套口径 */
+// 标题缺省时回退到占位词, **不回退房间名**。房间名就是入会地址(服务端已不再下发, 前端
+// 也不该再想要它); 拿它当标题等于把门票重新印回列表上, 而这一页任何登录用户都能翻。
+// 平台纪要库同口径(见 shapeMinuteRow 的 title), 两处别再各写一套。
+const rowTitle = (r) => r.title || (r.kind === "orphan" ? "未命名录音" : "未命名会议");
 // 仅录音房间没有场次记录, 不知道会议起止 -> 时长留空, 而不是拿录音时间冒充
 const rowDur = (r) => (r.kind === "orphan" ? null : fmtDuration(r.startedAt, r.endedAt));
 // 列表两个时间列专用: 去掉 fmtDateTime 的秒 —— 19 字符在 13% 列宽里放不下,
@@ -980,7 +970,7 @@ export function Pager({ page, pageSize, total, onPage, onPageSize, sizes = [10, 
   );
 }
 
-export default function MeetingHistory({ identity, onBack }) {
+export default function MeetingHistory({ onBack }) {
   // 本页现在只由 /history-legacy 渲染(必在 BrowserRouter 内), 因此可用 useNavigate;
   // 审计页只 import 本文件的 Pager / RANGE_PRESETS 等纯函数, 不经过这个 hook。
   const navigate = useNavigate();
@@ -988,6 +978,9 @@ export default function MeetingHistory({ identity, onBack }) {
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  // 列表请求失败的 HTTP 码: 只用来区分"没权限看"(401)和"后端不可达"(其余) —— 两者的
+  // 排查方向完全不同, 混成一句"加载失败"会让人去翻根本没挂的服务。
+  const [errStatus, setErrStatus] = useState(0);
   const [filter, setFilter] = useState("");
   const [q, setQ] = useState("");
   const [range, setRange] = useState("all");
@@ -995,13 +988,11 @@ export default function MeetingHistory({ identity, onBack }) {
   const [to, setTo] = useState("");
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
-  // 详情抽屉打开的行 key(m:<meetingId> / room:<roomName>)
+  // 详情抽屉打开的行 key(m:<meetingId> / orphan:<房间名摘要>)。key 的稳定性由服务端保证,
+  // 前端不解析其内容 —— 里面曾经是明文房间名, 那等于把门票藏在另一个字段里。
   const [detailKey, setDetailKey] = useState(null);
-  const [pendingDelete, setPendingDelete] = useState(null);
-  const [removing, setRemoving] = useState(false);
-  const [deleteError, setDeleteError] = useState(null);
-  // 多选删除: selected 为选中的行 key(m:<meetingId> / room:<roomName>); 仅会议场次可删,
-  // "仅录音"行(orphan)由单条录音删除兜底, 不进多选 —— 见下方 canBulkDelete。
+  // 多选删除: selected 为选中的行 key(m:<meetingId>)。只有会议场次可删 ——
+  // 删会议会级联删其名下录音; "仅录音"行(orphan)不提供删除(录音不再单独删, 见 RecordingItem)。
   const [selected, setSelected] = useState(() => new Set());
   const [bulkRemoving, setBulkRemoving] = useState(false);
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
@@ -1022,29 +1013,26 @@ export default function MeetingHistory({ identity, onBack }) {
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
+    setErrStatus(0);
     try {
       const d = await listMeetingHistory({ page, pageSize, from: fromMs, to: toMs, q });
-      // 录音"仅发起人可见可听": 历史页不在会中、没有 join token, 无法像会中那样由服务端
-      // 按验签身份过滤, 只能在此用当前用户名(identity, 自报)对当页各行名下的录音做过滤。
-      // operator 为 NULL(该列上线前的旧录音)时保留展示, 不凭空隐藏。
-      // recCount 随之重算, 抽屉/批量删除都读 row.recordings, 因此三处口径自动一致。
-      const me = (identity ?? "").trim();
-      const visibleRows = me
-        ? (d.rows ?? []).map((r) => {
-            const mine = (r.recordings ?? []).filter((x) => !x.operator || x.operator === me);
-            return mine.length === (r.recordings ?? []).length
-              ? r
-              : { ...r, recordings: mine, recCount: mine.length };
-          })
-        : (d.rows ?? []);
-      setRows(visibleRows);
+      // 录音不再按发起人过滤: 它跟随会议级 AI 转写开关自动产生, 是本场共享资产,
+      // 行名下的 recordings 原样展示即可(过去这里用 identity 自报身份做"仅发起人可见"
+      // 的降级过滤, 因为历史页不在会中、拿不到 join token —— 规则改了, 过滤也一并撤掉)。
+      setRows(d.rows ?? []);
       setTotal(d.total ?? 0);
     } catch (e) {
-      setError(e.message);
+      setErrStatus(e.status ?? 0);
+      // 401 不是"后端没起": 这一页现在要有可识别的身份才给读(门户登录态或入会令牌)。
+      // 直连模式下空白标签页从没入过会就没有令牌, 症状恰好也是"列表空 + 一句报错",
+      // 所以这里把话说明白, 别让人去查 gateway 进程。
+      setError(e.status === 401
+        ? "需要先入会一次，或从门户里打开本页：服务端要靠登录身份或入会令牌认人"
+        : e.message);
     } finally {
       setLoading(false);
     }
-  }, [page, pageSize, fromMs, toMs, q, identity]);
+  }, [page, pageSize, fromMs, toMs, q]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -1058,12 +1046,12 @@ export default function MeetingHistory({ identity, onBack }) {
     () => (detailKey ? rows.find((r) => r.key === detailKey) ?? null : null),
     [rows, detailKey]
   );
-  // MeetingBody 沿用"会议对象"入参(id/roomName/title/startedAt), 从行里取出同一份口径
+  // MeetingBody 沿用"会议对象"入参(id/title/startedAt), 从行里取出同一份口径。
+  // 刻意不带 roomName: 服务端已不再下发, 而抽屉里的转写/问答/聊天全都按 meetingId 取。
   const detailMeeting = useMemo(() => {
     if (detailRow?.kind !== "meeting") return null;
     return {
       id: detailRow.meetingId,
-      roomName: detailRow.roomName,
       title: detailRow.title,
       startedAt: detailRow.startedAt,
     };
@@ -1076,36 +1064,17 @@ export default function MeetingHistory({ identity, onBack }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [detailKey]);
 
-  const handleDelete = useCallback(async () => {
-    if (!pendingDelete || removing) return;
-    setRemoving(true);
-    setDeleteError(null);
-    try {
-      // 本页无 join token(用户不在会中), 请求不带 Authorization:
-      //   已结束会议(房间已消失) => 服务端无从校验主持人, 放行并记审计日志;
-      //   仍在进行的会议 => 403, 需回到会议室内由主持人删除。
-      // (原先传 caller=identity 做自报校验, 谁都能改名绕过, 已废弃)
-      await removeRecording(pendingDelete.id, { room: pendingDelete.roomName });
-      setPendingDelete(null);
-      await load();
-    } catch (e) {
-      setDeleteError(e.message);
-      setPendingDelete(null);
-    } finally {
-      setRemoving(false);
-    }
-  }, [pendingDelete, removing, load]);
-
-  // ---- 多选删除 ----
-  // 两类行都可多选:
-  //   - meeting 行(kind=meeting, 有 meetingId): 删整场会议(转写/问答/聊天/参与人/录音)。
-  //   - orphan 行(kind=orphan, 仅录音无场次): 删该行名下所有录音(含 MinIO 文件)。
-  // 选中集合在翻页/刷新后可能与当页脱节, 但删除用的是行自身的数据(meetingId / recordings),
-  // 不受分页影响。
-  const bulkRows = useMemo(
-    () => rows.filter((r) => (r.kind === "meeting" && r.meetingId != null) || r.kind === "orphan"),
-    [rows]
-  );
+  // ---- 多选删除(只删会议场次) ----
+  // 录音没有单独的删除入口(见 RecordingItem 的说明); 删会议会由服务端级联删掉
+  // 该场次名下的录音, 这是唯一会动到录音文件的删除路径。
+  //
+  // 「这一行能不能删」以服务端给的 isHost 为准(gateway 在列表 SQL 里用 personMatch 算的,
+  // 与 /api/meetings/delete 的闸门同源)。不在这里筛就会给非主持人画出一堆点了才知道
+  // 无权的框。`isHost !== false` 而非 `=== true` 是给"前端已更新、gateway 还是旧包"
+  // 留的发布空档: 那边根本不带这个字段, 按 false 处理会把主持人自己的删除入口一起摘掉
+  // —— 少按钮比多按钮难恢复(用户不知道该去哪儿删)。
+  const canDeleteRow = (r) => r.kind === "meeting" && r.meetingId != null && r.isHost !== false;
+  const bulkRows = useMemo(() => rows.filter(canDeleteRow), [rows]);
   const bulkSelected = useMemo(
     () => bulkRows.filter((r) => selected.has(r.key)),
     [bulkRows, selected]
@@ -1134,20 +1103,10 @@ export default function MeetingHistory({ identity, onBack }) {
     if (bulkRemoving || !bulkSelected.length) return;
     setBulkRemoving(true);
     try {
-      const meetings = bulkSelected.filter((r) => r.kind === "meeting" && r.meetingId != null);
-      const orphans = bulkSelected.filter((r) => r.kind === "orphan");
-      // 孤儿行: 删该行名下所有录音(含 MinIO 文件)
-      const recIds = orphans.flatMap((r) => (r.recordings ?? []).map((x) => x.id));
-      // 会议行: 删整场会议(级联删转写/问答/聊天/参与人/录音)
-      const meetingIds = meetings.map((r) => r.meetingId);
-
-      let recDeleted = 0, recFailed = 0, recDenied = 0;
-      if (recIds.length) {
-        const rr = await removeRecordings(recIds);
-        recDeleted = Number(rr?.deleted ?? 0);
-        recFailed = Array.isArray(rr?.failed) ? rr.failed.length : 0;
-        recDenied = Array.isArray(rr?.denied) ? rr.denied.length : 0;
-      }
+      // bulkRows 已只收会议行, 这里再筛一次是防"选中集合与当页脱节"时混进别的行
+      const meetingIds = bulkSelected
+        .filter((r) => r.kind === "meeting" && r.meetingId != null)
+        .map((r) => r.meetingId);
 
       let delCount = 0, missing = 0;
       if (meetingIds.length) {
@@ -1158,26 +1117,14 @@ export default function MeetingHistory({ identity, onBack }) {
 
       setSelected(new Set());
       setBulkDeleteOpen(false);
-      // 组装提示: 孤儿(录音)与会议(整场)分别计数
-      const parts = [];
-      if (delCount || meetingIds.length) {
-        parts.push(
-          missing > 0
-            ? `已删除 ${delCount} 场会议，另有 ${missing} 场不存在（可能已删）`
-            : `已删除 ${delCount} 场会议`
-        );
-      }
-      if (recIds.length) {
-        const bits = [`已删除 ${recDeleted} 段录音`];
-        if (recDenied > 0) bits.push(`${recDenied} 段为他人的录音未删`);
-        if (recFailed > 0) bits.push(`${recFailed} 段失败`);
-        parts.push(bits.join("，"));
-      }
-      // 有越权/失败条目时不能报"成功": 历史页随后仍会列出残留行, 绿色成功提示与
-      // 界面自相矛盾(正是本项目一路在消灭的"假的安全感"那一类)。
-      if (parts.length) {
-        if (recDenied > 0 || recFailed > 0) message.warning(parts.join("；"));
-        else message.success(parts.join("；"));
+      if (meetingIds.length) {
+        // 有场次没删掉(已不存在)时不能报纯成功: 页面随后仍会列出残留行,
+        // 绿色提示与界面自相矛盾(正是本项目一路在消灭的"假的安全感"那一类)。
+        const text = missing > 0
+          ? `已删除 ${delCount} 场会议，另有 ${missing} 场不存在（可能已删）`
+          : `已删除 ${delCount} 场会议`;
+        if (missing > 0) message.warning(text);
+        else message.success(text);
       }
       await load();
     } catch (e) {
@@ -1249,7 +1196,7 @@ export default function MeetingHistory({ identity, onBack }) {
               className="hist-filter"
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
-              placeholder="按会议名/房间名筛选…"
+              placeholder="按会议名筛选…"
             />
             {bulkSelected.length > 0 && (
               <button className="danger" onClick={() => setBulkDeleteOpen(true)} disabled={bulkRemoving}>
@@ -1261,8 +1208,12 @@ export default function MeetingHistory({ identity, onBack }) {
           </div>
         </div>
 
-        {error && <div className="hint" style={{ color: "var(--warn)" }}>加载失败：{error}（audio-gateway / egress-ctl 是否已启动？）</div>}
-        {deleteError && <div className="hint" style={{ color: "var(--danger)" }}>删除失败：{deleteError}</div>}
+        {error && (
+          <div className="hint" style={{ color: "var(--warn)" }}>
+            {errStatus === 401 ? "" : "加载失败："}{error}
+            {errStatus === 401 ? "" : "（audio-gateway / egress-ctl 是否已启动？）"}
+          </div>
+        )}
         {/* 分页/筛选都在服务端, total 已是筛选后的条数, 无法再区分"库里就没数据"和
             "有数据但没匹配上"。只有在没设任何筛选时, 空结果才能断定是前者。 */}
         {!loading && !error && total === 0 && !q && range === "all" && (
@@ -1300,11 +1251,11 @@ export default function MeetingHistory({ identity, onBack }) {
                         type="checkbox"
                         checked={allBulkChecked}
                         onChange={toggleSelectAll}
-                        aria-label="全选本页会议/录音"
-                        title={bulkRows.length ? "全选/取消本页会议与录音" : "本页无可多选删除的项"}
+                        aria-label="全选本页我主持的会议"
+                        title={bulkRows.length ? "全选/取消本页我主持的会议" : "本页没有可删除的会议（只有该场主持人可删）"}
                       />
                     </th>
-                    <th title="会议标题（AI 纪要生成后填充，未生成时显示房间名）；括号内为 LiveKit 房间名">会议/房间</th>
+                    <th title="会议标题（AI 纪要生成后填充，未生成时显示「未命名会议」占位）">会议</th>
                     <th title="创建人：首位入会并被认定为主持人的人（先到先得）；旧会议未记录">创建人</th>
                     <th title="会议开始时间">开始时间</th>
                     <th title="会议结束时间；未结束的会议不显示">结束时间</th>
@@ -1318,8 +1269,11 @@ export default function MeetingHistory({ identity, onBack }) {
                 </thead>
                 <tbody>
                   {rows.map((r) => {
-                    // 会议行(有场次)与孤儿行(仅录音)都可多选删除
-                    const selectable = (r.kind === "meeting" && r.meetingId != null) || r.kind === "orphan";
+                    // 只有"我主持的会议行"可多选删除(见 canDeleteRow); 孤儿行(仅录音)不单独删录音
+                    const selectable = canDeleteRow(r);
+                    const why = r.kind !== "meeting"
+                      ? "仅录音的房间没有会议场次可删；录音不提供单独删除，会由保留策略自动清理"
+                      : "只有该场主持人可以删除这场会议";
                     return (
                       <tr
                         key={r.key}
@@ -1335,13 +1289,12 @@ export default function MeetingHistory({ identity, onBack }) {
                               aria-label={`选择 ${rowTitle(r)}`}
                             />
                           ) : (
-                            <span className="sel-disabled" title="仅录音房间无场次可删，录音请在抽屉内删除">–</span>
+                            <span className="sel-disabled" title={why}>–</span>
                           )}
                         </td>
                         <td>
-                          <span className="cell-ell" title={rowHasTitle(r) ? `${r.title} (${r.roomName})` : r.roomName}>
+                          <span className="cell-ell" title={rowTitle(r)}>
                             {rowTitle(r)}
-                            {rowHasTitle(r) && <span className="hist-room"> ({r.roomName})</span>}
                           </span>
                         </td>
                         <td>
@@ -1397,26 +1350,18 @@ export default function MeetingHistory({ identity, onBack }) {
                   meeting={detailMeeting}
                   recordings={detailRow.recordings ?? []}
                   chatCount={detailRow.chatCount ?? null}
-                  onDelete={setPendingDelete}
                 />
               ) : (
                 <div className="hist-scroll">
                   <div className="hint">该会议未开启 AI 转写，因此没有转写场次记录，仅有录音。</div>
                   <div className="hist-section-title">录音</div>
-                  {(detailRow.recordings ?? []).map((r) => <RecordingItem key={r.id} rec={r} onDelete={setPendingDelete} />)}
+                  {(detailRow.recordings ?? []).map((r) => <RecordingItem key={r.id} rec={r} />)}
                 </div>
               )}
             </div>
           </aside>
         </>
       )}
-
-      <DeleteRecordingDialog
-        target={pendingDelete}
-        busy={removing}
-        onConfirm={handleDelete}
-        onCancel={() => setPendingDelete(null)}
-      />
 
       {bulkDeleteOpen && (
         <ConfirmDialog

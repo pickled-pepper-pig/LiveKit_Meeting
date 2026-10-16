@@ -21,3 +21,10 @@
 .plf .dash-page .qa-line { display: flex; gap: 7px; font-size: 12.6px; line-height: 1.6; }
 .plf .dash-page .qa-line .qa-ico { color: var(--pri); flex: 0 0 auto; }
 .plf .dash-page .qa-line .qa-q { min-width: 0; overflow-wrap: anywhere; }
+
+/* 4) 不出页面级滚动条(platform.css 的 .page-fit 骨架)。本页有两块列表都要吃剩余高度,
+ *    所以按 3:2 分配: 「我最近的会议与纪要」是主看区, 「问答留档」是次要区。
+ *    骨架给的保底是 260px, 两块同用会在矮屏上一起把整页顶出去滚(等于白做); 这里各收一档 ——
+ *    主区 300px(约一屏两篇会议卡), 次区 150px(还能露出两条问句), 再矮就让整页滚。 */
+.plf .page.dash-page > .grid.g-2-1.fit { flex-grow: 3; min-height: 300px; }
+.plf .page.dash-page > .card.fit { flex-grow: 2; min-height: 150px; }

@@ -1,7 +1,7 @@
 // 平台页面共用的标签/头像原子件
 //
 // 为什么单独成文件: 管理库的每一行、详情页的头卡与侧栏"会议信息"都要渲染同一套
-// 公司标签/类别标签/参会头像。DashboardPage 里已经有一份 CompanyTag/CategoryTag
+// 集团组织标签/类别标签/参会头像。DashboardPage 里已经有一份 CompanyTag/CategoryTag
 // (本地函数), 但它是页面私有的、且本次任务禁止改那个文件 —— 复制粘贴两处以上就要
 // 抽出来, 这是本仓库既有的做法(参见 meeting/QaShared.jsx 的由来)。
 //
@@ -10,7 +10,7 @@
 import React from "react";
 import { avColor, avInitial } from "../../meeting/avatarColor.js";
 
-/** 法人公司标签(颜色来自 MinutesContext 的字典, 字典缺失时退回中性灰) */
+/** 集团组织标签(颜色来自 MinutesContext 的字典, 字典缺失时退回中性灰) */
 export function CompanyTag({ companyOf, k }) {
   const d = companyOf(k);
   return (

@@ -34,6 +34,18 @@ const ENTRY_HAS_ROOM = (() => {
   }
 })();
 
+// 邀请凭证(?invite=): 与 ?room= 一起构成一条**可用**的邀请链接。
+// 入会收紧后光有房间名换不到令牌(见 token-service 的 admissionOfJoin), 所以链接里有没有
+// 这一枚, 直接决定"我是被请进来的"还是"我得本来就有权限"。取值时机必须和 ENTRY_HAS_ROOM
+// 同一刻 —— 凭证同样只在首载时读一次, 之后冻结进 handleJoin 的跳转参数里。
+const ENTRY_INVITE = (() => {
+  try {
+    return new URLSearchParams(window.location.search).get("invite") || "";
+  } catch {
+    return "";
+  }
+})();
+
 // 审计入口暂时隐藏: 功能未定稿前不让普通用户看到这个图标。
 // 只隐藏入口 —— 视图组件、/api/audit-logs 接口、服务端口令门槛都原样保留;
 // 恢复时把此开关改回 true 重新构建即可。
@@ -75,10 +87,12 @@ export default function JoinPage() {
   // 邀请链接模式: URL 带 ?room= 即视为"受邀进入" —— 房间名与 🎲 锁定, 只能进那个房间。
   const roomLocked = ENTRY_HAS_ROOM;
 
-  // 门户票兑换是异步的(见 usePortalIdentity): 兑换完成时若用户还没输入名字才补上,
-  // 与旧版一致 —— 兑换只补空, 不抢用户已经敲进去的字。
+  // 门户票兑换是异步的(见 usePortalIdentity): 兑换完成后这一栏以门户昵称为准并锁掉。
+  // 不再是"只补空、不抢用户敲的字" —— 入会收紧后服务端签令牌时的 identity 一律取验签
+  // 身份(见 token-service 的 admissionOfJoin), 留着可编辑就是给一个人改了不生效的框:
+  // 症状是"我明明填的张三, 字幕上怎么是李四", 而没人会怀疑到入会页这一栏。
   useEffect(() => {
-    if (portalName) setIdentity((prev) => prev || portalName);
+    if (portalName) setIdentity(portalName);
   }, [portalName]);
 
   // 非受邀模式下把 ?room=/?identity= 从地址栏摘掉: 刷新页面仍是"随机开新会",
@@ -88,9 +102,12 @@ export default function JoinPage() {
     if (roomLocked) return;
     try {
       const u = new URL(location.href);
-      if (!u.searchParams.has("room") && !u.searchParams.has("identity")) return;
+      if (!u.searchParams.has("room") && !u.searchParams.has("identity") && !u.searchParams.has("invite")) return;
       u.searchParams.delete("room");
       u.searchParams.delete("identity");
+      // 凭证同样是一次性的入会意图: 不摘的话, 下一次刷新会把人重新锁进那间房 ——
+      // 而邀请本来就该只用一次(点链接进来的人不该从此再也开不了自己的会)。
+      u.searchParams.delete("invite");
       history.replaceState(null, "", u);
     } catch { /* 隐私模式等异常环境: 放弃同步, 不影响入会 */ }
   }, [roomLocked]);
@@ -141,6 +158,9 @@ export default function JoinPage() {
     // 记住用户名, 下次进入创建页直接回填
     localStorage.setItem("lm_identity", name);
     const q = new URLSearchParams({ room: roomName, identity: name });
+    // 凭证原样带下去: /meeting 只在挂载瞬间读一次 URL, 这一跳丢了, 断线重连就没了一条
+    // 不依赖台账的来路(主持人会中被网络抖一下, 就再也回不到自己开的会)。
+    if (ENTRY_INVITE) q.set("invite", ENTRY_INVITE);
     navigate(`${PLATFORM_PATHS.meeting}?${q}`, { replace: true });
   };
 
@@ -224,7 +244,15 @@ export default function JoinPage() {
           {/* 状态一行说完: 🔒受邀锁定 / ● 进行中新(替代原两行长文提示) */}
           {(roomLocked || meetingActive) && (
             <div className="pj-room-status">
-              {roomLocked && <span title="通过邀请链接进入，房间已固定">🔒 房间已固定</span>}
+              {roomLocked && (
+                <span
+                  title={ENTRY_INVITE
+                    ? "通过邀请链接进入，房间已固定"
+                    : "这条链接不带邀请凭证（收紧入会前发出的旧链接），点进去会被拒；请让主持人重新点一次「邀请」"}
+                >
+                  🔒 房间已固定{ENTRY_INVITE ? "" : " · 链接缺凭证"}
+                </span>
+              )}
               {meetingActive && (
                 <span className="live"><span className="dot" />进行中 · {roomStatus.participants} 人</span>
               )}
@@ -238,6 +266,9 @@ export default function JoinPage() {
             value={identity}
             onChange={(e) => setIdentity(e.target.value)}
             placeholder="请输入你的名字"
+            // 门户身份到位即锁定(理由见上方 useEffect): 服务端签的 identity 以验签身份为准
+            disabled={!!portalName}
+            title={portalName ? "以门户登录身份入会" : undefined}
           />
         </div>
 

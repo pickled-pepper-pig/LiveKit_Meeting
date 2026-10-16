@@ -6,7 +6,7 @@
 // 工作台讲的是「我的」口径、详情页讲的是「这一篇」, 都不该出现范围开关。
 //
 // 下拉的"壳"交给 antd Dropdown(定位/翻转/点外面关/Esc 关/焦点归位都由它管), 但面板
-// **内容**仍是原型那套 .dsel-hd/.dsel-i 富结构(每行有公司色点、副标题、选中勾)——
+// **内容**仍是原型那套 .dsel-hd/.dsel-i 富结构(每行有组织色点、副标题、选中勾)——
 // antd 的 Menu items 装不下这种排版, 所以用 popupRender 保留原型的观感。
 // overlayClassName 上挂 `plf` 是必需的: 面板 portal 到 body 下, 不带这个类就既拿不到
 // 设计令牌、也匹配不到 platform.css 里那些 .plf .dsel-* 规则(表现是面板变成裸列表)。
@@ -53,15 +53,15 @@ export default function ScopeChip() {
       popupRender={() => (
         <div className="dsel-m" role="listbox" aria-label="数据范围">
           <div className="dsel-hd">
-            <div className="t">按公司查看</div>
-            <div className="s">公司即数据分区：一篇纪要归属唯一一家法人单位，切换范围后各页数字与列表同步收敛。</div>
+            <div className="t">按集团组织查看</div>
+            <div className="s">集团组织即数据分区：一篇纪要只归属一家集团组织，切换范围后各页数字与列表同步收敛。</div>
           </div>
-          {item(SCOPE_ALL, "全集团", "集团汇总视图", "#8d97a8")}
+          {item(SCOPE_ALL, "全集团", "全部集团组织汇总", "#8d97a8")}
           <div className="dsel-hd" style={{ border: "none", paddingBottom: 2, margin: 0 }}>
-            <div className="t" style={{ fontSize: 11, color: "var(--t3)", fontWeight: 500 }}>法人单位</div>
+            <div className="t" style={{ fontSize: 11, color: "var(--t3)", fontWeight: 500 }}>集团组织</div>
           </div>
           {companies.map((c) => item(c.key, c.name, c.desc, c.color))}
-          {!companies.length ? <div className="empty" style={{ padding: "12px 8px" }}>公司字典加载中或不可用</div> : null}
+          {!companies.length ? <div className="empty" style={{ padding: "12px 8px" }}>集团组织字典加载中或不可用</div> : null}
         </div>
       )}
     >

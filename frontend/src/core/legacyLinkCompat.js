@@ -9,13 +9,20 @@
 // 平台占根之后 `/` 是工作台, 这些链接会被当成"打开平台", 邀请直接死掉 ——
 // 而链接已经散在微信/邮件里, 没法回收。所以进 router 之前先按老口径认一遍地址。
 //
-// 【改写规则 = 旧 App.jsx 的 view 判定, 一条都不许变味】
+// 【改写规则】
 //   ?identity= 有 → /meeting   旧版 `new URLSearchParams(...).get("identity") ? "meeting" : "join"`
 //   ?room=     有 → /join      旧版受邀模式: 停在入会卡片, 房间名与 🎲 锁定(🔒 房间已固定),
 //                              让用户先确认用户名和麦克风/摄像头再进会。
 //                              —— 这一条看着像"没直达会议", 但它是旧行为的原样搬迁: 直达
 //                              会让首次受邀的人以空身份进房, 字幕里的说话人名字就废了。
-//   ?name=/ticket= → /join     旧版只回填用户名、停在卡片; 票也只能在卡片那一侧兑换。
+//   ?name=     有 → /join      旧版只回填用户名、停在卡片(门户 qiankun 预填口径不变)。
+//   ?ticket= 单独有 → **不改写** `/` 就是平台工作台, 票由平台侧(platform/MinutesContext 里的
+//                              usePortalIdentity)就地兑换。
+//        为什么这一条从"→ /join"改成"留在 /": 票的老用途只是"替入会卡片填个名字", 那是平台
+//        出现之前的形态。现在门户把人发进来要的正是纪要平台, 落在 /join 等于让人多走一次
+//        「点击纪要平台」的中转; 而兑换本身与落在哪一页无关(/api/portal-identity 会写
+//        HttpOnly 会话 Cookie lm_portal, 之后每个 /api/platform/* 请求自动带上)。
+//        仍带 room/name/identity 时照旧改写: 那种链接的意图是开会, 不是看平台。
 //   以上都没有   → 不改写      `/` 就是平台工作台(这是本次唯一的产品变化)。
 //
 // 【为什么用 replace 而不是 push】
@@ -54,10 +61,11 @@ export function applyLegacyLinkCompat(href = window.location.href) {
   const q = url.searchParams;
   const has = (k) => !!q.get(k);
 
-  // 优先级照旧: identity 是"直达入会", room 只是"锁定房间", name/ticket 只是"填名字"。
+  // 优先级照旧: identity 是"直达入会", room 只是"锁定房间", name 是"填名字"。
+  // 只带 ticket 时**不改写** —— 落在平台工作台由 MinutesContext 就地兑票换身份。
   let to = "";
   if (has("identity")) to = PLATFORM_PATHS.meeting;
-  else if (has("room") || has("name") || has("ticket")) to = PLATFORM_PATHS.join;
+  else if (has("room") || has("name")) to = PLATFORM_PATHS.join;
   if (!to) return null;
 
   // 参数原样带过去, 一个都不解释、不裁剪 —— 读取口径完全由目标页沿用旧版实现。

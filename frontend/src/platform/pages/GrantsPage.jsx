@@ -247,7 +247,7 @@ export default function GrantsPage() {
   }, [refresh, revoking]);
 
   return (
-    <div className="page">
+    <div className="page page-fit">
       {/* 页签卡: 原型 1741 行是一张 `padding:0 14px` 的薄卡(行内样式照搬), 三个页签都带计数
           pill —— 那一排的徽标用 .pill 而不是详情页的 .c: 原型 1744 行就是 pill + 行内
           font-size:10.5/padding:0 6, 且它不受选中态影响(详情页的 .c 选中时会染成主色)。 */}
@@ -262,7 +262,9 @@ export default function GrantsPage() {
         />
       </div>
 
-      <div className="card">
+      {/* fit = 本页唯一吃剩余高度的一块: 申请/授权是卡片流, 一屏放不下时在卡体里滚,
+          页签条与卡头不动(骨架见 platform.css「页面不出滚动条」那段) */}
+      <div className="card fit">
         <div className="card-hd" style={{ flexWrap: "wrap", rowGap: 6 }}>
           <h3>{cur.label}</h3>
           <span className="sub">{tabSub(tab, isAdmin)}</span>
@@ -274,7 +276,7 @@ export default function GrantsPage() {
           ) : null}
           <span className="pill">{counts[tab]} 条</span>
         </div>
-        <div className="card-bd">
+        <div className="card-bd fit-body">
           {src.loading && !src.data ? (
             <Loading />
           ) : src.error ? (

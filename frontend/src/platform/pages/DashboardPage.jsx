@@ -2,7 +2,7 @@
 //
 // 块顺序严格照原型, 不接受"看着更顺手"的重排:
 //   hello → kpis(g4) → grid g-2-1[我最近的会议与纪要 | 我的数据边界] → 我最近的问答留档
-//   入库趋势 / 公司分布 / 会议类别分布**不在本页** —— 它们的分母是"当前范围的全库",
+//   入库趋势 / 集团组织分布 / 会议类别分布**不在本页** —— 它们的分母是"当前范围的全库",
 //   属于「集团概览」那一页; 工作台通篇只讲"我"的口径, 两段混排会让人读出错。
 //
 // 三条硬性约定, 后续页面照此办理:
@@ -16,7 +16,7 @@ import { useNavigate } from "react-router-dom";
 import { Button, Tooltip } from "antd";
 import { useMinutes } from "../MinutesContext.jsx";
 import { getPlatformStats, listMinutes, listAccessRequests, listMyQa, fmtDur, fmtMDHM, fmtMD } from "../api.js";
-import { PLATFORM_PATHS } from "../routes.jsx";
+import { PLATFORM_PATHS, AI_SEARCH_ENABLED } from "../routes.jsx";
 import useResource from "../useResource.js";
 import Icon from "../icons.jsx";
 import { CompanyTag, CategoryTag } from "../components/Tags.jsx";
@@ -158,7 +158,7 @@ export default function DashboardPage() {
   const roleChip = isAdmin ? { k: "admin", n: "管理员" } : { k: "member", n: "普通成员" };
 
   return (
-    <div className="page dash-page">
+    <div className="page dash-page page-fit">
       {/* ---------- hello: 问候 + 本周归档数 + 两个入口 ---------- */}
       <div className="card" style={{ marginBottom: 14, overflow: "hidden" }}>
         <div
@@ -186,9 +186,6 @@ export default function DashboardPage() {
             </div>
           </div>
           <span className="sp" />
-          <Button type="primary" size="small" onClick={() => navigate(PLATFORM_PATHS.newMeeting)}>
-            <Icon name="cam" />发起会议
-          </Button>
           <Button
             size="small"
             style={{ padding: "6px 8px" }}
@@ -246,7 +243,9 @@ export default function DashboardPage() {
         )}
       </div>
 
-      <div className="grid g-2-1" style={{ alignItems: "stretch", marginBottom: 14 }}>
+      {/* 剩余高度分给下面两块列表(配比见 dashboard.css): 整页不该有滚动条,
+          但 5 篇最近会议 + 4 条问答留档在矮屏上一定装不下, 所以各自在卡内滚。 */}
+      <div className="grid g-2-1 fit" style={{ alignItems: "stretch", marginBottom: 14 }}>
         {/* ---------- recent: 点行进详情(原型 mcard 的两行字段, 不多不少) ---------- */}
         <div className="card">
           <div className="card-hd">
@@ -257,7 +256,7 @@ export default function DashboardPage() {
               纪要管理库 <Icon name="arrow" />
             </Button>
           </div>
-          <div className="card-bd" style={{ padding: "11px 12px" }}>
+          <div className="card-bd fit-body" style={{ padding: "11px 12px" }}>
             {recent.loading && !recent.data ? (
               <Loading />
             ) : recent.error ? (
@@ -272,7 +271,7 @@ export default function DashboardPage() {
                 <span className="rail" style={{ background: companyOf(m.companyKey).color }} />
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div className="row" style={{ gap: 8, marginBottom: 4, flexWrap: "wrap" }}>
-                    <b style={{ fontSize: "13.2px" }}>{m.title}</b>
+                    <b style={{ fontSize: "13.2px" }}>{m.title || "（未命名会议）"}</b>
                     <CompanyTag companyOf={companyOf} k={m.companyKey} />
                     <CategoryTag categoryOf={categoryOf} k={m.categoryKey} />
                   </div>
@@ -299,7 +298,7 @@ export default function DashboardPage() {
               <span className="sp" />
               <span className={`rchip ${roleChip.k}`}>{roleChip.n}</span>
             </div>
-            <div className="card-bd" style={{ padding: "12px 13px", display: "flex", flexDirection: "column" }}>
+            <div className="card-bd fit-body" style={{ padding: "12px 13px", display: "flex", flexDirection: "column" }}>
               {isAdmin ? (
                 <div className="snote" style={{ margin: "0 0 2px" }}>
                   你以管理员身份查看本平台：<b>全部纪要正文、录音与集团概览数据均可见</b>，所有读取行为会写入访问审计。
@@ -397,12 +396,12 @@ export default function DashboardPage() {
       </div>
 
       {/* ---------- qaBlock: 我最近的问答留档(服务端按验签身份过滤, 只回本人提过的) ---------- */}
-      <div className="card" style={{ marginBottom: 14 }}>
+      <div className="card fit" style={{ marginBottom: 14 }}>
         <div className="card-hd">
           <h3>我最近的问答留档</h3>
           <span className="sub">仅你本人提出的问题</span>
         </div>
-        <div className="card-bd" style={{ padding: "11px 14px" }}>
+        <div className="card-bd fit-body" style={{ padding: "11px 14px" }}>
           {qa.loading && !qa.data ? (
             <Loading />
           ) : qa.error ? (
@@ -420,7 +419,7 @@ export default function DashboardPage() {
                     <a
                       className="qa-q"
                       style={{ cursor: "pointer" }}
-                      title="跳到该篇纪要的问答留档"
+                      title="跳到该篇纪要的问答记录"
                       onClick={() => navigate(`${PLATFORM_PATHS.minute(first.code)}?tab=qa`)}
                     >
                       {q.question}
@@ -437,7 +436,13 @@ export default function DashboardPage() {
                 </div>
               </div>
             );
-          }) : <div className="empty">还没有你提过的问题。去「AI 跨纪要检索」问一句，这里就会留下记录。</div>}
+          }) : <div className="empty">{
+            // 这句话会把用户指向侧栏里的「AI 跨纪要检索」，功能未开放时那条路径不存在，
+            // 就成了指错路。收掉引导，只陈述事实(见 routes.jsx 的 AI_SEARCH_ENABLED)。
+            AI_SEARCH_ENABLED
+              ? "还没有你提过的问题。去「AI 跨纪要检索」问一句，这里就会留下记录。"
+              : "还没有你提过的问题。"
+          }</div>}
         </div>
       </div>
 

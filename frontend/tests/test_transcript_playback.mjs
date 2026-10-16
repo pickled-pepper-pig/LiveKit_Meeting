@@ -4,12 +4,15 @@
 //
 // 覆盖: 墙上时间换算 / 录音窗口钳制 / 窗口外段落判不可播 / 整场不相交(归属挂错)拒绝
 //      / 缺 endMs 兜底 / 高亮命中(句间静音保持上一条) / 跨段录音归属 / 时长来源优先级
+//      / 会议真实时间轴(多段 + 空洞 + 重叠 + 实测校正)
 import {
   recWindowMs,
   buildTimeline,
   findActiveIndex,
   findCoveringRecording,
   offsetLabel,
+  wallOffsetSec,
+  buildPlaybackAxis,
 } from "../src/core/transcript/playback.js";
 
 let pass = 0, fail = 0;
@@ -99,6 +102,70 @@ ok("相对录音起点的 mm:ss", offsetLabel(MEET + 150_000, rec) === "00:30", 
 ok("早于录音起点的钳到 00:00", offsetLabel(MEET + 60_000, rec) === "00:00", offsetLabel(MEET + 60_000, rec));
 ok("超出音频时长钳到末尾", offsetLabel(MEET + 999_000, rec, 60) === "01:00", offsetLabel(MEET + 999_000, rec, 60));
 ok("无录音时给空串", offsetLabel(MEET, null) === "");
+
+// ------------------------------------------------------------------
+// 会议真实时间轴: 纪要详情页播放器与「转写原文」时间列共用这一把尺。
+// 与上面 buildTimeline 的区别是刻意的 —— 那个按"相对某一路录音"给段内秒数(历史抽屉在用),
+// 这个把所有段摆回同一条墙上时间轴, 中途关转写的空洞必须留在轴上, 不能首尾相接压平。
+// 反复开关转文字(主持人关一会儿再开)攒出的多段录音就是靠它对齐的。
+// ------------------------------------------------------------------
+console.log("\n== wallOffsetSec(墙上 -> 轴上秒数) ==");
+ok("相对零点换算", wallOffsetSec(MEET + 90_000, MEET) === 90);
+ok("早于零点钳到 0", wallOffsetSec(MEET - 5_000, MEET) === 0);
+ok("零点缺失给 NaN(调用方据此放弃联动)", Number.isNaN(wallOffsetSec(MEET, null)));
+ok("字符串时间戳同样可用", wallOffsetSec(new Date(MEET + 10_000).toISOString(), MEET) === 10);
+
+const recAt = (offSec, durSec, id) => ({
+  id,
+  startedAt: new Date(MEET + offSec * 1000).toISOString(),
+  durationMs: durSec * 1000,
+});
+
+console.log("\n== buildPlaybackAxis 两段之间留空洞 ==");
+// 第 1 段: 会议第 0 分钟起录 2 分钟; 主持人关了转写 3 分钟; 第 2 段从第 5 分钟起再录 2 分钟
+const gapAxis = buildPlaybackAxis([recAt(0, 120, 1), recAt(300, 120, 2)], { originMs: MEET, totalSec: 600 });
+ok("段序按开始时间正序", gapAxis.spans.map((s) => s.rec.id).join() === "1,2");
+ok("第 1 段占轴 0→120", gapAxis.spans[0].fromSec === 0 && gapAxis.spans[0].toSec === 120);
+ok("第 2 段占轴 300→420(不贴着第 1 段画)", gapAxis.spans[1].fromSec === 300 && gapAxis.spans[1].toSec === 420);
+ok("第 2 段段内从 0 播起(localFromSec)", gapAxis.spans[1].localFromSec === 0);
+ok("空洞 180s 记在段前", gapAxis.spans[1].gapBeforeSec === 180);
+ok("累计有声 240s 而非墙钟 420s", gapAxis.coveredSec === 240, `covered=${gapAxis.coveredSec}`);
+ok("整轴 600s 里有 360s 是空的", gapAxis.totalSec === 600 && gapAxis.gapSec === 360);
+
+console.log("\n== 缺时长的段先坍缩, 实测回传后校正 ==");
+const three = [recAt(0, 60, 1), recAt(90, 0, 2), recAt(200, 50, 3)];
+const a1 = buildPlaybackAxis(three, { originMs: MEET, totalSec: 300 });
+ok("库里 DurationMs=0 时该段画成长度 0", a1.spans[1].fromSec === 90 && a1.spans[1].toSec === 90);
+const a2 = buildPlaybackAxis(three, { originMs: MEET, totalSec: 300, durations: { 2: 40 } });
+ok("播放器实测 40s 后该段补上", a2.spans[1].toSec === 130, `to=${a2.spans[1].toSec}`);
+ok("校正后第 3 段前空洞从 110s 缩到 70s",
+  a1.spans[2].gapBeforeSec === 110 && a2.spans[2].gapBeforeSec === 70);
+
+console.log("\n== 相邻两段重叠(收尾比下一段开头晚几秒) ==");
+const ov = buildPlaybackAxis([recAt(0, 120, 1), recAt(117, 60, 2)], { originMs: MEET, totalSec: 200 });
+ok("第 2 段显示区间被削到第 1 段末尾", ov.spans[1].fromSec === 120, `from=${ov.spans[1].fromSec}`);
+ok("削掉的 3s 从文件里跳过(localFromSec=3)", Math.abs(ov.spans[1].localFromSec - 3) < 1e-6);
+ok("累计有声不重复计重叠", ov.coveredSec === 177, `covered=${ov.coveredSec}`);
+
+console.log("\n== 录音早于轴零点(首句转写晚于录音启动) ==");
+// 轴零点取首句转写; 而 egress 是在转写开关写元数据那一刻起的, 完全可能早几十秒甚至几分钟。
+// 此时**不能**把段起点钳成 0 —— 那等于整段右移, 轴与转写又对不上(本次修掉的正是这个)。
+const early = buildPlaybackAxis([recAt(-50, 100, 1)], { originMs: MEET, totalSec: 300 });
+ok("显示区间从零点开", early.spans[0].fromSec === 0 && early.spans[0].toSec === 50);
+ok("文件前 50s 跳过后再播", Math.abs(early.spans[0].localFromSec - 50) < 1e-6, `local=${early.spans[0].localFromSec}`);
+ok("跳过后不谎报有声时长", early.coveredSec === 50, `covered=${early.coveredSec}`);
+
+console.log("\n== 轴的其他边界 ==");
+ok("零点不可用时给空轴", buildPlaybackAxis([recAt(0, 60, 1)], { originMs: null, totalSec: 300 }).spans.length === 0);
+ok("没有录音时轴仍是会议全长(整条都是空的)",
+  (() => {
+    const e = buildPlaybackAxis([], { originMs: MEET, totalSec: 300 });
+    return e.spans.length === 0 && e.coveredSec === 0 && e.totalSec === 300 && e.gapSec === 300;
+  })());
+const shortTotal = buildPlaybackAxis([recAt(0, 300, 1)], { originMs: MEET, totalSec: 120 });
+ok("库里的会议时长短于录音末尾时以轴为准", shortTotal.totalSec === 300, `total=${shortTotal.totalSec}`);
+ok("startedAt 缺失的行不参与排轴",
+  buildPlaybackAxis([{ id: 9 }, recAt(0, 60, 1)], { originMs: MEET, totalSec: 300 }).spans.length === 1);
 
 console.log(`\n结果: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

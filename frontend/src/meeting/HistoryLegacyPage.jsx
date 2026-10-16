@@ -9,34 +9,23 @@
 // 直接砍掉等于弄丢功能 —— 所以先给它一个路由地址, 入口挂在入会页右上角原位置。
 //
 // 渲染方式与旧版一致: 整屏铺满、不套平台侧栏(它是深色布局, 塞进 .view 会撑坏)。
-import React, { useState } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
-import { portalDisplayName } from "../core/portalIdentity.js";
+import React from "react";
+import { useNavigate } from "react-router-dom";
 import BuildStamp from "../core/ui/BuildStamp.jsx";
 import { PLATFORM_PATHS } from "../platform/routes.jsx";
 import MeetingHistory from "./MeetingHistory.jsx";
 
 export default function HistoryLegacyPage() {
   const navigate = useNavigate();
-  const { search } = useLocation();
 
-  // 身份取值口径与旧版 App 的 identity state 完全一致(只是不再有"入会后被改写"这一步):
-  // 该值决定历史列表按谁过滤, 取错人会看到空列表, 所以顺序不能调整。
-  const [identity] = useState(() => {
-    try {
-      const q = new URLSearchParams(search);
-      return q.get("identity") || q.get("name") || portalDisplayName() || localStorage.getItem("lm_identity") || "";
-    } catch {
-      return "";
-    }
-  });
-
+  // 不再往下传 identity: 旧版用它对录音做"仅发起人可见"的自报过滤, 录音改成会议级
+  // 共享资产后这个过滤已删除, 身份对本页列表没有任何作用了。
   // 旧版这里还挂着"发版后自动刷新"的检查, 但条件是 view==='join' 才 reload ——
   // 历史页从不自动刷新, 因此本页不需要 startUpdateCheck(避免看着看着页面自己没了)。
 
   return (
     <>
-      <MeetingHistory identity={identity} onBack={() => navigate(PLATFORM_PATHS.join)} />
+      <MeetingHistory onBack={() => navigate(PLATFORM_PATHS.join)} />
       <BuildStamp />
     </>
   );

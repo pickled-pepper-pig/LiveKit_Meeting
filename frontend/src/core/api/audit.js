@@ -2,8 +2,8 @@
 //
 // 为什么单开一个模块而不复用 recording.js 的 req(): 那条链路经 authedFetch 附
 // Authorization: Bearer <join token>, 而本接口刻意**不用 join token 做凭证** ——
-// /api/token 本身无鉴权, 任何人都能为任意 identity 签一枚合法令牌, 拿它当访问凭证
-// 等于没有门槛。这里改用独立的查看口令(X-Audit-Token, 见服务端 AUDIT_VIEW_TOKEN)。
+// 它是入会凭据且 identity 由申请人自报, 拿它当访问凭证等于没有门槛。
+// 这里改用独立的查看口令(X-Audit-Token, 见服务端 AUDIT_VIEW_TOKEN)。
 //
 // 口令走 header 不走 query: query 会进 access log、浏览器历史与 Referer。
 // 口令存 sessionStorage 而非 localStorage: 关掉标签页即失效, 共享终端上不留长期凭据。

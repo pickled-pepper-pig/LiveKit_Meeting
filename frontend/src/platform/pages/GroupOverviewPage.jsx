@@ -6,13 +6,13 @@
 //   屏就要把这句话写出来: 概览说 132 篇、工作台说 21 篇, 不解释的话用户读到的是"其中
 //   一个在骗人", 而不是"两个口径"。
 //
-// 「法人公司横向对比」这张表**始终按全集团取明细**: 它就是原型上"点行即切换查看范围"
-// 的那个开关本身(表上每一行是一家公司, 当前所在的那一行标「查看中」)。若让它跟着当前
-// 范围收敛成一行, 这一页就没有"切回别家/切回全集团"的入口了。权限仍然只看服务端给的
+// 「集团组织横向对比」这张表**始终按全集团取明细**: 它就是原型上"点行即切换查看范围"
+// 的那个开关本身(表上每一行是一家集团组织, 当前所在的那一行标「查看中」)。若让它跟着当前
+// 范围收敛成一行, 这一页就没有"切回别的组织/切回全集团"的入口了。权限仍然只看服务端给的
 // vis —— scope=all 时接口只返回这个人本来就看得见的行, 看不见的根本不会出现在返回里。
 //
 // 时间范围控件为什么只管两块内容: /api/platform/stats 只吃 scope(见 api.js
-// getPlatformStats 的入参白名单), 明细列表才有 from/to —— 上面的 KPI 与公司/类别分布
+// getPlatformStats 的入参白名单), 明细列表才有 from/to —— 上面的 KPI 与集团组织/类别分布
 // **不可能**被日期影响。与其做一个"改了没反应"的下拉框骗人, 不如让它只作用于两处能作用的地方: 趋势图按月份裁剪显示窗口(纯前端切片), 以及按 from/to 重新取回的横向对比明细。
 import React, { useCallback, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
@@ -40,6 +40,13 @@ const TREND_MONTHS = { all: 6, 90: 3, 30: 2, 7: 2 };
 
 /** 趋势卡右上角那句范围说明(原型 trendLabel 那张 pill, 逐字) */
 const TREND_LABEL = { all: "近 6 个月", 90: "近一季 · 按月", 30: "近 30 天 · 按月", 7: "近 7 天 · 按月" };
+
+/**
+ * 集团组织还没确认那一栏的名字。分布图那一块(gateway platformStats 的 byCompany)与
+ * 本页横向对比表的行都取自这同一个词: 两处各写一个名字("未确认分区" / "未确认集团组织"),
+ * 用户读到的是两条待办而不是一条。改口径时与 sqlServerStore 的 byCompany 一起改。
+ */
+const UNCONFIRMED_ORG = "未确认集团组织";
 
 const isoDay = (d) => d.toISOString().slice(0, 10);
 
@@ -130,14 +137,14 @@ function buildCompanyRows(rows, companies) {
     by.set(key, cur);
   }
   const rowOf = (key, name, color) => ({ key, name, color, ...(by.get(key) || emptyAgg()) });
-  // 行来自公司字典而不是"数据里出现过的公司": 原型这张表固定列五家法人单位, 一家在所选
-  // 区间里没有会也得显示 0 —— 少一行会让人以为"这家公司的会被藏起来了"。
+  // 行来自集团组织字典而不是"数据里出现过的组织": 字典里有几家就列几家, 一家在所选
+  // 区间里没有会也得显示 0 —— 少一行会让人以为"这家组织的会被藏起来了"。
   const out = companies.map((c) => rowOf(c.key, c.name, c.color));
-  // 字典里查不到的归属(公司被下线、字典还没加载完)也要有行, 否则各家加起来对不上命中总数。
+  // 字典里查不到的归属(组织被下线、字典还没加载完)也要有行, 否则各家加起来对不上命中总数。
   const known = new Set(out.map((r) => r.key));
   for (const key of by.keys()) {
     if (known.has(key)) continue;
-    out.push(rowOf(key, key || "未确认分区", "#8d97a8"));
+    out.push(rowOf(key, key || UNCONFIRMED_ORG, "#8d97a8"));
   }
   return out;
 }
@@ -155,7 +162,7 @@ function OverviewBody() {
 
   // 全库口径的聚合(KPI + 三张图): 只有 scope, 日期不影响它 —— 见文件头注释
   const stats = useResource(() => getPlatformStats({ scope }), [scope]);
-  // 明细: 支撑"法人公司横向对比"这张表。刻意不按 scope 取(它是范围开关本身)。
+  // 明细: 支撑"集团组织横向对比"这张表。刻意不按 scope 取(它是范围开关本身)。
   // 200 行是 gateway 允许的 pageSize 上限, 超出的部分不参与汇总并在表下明说。
   const detail = useResource(
     () => listMinutes({ scope: SCOPE_ALL, from: bounds.from, to: bounds.to, page: 1, pageSize: 200, sort: "date_desc" }),
@@ -208,7 +215,7 @@ function OverviewBody() {
   const uncodedRatio = total ? Math.round(((s?.uncoded ?? 0) / Math.max(total, (s?.uncoded ?? 0))) * 100) : 0;
 
   return (
-    <div className="page">
+    <div className="page page-fit">
       {/* ---------- 口径说明 + 时间范围 + 数据范围 + 入库按钮(原型这一段就是这个顺序) ---------- */}
       <div className="row" style={{ marginBottom: 14, alignItems: "flex-start", flexWrap: "wrap" }}>
         <div className="note" style={{ flex: 1, minWidth: 320, margin: 0 }}>
@@ -271,7 +278,7 @@ function OverviewBody() {
               foot={`本周新增 ${s?.weekNew ?? 0} 篇`}
               color="#1650e6"
               icon={<Icon name="lib" />}
-              title="范围内所有已建档的纪要，包含只有目录、你读不到正文的篇目"
+              title="范围内的全部场次，含尚未建档的会议，以及只有目录、你读不到正文的篇目"
             />
             <Kpi
               label="本周新增"
@@ -286,7 +293,7 @@ function OverviewBody() {
               foot={`其中 ${s?.uncoded ?? 0} 场还没有档案号（会议结束但纪要未落库）`}
               color="#e07800"
               icon={<Icon name="imp" />}
-              title="待归档 = 还没建档的会议 + 建了档但正文还没生成的篇目。它与「未确认分区」不是一回事。"
+              title="待归档 = 还没建档的会议 + 建了档但正文尚未入库的篇目 + 集团组织或类别还没确认的篇目。后两类在下方「集团组织分布」里计入「未确认集团组织」。"
             />
             <Kpi
               label="平均时长"
@@ -300,142 +307,155 @@ function OverviewBody() {
         )}
       </div>
 
-      {/* ---------- 趋势 + 公司分布(grid g-2-1) ---------- */}
-      <div className="grid g-2-1" style={{ alignItems: "stretch", marginBottom: 14 }}>
-        <div className="card">
-          <div className="card-hd">
-            <h3>纪要入库趋势</h3><span className="sp" />
-            <span className="pill">{trendLabel}</span>
+      {/* fit + fit-body = 剩余高度整块给这一区, 里面几张卡按各自内容高、在其中滚。
+          为什么不是"只让最后那张对比表吃剩余高度": 上面口径行 + KPI + 两张图 + 类别分布
+          的自然高就已经接近一屏(实测 1440×860 约 713px), 再给表格留 260 的保底必然顶破
+          视口 —— 那种 .fit 只会让整页继续滚, 用户看到的还是页面级滚动条。
+          口径行与 KPI 留在滚动区外: 那两块的"全库口径"这句话必须一直看得见。 */}
+      <div className="fit fit-body ovf-scroll">
+        {/* ---------- 趋势 + 集团组织分布(grid g-2-1) ---------- */}
+        <div className="grid g-2-1" style={{ alignItems: "stretch", marginBottom: 14 }}>
+          <div className="card">
+            <div className="card-hd">
+              <h3>纪要入库趋势</h3><span className="sp" />
+              <span className="pill">{trendLabel}</span>
+            </div>
+            <div className="card-bd">
+              <ChartOrGap loading={stats.loading} error={stats.error} retry={stats.reload} has={trendData.length}>
+                <LineChart data={trendData} />
+              </ChartOrGap>
+            </div>
           </div>
-          <div className="card-bd">
-            <ChartOrGap loading={stats.loading} error={stats.error} retry={stats.reload} has={trendData.length}>
-              <LineChart data={trendData} />
-            </ChartOrGap>
-          </div>
-        </div>
-        <div className="card">
-          <div className="card-hd"><h3>公司分布</h3></div>
-          <div className="card-bd">
-            <ChartOrGap loading={stats.loading} error={stats.error} retry={stats.reload} has={byCompany.length}>
-              <Donut
-                items={byCompany.map((c) => ({ name: c.name, value: c.count, color: c.color }))}
-                total={total}
-              />
-            </ChartOrGap>
-            {byCompany.some((c) => !c.key) ? (
-              <div className="snote" style={{ marginTop: 10 }}>
-                其中<b>「未确认分区」{byCompany.find((c) => !c.key)?.count ?? 0} 篇</b>：这些会议还没有确认归属法人公司
-                （存量会议多数落在这里），不是某一家的量，也不代表统计出错。在纪要管理库里编辑该篇的归属后即归入对应公司。
-              </div>
-            ) : null}
-            {uncodedRatio > 0 && s?.uncoded ? (
-              <div className="snote" style={{ marginTop: 4 }}>
-                另有 {s.uncoded} 场会议尚未建档，它们不出现在以上任何一块图中。
-              </div>
-            ) : null}
-          </div>
-        </div>
-      </div>
-
-      {/* ---------- 类别分布(原型取排序后的前 6 类) ---------- */}
-      <div className="card" style={{ marginBottom: 14 }}>
-        <div className="card-hd">
-          <h3>会议类别分布</h3><span className="sp" />
-          <span className="sub">全部纪要由散会 AI 自动生成归档，无其他来源</span>
-        </div>
-        <div className="card-bd">
-          <ChartOrGap loading={stats.loading} error={stats.error} retry={stats.reload} has={byCategory.length}>
-            <BarList
-              items={[...byCategory]
-                .sort((a, b) => b.count - a.count)
-                .slice(0, 6)
-                .map((c) => ({ name: c.name || categoryOf(c.key).name, value: c.count, color: c.color || categoryOf(c.key).color }))}
-            />
-          </ChartOrGap>
-        </div>
-      </div>
-
-      {/* ---------- 法人公司横向对比(整行可点 = 切换数据范围, 原型 data-act="scope") ---------- */}
-      <div className="card">
-        <div className="card-hd" style={{ flexWrap: "wrap", rowGap: 6 }}>
-          <h3>五家法人公司横向对比</h3><span className="sp" />
-          <span className="sub">点击行即切换查看范围</span>
-        </div>
-        <div className="card-bd" style={{ padding: 0 }}>
-          {detail.loading && !detail.data ? (
-            <Loading text="明细加载中…" />
-          ) : detail.error ? (
-            <Failed error={detail.error} onRetry={detail.reload} />
-          ) : compRows.length ? (
-            <>
-              <div className="tw">
-                <table className="tbl">
-                  <thead>
-                    <tr>
-                      <th style={{ width: 112 }}>公司</th>
-                      <th style={{ width: 70 }}>可见</th>
-                      <th style={{ width: 70 }}>你可读</th>
-                      <th style={{ width: 82 }}>本月新增</th>
-                      <th style={{ width: 92 }}>最近入库</th>
-                      <th style={{ width: 82 }}>平均时长</th>
-                      <th style={{ width: 96 }}>转写句数</th>
-                      <th style={{ width: 82 }}>录音覆盖</th>
-                      <th style={{ width: 66 }}>问答</th>
-                      <th style={{ width: 78 }} />
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {compRows.map((r) => {
-                      const on = !!r.key && scope === r.key;
-                      return (
-                        <tr
-                          key={r.key || "__unconfirmed"}
-                          className={`clk${!r.key ? " row-unconfirmed" : ""}`}
-                          title={r.key ? (on ? "返回全集团" : `切换到 ${r.name}`) : "这些会议尚未确认归属法人公司"}
-                          onClick={() => r.key && setScope(on ? SCOPE_ALL : r.key)}
-                        >
-                          <td>
-                            <span className="row" style={{ gap: 7 }}>
-                              <i className="dot" style={{ background: r.color }} />
-                              <b style={{ fontWeight: 600 }}>{r.name}</b>
-                            </span>
-                          </td>
-                          <td className="num">{r.n}</td>
-                          <td className="num" style={{ color: r.full ? "var(--green)" : "#a8b1c2", fontWeight: r.full ? 600 : 400 }}>{r.full}</td>
-                          <td className="num">{r.month}</td>
-                          <td className="num" style={{ fontSize: "11.6px" }}>{r.last ? r.last.slice(5) : "—"}</td>
-                          {/* 平均时长没有真实时长可算(区间内一场都没记到结束时间)时给破折号, 不用 0′ 冒充 */}
-                          <td className="num">{r.durN ? `${Math.round(r.dur / r.durN)}′` : "—"}</td>
-                          <td className="num">{r.tr.toLocaleString()}</td>
-                          <td className="num">{r.n ? `${Math.round((r.audio / r.n) * 100)}%` : "—"}</td>
-                          <td className="num">{r.qa}</td>
-                          <td>
-                            {r.key ? (
-                              on
-                                ? <span className="pill" style={{ color: "var(--green)", borderColor: "#bfe6cd", background: "var(--green-s)" }}>查看中</span>
-                                : <span className="btn btn-xs">下钻</span>
-                            ) : (
-                              // 「未确认分区」不是一家公司, 没有可切的数据范围, 所以不给按钮
-                              <span className="muted" style={{ fontSize: "11.4px" }}>—</span>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-              {capped ? (
-                <div className="snote" style={{ padding: "10px 16px 12px" }}>
-                  全集团在该日期范围内命中 {detailTotal} 篇，明细一次只取最近 {rows.length} 篇参与汇总，
-                  因此各家的「可见 / 你可读」等计数在超大数据量下会偏小（要精确数就用上面的日期范围收窄）。
+          <div className="card">
+            <div className="card-hd"><h3>集团组织分布</h3></div>
+            <div className="card-bd">
+              <ChartOrGap loading={stats.loading} error={stats.error} retry={stats.reload} has={byCompany.length}>
+                <Donut
+                  items={byCompany.map((c) => ({ name: c.name, value: c.count, color: c.color }))}
+                  total={total}
+                />
+              </ChartOrGap>
+              {byCompany.some((c) => !c.key) ? (
+                <div className="snote" style={{ marginTop: 10 }}>
+                  其中<b>「{UNCONFIRMED_ORG}」{byCompany.find((c) => !c.key)?.count ?? 0} 篇</b>：这些会议还没有确认归属集团组织
+                  （存量会议多数落在这里），不是某一家的量，也不代表统计出错。在纪要管理库里编辑该篇的归属后即归入对应组织。
                 </div>
               ) : null}
-            </>
-          ) : (
-            // 公司字典没回来时才有这一支: 有字典就照着原型把每家都列出来(区间内没有会也是 0 行数据)
-            <div className="empty">公司字典还没有回来，暂时无法列出各家法人公司的对比。稍后刷新即可。</div>
-          )}
+              {uncodedRatio > 0 && s?.uncoded ? (
+                <div className="snote" style={{ marginTop: 4 }}>
+                  以上未确认的篇目里有 {s.uncoded} 场连档案都还没建（会议已结束、纪要未落库）；它们与其余各篇一样计入上面的总量与趋势。
+                </div>
+              ) : null}
+            </div>
+          </div>
+        </div>
+
+        {/* ---------- 类别分布(原型取排序后的前 6 类) ---------- */}
+        <div className="card" style={{ marginBottom: 14 }}>
+          <div className="card-hd">
+            <h3>会议类别分布</h3><span className="sp" />
+            <span className="sub">全部纪要由散会 AI 自动生成归档，无其他来源</span>
+          </div>
+          <div className="card-bd">
+            <ChartOrGap loading={stats.loading} error={stats.error} retry={stats.reload} has={byCategory.length}>
+              <BarList
+                items={[...byCategory]
+                  .sort((a, b) => b.count - a.count)
+                  .slice(0, 6)
+                  .map((c) => ({ name: c.name || categoryOf(c.key).name, value: c.count, color: c.color || categoryOf(c.key).color }))}
+              />
+            </ChartOrGap>
+          </div>
+        </div>
+
+        {/* ---------- 集团组织横向对比(整行可点 = 切换数据范围, 原型 data-act="scope") ----------
+            这张卡本身不再单独吃剩余高度: 它和上面两张图、类别分布同在上面那个
+            .fit.fit-body 滚动区里, 按内容高排。表头 sticky 仍然成立 —— 参照系是
+            那层滚动区(骨架见 platform.css「页面不出滚动条」那段)。 */}
+        <div className="card">
+          <div className="card-hd" style={{ flexWrap: "wrap", rowGap: 6 }}>
+            {/* 家数照字典算, 不写死"五家": 管理员在字典里增删一家之后, 标题上那个数就成了假的 */}
+            <h3>{companies.length ? `${companies.length} 家集团组织横向对比` : "集团组织横向对比"}</h3><span className="sp" />
+            <span className="sub">点击行即切换查看范围</span>
+          </div>
+          <div className="card-bd" style={{ padding: 0 }}>
+            {detail.loading && !detail.data ? (
+              <Loading text="明细加载中…" />
+            ) : detail.error ? (
+              <Failed error={detail.error} onRetry={detail.reload} />
+            ) : compRows.length ? (
+              <>
+                {/* overflow:visible 是为了表头 sticky 能钉在更外层的滚动区上: .tw 默认的
+                    overflow-x:auto 会让自己变成"最近的滚动容器", 而它自己不纵向滚 */}
+                <div className="tw" style={{ overflow: "visible" }}>
+                  <table className="tbl">
+                    <thead>
+                      <tr>
+                        <th style={{ width: 128 }}>集团组织</th>
+                        <th style={{ width: 70 }}>可见</th>
+                        <th style={{ width: 70 }}>你可读</th>
+                        <th style={{ width: 82 }}>本月新增</th>
+                        <th style={{ width: 92 }}>最近入库</th>
+                        <th style={{ width: 82 }}>平均时长</th>
+                        <th style={{ width: 96 }}>转写句数</th>
+                        <th style={{ width: 82 }}>录音覆盖</th>
+                        <th style={{ width: 66 }}>问答</th>
+                        <th style={{ width: 78 }} />
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {compRows.map((r) => {
+                        const on = !!r.key && scope === r.key;
+                        return (
+                          <tr
+                            key={r.key || "__unconfirmed"}
+                            className={`clk${!r.key ? " row-unconfirmed" : ""}`}
+                            title={r.key ? (on ? "返回全集团" : `切换到 ${r.name}`) : "这些会议尚未确认归属集团组织"}
+                            onClick={() => r.key && setScope(on ? SCOPE_ALL : r.key)}
+                          >
+                            <td>
+                              <span className="row" style={{ gap: 7 }}>
+                                <i className="dot" style={{ background: r.color }} />
+                                <b style={{ fontWeight: 600 }}>{r.name}</b>
+                              </span>
+                            </td>
+                            <td className="num">{r.n}</td>
+                            <td className="num" style={{ color: r.full ? "var(--green)" : "#a8b1c2", fontWeight: r.full ? 600 : 400 }}>{r.full}</td>
+                            <td className="num">{r.month}</td>
+                            <td className="num" style={{ fontSize: "11.6px" }}>{r.last ? r.last.slice(5) : "—"}</td>
+                            {/* 平均时长没有真实时长可算(区间内一场都没记到结束时间)时给破折号, 不用 0′ 冒充 */}
+                            <td className="num">{r.durN ? `${Math.round(r.dur / r.durN)}′` : "—"}</td>
+                            <td className="num">{r.tr.toLocaleString()}</td>
+                            <td className="num">{r.n ? `${Math.round((r.audio / r.n) * 100)}%` : "—"}</td>
+                            <td className="num">{r.qa}</td>
+                            <td>
+                              {r.key ? (
+                                on
+                                  ? <span className="pill" style={{ color: "var(--green)", borderColor: "#bfe6cd", background: "var(--green-s)" }}>查看中</span>
+                                  : <span className="btn btn-xs">下钻</span>
+                              ) : (
+                                // 「未确认集团组织」不是一个可切的范围, 所以不给下钻按钮
+                                <span className="muted" style={{ fontSize: "11.4px" }}>—</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+                {capped ? (
+                  <div className="snote" style={{ padding: "10px 16px 12px" }}>
+                    全集团在该日期范围内命中 {detailTotal} 篇，明细一次只取最近 {rows.length} 篇参与汇总，
+                    因此各家的「可见 / 你可读」等计数在超大数据量下会偏小（要精确数就用上面的日期范围收窄）。
+                  </div>
+                ) : null}
+              </>
+            ) : (
+              // 集团组织字典没回来时才有这一支: 有字典就照着每家组织都列出来(区间内没有会也是 0 行数据)
+              <div className="empty">集团组织字典还没有回来，暂时无法列出各家组织的横向对比。稍后刷新即可。</div>
+            )}
+          </div>
         </div>
       </div>
     </div>

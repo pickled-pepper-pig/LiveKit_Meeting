@@ -9,7 +9,7 @@
 // 挂在全局 ConfigProvider(App.jsx)上, 不只包平台子树: antd 的 toast 由那一层的 <App>
 // holder 渲染, 主题若只包在 PlatformShell 外面, 平台右上角的提示条会退回 antd 默认蓝。
 // 这样做不会污染会议室 —— 会议室/入会页没有引入任何 antd 组件, 那套深色 UI 是自绘的。
-const FONT = '"PingFang SC", "Microsoft YaHei", "Segoe UI", -apple-system, Roboto, sans-serif';
+const FONT = "'MiSans', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif";
 
 export const PLATFORM_ANTD_THEME = {
   token: {

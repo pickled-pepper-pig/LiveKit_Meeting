@@ -29,21 +29,36 @@ import { QaComposer, QaWelcome } from "./QaShared.jsx";
 import useRecording from "./useRecording.js";
 import { fmtClock, reportChat, getMeetingAi, updateMeetingAiItem, getMeetingChat } from "../core/api/recording.js";
 import { askQaStream } from "../core/api/qa.js";
-import { setJoinToken, configureTokenRefresh, authedFetch } from "../core/api/joinToken.js";
+import { setJoinToken, configureTokenRefresh, authedFetch, getJoinToken, issueRoomInvite } from "../core/api/joinToken.js";
 // 旧「历史会议」抽屉已退役, 会内所有"会后去哪回看"的指引统一指向平台纪要库;
 // 路径从 platform/routes.jsx 取, 不在这里手写字面量(改路径时只有一处真源)。
 import { PLATFORM_PATHS } from "../platform/routes.jsx";
 // 头像色板/首字母: 与历史页共用同一实现(同一人在会内/回看处颜色一致)
 import { avColor, avInitial } from "./avatarColor.js";
 
-async function fetchToken(room, identity) {
+async function fetchToken(room, identity, invite) {
+  const held = getJoinToken();
   const res = await fetch("/api/token", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ room, identity }),
+    // 带上手里的旧令牌: 续期/重连时服务端靠它认出"这人本来就在这间房里", 不必再依赖
+    // 邀请凭证没过期或台账可用(第一条来路, 见 admissionOfJoin)。
+    headers: {
+      "Content-Type": "application/json",
+      ...(held ? { Authorization: `Bearer ${held}` } : {}),
+    },
+    body: JSON.stringify({ room, identity, ...(invite ? { invite } : {}) }),
   });
-  if (!res.ok) throw new Error("token fetch failed");
-  return res.json(); // { token, serverUrl }
+  if (!res.ok) {
+    // 准入被拒时服务端给的是一句给人看得懂的话(见 token-service 的 admissionOfJoin):
+    // "该会议未对你开放, 请向主持人索取邀请链接" / "入会需要门户登录身份…"。
+    // 退化成固定文案会让用户以为是网络故障而反复重点按钮, 拿不到"该去找谁"这个关键信息。
+    const body = await res.json().catch(() => ({}));
+    throw Object.assign(
+      new Error(body?.error || `入会申请被拒绝(HTTP ${res.status})`),
+      { status: res.status }
+    );
+  }
+  return res.json(); // { token, serverUrl, identity, room }
 }
 
 // 采集实际生效设置上报(排障用): 各内核满足 AEC 约束的方式不同, 光看代码无法知道
@@ -125,7 +140,7 @@ const EMPTY_SET = new Set();
 // 也不能用固定 RMS 门限: 原先取 0.008(按某台"静音 0.0009 / 说话 0.01~0.03"的设备校准),
 // 换台机器或改系统输入音量就整体失效。
 
-export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnInit = true, camOn: camOnInit = true, autoTranscribe = false }) {
+export default function MeetingRoom({ roomName, identity, invite: inviteToken = "", onLeave, micOn: micOnInit = true, camOn: camOnInit = true, autoTranscribe = false }) {
   // 会内跳平台纪要库用(旧「历史会议」入口的替代)。会议室始终渲染在 BrowserRouter 内,
   // 因此这里可以安全用 hook; 不跳 /history-legacy 是为了不再把人引回将退役的界面。
   const navigate = useNavigate();
@@ -317,6 +332,10 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   const [sessionStartMs, setSessionStartMs] = useState(null);
   // LiveKit 房间创建时刻(ms): 房间重建即刷新, 不受上一场元数据残留影响, 是最可靠的分界
   const [roomCreatedAtMs, setRoomCreatedAtMs] = useState(null);
+  // 改一次转写开关就自增一次: 录音跟随该开关在服务端自动启停, 而录制列表是 15s 空闲轮询,
+  // 不推一把的话"点了开转写、录音胶囊却十几秒后才亮"会像是没生效(本项目反复踩过"看起来
+  // 没反应"这一类误判)。它只作为 useRecording 轮询 effect 的依赖使用。
+  const [recPoll, setRecPoll] = useState(0);
 
   // 应用房间元数据(入会读取 + roomMetadataChanged 事件共用)
   // ignoreEnded: 入会初始读取时为 true —— 上一场会议遗留的 ended 标记由服务端
@@ -345,6 +364,11 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   // 应用/广播 AI 转写开关。
   //   broadcast=true  -> 本地切换, 写入房间元数据(经 LiveKit 广播全员, 含之后入会者)
   //   broadcast=false -> 由房间元数据变更驱动(其他端改的), 只本地应用不再广播
+  //
+  // 这个开关同时是**本场录音的启停开关**: 服务端在写元数据的那一次请求里顺带驱动
+  // egress-ctl 起/停录制(仅当改开关的人是主持人), 结果经响应的 `recording` 字段带回。
+  // 录音失败不阻断转写(字幕是主链路), 但必须说出来 —— 否则"会在开、录音静默没起",
+  // 会后才发现整场没有录音, 是最难补救的一类失败。
   const applyAiTranscribe = useCallback(async (next, broadcast) => {
     next = !!next;
     if (next !== aiOnRef.current) {
@@ -363,16 +387,28 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     }
     if (broadcast) {
       try {
-        await authedFetch("/api/room-state", {
+        const r = await authedFetch("/api/room-state", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ room: roomName, aiTranscribe: next }),
         });
+        const j = await r.json().catch(() => ({}));
+        const rec = j?.recording;
+        if (rec && !rec.ok) {
+          showState(
+            `AI 转写已${next ? "开启" : "关闭"}，但${next ? "自动录音开启失败" : "自动停止录音失败"}: ${rec.error}`,
+            6000
+          );
+        } else if (rec?.ok) {
+          showState(next ? "AI 转写已开启，本场录音同时开始" : "AI 转写已关闭，本场录音停止并落盘", 3500);
+        }
       } catch (e) {
         console.warn("[ai] 广播转写开关失败:", e.message);
       }
+      // 开关一落地就重拉录音列表, 不等下一个空闲轮询(见 recPoll 注释)
+      setRecPoll((n) => n + 1);
     }
-  }, [roomName]);
+  }, [roomName, showState]);
   const applyAiRef = useRef(applyAiTranscribe);
   applyAiRef.current = applyAiTranscribe;
   applyAiTranscribeRef.current = applyAiTranscribe;
@@ -527,12 +563,13 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   const roomMeetingIdRef = useRef(null);
   const historyLenRef = useRef(0);
   roomMeetingIdRef.current = roomMeetingId;
-  // ---- 会议录制(状态/启停/轮询见 useRecording) ----
+  // ---- 会议录制(只读: 列表/进行中那一路/计时见 useRecording) ----
+  // 启停不在这儿 —— 录音跟随上面的 aiTranscribe 开关在服务端自动启停。
   const notifyToast = useCallback((msg) => showState(msg, 3500), [showState]);
   const recording = useRecording({
-    roomName, isHost, notify: notifyToast,
+    roomName, notify: notifyToast,
     meeting: currentMeeting, sessionStartMs, roomCreatedAtMs,
-    identity, // 录制列表仅显示本人发起的(operator === identity)
+    pollSignal: recPoll,
   });
 
   // ---- 会议纪要问答(经 token-service /api/qa 调 LLM, 复用 jitsi 总结接口逻辑) ----
@@ -813,14 +850,14 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     (async () => {
       try {
         showState("正在申请 token…", 0);
-        const { token, serverUrl } = await fetchToken(roomName, identity);
+        const { token, serverUrl } = await fetchToken(roomName, identity, inviteToken);
         if (cancelled) return;
         // 令牌持有: 后续特权接口(room-state / moderate / 录制)都要带上它,
         // 服务端据此验签取操作者身份(见 core/api/joinToken.js)。
         // 同时注册续期回调: 长会跨过 6h TTL 时自动重新签发, 只换本地副本、
         // 不动 LiveKit 连接, 用户无感(媒体连接本身由 LiveKit 原生 RefreshToken 续期)。
         setJoinToken(token);
-        configureTokenRefresh(() => fetchToken(roomName, identity).then((r) => r.token));
+        configureTokenRefresh(() => fetchToken(roomName, identity, inviteToken).then((r) => r.token));
 
         showState("正在获取麦克风/摄像头…", 0);
         // 关键: 先拿到 浏览器 AEC/NS/AGC 处理后的音频轨道, 发布 + 采集用同一条
@@ -1696,7 +1733,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
   // 问答上下文: 只取服务端**权威全量历史**。实时 final(本页面打开后收到)是历史的
   // 子集, 合并只会让计数既非实时也非全量, 出现"44 条字幕 vs 66 条总结"的困惑。
   // 实际总结内容由服务端按 meetingId 自组装(不受本数组影响), 这里仅用于
-  // "基于本场会议 X 条转写记录"的条数展示与"观点总结"的发言人列表。
+  // 问答输入卡「/ 指定发言人」的候选人列表。
   const qaContext = useMemo(
     () => mergeContext(history, []),
     [history, mergeContext]
@@ -1732,7 +1769,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     [panelItems]
   );
 
-  // 发过言的人(供问答-观点总结选人)
+  // 发过言的人(供问答输入卡的 / 指定发言人)
   const speakers = useMemo(() => {
     const s = new Set();
     for (const it of qaContext) s.add(it.sender);
@@ -1814,9 +1851,33 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
     }
   }, [handRaised]);
 
+  // 邀请链接必须带服务端签的凭证: 裸 ?room= 从入会收紧起进不去了(见 token-service 的
+  // admissionOfJoin —— 那里挡掉的就是"知道房间名"这一条)。
+  // 每次点击重新签一枚、不缓存: 凭证有 TTL, 缓存下来转出去的链接会在某天突然打不开,
+  // 而"我上周存的链接怎么失效了"这种问题没人能从界面上自查。
+  // 签失败必须显式报错: 沉默地复制一个进不去的链接, 比当场报错糟糕得多。
   const invite = useCallback(async () => {
     setMoreOpen(false);
-    const url = `${location.origin}${location.pathname}?room=${encodeURIComponent(roomName)}`;
+    let url = "";
+    try {
+      const { room, invite: ticket } = await issueRoomInvite(roomName);
+      const q = new URLSearchParams({ room: room || roomName });
+      if (ticket) q.set("invite", ticket);
+      url = `${location.origin}${location.pathname}?${q}`;
+      // 顺手把这枚凭证补进地址栏: "复制地址栏喊人"是这里已有的肌肉记忆(会中一直在往
+      // URL 里同步房间号), 地址栏里缺凭证会让那条习惯静默失灵 —— 而症状出现在别人身上
+      // ("你给的链接打不开"), 排查方向很容易被带到网络或对端浏览器上去。
+      // replaceState 而非 navigate: 不能产生历史记录, 也不能触发重渲染(会掉线)。
+      try {
+        const u = new URL(location.href);
+        u.searchParams.set("room", room || roomName);
+        if (ticket) u.searchParams.set("invite", ticket);
+        history.replaceState(null, "", u);
+      } catch { /* 取不到 URL: 链接已复制到剪贴板, 本次邀请不受影响 */ }
+    } catch (e) {
+      showState(e?.message || "邀请链接生成失败，请稍后重试", 6000);
+      return;
+    }
     try {
       await navigator.clipboard.writeText(url);
       showState("邀请链接已复制到剪贴板", 2500);
@@ -2040,7 +2101,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
           <div className="ended-card">
             <div className="ended-icon">🚪</div>
             <div className="ended-title">{endedReason}</div>
-            <div className="ended-sub">正在返回会议创建页…</div>
+            <div className="ended-sub">正在返回「发起 / 加入会议」页…</div>
           </div>
         </div>
       )}
@@ -2077,7 +2138,11 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
           <div className={`ai-pill${aiTranscribe ? " on" : ""}`} data-tour="ai-transcribe">
             <button
               className="ai-part"
-              title={aiTranscribe ? "AI 实时转写进行中，点击关闭" : "AI 转写已关闭，点击开启实时字幕"}
+              title={
+                aiTranscribe
+                  ? "AI 实时转写进行中，点击关闭（本场录音同时停止）"
+                  : "AI 转写已关闭，点击开启实时字幕（本场录音同时开始）"
+              }
               onClick={toggleAiTranscribe}
             >
               <span className="ai-dot" />
@@ -2116,14 +2181,19 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
               )}
             </div>
           </div>
-          {/* 录制胶囊(常驻顶栏): 只反映**本人**那一路(录制是每人一路的私有操作)。
-              未录制=入口按钮; 录制中=红点+计时; 点击展开录制面板 */}
+          {/* 录制胶囊(常驻顶栏): 反映**本场**的录音(整场混音、全员可见)。
+              未录制=入口按钮; 录制中=红点+计时; 点击展开录制面板。
+              胶囊本身不启停 —— 录音跟随「AI 转写」开关自动启停。
+              注意一场里可能有多段(每开一次转写存一段), 所以未在录时把段数放进 title:
+              胶囊看着像"没录过", 实际本场可能已经攒了几段, 只在悬停提示里交代。 */}
           <button
             className={`rec-pill${recording.active ? ` on ${recording.active.status}` : ""}`}
             title={
               recording.active
-                ? "你正在录制，点击查看我的录音"
-                : "开始录制本次会议音频（各人独立，互不可见）"
+                ? "本场正在录制，点击查看录音"
+                : recording.segmentCount > 0
+                  ? `本场未在录制（开启 AI 实时转写后自动开始录音）· 本场已录 ${recording.segmentCount} 段，点击查看`
+                  : "本场未在录制（开启 AI 实时转写后自动开始录音）"
             }
             onClick={() => togglePanel("recording")}
           >
@@ -2256,7 +2326,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
                   <div className="menu-sep" />
                   <button
                     className="menu-row danger-row"
-                    title="结束整场会议：所有人立即退回创建页"
+                    title="结束整场会议：所有人立即退回「发起 / 加入会议」页"
                     onClick={() => { setMoreOpen(false); setEndAllOpen(true); }}
                   >
                     <PowerIcon size={17} /> 结束全员会议
@@ -2286,7 +2356,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
           onCancel={() => setEndAllOpen(false)}
         >
           <div>
-            会议将立即结束，<b>所有 {remotes.length + 1} 位</b>参会者都会退回会议创建页。
+            会议将立即结束，<b>所有 {remotes.length + 1} 位</b>参会者都会退回「发起 / 加入会议」页。
             <div className="hint" style={{ marginTop: 8 }}>
               已生成的转写与录音会归档到「纪要管理库」，会后随时可回看。
               {/* 会内唯一指向旧「历史会议」的文案，改成平台入口。点它等于离开本场会
@@ -2351,7 +2421,13 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
                 问答{qaUnread > 0 && panel !== "qa" ? <span className="tab-badge">{qaUnread > 9 ? "9+" : qaUnread}</span> : null}
               </button>
               <button className={`tab ${panel === "recording" ? "active" : ""}`} data-tour="tab-recording" onClick={() => togglePanel("recording")}>
+                {/* 红点=这一路正在录; 角标=本场累计段数(每开一次转写存一段, 反复开关就有多段)。
+                    一段时不打扰, 两段以上才提示 —— 面板里只列一段是常态, 多段才需要留意。
+                    段数不封顶成 9+: 它要和面板里的「第 N 段」/「已录 N 段」对上同一个数。 */}
                 录制{recording.active && panel !== "recording" ? <span className="tab-rec-dot" /> : null}
+                {recording.segmentCount >= 2 && panel !== "recording" ? (
+                  <span className="tab-badge" title={`本场已录 ${recording.segmentCount} 段录音`}>{recording.segmentCount}</span>
+                ) : null}
               </button>
               <button className={`tab ${panel === "chat" ? "active" : ""}`} data-tour="tab-chat" onClick={() => togglePanel("chat")}>
                 聊天{unread > 0 && panel !== "chat" ? <span className="tab-badge">{unread > 9 ? "9+" : unread}</span> : null}
@@ -2510,12 +2586,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
             <>
               <div className="side-body qa-chat">
                 {qaList.length === 0 ? (
-                  <QaWelcome
-                    count={qaContext.length}
-                    speakers={speakers}
-                    busy={qaLoading}
-                    onAsk={askQA}
-                  />
+                  <QaWelcome />
                 ) : (
                   <div className="qa-msgs">
                     {qaList.map((it, i) => (
@@ -2606,13 +2677,7 @@ export default function MeetingRoom({ roomName, identity, onLeave, micOn: micOnI
                 active={recording.active}
                 elapsedMs={recording.elapsedMs}
                 recordings={recording.recordings}
-                busy={recording.busy}
-                pendingDelete={recording.pendingDelete}
-                onStart={recording.start}
-                onStop={recording.stop}
-                onDelete={recording.askDelete}
-                onCancelDelete={recording.cancelDelete}
-                onConfirmDelete={() => recording.remove(recording.pendingDelete)}
+                aiTranscribe={aiTranscribe}
                 onRefresh={recording.refresh}
               />
             </div>

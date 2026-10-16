@@ -1,0 +1,2184 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>会议纪要平台 · 集团公司版原型 v1.0</title>
+<!--
+  ============================================================================
+  会议纪要平台 · 原型 v1.0（集团公司版）
+  ----------------------------------------------------------------------------
+  相对 会议纪要管理平台_原型(1).html 的四处结构性改动：
+
+  1) 分区维度：法人公司（回归 ORGS）
+     分区维度最终定为 5 家法人单位 DOMAINS：士兰总部 / 士兰集成 / 士兰集昕 /
+     厦门集科 / 成都集佳（即 v0.9 的 ORGS，字段仍叫 domain 以保持兼容）。
+     一篇纪要归属唯一一家公司。
+     全集团/单公司切换器（scopeChip）内嵌在各页页头，顶栏不放检索框与数据范围。
+     会议类别 CATS 保留（正交维度）。
+
+  2) 无状态：生成即归档
+     STATUS / STATUS_FLOW / timeline 审批链全部删除。会议结束 → AI 出纪要 → 直接
+     入库可检索。列表不再有状态列，也不再有「我审核的」页面。纪要由 AI 自动生成，
+     不存在"记录人起草"：正文编辑权归主持侧（详情页「编辑正文」），改动只留一条
+     修订提示，不构成流程。
+     同样删除的还有「决议 / 待办 / 任务跟踪」这一层：纪要正文里写清结论即可，
+     平台不再拆任务、不排期、不盯逾期 —— 那等于凭空多造一次流程。
+
+  3) 数据源是自建会议系统，不是三平台归档
+     字段按现有 livekit_meeting 后端能真实提供的东西补齐：room（LiveKit 房间）、
+     transcriptCount / speakers（audio-gateway 转写）、audioSec（egress-ctl 录音）、
+     qaCount（token-service 问答）。原型里这几个字段就是详情页三个页签的数据。
+     外部会议平台只保留「导入」一条路径，不做连接器矩阵。
+
+  4) 权限层：推导式三档可见性（不配置、不建 ACL 表）
+     visOf(m) 按「管理员全量可读 → 我在参会名单 → open 全员公开 → GRANTED 逐篇授权
+     → restricted 涉密 → 其余仅目录」的优先级链推导出 full / meta / none：
+       full  —— 能读正文、转写、录音、AI 检索纳入
+       meta  —— 只给标题/公司/类别/时间/人数等目录信息，正文上锁
+       none  —— 涉密纪要，列表、计数、检索、直链一律「不存在」
+     角色只有两种：管理员 / 普通成员。管理员全库可读并审批查阅申请、可见集团概览；
+     普通成员参会名单内自动可读，未参会的仅目录，读正文须申请（管理员审批）。
+     「查阅授权」是一次性 ACL 放行（批准的是"谁能读"），不是纪要审批流，
+     与「生成即归档」的无状态原则不冲突。
+     AI 检索召回集 = scopeFull()，与 UI 同源，锁住的正文不会从摘要泄漏。
+
+     嵌入门户（qiankun 门户）后的职责切分 —— 本原型已据此裁掉越界件：
+       · 登录身份 / 顶栏用户区：门户 SSO 提供，ME 由注入取代切换器；
+       · 菜单入口的按角色显隐：portal menus_json + sys_role perm，子应用
+         的 NAV 不再自判角色（归档运维台是管理员的门户菜单项）；
+       · 访问审计页：读正文 / 运维查阅 / 授权变更的留痕由后端 @Log 写入，
+         查看复用门户日志中心，不建独立页面。
+     子应用只保留门户表达不了的业务规则：visOf 三档推导、ADMINS
+     管理员名单、查阅授权 ACL。两类角色（管理员/普通用户）的权限差异
+     可通过侧栏底部的演示身份切换器快速验证。
+
+  范围：工作台（纯"我的"口径）/ 纪要管理库 / 我的会议 / 纪要详情 / AI 跨纪要检索 /
+        集团概览（独立菜单，全库口径）/ 发起会议 + 导入入口。
+  形态：纯前端单文件，全部为演示数据，无后端调用。
+  ============================================================================
+-->
+<style>
+:root{
+  --bg:#eef1f6; --panel:#fff; --panel-2:#f7f9fc; --line:#e3e8f0; --line-2:#eef1f6;
+  --t1:#151b2b; --t2:#5a6478; --t3:#8d97a8;
+  --pri:#1650e6; --pri-d:#0f3cb8; --pri-s:#edf2ff; --pri-b:#c9d8ff;
+  --green:#0f9d58; --green-s:#e8f6ee;
+  --orange:#e07800; --orange-s:#fdf1e0;
+  --red:#d9363e; --red-s:#fdecec;
+  --purple:#6a3fd1; --purple-s:#f1ecfd;
+  --cyan:#0d8f96; --cyan-s:#e5f6f7;
+  --r:10px; --r-sm:6px;
+  --sd:0 1px 2px rgba(21,27,43,.05),0 4px 14px rgba(21,27,43,.05);
+  --sd-lg:0 12px 40px rgba(21,27,43,.16);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+/* 裸 SVG 兜底：无 width 属性的 svg 默认宽 100%，在非 flex 容器（.note 等）会撑满整页。
+   donut 的 width 属性与 lineChart 的内联 style 均不受影响；.btn svg 等具名规则优先级更高。 */
+svg:not([width]){width:1em;height:1em;flex-shrink:0;vertical-align:-2px}
+html,body{height:100%}
+body{
+  font-family:"PingFang SC","Microsoft YaHei","Segoe UI",-apple-system,Roboto,sans-serif;
+  background:var(--bg); color:var(--t1); font-size:13.5px; line-height:1.62;
+  -webkit-font-smoothing:antialiased;
+}
+a{color:var(--pri);text-decoration:none}
+button{font-family:inherit;font-size:inherit;cursor:pointer;border:none;background:none;color:inherit}
+input,select,textarea{font-family:inherit;font-size:inherit;color:inherit;outline:none}
+::-webkit-scrollbar{width:9px;height:9px}
+::-webkit-scrollbar-thumb{background:#c8d0de;border-radius:6px}
+::-webkit-scrollbar-thumb:hover{background:#aeb9cb}
+::-webkit-scrollbar-track{background:transparent}
+.app{display:flex;height:100vh;overflow:hidden}
+
+/* ---------- sidebar ---------- */
+.sidebar{width:228px;flex:0 0 228px;background:#0e1729;color:#c3cbdb;display:flex;flex-direction:column;overflow:hidden}
+.brand{padding:16px 16px 14px;display:flex;align-items:center;gap:10px;border-bottom:1px solid rgba(255,255,255,.07)}
+.brand .logo{width:32px;height:32px;border-radius:8px;background:linear-gradient(135deg,#2a6bff,#5b8cff);display:flex;align-items:center;justify-content:center;color:#fff;font-weight:700;font-size:12px;flex:0 0 32px;letter-spacing:-.5px}
+.brand .tt{font-size:13.8px;font-weight:600;color:#fff;letter-spacing:.2px;line-height:1.25}
+.brand .st{font-size:10px;color:#7d879c;letter-spacing:.6px}
+.nav{flex:1;overflow-y:auto;padding:10px 10px 8px}
+.side-new{padding:12px 10px 2px}
+.side-new button{width:100%;height:36px;display:flex;align-items:center;justify-content:center;gap:7px;
+  border:none;border-radius:9px;background:linear-gradient(135deg,#2a6bff,#4d86ff);color:#fff;
+  font-size:13.2px;font-weight:600;font-family:inherit;cursor:pointer;box-shadow:0 4px 12px rgba(42,107,255,.28);transition:.15s}
+.side-new button:hover{filter:brightness(1.07);box-shadow:0 6px 16px rgba(42,107,255,.36)}
+.side-new button:active{transform:translateY(1px)}
+.side-new svg{width:16px;height:16px;flex:0 0 16px}
+.nav-grp{font-size:10.5px;color:#69738a;letter-spacing:1.4px;padding:14px 10px 6px;font-weight:600}
+.nav-item{display:flex;align-items:center;gap:10px;padding:9px 11px;border-radius:8px;color:#b6bfd1;cursor:pointer;font-size:13.2px;transition:background .14s,color .14s;position:relative}
+.nav-item:hover{background:rgba(255,255,255,.06);color:#fff}
+.nav-item.active{background:linear-gradient(90deg,rgba(42,107,255,.30),rgba(42,107,255,.10));color:#fff;font-weight:500}
+.nav-item.active::before{content:"";position:absolute;left:-10px;top:8px;bottom:8px;width:3px;border-radius:0 3px 3px 0;background:#3f7dff}
+.nav-item svg{width:16px;height:16px;flex:0 0 16px}
+.nav-item .cnt{margin-left:auto;font-size:11px;background:rgba(255,255,255,.14);border-radius:9px;padding:0 6px;line-height:16px;color:#dbe3f2}
+.nav-item .cnt.hot{background:rgba(217,54,62,.92);color:#fff;font-weight:600}
+.side-foot{padding:11px 15px;border-top:1px solid rgba(255,255,255,.07);font-size:10.8px;color:#69738a;display:flex;justify-content:space-between;align-items:center}
+
+/* ---------- main ---------- */
+.main{flex:1;display:flex;flex-direction:column;overflow:hidden;min-width:0}
+.gsearch{width:270px;position:relative}
+.gsearch input{width:100%;height:34px;border:1px solid var(--line);background:var(--panel-2);border-radius:8px;padding:0 12px 0 32px;font-size:13px}
+.gsearch input:focus{background:#fff;border-color:var(--pri-b);box-shadow:0 0 0 3px var(--pri-s)}
+.gsearch svg{position:absolute;left:10px;top:9px;width:15px;height:15px;color:var(--t3)}
+.view{flex:1;overflow-y:auto;padding:18px 20px 60px}
+.page{max-width:1440px;margin:0 auto;animation:fade .22s ease}
+/* AI 检索页撑满可视区：view 变 flex 列后，卡片与聊天区逐级撑满、底部贴边 */
+.view.fill{display:flex;flex-direction:column;padding-bottom:18px}
+.view.fill .page{flex:1;display:flex;flex-direction:column;min-height:0;width:100%}
+.view.fill .card{flex:1;display:flex;flex-direction:column;min-height:0}
+.view.fill .card-bd{flex:1;display:flex;flex-direction:column;min-height:0}
+.view.fill .chat{flex:1;min-height:0;height:auto}
+@keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+
+/* ---------- atoms ---------- */
+.btn{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 13px;border-radius:7px;font-size:13px;font-weight:500;border:1px solid var(--line);background:#fff;color:var(--t1);transition:.14s;white-space:nowrap;cursor:pointer}
+.btn:hover{border-color:#c9d3e4;background:#fafbfe}
+.btn svg{width:14px;height:14px}
+.btn-pri{background:var(--pri);border-color:var(--pri);color:#fff}
+.btn-pri:hover{background:var(--pri-d);border-color:var(--pri-d)}
+.btn-gho{border-color:transparent;background:transparent;color:var(--t2)}
+.btn-gho:hover{background:var(--panel-2);color:var(--t1)}
+.btn-sm{height:27px;padding:0 10px;font-size:12.3px}
+.btn-xs{height:22px;padding:0 8px;font-size:11.6px;border-radius:6px}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.inp{height:32px;border:1px solid var(--line);border-radius:7px;padding:0 11px;background:#fff;font-size:13px;min-width:120px}
+.inp:focus{border-color:var(--pri-b);box-shadow:0 0 0 3px var(--pri-s)}
+select.inp{cursor:pointer;padding-right:6px}
+textarea.inp{height:auto;padding:9px 11px;line-height:1.6;resize:vertical;width:100%}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--sd)}
+.card-hd{padding:12px 16px;border-bottom:1px solid var(--line-2);display:flex;align-items:center;gap:10px}
+.card-hd h3{font-size:13.8px;font-weight:600}
+.card-hd .sp{flex:1}
+.card-hd .sub{font-size:11.5px;color:var(--t3)}
+.card-bd{padding:16px}
+.grid{display:grid;gap:14px}
+.g2{grid-template-columns:1fr 1fr}
+.g3{grid-template-columns:repeat(3,1fr)}
+.g4{grid-template-columns:repeat(4,1fr)}
+.g6{grid-template-columns:repeat(6,1fr)}
+.g-2-1{grid-template-columns:2fr 1fr}.g-2-1>.stack>.card{flex:1;display:flex;flex-direction:column}.g-2-1>.stack>.card .card-bd{flex:1}
+.g-1-2{grid-template-columns:1fr 2fr}
+@media(max-width:1180px){.g4,.g6{grid-template-columns:repeat(3,1fr)}.g-2-1,.g-1-2,.g3{grid-template-columns:1fr}}
+
+/* kpi */
+.kpi{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:14px 16px;box-shadow:var(--sd);position:relative;overflow:hidden;cursor:default}
+.kpi.clk{cursor:pointer}
+.kpi.clk:hover{border-color:var(--pri-b);box-shadow:0 4px 16px rgba(22,80,230,.11)}
+.kpi .lb{font-size:12px;color:var(--t2);display:flex;align-items:center;gap:6px}
+.kpi .vl{font-size:26px;font-weight:700;letter-spacing:-.5px;margin-top:5px;line-height:1.1}
+.kpi .fo{font-size:11.5px;color:var(--t3);margin-top:3px}
+.kpi .ico{position:absolute;right:12px;top:12px;width:30px;height:30px;border-radius:8px;display:flex;align-items:center;justify-content:center}
+.kpi .ico svg{width:16px;height:16px}
+.acc-line{position:absolute;left:0;top:0;bottom:0;width:3px}
+
+/* badges */
+.tag{display:inline-flex;align-items:center;height:20px;padding:0 7px;border-radius:5px;font-size:11.5px;font-weight:500;border:1px solid transparent;white-space:nowrap}
+.dtag{display:inline-flex;align-items:center;gap:5px;height:20px;padding:0 8px;border-radius:10px;font-size:11.5px;font-weight:500;white-space:nowrap}
+.dtag::before{content:"";width:5px;height:5px;border-radius:50%;background:currentColor}
+.chip{display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 9px;border-radius:12px;font-size:12px;background:var(--panel-2);border:1px solid var(--line);color:var(--t2);cursor:pointer;transition:.14s}
+.chip:hover{border-color:var(--pri-b);color:var(--pri);background:var(--pri-s)}
+.chip.on{border-color:var(--pri);color:var(--pri);background:var(--pri-s);font-weight:500}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:6px;font-size:11.5px;background:var(--panel-2);border:1px solid var(--line);color:var(--t2);white-space:nowrap}
+.pill svg{width:12px;height:12px;flex:0 0 12px}
+.pill b{font-weight:600}
+.pill.ai{background:linear-gradient(135deg,#eef3ff,#f5efff);border-color:#d9e3fb;color:#3b5bbf}
+
+/* 域切换器（顶栏 + 页内紧凑版） */
+.dsel{position:relative}
+.dsel-b{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 9px;border-radius:8px;font-size:11.8px;
+  font-family:inherit;background:var(--pri-s);border:1px solid var(--pri-b);color:var(--pri);cursor:pointer;transition:.14s}
+.dsel-b:hover{border-color:var(--pri)}
+.dsel-b svg{width:13px;height:13px;flex:0 0 13px}
+.dsel-b .dtx{color:var(--t2);font-weight:400}
+.dsel-b b{font-weight:600}
+.dsel-b .car{width:11px;height:11px;flex:0 0 11px;opacity:.72;transition:transform .16s}
+.dsel.on .dsel-b{border-color:var(--pri);box-shadow:0 0 0 3px rgba(22,80,230,.1)}
+.dsel.on .dsel-b .car{transform:rotate(180deg)}
+.dsel-m{position:absolute;top:37px;right:0;width:258px;background:var(--panel);border:1px solid var(--line);border-radius:12px;
+  box-shadow:var(--sd-lg);padding:6px;z-index:70;display:none}
+.dsel.on .dsel-m{display:block}
+.dsel-hd{padding:7px 9px 8px;border-bottom:1px solid var(--line-2);margin-bottom:5px}
+.dsel-hd .t{font-size:11.8px;font-weight:600;color:var(--t1)}
+.dsel-hd .s{font-size:10.8px;color:var(--t3);margin-top:3px;line-height:1.5}
+.dsel-i{display:flex;align-items:center;gap:8px;padding:7px 9px;border-radius:8px;cursor:pointer;transition:.12s}
+.dsel-i:hover{background:var(--panel-2)}
+.dsel-i.on{background:var(--pri-s)}
+.dsel-i .dot{width:7px;height:7px;border-radius:50%;flex:0 0 7px}
+.dsel-i .nm{font-size:12.3px;color:var(--t1);font-weight:500;line-height:1.3}
+.dsel-i .sub{font-size:10.6px;color:var(--t3);margin-top:1px}
+.dsel-i .ck{margin-left:auto;color:var(--pri);display:flex;align-items:center}
+.dsel-i .ck svg{width:13px;height:13px}
+.dsel-i .n{margin-left:auto;font-size:11px;color:var(--t3);font-variant-numeric:tabular-nums}
+.dsel.sm .dsel-b{height:26px;padding:0 8px;font-size:11.3px}
+.dsel.sm .dsel-m{top:32px;width:252px}
+.rchip{display:inline-block;font-size:9.8px;padding:0 5px;border-radius:4px;vertical-align:1px;
+  background:#eef1f6;color:#5a6478;font-weight:500;line-height:15px}
+.rchip.admin{background:#f1ecfd;color:#5a2fb5}
+.rchip.member{background:#edf2ff;color:#1650e6}
+/* 权限相关 */
+.lock{display:inline-flex;width:12px;height:12px;color:#a8b1c2;vertical-align:-1px}
+.lock svg{width:12px;height:12px}
+tr.mrow td{color:var(--t2)}
+tr.mrow .tt{color:var(--t3)}
+.locked{text-align:center;padding:46px 20px;border:1px dashed #cfd6e4;border-radius:12px;background:var(--panel-2)}
+.locked .li{width:46px;height:46px;border-radius:50%;background:#fff;border:1px solid var(--line);
+  display:flex;align-items:center;justify-content:center;margin:0 auto 13px;color:#8d97a8}
+.locked .li svg{width:22px;height:22px}
+.locked h3{font-size:14.5px;margin-bottom:7px}
+.locked p{font-size:12.4px;color:var(--t2);max-width:520px;margin:0 auto 5px;line-height:1.75}
+.gcard{border:1px solid var(--line);border-radius:10px;padding:12px 14px;background:#fff;margin-bottom:10px}
+.gcard.on{border-color:var(--pri-b);box-shadow:0 3px 12px rgba(22,80,230,.08)}
+.gcard .gt{font-size:13.2px;font-weight:600;margin-bottom:4px}
+.gcard .gw{font-size:12.2px;color:var(--t2);background:var(--panel-2);border-left:2px solid #cfd6e4;padding:7px 10px;border-radius:0 6px 6px 0;margin:9px 0}
+.vrow{display:flex;align-items:center;gap:9px;padding:10px 12px;border-bottom:1px solid var(--line-2);font-size:12.4px}
+.vrow:last-child{border-bottom:none}
+.who{display:inline-flex;align-items:center;gap:6px}
+
+/* table */
+.tbl{width:100%;border-collapse:separate;border-spacing:0;font-size:12.8px}
+.tbl th{text-align:left;font-weight:600;color:var(--t2);background:var(--panel-2);padding:9px 12px;border-bottom:1px solid var(--line);white-space:nowrap;font-size:12.2px}
+.tbl th:first-child{border-radius:8px 0 0 0}
+.tbl th:last-child{border-radius:0 8px 0 0}
+.tbl td{padding:10px 12px;border-bottom:1px solid var(--line-2);vertical-align:middle}
+.tbl tbody tr{transition:background .12s}
+.tbl tbody tr:hover{background:#f8fafd}
+.tbl tbody tr.clk{cursor:pointer}
+.tbl .num{font-variant-numeric:tabular-nums;color:var(--t2)}
+.mono{font-family:"SF Mono",Consolas,"Cascadia Mono",monospace;font-size:11.8px;letter-spacing:-.2px}
+.tw{overflow-x:auto;border-radius:8px}
+
+/* layout helpers */
+.row{display:flex;align-items:center;gap:9px}
+.row.wrap{flex-wrap:wrap}
+.sp{flex:1}
+.stack{display:flex;flex-direction:column;gap:14px}
+.toolbar{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.muted{color:var(--t3)}
+.sec-t{font-size:12px;font-weight:600;color:var(--t2);letter-spacing:.3px;display:flex;align-items:center;gap:7px;margin-bottom:9px}
+.link-btn{background:none;border:none;padding:2px 8px;font-size:11.8px;color:var(--pri);cursor:pointer;font-weight:500;border-radius:10px;transition:.14s}
+.link-btn:hover{background:#edf2ff}
+.qa-i{position:relative;padding:11px 0;border-bottom:1px dashed var(--line-2)}
+/* 表格出席人员 hover 名单 */
+.att-hold{position:relative;display:inline-block}
+.att-pop{position:absolute;top:calc(100% - 2px);left:0;z-index:50;min-width:138px;background:#fff;border:1px solid var(--line);border-radius:9px;box-shadow:0 12px 30px rgba(15,26,53,.16);padding:8px 11px;opacity:0;visibility:hidden;transform:translateY(4px);transition:.15s;pointer-events:none}
+.att-hold:hover .att-pop{opacity:1;visibility:visible;transform:translateY(0)}
+.att-pop .ap-hd{font-size:10.6px;color:var(--t3);margin-bottom:4px}
+.att-pop .ap-i{display:flex;align-items:center;gap:7px;font-size:11.6px;padding:2.5px 0;white-space:nowrap}
+.att-pop .ap-i .role{color:var(--t3);font-size:10.6px;margin-left:auto;padding-left:10px}
+.qa-pop{position:absolute;top:calc(100% - 4px);left:30px;z-index:40;width:440px;max-width:calc(100% - 44px);background:#fff;border:1px solid var(--line);border-radius:10px;box-shadow:0 14px 36px rgba(15,26,53,.16);padding:12px 14px;opacity:0;visibility:hidden;transform:translateY(6px);transition:.18s;pointer-events:none}
+.qa-i:hover .qa-pop{opacity:1;visibility:visible;transform:translateY(0);pointer-events:auto}
+.qa-pop:before{content:"";position:absolute;top:-5px;left:24px;width:9px;height:9px;background:#fff;border-left:1px solid var(--line);border-top:1px solid var(--line);transform:rotate(45deg)}
+.qa-pop-hd{display:flex;align-items:center;gap:6px;font-size:11.5px;font-weight:600;color:var(--pri);margin-bottom:6px}
+.qa-pop-tx{font-size:12.3px;color:#26303f;line-height:1.75}
+.qa-pop-ref{margin-top:8px;padding-top:8px;border-top:1px dashed var(--line-2);font-size:11px;color:var(--t3)}
+.qa-hint{cursor:help;border-bottom:1px dotted var(--t3)}
+.ask-btn{display:inline-flex;align-items:center;gap:4px;padding:4px 11px;font-size:12px;font-weight:500;color:var(--pri);background:#edf2ff;border:1px solid #dbe6fb;border-radius:14px;cursor:pointer;transition:.14s;white-space:nowrap}
+.ask-btn:hover{background:var(--pri);color:#fff;border-color:var(--pri);box-shadow:0 3px 10px rgba(22,80,230,.25)}
+.ask-btn svg{width:12px;height:12px}
+.sec-t::before{content:"";width:3px;height:12px;border-radius:2px;background:var(--pri)}
+.empty{padding:34px;text-align:center;color:var(--t3);font-size:12.5px}
+.sect-hd{display:flex;align-items:center;gap:9px;margin:2px 0 11px}
+.sect-hd h2{font-size:14.5px;font-weight:600;letter-spacing:-.2px}
+.sect-hd .sub{font-size:11.6px;color:var(--t3)}
+.sect-hd .sp{flex:1}
+
+/* fields / doc */
+.flds{display:grid;grid-template-columns:repeat(2,1fr);gap:1px;background:var(--line-2);border:1px solid var(--line-2);border-radius:8px;overflow:hidden}
+.fld{background:#fff;padding:9px 13px;min-width:0}
+.fld .k{font-size:11.5px;color:var(--t3);margin-bottom:2px}
+.fld .v{font-size:13px;color:var(--t1);word-break:break-word}
+.fld.full{grid-column:1/-1}
+.doc{background:#fff;border:1px solid var(--line);border-radius:8px;padding:16px 18px;font-size:13.4px;line-height:1.92;color:#26303f}
+.doc p{margin-bottom:10px}
+.doc p:last-child{margin-bottom:0}
+.doc .hl{background:transparent;padding:0}
+.doc h4{font-size:13px;margin:14px 0 7px;color:var(--t1)}
+.doc ul,.doc ol{margin:0 0 10px 20px}
+.doc[contenteditable="true"]{border-color:var(--pri-b);box-shadow:0 0 0 3px var(--pri-s)}
+.doc[contenteditable="true"]:focus{outline:none}
+
+/* 详情页页签 */
+.tabs{display:flex;gap:2px;border-bottom:1px solid var(--line);padding:0 4px;background:linear-gradient(#fff,#fcfdff)}
+.tab{padding:10px 14px;font-size:13px;color:var(--t2);cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px;display:flex;align-items:center;gap:6px;transition:.14s}
+.tab:hover{color:var(--t1)}
+.tab.on{color:var(--pri);border-bottom-color:var(--pri);font-weight:600}
+.tab .c{font-size:10.8px;background:var(--panel-2);border:1px solid var(--line);border-radius:8px;padding:0 5px;line-height:15px;color:var(--t3)}
+.tab.on .c{background:var(--pri-s);border-color:var(--pri-b);color:var(--pri)}
+
+/* 转写原文 */
+.tr-list{display:flex;flex-direction:column;gap:2px;max-height:520px;overflow-y:auto;padding:2px}
+.tr-i{display:flex;gap:11px;padding:9px 11px;border-radius:8px;cursor:pointer;transition:background .14s}
+.tr-i:hover{background:#f4f8ff}
+.tr-i.on{background:var(--pri-s);box-shadow:inset 0 0 0 1px var(--pri-b)}
+.tr-t{flex:0 0 46px;font-family:"SF Mono",Consolas,monospace;font-size:11.4px;color:var(--t3);padding-top:2px;font-variant-numeric:tabular-nums}
+.tr-sp{flex:0 0 78px}
+.tr-nm{font-size:11.8px;font-weight:600;line-height:1.3}
+.tr-meta{font-size:10.4px;color:var(--t3);margin-top:2px}
+.tr-x{flex:1;font-size:13px;line-height:1.72;color:#26303f;min-width:0}
+.tr-x em{font-style:normal;color:var(--t3)}
+
+/* 播放器 */
+.player{display:flex;align-items:center;gap:12px;padding:11px 14px;background:linear-gradient(180deg,#f8faff,#fff);border:1px solid var(--line);border-radius:10px}
+.p-play{width:34px;height:34px;border-radius:50%;background:var(--pri);color:#fff;display:flex;align-items:center;justify-content:center;flex:0 0 34px;cursor:pointer;transition:.14s}
+.p-play:hover{background:var(--pri-d);transform:scale(1.04)}
+.p-play svg{width:15px;height:15px}
+.p-cur{font-family:"SF Mono",Consolas,monospace;font-size:11.6px;color:var(--t2);flex:0 0 44px;font-variant-numeric:tabular-nums}
+.p-tot{flex:0 0 44px;text-align:right;font-family:"SF Mono",Consolas,monospace;font-size:11.6px;color:var(--t3)}
+.p-track{flex:1;height:6px;background:#e6ebf4;border-radius:3px;position:relative;cursor:pointer;min-width:80px}
+.p-track i{position:absolute;left:0;top:0;bottom:0;background:linear-gradient(90deg,#2a6bff,#5b8cff);border-radius:3px}
+.p-track b{position:absolute;top:-3px;width:12px;height:12px;border-radius:50%;background:#fff;border:2px solid var(--pri);transform:translateX(-6px);box-shadow:0 1px 4px rgba(21,27,43,.2)}
+.p-rate{flex:0 0 auto;border:1px solid var(--line);background:#fff;border-radius:6px;height:26px;font-size:11.6px;padding:0 6px;cursor:pointer}
+
+/* 纪要卡（列表/我创建的） */
+.mcard{display:flex;gap:13px;padding:13px 15px;border:1px solid var(--line);border-radius:10px;background:#fff;cursor:pointer;transition:.15s}
+.mcard:hover{border-color:var(--pri-b);box-shadow:0 4px 16px rgba(22,80,230,.09);transform:translateY(-1px)}
+.mcard .rail{width:3px;border-radius:3px;flex:0 0 3px}
+.mcard .tt{font-size:13.6px;font-weight:600;line-height:1.5;margin-bottom:5px}
+.mcard .sum{font-size:12.2px;color:var(--t2);line-height:1.7;margin-bottom:8px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.mcard .meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:11.4px;color:var(--t3)}
+
+/* chat / AI */
+.chat{display:flex;flex-direction:column;height:calc(100vh - 268px);min-height:420px}
+.chat-log{flex:1;overflow-y:auto;padding:6px 2px 14px;display:flex;flex-direction:column;gap:16px}
+.msg{display:flex;gap:11px;max-width:100%}
+.msg .av{width:30px;height:30px;border-radius:8px;flex:0 0 30px;display:flex;align-items:center;justify-content:center;font-size:11.5px;font-weight:600}
+.msg.ai .av{background:linear-gradient(135deg,#2a6bff,#6b9bff);color:#fff}
+.msg.me{flex-direction:row-reverse}
+.msg.me .av{background:#e6eaf2;color:var(--t2)}
+.msg .bx{max-width:calc(100% - 90px)}
+.msg .who{font-size:11.3px;color:var(--t3);margin-bottom:4px}
+.msg.me .who{text-align:right}
+.bub{background:#fff;border:1px solid var(--line);border-radius:10px;padding:11px 14px;font-size:13.2px;line-height:1.82;box-shadow:var(--sd)}
+.msg.me .bub{background:var(--pri);color:#fff;border-color:var(--pri)}
+.bub h4{font-size:12.8px;margin:10px 0 5px;color:var(--t1)}
+.bub h4:first-child{margin-top:0}
+.bub ul{margin:2px 0 8px 17px}
+.bub li{margin-bottom:3px}
+.cite{display:block;margin-top:9px;padding-top:9px;border-top:1px dashed var(--line);font-size:12px}
+.cite .ct{color:var(--t3);margin-bottom:5px;font-size:11.3px}
+.cite a{display:inline-flex;align-items:center;gap:5px;margin:0 6px 5px 0;padding:3px 8px;border-radius:6px;background:var(--pri-s);border:1px solid var(--pri-b);color:var(--pri);font-size:11.8px;cursor:pointer}
+.chat-in{border-top:1px solid var(--line);padding-top:12px;display:flex;gap:9px;align-items:flex-end}
+.chat-in textarea{flex:1;border:1px solid var(--line);border-radius:9px;padding:9px 12px;resize:none;height:42px;line-height:1.5;font-size:13.2px}
+.chat-in textarea:focus{border-color:var(--pri-b);box-shadow:0 0 0 3px var(--pri-s)}
+.typing{display:inline-flex;gap:3px}
+.typing i{width:5px;height:5px;border-radius:50%;background:var(--t3);animation:bl 1s infinite}
+.typing i:nth-child(2){animation-delay:.15s}.typing i:nth-child(3){animation-delay:.3s}
+@keyframes bl{0%,60%,100%{opacity:.28}30%{opacity:1}}
+
+/* dropzone */
+.drop{border:2px dashed #c6d3e8;border-radius:12px;background:linear-gradient(180deg,#fafcff,#f3f7ff);padding:28px 20px;text-align:center;transition:.16s;cursor:pointer}
+.drop:hover,.drop.over{border-color:var(--pri);background:var(--pri-s)}
+.drop .ic{width:44px;height:44px;border-radius:12px;background:#fff;border:1px solid var(--pri-b);display:flex;align-items:center;justify-content:center;margin:0 auto 11px;color:var(--pri)}
+.drop .ic svg{width:21px;height:21px}
+.file-i{display:flex;align-items:center;gap:11px;padding:9px 12px;border:1px solid var(--line);border-radius:8px;background:#fff;margin-bottom:8px}
+.file-i .ic{width:30px;height:30px;border-radius:7px;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:700;color:#fff;flex:0 0 30px}
+.ic-doc{background:#2b579a}.ic-xls{background:#1d7044}.ic-md{background:#0d8f96}
+
+/* 归档链路（纪要怎么进库弹窗的 5 步流程） */
+.flow{display:flex;align-items:stretch;flex-wrap:wrap}
+.flow-n{flex:1;min-width:126px;background:#fff;border:1px solid var(--line);border-radius:9px;padding:12px 12px 11px;text-align:center;position:relative}
+.flow-n .t{font-size:12.6px;font-weight:600;margin-bottom:3px}
+.flow-n .d{font-size:11px;color:var(--t3);line-height:1.5}
+.flow-n .no{position:absolute;left:50%;top:-9px;transform:translateX(-50%);width:18px;height:18px;border-radius:50%;background:var(--pri);color:#fff;font-size:10.5px;display:flex;align-items:center;justify-content:center;font-weight:600}
+.flow-a{flex:0 0 24px;display:flex;align-items:center;justify-content:center;color:#c3cddd}
+.flow-a svg{width:15px;height:15px}
+
+/* modal */
+.mask{position:fixed;inset:0;background:rgba(15,23,41,.44);backdrop-filter:blur(2px);display:flex;align-items:center;justify-content:center;z-index:80;padding:24px;animation:fade .16s}
+.modal{background:#fff;border-radius:14px;box-shadow:var(--sd-lg);width:100%;max-width:720px;max-height:88vh;display:flex;flex-direction:column;overflow:hidden}
+.modal-hd{padding:15px 20px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px}
+.modal-hd h3{font-size:15px;font-weight:600}
+.modal-hd .sp{flex:1}
+.modal-bd{padding:18px 20px;overflow-y:auto;flex:1}
+.modal-ft{padding:12px 20px;border-top:1px solid var(--line);display:flex;gap:9px;justify-content:flex-end;background:var(--panel-2)}
+.x{width:28px;height:28px;border-radius:7px;display:flex;align-items:center;justify-content:center;color:var(--t3);cursor:pointer}
+.x:hover{background:var(--panel-2);color:var(--t1)}
+.fm{display:grid;grid-template-columns:1fr 1fr;gap:13px}
+.fm .f{display:flex;flex-direction:column;gap:5px}
+.fm .f.full{grid-column:1/-1}
+.fm label{font-size:12.2px;color:var(--t2);font-weight:500}
+.fm .f .inp{width:100%}
+.note{background:var(--pri-s);border:1px solid var(--pri-b);border-radius:9px;padding:11px 13px;font-size:12.3px;color:#27407f;line-height:1.75}
+.note b{color:var(--pri-d)}
+.note-warn{background:var(--orange-s);border-color:#f2d9b3;color:#8a5a00}
+
+/* toast */
+.toasts{position:fixed;top:16px;right:16px;z-index:99;display:flex;flex-direction:column;gap:8px}
+.toast{background:#151b2b;color:#fff;border-radius:9px;padding:10px 15px;font-size:12.8px;box-shadow:var(--sd-lg);display:flex;align-items:center;gap:8px;animation:sl .2s ease;max-width:360px}
+@keyframes sl{from{opacity:0;transform:translateX(14px)}to{opacity:1;transform:none}}
+.toast .tk{width:16px;height:16px;border-radius:50%;background:var(--green);display:flex;align-items:center;justify-content:center;flex:0 0 16px}
+.toast .tk svg{width:10px;height:10px;color:#fff}
+
+/* charts */
+.bars{display:flex;flex-direction:column;gap:9px}
+.bar-r{display:flex;align-items:center;gap:10px;font-size:12.3px}
+.bar-r .nm{width:82px;flex:0 0 82px;color:var(--t2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bar-r .tr{flex:1;height:8px;background:#eef1f6;border-radius:4px;overflow:hidden}
+.bar-r .tr i{display:block;height:100%;border-radius:4px}
+.bar-r .vl{width:46px;text-align:right;font-variant-numeric:tabular-nums;color:var(--t2);font-size:12px}
+.legend{display:flex;gap:13px;flex-wrap:wrap;font-size:11.8px;color:var(--t2)}
+.legend span{display:flex;align-items:center;gap:5px}
+.legend i{width:9px;height:9px;border-radius:3px;display:inline-block}
+.snote{font-size:11.8px;color:var(--t3);line-height:1.7}
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="logo">SL</div>
+      <div>
+        <div class="tt">会议纪要平台</div>
+        <div class="st">SILAN · MINUTES</div>
+      </div>
+    </div>
+    <div class="side-new">
+      <button data-act="startMeet">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.4 5.2a1.4 1.4 0 011.4-1.4h5.4a1.4 1.4 0 011.4 1.4v5.6a1.4 1.4 0 01-1.4 1.4H3.8a1.4 1.4 0 01-1.4-1.4z"/><path d="M10.6 8.4l3-1.9v5l-3-1.9z"/></svg>
+        <span>发起会议</span></button>
+    </div>
+    <nav class="nav" id="nav"></nav>
+    <div class="side-foot">
+      <select id="meSwitch" title="演示身份切换（嵌入门户后由 SSO 注入）"
+        style="background:transparent;color:#c3cbdb;border:1px solid rgba(255,255,255,.14);border-radius:6px;font-size:10.8px;padding:2px 4px;cursor:pointer;max-width:150px">
+        <option value="李娜">李娜 · 普通成员</option>
+        <option value="周敏">周敏 · 普通成员</option>
+        <option value="张明">张明 · 管理员</option>
+      </select>
+      <span>DEV</span>
+    </div>
+  </aside>
+  <main class="main">
+    <div class="view" id="view"></div>
+  </main>
+</div>
+<div id="modalRoot"></div>
+<div class="toasts" id="toastRoot"></div>
+
+<script>
+/* =====================================================================
+   1. 基础配置
+   ===================================================================== */
+const COMPANY = '杭州士兰微电子股份有限公司';
+const NOW = '2026-09-28';                 // 演示数据的"今天"
+let ME = '李娜';                          // 当前登录人：嵌入门户后由 SSO 注入，原型固定为演示值
+
+/* 法人公司 —— 纪要的唯一分区维度（取自原型 v0.9 的 ORGS，v1.0 短暂改为业务域后回归）：
+   一篇纪要归属唯一一家法人单位，页头数据范围切换器按公司收敛所有页面 */
+const DOMAINS = [
+  { k:'silan_hq',  n:'士兰总部', c:'#1650e6', bg:'#edf2ff', d:'集团总部 · 战略、销售、财务与集团职能' },
+  { k:'silan_ic',  n:'士兰集成', c:'#0d8f96', bg:'#e5f6f7', d:'8 英寸产线 · 芯片制造、工艺与质量' },
+  { k:'silan_jx',  n:'士兰集昕', c:'#0f9d58', bg:'#e8f6ee', d:'12 英寸产线 · IGBT 与功率器件制造' },
+  { k:'xiamen_jk', n:'厦门集科', c:'#e07800', bg:'#fdf1e0', d:'厦门子公司 · 交付保障与供应链协同' },
+  { k:'chengdu_jj',n:'成都集佳', c:'#6a3fd1', bg:'#f1ecfd', d:'成都子公司 · 封测基地与人力试点' }
+];
+const domOf = k => DOMAINS.find(d => d.k === k) || { k:k, n:k, c:'#8d97a8', bg:'#f1f3f7', d:'' };
+
+/* ---------------------------------------------------------------------
+   业务角色 —— 只有两类：管理员 / 普通用户。
+   普通用户：参会名单内的纪要全文可读；没参会的仅目录，正文需申请查阅（管理员审批）；
+             集团概览等全局数据不可见。
+   管理员：全部纪要正文、录音可读，审批查阅申请，可见集团概览；所有读取行为留审计痕。
+   嵌入门户后：登录身份由门户 SSO 注入，菜单入口的按角色显隐由门户菜单配置完成。
+   --------------------------------------------------------------------- */
+/* 管理员名单（业务表）。刻意不做的：部门树继承、按职级放行、独立密级矩阵 —— 那是 OA 的模型，
+   会把一个"开完会就归档"的轻量平台拖回审批流。 */
+const ADMINS = ['张明'];
+const isAdmin = () => ADMINS.indexOf(ME) >= 0;
+const roleOf = () => isAdmin() ? { k:'admin', n:'管理员' } : { k:'member', n:'普通成员' };
+/* 逐篇查阅授权（演示态，真实实现是一张 grant 表 + 审计流水写入门户日志中心）。
+   种子数据：REQ 里 R3 已批准的授权必须落在这里，否则"批准后长期有效"不生效。 */
+let GRANTED = {
+  'JY-OF-202608-005': { by:'张明', reason:'HR 工位调整方案需参考会议室改造定案', at:'2026-09-24' }
+};
+
+/* 会议类别 —— 与域正交的第二个维度，保留 v0.9 的可配置字典语义 */
+const CATS = [
+  { k:'weekly',     n:'周例会',   c:'#1650e6', bg:'#edf2ff' },
+  { k:'review',     n:'评审会',   c:'#6a3fd1', bg:'#f1ecfd' },
+  { k:'decision',   n:'决策会',   c:'#d9363e', bg:'#fdecec' },
+  { k:'tech',       n:'技术攻关', c:'#0d8f96', bg:'#e5f6f7' },
+  { k:'project',    n:'项目推进', c:'#e07800', bg:'#fdf1e0' },
+  { k:'training',   n:'培训分享', c:'#0f9d58', bg:'#e8f6ee' },
+  { k:'customer',   n:'客户会议', c:'#c2410c', bg:'#fdeee6' },
+  { k:'brainstorm', n:'头脑风暴', c:'#b45309', bg:'#fdf3e2' }
+];
+const catOf = k => CATS.find(c => c.k === k) || { k:k, n:k, c:'#8d97a8', bg:'#f1f3f7' };
+/* 纪要来源唯一：自建会议系统开会 → 散会 AI 自动生成纪要入库，别无分号 */
+
+const LIVEKIT_URL = 'http://localhost:18080';   // 现有自建会议系统(开会/转写/录音)入口
+
+/* =====================================================================
+   2. 图标
+   ===================================================================== */
+const SW = 'fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"';
+const ICON = {
+  dash:   `<svg viewBox="0 0 16 16" ${SW}><rect x="1.8" y="1.8" width="5.4" height="5.4" rx="1.3"/><rect x="8.8" y="1.8" width="5.4" height="5.4" rx="1.3"/><rect x="1.8" y="8.8" width="5.4" height="5.4" rx="1.3"/><rect x="8.8" y="8.8" width="5.4" height="5.4" rx="1.3"/></svg>`,
+  lib:    `<svg viewBox="0 0 16 16" ${SW}><path d="M2.2 4.2h11.6M2.2 8h11.6M2.2 11.8h7.4"/></svg>`,
+  doc:    `<svg viewBox="0 0 16 16" ${SW}><path d="M9.2 1.8H4.2a1.4 1.4 0 00-1.4 1.4v9.6a1.4 1.4 0 001.4 1.4h7.6a1.4 1.4 0 001.4-1.4V5.8z"/><path d="M9.2 1.8V5.8h3.8M5.6 9h4.8M5.6 11.4h3.2"/></svg>`,
+  ai:     `<svg viewBox="0 0 16 16" ${SW}><path d="M8 1.6l1.75 4.35L14.1 7.7l-4.35 1.75L8 13.8l-1.75-4.35L1.9 7.7l4.35-1.75z"/></svg>`,
+  imp:    `<svg viewBox="0 0 16 16" ${SW}><path d="M8 11.2V2.4M4.8 5.6L8 2.4l3.2 3.2M2.4 10.6v3h11.2v-3"/></svg>`,
+  cam:    `<svg viewBox="0 0 16 16" ${SW}><path d="M2.4 5.2a1.4 1.4 0 011.4-1.4h5.4a1.4 1.4 0 011.4 1.4v5.6a1.4 1.4 0 01-1.4 1.4H3.8a1.4 1.4 0 01-1.4-1.4z"/><path d="M10.6 8.4l3-1.9v5l-3-1.9z"/></svg>`,
+  search: `<svg viewBox="0 0 16 16" ${SW}><circle cx="7" cy="7" r="4.4"/><path d="M10.4 10.4L14 14"/></svg>`,
+  warn:   `<svg viewBox="0 0 16 16" ${SW}><path d="M8 2.4l5.6 10.2H2.4z"/><path d="M8 6.6v3.1M8 11.4v.1"/></svg>`,
+  clock:  `<svg viewBox="0 0 16 16" ${SW}><circle cx="8" cy="8" r="6"/><path d="M8 4.6V8l2.6 1.6"/></svg>`,
+  play:   `<svg viewBox="0 0 16 16" fill="currentColor"><path d="M5.2 3.4l7.4 4.6-7.4 4.6z"/></svg>`,
+  pause:  `<svg viewBox="0 0 16 16" fill="currentColor"><rect x="4.6" y="3.4" width="2.4" height="9.2" rx="1"/><rect x="9" y="3.4" width="2.4" height="9.2" rx="1"/></svg>`,
+  arrow:  `<svg viewBox="0 0 16 16" ${SW}><path d="M6 3.6L10.4 8 6 12.4"/></svg>`,
+  back:   `<svg viewBox="0 0 16 16" ${SW}><path d="M10 3.6L5.6 8 10 12.4"/></svg>`,
+  check:  `<svg viewBox="0 0 16 16" ${SW}><path d="M3 8.4l3.4 3.4L13 4.8"/></svg>`,
+  send:   `<svg viewBox="0 0 16 16" ${SW}><path d="M14 2L7 9M14 2l-4.6 12-2.4-5-5-2.4z"/></svg>`,
+  audio:  `<svg viewBox="0 0 16 16" ${SW}><path d="M3 6.2h2l2.4-3v9.6L5 9.8H3z"/><path d="M10.4 6a3 3 0 010 4M12.4 4.2a5.4 5.4 0 010 7.6"/></svg>`,
+  mic:    `<svg viewBox="0 0 16 16" ${SW}><rect x="6" y="1.8" width="4" height="7.2" rx="2"/><path d="M3.6 7.6a4.4 4.4 0 008.8 0M8 12v2.2"/></svg>`,
+  help:   `<svg viewBox="0 0 16 16" ${SW}><circle cx="8" cy="8" r="6.2"/><path d="M6.2 6.2a1.8 1.8 0 113.05 1.3c-.55.55-1.25.8-1.25 1.7"/><path d="M8 11.4v.1"/></svg>`,
+  dom:    `<svg viewBox="0 0 16 16" ${SW}><circle cx="8" cy="8" r="6.1"/><path d="M1.9 8h12.2M8 1.9c1.7 1.9 2.5 4 2.5 6.1S9.7 12.2 8 14.1C6.3 12.2 5.5 10.1 5.5 8S6.3 3.8 8 1.9z"/></svg>`,
+  x:      `<svg viewBox="0 0 16 16" ${SW}><path d="M4 4l8 8M12 4l-8 8"/></svg>`,
+  cal:    `<svg viewBox="0 0 16 16" ${SW}><rect x="2" y="3.2" width="12" height="10.8" rx="1.4"/><path d="M2 6.4h12M5.4 1.8v2.6M10.6 1.8v2.6"/></svg>`,
+  people: `<svg viewBox="0 0 16 16" ${SW}><circle cx="6" cy="5.4" r="2.4"/><path d="M1.8 13.4a4.2 4.2 0 018.4 0"/><path d="M10.6 3.4a2.2 2.2 0 010 4M11.6 13.4a3.6 3.6 0 00-1.2-2.7"/></svg>`,
+  out:    `<svg viewBox="0 0 16 16" ${SW}><path d="M9.4 2.6H4a1.4 1.4 0 00-1.4 1.4v8A1.4 1.4 0 004 13.4h8a1.4 1.4 0 001.4-1.4V6"/><path d="M9.6 6.4L13.8 2.2M10 2.2h3.8V6"/></svg>`,
+  lock:   `<svg viewBox="0 0 16 16" ${SW}><rect x="3.2" y="7" width="9.6" height="7.2" rx="1.6"/><path d="M5.6 7V5.2a2.4 2.4 0 014.8 0V7"/></svg>`,
+  shield: `<svg viewBox="0 0 16 16" ${SW}><path d="M8 1.8l5 1.9v4.1c0 3.2-2.1 5.5-5 6.4-2.9-.9-5-3.2-5-6.4V3.7z"/><path d="M5.8 8.1l1.6 1.6 3-3.2"/></svg>`,
+  key:    `<svg viewBox="0 0 16 16" ${SW}><circle cx="5" cy="8" r="2.8"/><path d="M7.8 8h6M12 8v2.4M9.9 8v1.8"/></svg>`,
+  chart:  `<svg viewBox="0 0 16 16" ${SW}><path d="M2.2 2.2v11.6h11.6"/><path d="M4.8 10.6l2.4-3 2 1.7 3.6-4.4"/></svg>`
+};
+
+/* =====================================================================
+   3. 通用工具
+   ===================================================================== */
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+const countBy = (arr, f) => arr.reduce((a, x) => { const k = f(x); a[k] = (a[k] || 0) + 1; return a; }, {});
+const pct = (a, b) => b ? Math.round(a / b * 100) : 0;
+const initials = n => String(n || '').replace(/[^\u4e00-\u9fa5A-Za-z]/g, '').slice(0, 1) || '?';
+const domTag = k => { const d = domOf(k); return `<span class="dtag" style="color:${d.c};background:${d.bg}">${esc(d.n)}</span>`; };
+const catTag = k => { const c = catOf(k); return `<span class="tag" style="color:${c.c};background:${c.bg}">${esc(c.n)}</span>`; };
+
+function fmtDur(sec){
+  const m = Math.floor(sec / 60), s = Math.floor(sec % 60);
+  return m + ':' + String(s).padStart(2, '0');
+}
+function ava(name, size){
+  const s = size || 22;
+  const colors = ['#1650e6','#0f9d58','#e07800','#6a3fd1','#0d8f96','#d9363e'];
+  const c = colors[String(name).charCodeAt(0) % colors.length];
+  return `<span title="${esc(name)}" style="width:${s}px;height:${s}px;border-radius:50%;background:${c};color:#fff;display:inline-flex;align-items:center;justify-content:center;font-size:${Math.round(s * .48)}px;font-weight:600;flex:0 0 ${s}px">${esc(initials(name))}</span>`;
+}
+function kpi(label, val, foot, color, iconKey, act){
+  return `<div class="kpi ${act ? 'clk' : ''}" ${act ? `data-act="${act.act}" ${act.id ? `data-id="${act.id}"` : ''} ${act.route ? `data-route="${act.route}"` : ''} ${act.k ? `data-k="${act.k}"` : ''}` : ''}>
+    <div class="acc-line" style="background:${color}"></div>
+    <div class="ico" style="background:${color}18;color:${color}">${ICON[iconKey] || ICON.lib}</div>
+    <div class="lb">${esc(label)}</div>
+    <div class="vl" style="color:${color}">${val}</div>
+    <div class="fo">${foot}</div>
+  </div>`;
+}
+function donut(items, total, size){
+  const s = size || 128, r = s / 2 - 12, cx = s / 2, cy = s / 2, C = 2 * Math.PI * r;
+  let acc = 0;
+  const segs = items.filter(i => i.v > 0).map(it => {
+    const frac = total ? it.v / total : 0;
+    const seg = `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${it.c}" stroke-width="13"
+      stroke-dasharray="${Math.max(C * frac - 2, 0).toFixed(2)} ${(C - Math.max(C * frac - 2, 0)).toFixed(2)}"
+      stroke-dashoffset="${(-C * acc).toFixed(2)}" transform="rotate(-90 ${cx} ${cy})"></circle>`;
+    acc += frac; return seg;
+  }).join('');
+  return `<div class="row" style="gap:16px;align-items:center;flex-wrap:wrap">
+    <svg width="${s}" height="${s}" viewBox="0 0 ${s} ${s}">${segs}
+      <text x="${cx}" y="${cy - 2}" text-anchor="middle" font-size="19" font-weight="700" fill="#151b2b">${total}</text>
+      <text x="${cx}" y="${cy + 14}" text-anchor="middle" font-size="10.5" fill="#8d97a8">篇纪要</text>
+    </svg>
+    <div class="stack" style="gap:5px;flex:1;min-width:120px">
+      ${items.map(it => `<div class="row" style="gap:7px;font-size:12.2px">
+        <i style="width:9px;height:9px;border-radius:3px;background:${it.c};flex:0 0 9px"></i>
+        <span style="color:var(--t2)">${esc(it.n)}</span><span class="sp"></span>
+        <b style="font-variant-numeric:tabular-nums">${it.v}</b>
+        <span class="muted" style="font-size:11.3px;width:34px;text-align:right">${pct(it.v, total)}%</span></div>`).join('')}
+    </div></div>`;
+}
+function barList(items){
+  const max = Math.max(1, ...items.map(i => i.v));
+  return `<div class="bars">${items.map(it => `<div class="bar-r">
+    <span class="nm" title="${esc(it.n)}">${esc(it.n)}</span>
+    <span class="tr"><i style="width:${(it.v / max * 100).toFixed(1)}%;background:${it.c || '#1650e6'}"></i></span>
+    <span class="vl">${it.v}</span></div>`).join('')}</div>`;
+}
+function lineChart(data, color){
+  const w = 640, h = 168, pad = 26, c = color || '#1650e6';
+  const max = Math.max(1, ...data.map(d => d.v));
+  const xs = i => pad + i * ((w - pad * 2) / Math.max(1, data.length - 1));
+  const ys = v => h - pad - (v / max) * (h - pad * 2);
+  const pts = data.map((d, i) => `${xs(i).toFixed(1)},${ys(d.v).toFixed(1)}`).join(' ');
+  const area = `${pad},${h - pad} ${pts} ${xs(data.length - 1).toFixed(1)},${h - pad}`;
+  return `<svg viewBox="0 0 ${w} ${h}" style="width:100%;height:${h}px;display:block">
+    <defs><linearGradient id="lg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="${c}" stop-opacity=".18"/><stop offset="100%" stop-color="${c}" stop-opacity="0"/></linearGradient></defs>
+    ${[0, .5, 1].map(f => `<line x1="${pad}" y1="${(h - pad) - f * (h - pad * 2).toFixed(1)}" x2="${w - pad}" y2="${(h - pad) - f * (h - pad * 2).toFixed(1)}" stroke="#eef1f6" stroke-width="1"/>`).join('')}
+    <polygon points="${area}" fill="url(#lg)"/>
+    <polyline points="${pts}" fill="none" stroke="${c}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+    ${data.map((d, i) => `<circle cx="${xs(i).toFixed(1)}" cy="${ys(d.v).toFixed(1)}" r="3" fill="#fff" stroke="${c}" stroke-width="2"/>
+      <text x="${xs(i).toFixed(1)}" y="${ys(d.v).toFixed(1) - 9}" text-anchor="middle" font-size="10.5" fill="#5a6478">${d.v}</text>
+      <text x="${xs(i).toFixed(1)}" y="${h - 8}" text-anchor="middle" font-size="10.5" fill="#8d97a8">${esc(d.m.slice(5))}月</text>`).join('')}
+  </svg>`;
+}
+
+/* =====================================================================
+   4. 数据层：纪要（演示数据）
+   ---------------------------------------------------------------------
+   字段与现有后端对齐：room / transcriptCount / speakers / audioSec / qaCount
+   分别来自 audio-gateway 的 Meeting、Transcript 与 token-service 的 QA 记录。
+   ===================================================================== */
+const MINUTES = [
+  {
+    id:'JY-QA-202609-018', title:'8 英寸线沟槽深度 CPK 异常专题分析', date:'2026-09-28 09:00', dur:62,
+    domain:'silan_ic', cat:'tech', platform:'自建会议系统', location:'302 会议室', room:'silan-302-am',
+    host:'李娜', recorder:'李娜', creator:'李娜', dept:'质量管理部',
+    attendees:['林俊','黄伟','陈颖','刘洋','李娜'],
+    transcriptCount:412, speakers:['林俊','黄伟','陈颖','刘洋','李娜'], audioSec:3720, qaCount:6,
+    keywords:['CPK','沟槽深度','SPC','机台 8T-03','配方漂移'],
+    background:'9 月 26 日起 8 英寸线沟槽深度 CPK 由 1.42 连续三批跌至 0.96，触发 SPC 二级告警，专题分析根因并确定围堵措施。',
+    content:'<p>会议基于 SPC 看板逐机台、逐批次数据比对，形成如下结论与决议：</p><p>一、异常锁定在 <span class="hl">8T-03 机台</span>，其余机台同期 CPK 维持 1.35 以上；该机台 9 月 25 日完成射频功率模块更换，时间与异常起点吻合。</p><p>二、根因初判为更换后 <span class="hl">EPD 终点的腔体记忆效应未充分清洗</span>，导致前 3 个 LOT 沟槽深度偏浅约 8nm；量测系统 MSA 已复核，排除量测偏差。</p><p>三、围堵措施：受影响 3 个 LOT 共 1,860 片全部隔离复检，客户未发货批次暂扣；8T-03 恢复空跑 12 小时后复测，达标方可量产。</p><p>四、长效措施在下一项议题中一并落地：将换件后强制清洗与首件量测写入设备维护作业标准。</p>',
+    attachments:[{ n:'沟槽深度 SPC 趋势_9月.xlsx', s:'412 KB' }, { n:'8T-03 换件记录.pdf', s:'268 KB' }],
+    aiSummary:'CPK 异常锁定 8T-03 机台，根因初判为换件后腔体清洗不充分致沟槽深度偏浅 8nm；3 个 LOT 1,860 片隔离复检，机台空跑 12h 复测达标后复产。'
+  },
+  {
+    id:'JY-RD-202609-017', title:'车规级 100V MOSFET 可靠性验证阶段评审', date:'2026-09-26 14:00', dur:95,
+    domain:'silan_ic', cat:'review', platform:'自建会议系统', location:'研发中心 5F', room:'silan-rd5f',
+    host:'李娜', recorder:'李娜', creator:'李娜', dept:'研发中心',
+    attendees:['张海涛','黄伟','周敏','郑凯','李娜'],
+    transcriptCount:628, speakers:['张海涛','黄伟','周敏','郑凯','李娜'], audioSec:5700, qaCount:11,
+    keywords:['AEC-Q101','WHTOL','HTRB','样片节点','2026-12'],
+    background:'客户 A 2027 平台定点要求 12 月底送样，本次评审 WHTOL 1000h 中期数据与认证资料完备度。',
+    content:'<p>一、WHTOL 1000h 试验已完成 500h 中间测，<span class="hl">失效数 0，Vth 漂移均值 12mV</span>，符合预期；终测预计 11 月 8 日出数。</p><p>二、HTRB 与 H3TR 两项存在排队冲突，第三方实验室档期需提前锁定，否则影响送样节点约两周。</p><p>三、<span class="hl">同意按 12 月 20 日送样推进</span>，可靠性数据包 11 月 20 日前冻结，认证材料并行提交。</p><p>四、若 1000h 终测出现失效，立即启动备选方案（栅氧厚度回退一档），由研发中心 3 个工作日内出评估。</p>',
+    attachments:[{ n:'WHTOL_500h 中间报告.pdf', s:'1.2 MB' }],
+    aiSummary:'500h 中间测零失效、Vth 漂移 12mV；HTRB 档期存在两周风险需锁位；同意按 12/20 送样，数据包 11/20 冻结，失效则回退栅氧厚度方案。'
+  },
+  {
+    id:'JY-SV-202609-016', title:'客户 A 平台定点技术交流（来访接待）', date:'2026-09-25 10:00', dur:120,
+    domain:'silan_hq', cat:'customer', platform:'自建会议系统', location:'接待中心 1 号厅', room:'silan-recp1',
+    host:'李娜', recorder:'李娜', creator:'李娜', dept:'销售中心',
+    attendees:['李娜','周敏','张海涛','郑凯','陈颖'],
+    transcriptCount:834, speakers:['李娜','周敏','张海涛','郑凯','陈颖','客户王工'], audioSec:1440, audioFrom:5760, qaCount:14,
+    keywords:['定点','80V/100V','年用量 1200 万','样片协议','保密协议'],
+    background:'客户 A 一行 5 人到访，就 2027 车载平台功率器件定点机会进行技术与商务交流。',
+    content:'<p>一、客户明确 2027 年平台需求为 <span class="hl">80V/100V 车规 MOSFET，年用量约 1,200 万颗</span>，主销封装 DFN5x6 与 TOLL。</p><p>二、技术指标对标国际一线，强制要求 <span class="hl">AEC-Q101 全项 + WHTOL 1000h</span>，并接受分阶段送样。</p><p>三、样片节点要求 2026 年 12 月底前提供，量产定点评审安排在 2027 年 Q1。</p><p>四、商务条件待样品验证后另谈，本次先签署技术保密协议与样片协议；客户年度价格谈判 11 月启动。</p>',
+    attachments:[{ n:'客户A平台需求说明.pdf', s:'860 KB' }],
+    aiSummary:'客户需求 80V/100V 车规 MOSFET 年量 1,200 万颗，强制 AEC-Q101+WHTOL 1000h；12 月底送样，2027 Q1 定点评审，先签保密与样片协议。'
+  },
+  {
+    id:'JY-FI-202609-015', title:'2026 年 Q4 资本开支预算复核会', date:'2026-09-24 15:30', dur:75,
+    domain:'silan_hq', cat:'decision', platform:'自建会议系统', location:'总部 2F 财务室', room:'silan-fin2',
+    host:'赵国庆', recorder:'吴凡', creator:'吴凡', dept:'财务部',
+    attendees:['赵国庆','张海涛','林俊','刘洋','吴凡'],
+    restricted:true,
+    transcriptCount:486, speakers:['赵国庆','张海涛','林俊','刘洋','吴凡'], audioSec:4500, qaCount:4,
+    keywords:['资本开支','扩产','封装线','投资回报','投委会'],
+    background:'各单位 Q4 追加资本开支需求合计 2.34 亿元，超出资委会批复口径，需复核优先级与资金来源。',
+    content:'<p>一、<span class="hl">Q4 可用资本开支额度确认为 1.60 亿元</span>，超出部分一律转入 2027 年预算盘子。</p><p>二、优先级排序：客户 A 定点相关的封装线扩产（8,200 万）全额保障；12 英寸线大修备件（2,100 万）保障；其余信息化与培训类项目延后。</p><p>三、封装产线扩投需 10 月 12 日前上报投委会，<span class="hl">投资回收期测算口径由 5 年调整为 6 年</span>，与集团最新指引一致。</p><p>四、资金安排由财务部与银行确认并购贷额度，10 月上旬出结论。</p>',
+    attachments:[{ n:'Q4 资本开支需求汇总.xlsx', s:'186 KB' }],
+    aiSummary:'Q4 额度 1.6 亿元，封装扩产 8,200 万全额保障，其余延后；扩投 10/12 前上投委会，回收期口径改 6 年；并购贷额度 10 月上旬确认。'
+  },
+  {
+    id:'JY-HR-202609-014', title:'2026 秋季校园招聘与研发人才补编方案', date:'2026-09-23 10:30', dur:58,
+    domain:'silan_hq', cat:'decision', platform:'自建会议系统', location:'HR 会议室', room:'silan-hr1',
+    host:'李娜', recorder:'李娜', creator:'李娜', dept:'人力资源部',
+    attendees:['李娜','王振华','周敏','张海涛'],
+    restricted:true,
+    transcriptCount:352, speakers:['李娜','王振华','周敏','张海涛'], audioSec:3480, qaCount:3,
+    keywords:['校招','补编 26 人','工艺工程师','offer 审批','芯片学院'],
+    background:'研发中心与制造部合计提出 26 个补编需求，需在秋招启动前确定编制、薪资带宽与院校策略。',
+    content:'<p>一、<span class="hl">2026 秋招合计放行 26 个编制</span>：工艺工程师 10、器件设计 8、可靠性测试 5、设备 3；已在总编制盘子内，不新增外包。</p><p>二、院校策略以电子系强势 985/211 为主，目标院校由 12 所调整为 15 所，重点增加两所微电子特色院校。</p><p>三、薪资带宽维持上年 ±10%；<span class="hl">特别优秀的博士可一事一议</span>，审批权在总经理。</p><p>四、10 月 15 日前完成宣讲排期与面试官认证，工艺类面试增加产线实操环节。</p>',
+    attachments:[],
+    aiSummary:'秋招放行 26 编制（工艺10/设计8/可靠性5/设备3）；目标院校 12→15 所；带宽 ±10%，博士一事一议由总经理审批；10/15 前完成排期与面试官认证。'
+  },
+  {
+    id:'JY-QA-202609-013', title:'客户 B IGBT 模块客诉 8D 关闭评审', date:'2026-09-22 16:00', dur:44,
+    domain:'silan_jx', cat:'review', platform:'自建会议系统', location:'302 会议室', room:'silan-302-pm',
+    host:'郑凯', recorder:'陈颖', creator:'陈颖', dept:'质量管理部',
+    attendees:['郑凯','黄伟','周敏','陈颖'],
+    transcriptCount:268, speakers:['郑凯','黄伟','周敏','陈颖'], audioSec:2640, qaCount:5,
+    keywords:['8D-2026-118','键合线','防错','Poka-Yoke','客户确认'],
+    background:'8D-2026-118（键合线偏移导致客户整机失效率超标）D1-D7 完成，评审关闭条件。',
+    content:'<p>一、根因确认：第二键合头 <span class="hl">线弧压力参数超出控制窗</span>，属设备点检项缺失，非来料问题。</p><p>二、纠正措施：受影响批次已全数返工 12.6 万只；三条产线导入 <span class="hl">视觉防错（Poka-Yoke）</span>，改造后连续 20 万只能说零失效。</p><p>三、客户已书面确认可关闭 8D，索赔金额 78 万元按质量协议执行。</p><p>四、同意关闭 8D-2026-118，标准化文件 10 月 10 日前完成发布，纳入年度体系审核检查项。</p>',
+    attachments:[{ n:'8D-2026-118 报告终版.pdf', s:'2.4 MB' }],
+    aiSummary:'根因为二键合头线弧压力超窗（点检缺失）；返工 12.6 万只并导入视觉防错，改造后 20 万只零失效；客户确认关闭 8D，索赔 78 万；标准化 10/10 前发布。'
+  },
+  {
+    id:'JY-OF-202609-012', title:'OA 与会议纪要平台集成方案评审', date:'2026-09-19 14:00', dur:88,
+    domain:'silan_hq', cat:'project', platform:'自建会议系统', location:'网络与信息部', room:'silan-it3',
+    host:'李娜', recorder:'李娜', creator:'李娜', dept:'网络与信息部',
+    attendees:['林俊','陈颖','吴凡','李娜'],
+    transcriptCount:544, speakers:['林俊','陈颖','吴凡','李娜'], audioSec:0, qaCount:9,
+    keywords:['泛微 OA','单点登录','公司归属','数据范围','主库'],
+    background:'确认纪要平台与泛微 OA 的集成边界：账号、消息推送、数据范围各由谁承担。',
+    content:'<p>一、<span class="hl">本平台为会议纪要唯一主库</span>，OA 只承载消息推送与入口跳转，不反向覆盖纪要正文，避免双主。</p><p>二、账号统一走 OA 单点登录，归属公司由发起人在建会时选择，<b>不按部门自动推导</b>（跨公司会议多，自动推导争议大）。</p><p>三、会议结束、纪要归档后向与会人推送一条 OA 消息，点开直接进本平台详情页；<b>平台内不再拆待办、不设审批流转</b>，生成即归档。</p><p>四、集成方案 10 月 9 日前定稿，11 月上旬上线，先切士兰集成与士兰集昕试点。</p>',
+    attachments:[{ n:'集成方案 v0.3.pptx', s:'3.1 MB' }],
+    aiSummary:'本平台为纪要唯一主库，OA 只做消息推送与入口；账号走 SSO，归属公司由发起人手动选不自动推导；归档后不再拆待办、不设审批，生成即入库；10/9 定稿、11 月上旬试点士兰集成与士兰集昕。'
+  },
+  {
+    id:'JY-RD-202609-011', title:'IGBT 7 代平台立项启动会', date:'2026-09-17 09:30', dur:110,
+    domain:'silan_jx', cat:'review', platform:'自建会议系统', location:'研发中心 5F', room:'silan-rd5f-2',
+    host:'张海涛', recorder:'黄伟', creator:'黄伟', dept:'研发中心',
+    attendees:['张海涛','黄伟','周敏','郑凯','刘洋'],
+    transcriptCount:702, speakers:['张海涛','黄伟','周敏','郑凯','刘洋'], audioSec:6600, qaCount:8,
+    keywords:['IGBT7','微沟槽','立项','TR 评审','2027 量产'],
+    background:'7 代 IGBT 平台立项评审，确认技术路线、里程碑与投资总额。',
+    content:'<p>一、技术路线确定为 <span class="hl">微沟槽 + 场终止厚度 55μm</span>，目标损耗较 6 代降低 12%。</p><p>二、项目分四阶段推进，TR1-T4 节点分别对应 10 月方案冻结、12 月流片、2027 年 4 月验证完成、2027 年 7 月量产。</p><p>三、投资总额 <span class="hl">4,600 万元</span>，其中掩模与试验流片 2,900 万；资金列 2027 年预算，Q4 先行启动预付。</p><p>四、同意立项，项目经理由黄伟担任，10 月 20 日召开 TR1 评审。</p>',
+    attachments:[{ n:'IGBT7 立项建议书.pdf', s:'1.8 MB' }],
+    aiSummary:'路线定为微沟槽+场终止 55μm，损耗降 12%；TR1-T4 对应 10 月冻结/12 月流片/2027.4 验证完/2027.7 量产；投资 4,600 万列 2027 预算，项目经理黄伟。'
+  },
+  {
+    id:'JY-SV-202609-010', title:'10 月客户交付风险与产能排布沟通', date:'2026-09-15 15:00', dur:52,
+    domain:'xiamen_jk', cat:'weekly', platform:'自建会议系统', location:'线上', room:'silan-live-01',
+    host:'周敏', recorder:'陈颖', creator:'陈颖', dept:'销售中心',
+    attendees:['周敏','陈颖','刘洋','吴凡'],
+    transcriptCount:318, speakers:['周敏','陈颖','刘洋','吴凡'], audioSec:3120, qaCount:2,
+    keywords:['缺料','交期','优先级','客户 C','安全库存'],
+    background:'10 月 3 家客户交期存在缺口，按产能与客户重要度确定排产优先级。',
+    content:'<p>一、客户 C 的 12 英寸订单交期风险最高，缺口 4.2 万颗，<span class="hl">同意占用客户 D 的 10 月排产额度优先保障</span>。</p><p>二、关键物料安全库存由现 30 天提升至 45 天，采购 10 月 8 日前完成补充协议。</p><p>三、每月 15 日固定召开交付风险沟通会，由销售中心轮值主持并出纪要。</p>',
+    attachments:[],
+    aiSummary:'客户 C 缺口 4.2 万颗，占用客户 D 的 10 月排产优先保障；关键物料安全库存 30→45 天，10/8 前补协议；每月 15 日固定交付风险会。'
+  },
+  {
+    id:'JY-OF-202609-009', title:'公司信息安全与数据分级宣贯培训', date:'2026-09-12 13:30', dur:96,
+    domain:'silan_hq', cat:'training', platform:'自建会议系统', location:'多功能厅', room:'silan-hall',
+    host:'林俊', recorder:'吴凡', creator:'吴凡', dept:'网络与信息部',
+    attendees:['林俊','吴凡','陈颖','张海涛'],
+    open:true,
+    transcriptCount:604, speakers:['林俊','吴凡','陈颖','张海涛'], audioSec:5760, qaCount:7,
+    keywords:['数据分级','机密级','脱敏','水印','权限'],
+    background:'宣贯新版数据分级办法，明确会议纪要的密级判定与外发规则。',
+    content:'<p>一、<span class="hl">涉及工艺参数、客户报价、投资预算的纪要默认为机密级</span>，仅限本公司内查阅。</p><p>二、跨公司查阅采用申请授权制，由管理员审批，留痕可审计；导出文件强制加动态水印。</p><p>三、录音与转写原文的密级随纪要正文，不单独降级；对外分享链接有效期不超过 7 天。</p>',
+    attachments:[{ n:'数据分级办法 V3.pdf', s:'740 KB' }],
+    aiSummary:'工艺参数/报价/预算类纪要默认机密级且仅本公司可查；跨公司查阅走申请授权+管理员审批；录音与转写随正文密级，外链≤7 天。'
+  },
+  {
+    id:'JY-FI-202609-008', title:'2026 年 8 月经营分析与成本偏差复盘', date:'2026-09-08 09:00', dur:132,
+    domain:'silan_hq', cat:'weekly', platform:'自建会议系统', location:'总部 2F 财务室', room:'silan-fin2-2',
+    host:'赵国庆', recorder:'吴凡', creator:'吴凡', dept:'财务部',
+    attendees:['赵国庆','吴凡','张海涛','林俊','周敏'],
+    transcriptCount:912, speakers:['赵国庆','吴凡','张海涛','林俊','周敏'], audioSec:7920, qaCount:12,
+    keywords:['毛利率','成本偏差','良率','8 寸线','汇兑'],
+    background:'8 月毛利率环比下降 2.1 个百分点，复盘成本偏差构成与改善归属。',
+    content:'<p>一、下降 2.1 个百分点中，<span class="hl">良率因素贡献 -1.3pct</span>（8 英寸线沟槽异常），原材料 -0.5pct，汇兑 -0.3pct。</p><p>二、良率损失 612 万元由制造部与工艺口共同承担改善责任，10 月须回到基线。</p><p>三、成本改善专项：9-11 月目标降本 1,850 万元，按季度跟踪，纳入部门绩效。</p>',
+    attachments:[{ n:'8 月经营分析底稿.xlsx', s:'1.1 MB' }],
+    aiSummary:'毛利率降 2.1pct：良率-1.3、原材料-0.5、汇兑-0.3；良率损失 612 万由制造与工艺共担，10 月回基线；9-11 月降本目标 1,850 万纳入绩效。'
+  },
+  {
+    id:'JY-HR-202609-007', title:'绩效改革试点中期沟通会（研发口径）', date:'2026-09-05 14:00', dur:70,
+    domain:'chengdu_jj', cat:'weekly', platform:'自建会议系统', location:'HR 会议室', room:'silan-hr2',
+    host:'李娜', recorder:'李娜', creator:'李娜', dept:'人力资源部',
+    attendees:['李娜','王振华','张海涛','黄伟'],
+    restricted:true,
+    transcriptCount:438, speakers:['李娜','王振华','张海涛','黄伟'], audioSec:4200, qaCount:6,
+    keywords:['OKR','项目制','强制分布','奖金包','季度评审'],
+    background:'研发序列绩效改革试点满一季度，收集反馈并确定下一轮口径。',
+    content:'<p>一、试点反馈集中于 <span class="hl">强制分布与项目制考核冲突</span>：跨部门项目组内难以横向排序。</p><p>二、调整后口径：项目制岗位取消个人强制分布，改为按项目交付结果分配奖金包，包内由项目经理评定。</p><p>三、<span class="hl">季度评审保留</span>，作为项目结项依据；10 月起在研发中心全量推行。</p>',
+    attachments:[],
+    aiSummary:'强制分布与项目制冲突；改为项目交付结果定奖金包、包内项目经理评定；保留季度评审作结项依据，10 月研发中心全量推行。'
+  },
+  {
+    id:'JY-RD-202608-006', title:'沟槽刻蚀工艺参数 DOE 优化结项', date:'2026-08-28 10:00', dur:64,
+    domain:'silan_ic', cat:'tech', platform:'自建会议系统', location:'302 会议室', room:'silan-302-doe',
+    host:'黄伟', recorder:'陈颖', creator:'陈颖', dept:'工艺技术部',
+    attendees:['黄伟','陈颖','林俊'],
+    transcriptCount:392, speakers:['黄伟','陈颖','林俊'], audioSec:3840, qaCount:4,
+    keywords:['DOE','EPD','射频功率','配方固化','CPK 1.33'],
+    background:'为期六周的 DOE 优化结项，确认最优窗口与固化方案。',
+    content:'<p>一、DOE 结论：<span class="hl">射频功率 1,450W / 压力 12mT / EPD 偏移 +3%</span> 为最优组合，沟槽深度均匀性由 ±4.2% 收敛至 ±2.1%。</p><p>二、CPK 连续 20 批次 ≥ 1.33，目标达成，同意结项并固化配方。</p><p>三、SPC 常态监控由质量口接手，异常回退到本配方前的参数需报备。</p>',
+    attachments:[{ n:'DOE 结项报告.xlsx', s:'520 KB' }],
+    aiSummary:'最优组合 1450W/12mT/EPD+3%，均匀性 ±4.2%→±2.1%；CPK 连续 20 批≥1.33 达标结项；SPC 常态监控交质量口。'
+  },
+  {
+    id:'JY-OF-202608-005', title:'办公空间与会议室改造定案', date:'2026-08-20 15:00', dur:41,
+    domain:'chengdu_jj', cat:'decision', platform:'自建会议系统', location:'行政会议室', room:'silan-xz-02',
+    host:'林俊', recorder:'吴凡', creator:'吴凡', dept:'行政管理部',
+    attendees:['林俊','吴凡','陈颖'],
+    transcriptCount:156, speakers:['林俊','吴凡','陈颖'], audioSec:2460, qaCount:1,
+    keywords:['会议室改造','音视频','预约','工位'],
+    background:'既有会议室音视频设备老化，确认改造范围与预算。',
+    content:'<p>一、12 间会议室分两批改造，优先 <span class="hl">支持自建会议系统一键入会</span>的 6 间，10 月完成。</p><p>二、单间接入预算不超过 9 万元，总额 48 万元从行政专项列支。</p>',
+    attachments:[],
+    aiSummary:'12 间会议室分两批改造，优先 6 间支持自建系统一键入会（10 月完成）；单间接入≤9 万，总额 48 万走行政专项。'
+  }
+];
+
+
+
+const TREND = [ { m:'2026-04', v:16 }, { m:'2026-05', v:21 }, { m:'2026-06', v:18 }, { m:'2026-07', v:24 }, { m:'2026-08', v:29 }, { m:'2026-09', v:24 } ];
+const TREND_BY_DOM = { silan_hq:[4,5,4,6,7,5], silan_ic:[4,6,5,7,9,6], silan_jx:[3,4,3,5,6,4], xiamen_jk:[3,3,4,3,4,3], chengdu_jj:[2,3,2,3,3,2] };
+function trendData(){
+  if (SCOPE === 'all') return TREND;
+  const a = TREND_BY_DOM[SCOPE] || TREND.map(() => 0);
+  return TREND.map((d, i) => ({ m:d.m, v:a[i] || 0 }));
+}
+
+/* 问答留档（token-service 的真实能力，跨纪要检索的历史来源） */
+const QA_LOG = [
+  { q:'客户 A 要求的样片节点是哪天？', who:'李娜', when:'2026-09-28 10:12', refs:['JY-SV-202609-016','JY-RD-202609-017'], domain:'silan_hq',
+    a:'根据 9 月 25 日来访接待纪要，客户 A 要求首批样片在 10 月 20 日前送达，工程验证批（EVT）节点为 11 月 5 日；8T-03 相关复测结论需在样片交付前同步给客户。' },
+  { q:'8T-03 机台的异常是从哪个批次开始的？', who:'陈颖', when:'2026-09-28 09:35', refs:['JY-QA-202609-018','JY-QA-202609-013'], domain:'silan_ic',
+    a:'异常确认出现在 8T-03 机台，自 9 月 25 日更换射频功率模块后开始：当日三批沟槽深度 CPK 由 1.42 降至 0.96，判定与 EPD 端点的腔体记忆效应未充分清洗有关，复测达标后方可复产。' },
+  { q:'Q4 资本开支额度是多少？谁的项目全额保障？', who:'吴凡', when:'2026-09-27 16:20', refs:['JY-FI-202609-015','JY-FI-202609-008'], domain:'silan_hq',
+    a:'Q4 可用资本开支额度为 1.6 亿元；经决策会确认，扩产改造项目的回收期口径从 5 年调整为 6 年后重新测算，列入全额保障清单。' },
+  { q:'秋招一共放行多少编制，怎么分布？', who:'李娜', when:'2026-09-26 11:05', refs:['JY-HR-202609-014'], domain:'silan_hq',
+    a:'2026 秋季校园招聘合计放行 26 个编制：工艺 10、设计 8、可靠性 5、设备 3；特别优秀的博士实行一事一议，审批权在王振华处。' },
+  { q:'纪要平台的密级判定规则是什么？', who:'林俊', when:'2026-09-25 14:40', refs:['JY-OF-202609-009','JY-OF-202609-012'], domain:'silan_hq',
+    a:'默认按可见性推导：本部门与上级公司可读正文，其余仅目录；发起会议时可勾选「涉密会议」，纪要仅参会人可见，跨公司查阅走一次性 ACL 授权，批准后长期有效。' }
+];
+
+/* 转写原文：按纪要主题词生成演示片段（真实实现来自 audio-gateway 的 Transcript 表，
+   每行带 speaker + 起止时间，点击跳录音位置） */
+const TR_POOL = {
+  quality:[
+    ['林俊','先看 SPC 看板，9 月 26 日这三批沟槽深度 CPK 掉到 0.96，前面一直稳在 1.4 以上。'],
+    ['黄伟','逐机台拆过了，【只有 8T-03 异常】，其它机台同期都在 1.35 以上。'],
+    ['陈颖','时间点对得上——这台机 25 号换过射频功率模块，换件记录和报警时间是同一天。'],
+    ['刘洋','换件以后按规程应该做 12 小时空跑清洗，点检表上【这一项没有签字】，我判断腔体记忆效应没清干净。'],
+    ['李娜','那前三个 LOT 深度大概偏浅多少？'],
+    ['黄伟','平均【偏浅 8 纳米】，已经拿膜厚复测交叉验证过，量测这边 MSA 是上周刚做的，可以排除量测偏差。'],
+    ['林俊','围堵先做：三个 LOT 全部隔离复检，没发的货先扣住，别流入客户那边。'],
+    ['陈颖','客户侧我拉了清单，其中两个 LOT 是给【客户 B 的在产料】，今天必须给结论。'],
+    ['林俊','机台先停，空跑 12 小时复测，达标我再签复产放行单，达不了继续压。'],
+    ['黄伟','长效措施建议把换件后强制清洗和首件量测直接写进维护作业标准，别再依赖点检习惯。']
+  ],
+  rd:[
+    ['张海涛','先过 500 小时中间测的数据，失效数零，Vth 漂移均值 12 毫伏，比预期略好一点。'],
+    ['黄伟','【HTRB 档期有风险】，第三方实验室 11 月只剩两个位置，不锁就往后两周。'],
+    ['周敏','客户 12 月底要样片，往后两周就直接顶到定点评审了，这个不能让。'],
+    ['李娜','那今天定下来：先按 12 月 20 日送样排产。'],
+    ['张海涛','同意。但要有退路——【如果 1000 小时终测出失效，栅氧厚度回退一档】，三个工作日内给评估。'],
+    ['郑凯','认证材料这边并行走，数据包 11 月 20 日前必须冻结。']
+  ],
+  service:[
+    ['周敏','客户这次把量说死了，【年用量 1,200 万颗】，主销 DFN5x6 和 TOLL 两个封装。'],
+    ['张海涛','技术要求是 AEC-Q101 全项加 WHTOL 一千小时，没有商量空间。'],
+    ['陈颖','样片 12 月底前给，量产定点评审排在明年一季度。'],
+    ['客户王工','商务先不谈，【保密协议和样片协议这周签掉】，我们内部好往下推。'],
+    ['李娜','收到，协议我这周内发法务过一遍。']
+  ],
+  finance:[
+    ['赵国庆','Q4 能用的资本开支就【1.6 个亿】，报上来 2.34 亿，超出的部分全部转明年。'],
+    ['吴凡','优先级我排了：客户 A 定点的封装扩产 8,200 万全额保，大修备件 2,100 万保，剩下的延后。'],
+    ['张海涛','扩投要上投委会，回收期的口径今年【从 5 年改成 6 年】，我按新口径重算。'],
+    ['赵国庆','10 月 12 日之前必须报上去，资金这边我和银行确认并购贷额度。']
+  ],
+  hr:[
+    ['王振华','今年合计【放行 26 个编制】，工艺 10、设计 8、可靠性 5、设备 3，都在盘子内。'],
+    ['周敏','目标院校从 12 所加到 15 所，重点补两所微电子特色院校。'],
+    ['张海涛','带宽 ±10% 对博士没吸引力，建议留个口子。'],
+    ['王振华','【特别优秀的博士一事一议】，审批权在我这里。'],
+    ['李娜','那 10 月 15 日前排期和面试官认证都要完成，工艺类面试加产线实操。']
+  ],
+  office:[
+    ['林俊','先把边界定下来，【这个平台是唯一主库】，OA 只做消息推送和入口，不许反向覆盖正文。'],
+    ['陈颖','账号统一走 OA 单点登录，公司归属谁填？'],
+    ['林俊','【发起人建会的时候手选，不按部门自动推导】，跨公司会议这么多，自动推导一定扯皮。'],
+    ['李娜','归档完给与会人推条消息就行，【平台里不再拆待办、也不走审批】，生成即归档。'],
+    ['吴凡','先切士兰集成和士兰集昕试点，十一月初上线。']
+  ]
+};
+function transcriptOf(m){
+  const base = TR_POOL[m.domain] || TR_POOL.office;
+  if (m.transcriptCount === 0) return [];
+  const t0 = m.date.indexOf('09:') >= 0 ? 0 : 0;
+  return base.map((seg, i) => ({
+    t: 42 + i * (m.audioSec / Math.max(base.length, 1) * .8),
+    sp: seg[0],
+    x: seg[1]
+  })).slice(0, Math.min(base.length, 10));
+}
+
+/* =====================================================================
+   5. 视图状态
+   ===================================================================== */
+let ROUTE = 'dashboard';
+let CTX = {};                    // 路由上下文（detail 的 id 等）
+let SCOPE = 'all';               // 公司数据范围：'all'（全集团）| company key
+let SCOPE_MENU = false;          // 页头「数据范围」下拉是否展开
+let LIBF = { kw:'', cat:'', range:'all', from:'', to:'', host:'', vis:'', role:'' };
+/* 集团概览页的日期范围（与库页 LIBF.range 互不影响） */
+let OVF = { range:'all', from:'', to:'' };
+
+/* 统一时间范围判定：all / 近 N 天 / custom（起止日期，含边界） */
+function inDateRange(m, F){
+  if (F.range === 'custom'){
+    const d = m.date.slice(0, 10);
+    return (!F.from || d >= F.from) && (!F.to || d <= F.to);
+  }
+  if (F.range !== 'all'){
+    const cut = new Date(new Date(NOW + 'T00:00:00') - (+F.range) * 86400000);
+    if (new Date(m.date.replace(' ', 'T')) < cut) return false;
+  }
+  return true;
+}
+/* 起止日期输入对（选择「自定义」后出现） */
+function dateRangeInputs(prefix, F){
+  if (F.range !== 'custom') return '';
+  return `<span class="row" style="gap:6px;align-items:center;flex:0 0 auto">
+    <input type="date" class="inp" data-${prefix}="from" value="${F.from}" style="width:148px;padding:5px 8px">
+    <span class="muted" style="font-size:11.8px">至</span>
+    <input type="date" class="inp" data-${prefix}="to" value="${F.to}" style="width:148px;padding:5px 8px">
+  </span>`;
+}
+const RANGE_OPTIONS = [['all', '全部时间'], ['7', '近 7 天'], ['30', '近 30 天'], ['90', '近一季'], ['custom', '自定义…']];
+let LIBSORT = 'date_desc';
+let LIBPAGE = 1;
+const LIBSIZE = 10;
+let DETAIL_TAB = 'body';
+let GRANT_TAB = 'todo';
+let AI_MSGS = [];
+let AI_FOCUS = '';               // 提问聚焦的纪要 id：空 = 全库范围；非空 = 只针对该篇
+let PLAYER = { playing:false, cur:0, dur:0, timer:null, rate:1 };
+
+const PAGES = {};
+
+/* 公司范围过滤：全集团 = 所有公司；选公司 = 仅该公司 */
+function inScope(m){ return SCOPE === 'all' || m.domain === SCOPE; }
+const scopeName = () => SCOPE === 'all' ? '全集团' : domOf(SCOPE).n;
+
+/* 我相关：主持 / 出席（纪要由 AI 生成，"记录人"仅是历史字段，不构成任何角色） */
+function myRole(m){
+  if (m.host === ME) return 'host';
+  if (m.attendees.indexOf(ME) >= 0) return 'attendee';
+  return '';
+}
+function myMinutes(){ return MINUTES.filter(m => myRole(m)); }
+
+/* =====================================================================
+   5.5 可见性引擎
+   ---------------------------------------------------------------------
+   三档，全部由「角色 + 会议名单 + 两个标记」推导，没有任何一处需要人工配权限：
+     full  可读写正文、转写、录音
+     meta  仅目录：标题 / 时间 / 归属公司 / 参会人数，正文与录音上锁
+     none  完全不可见，列表与计数都不出现
+   判定顺序即优先级；管理员排第 1（全量可读），restricted 对普通用户排最后拦截。
+   --------------------------------------------------------------------- */
+function visOf(m){
+  if (isAdmin()) return 'full';                                  // 管理员：全部可读（含涉密）
+  if (myRole(m)) return 'full';                                  // 我在这场会里
+  if (m.open) return 'full';                                     // 宣贯 / 培训类全员公开
+  if (GRANTED[m.id]) return 'full';                              // 逐篇授权（有留痕）
+  if (m.restricted) return 'none';                               // 涉密：非参会人完全不可见
+  return 'meta';
+}
+const canRead = m => visOf(m) === 'full';
+const visTag = m => visOf(m) === 'meta' ? `<span class="lock" title="仅目录可见，正文需申请查阅">${ICON.lock}</span>` : '';
+/* 当前身份在任意一刻能真正读到的集合 —— AI 检索只允许用这个集合召回 */
+function visibleMinutes(){ return MINUTES.filter(m => visOf(m) !== 'none'); }
+function fullMinutes(){ return MINUTES.filter(canRead); }
+function scopeMinutes(){ return visibleMinutes().filter(inScope); }      // 目录可见
+function scopeFull(){ return fullMinutes().filter(inScope); }            // 正文可见
+
+/* 跨公司查阅申请：一次性 ACL 授权，不是纪要审批流 —— 纪要本身仍然是"生成即归档"，
+   这里放的只是"谁能读"。批准后长期有效，并留一条审计。 */
+let REQ = [
+  { id:'R1', mid:'JY-RD-202609-011', by:'周敏', when:'2026-09-27 16:20', why:'客户 A 追问 IGBT 7 代送样节奏，需引用立项结论', st:'pending' },
+  { id:'R2', mid:'JY-QA-202609-013', by:'林俊', when:'2026-09-28 09:05', why:'归档链路排障，需核对 8D 评审的录音完整性', st:'pending' },
+  { id:'R3', mid:'JY-OF-202608-005', by:'周敏', when:'2026-09-24 10:11', why:'HR 工位调整方案需参考会议室改造定案', st:'approved', by_:'张明', at:'2026-09-24 14:02' },
+  { id:'R4', mid:'JY-QA-202609-013', by:'李娜', when:'2026-09-28 11:36', why:'跨公司质量改进对标本组试验流程，需引用 8D 结论', st:'pending' },
+  { id:'R5', mid:'JY-SV-202609-016', by:'陈颖', when:'2026-09-28 14:18', why:'准备定点评审材料，需核对客户 A 对保密协议的原始表述', st:'pending' }
+];
+const midOf = id => MINUTES.find(m => m.id === id) || { id, title:'（已删除或不可见的纪要）', domain:'', host:'', recorder:'' };
+/* 谁能批一篇申请：管理员统管全部；申请针对的会议，主持人/参会人也有权授权自己会议的内容 */
+function approversOf(m){
+  const people = [m.host].concat(m.attendees || []).filter(Boolean);
+  return ['管理员'].concat(people);
+}
+function canApprove(r){
+  if (isAdmin()) return true;
+  return !!myRole(midOf(r.mid));          // 我参与过这场会（主持或参会）即可授权
+}
+
+
+/* =====================================================================
+   6. 侧栏 / 顶栏
+   ===================================================================== */
+/* 嵌入门户后，这份清单等价于门户 portal menus_json 的渲染结果：入口级的
+   按角色显隐由门户菜单配置（sys_role + perm）完成，子应用不再自判角色；
+   侧栏数字（cnt）仍是子应用自己的实时业务数据。 */
+const NAV = [
+  { g:'纪要中心' },
+  { k:'dashboard', n:'工作台',         i:'dash' },
+  { k:'library',   n:'纪要管理库',     i:'lib' },
+  { g:'智能检索' },
+  { k:'ai',        n:'AI 跨纪要检索',  i:'ai' },
+  { g:'数据洞察' },
+  { k:'overview',  n:'集团概览',       i:'chart' },
+  { g:'权限与协作' },
+  { k:'grant',     n:'查阅授权',       i:'key'  }
+];
+
+function renderNav(){
+  const el = document.getElementById('nav');
+  let out = '', pendingGrp = null;
+  const flush = () => { if (pendingGrp){ out += pendingGrp; pendingGrp = null; } };
+  NAV.forEach(n => {
+    if (n.g){ pendingGrp = `<div class="nav-grp">${esc(n.g)}</div>`; return; }
+    flush();
+    const c = n.cnt ? n.cnt() : 0;
+    out += `<div class="nav-item ${ROUTE === n.k ? 'active' : ''}" data-route="${n.k}">
+      ${ICON[n.i] || ICON.dash}<span>${esc(n.n)}</span>
+      ${c ? `<span class="cnt ${n.hot ? 'hot' : ''}">${c}</span>` : ''}</div>`;
+  });
+  el.innerHTML = out;
+}
+function scopeMenuHtml(){
+  const total = visibleMinutes().length;
+  const item = (k, n, sub, c, cnt) => `<div class="dsel-i ${SCOPE === k ? 'on' : ''}" data-act="scope" data-k="${k}">
+    <span class="dot" style="background:${c}"></span>
+    <div><div class="nm">${esc(n)}</div>${sub ? `<div class="sub">${esc(sub)}</div>` : ''}</div>
+    ${SCOPE === k ? `<span class="ck">${ICON.check}</span>` : `<span class="n">${cnt}</span>`}</div>`;
+  return `<div class="dsel-hd"><div class="t">按公司查看</div>
+      <div class="s">公司即数据分区：一篇纪要归属唯一一家法人单位，切换范围后各页数字与列表同步收敛。</div></div>
+    ${item('all', '全集团', '集团汇总视图', '#8d97a8', total)}
+    <div class="dsel-hd" style="border:none;padding-bottom:2px;margin:0"><div class="t" style="font-size:11px;color:var(--t3);font-weight:500">法人单位</div></div>
+    ${DOMAINS.map(d => item(d.k, d.n, d.d, d.c, visibleMinutes().filter(m => m.domain === d.k).length)).join('')}`;
+}
+function renderScopeMenu(){
+  document.querySelectorAll('.dsel.chip-scope').forEach(el => {
+    el.classList.toggle('on', SCOPE_MENU);
+    const m = el.querySelector('.dsel-m'); if (m) m.innerHTML = scopeMenuHtml();
+  });
+}
+
+/* 页头内嵌的紧凑域切换器 —— 顶栏不再放「数据范围」，各页靠它切换 */
+function scopeChip(){
+  const d = SCOPE === 'all' ? { c:'#1650e6' } : domOf(SCOPE);
+  return `<div class="dsel sm chip-scope">
+    <button class="dsel-b" data-act="scopeMenu"
+      style="color:${d.c};background:${SCOPE === 'all' ? '#edf2ff' : d.bg};border-color:${SCOPE === 'all' ? '#dbe6fb' : d.c + '44'}">
+      ${ICON.dom}<span class="dtx">范围</span><b>${esc(scopeName())}</b>
+      <svg class="car" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6.4l4 4 4-4"/></svg></button>
+    <div class="dsel-m"></div></div>`;
+}
+
+/* =====================================================================
+   7. 工作台 —— 严格两段口径：
+   上半页全部「我的」（参会名单推导），下半页「集团概览」（可见集推导，
+   独立成节、节头标口径），两段不混排任何数字。
+   ===================================================================== */
+PAGES.dashboard = function(){
+  const mine = myMinutes();
+  const weekMine = mine.filter(m => m.date >= '2026-09-22');
+  const myReqs = REQ.filter(r => r.by === ME && r.st === 'pending');
+  const myApprovals = REQ.filter(r => r.st === 'pending' && canApprove(r));
+  const myHost = mine.filter(m => myRole(m) === 'host').length;
+
+  const hello = `<div class="card" style="margin-bottom:14px;overflow:hidden">
+    <div class="card-bd" style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:15px 18px;
+      background:linear-gradient(100deg,#f3f7ff 0%,#fbfcff 42%,#fff 100%)">
+      <div style="width:38px;height:38px;border-radius:11px;background:linear-gradient(135deg,#2a6bff,#5b8cff);color:#fff;display:flex;align-items:center;justify-content:center;flex:0 0 38px">${ICON.dash}</div>
+      <div style="min-width:230px">
+        <div style="font-size:14.5px;font-weight:600">下午好，${esc(ME)}。本周你参与的会议已归档 <b style="color:var(--pri)">${weekMine.length}</b> 篇纪要。</div>
+        <div class="snote" style="margin-top:2px">自建会议系统结束的会议会自动出纪要并归档，无需人工干预。</div>
+      </div>
+      <span class="sp"></span>
+      <button class="btn btn-pri btn-sm" data-act="startMeet">${ICON.cam}发起会议</button>
+        <button class="btn btn-sm" style="padding:6px 8px" title="纪要怎么进库" data-act="howFlow">${ICON.help}</button>
+    </div></div>`;
+
+  const kpis = `<div class="grid g4" style="margin-bottom:14px">
+    ${kpi('我主持的', myHost, `本周主持 ${weekMine.filter(m => myRole(m) === 'host').length} 场 · 纪要正文可修订`, '#1650e6', 'doc', { act:'nav', route:'library', k:'host' })}
+    ${kpi('我发起的申请', `<span style="color:${myReqs.length ? 'var(--orange)' : 'var(--green)'}">${myReqs.length}</span>`, myReqs.length ? '等待管理员处理' : '暂无待处理申请', '#6a3fd1', 'key', { act:'nav', route:'grant', k:'mine' })}
+    ${kpi('待我授权', `<span style="color:${myApprovals.length ? 'var(--orange)' : 'var(--green)'}">${myApprovals.length}</span>`, myApprovals.length ? '查阅申请待我审批' : '暂无待审批申请', '#b06c0f', 'key', { act:'nav', route:'grant' })}
+    ${kpi('我的可见范围', visibleMinutes().length, `其中可读正文 ${fullMinutes().length} 篇`, '#0d8f96', 'lib', { act:'nav', route:'library' })}
+  </div>`;
+
+  const recent = `<div class="card">
+    <div class="card-hd"><h3>我最近的会议与纪要</h3><span class="sub">按会议时间倒序</span><span class="sp"></span>
+      <span class="btn btn-sm btn-gho" data-act="nav" data-route="library">纪要管理库 ${ICON.arrow}</span></div>
+    <div class="card-bd" style="padding:11px 12px">
+      ${mine.slice().sort((a, b) => a.date < b.date ? 1 : -1).slice(0, 5).map(m => `<div class="mcard" style="margin-bottom:9px;padding:11px 13px" data-act="open" data-id="${m.id}">
+        <span class="rail" style="background:${domOf(m.domain).c}"></span>
+        <div style="flex:1;min-width:0">
+          <div class="row" style="gap:8px;margin-bottom:4px;flex-wrap:wrap">
+            <b style="font-size:13.2px">${esc(m.title)}</b>${domTag(m.domain)}${catTag(m.cat)}
+          </div>
+          <div class="row" style="gap:10px;flex-wrap:wrap;font-size:11.6px;color:var(--t3)">
+            <span>${esc(m.date)}</span><span>·</span><span>${m.dur} 分钟</span><span>·</span>
+            <span>主持人 ${esc(m.host)}</span><span>·</span>
+            <span>${myRole(m) === 'host' ? '我主持' : '我参与'}</span>
+            <span class="sp"></span>
+            ${m.transcriptCount ? `<span class="pill">${ICON.mic}${m.transcriptCount} 句转写</span>` : ''}
+            ${m.audioSec ? `<span class="pill">${ICON.audio}${fmtDur(m.audioSec)}</span>` : ''}
+          </div>
+        </div></div>`).join('')}
+    </div></div>`;
+
+  const role = roleOf();
+  const all = scopeMinutes();
+  const full = scopeFull();
+  const locked = all.length - full.length;
+  const visBlock = `<div class="card">
+    <div class="card-hd"><h3>${ICON.shield}我的数据边界</h3><span class="sp"></span>
+      <span class="rchip ${role.k}">${esc(role.n)}</span></div>
+    <div class="card-bd" style="padding:12px 13px;display:flex;flex-direction:column">
+      ${isAdmin() ? `<div class="snote" style="margin:0 0 2px">你以管理员身份查看本平台：<b>全部纪要正文、录音与集团概览数据均可见</b>，所有读取行为会写入访问审计。</div>`
+      : `<div class="grid g3" style="gap:8px;margin-bottom:4px">
+        ${[['可读正文', full.length, 'var(--green)', '全文与录音'],
+           ['仅目录', locked, '#8d97a8', '未参会，需申请'],
+           ['涉密纪要', ICON.lock.replace('<svg', '<svg style="width:14px;height:14px;vertical-align:-2px"'), 'var(--orange)', '对我完全隐身']]
+          .map(x => `<div style="text-align:center;background:var(--panel-2);border:1px solid var(--line-2);border-radius:9px;padding:10px 4px 9px">
+            <div style="font-size:19px;font-weight:700;color:${x[2]};font-variant-numeric:tabular-nums;line-height:1.3">${x[1]}</div>
+            <div style="font-size:11.4px;color:var(--t2);font-weight:500;margin-top:1px">${esc(x[0])}</div>
+            <div style="font-size:10.2px;color:var(--t3);margin-top:2px">${esc(x[3])}</div></div>`).join('')}
+      </div>
+      <div class="vrow" style="padding:9px 0;border-top:1px dashed var(--line-2);margin-top:9px"><span class="dot" style="background:var(--green)"></span>
+        <span style="flex:1">参会名单内 → 全文</span><b class="mono">${mine.length}</b></div>
+      <div class="vrow" style="padding:9px 0"><span class="dot" style="background:#8d97a8"></span>
+        <span style="flex:1">未参会 → 仅目录，正文与录音上锁</span><b class="mono">${locked}</b></div>
+      <div class="vrow" style="padding:9px 0"><span class="dot" style="background:var(--orange)"></span>
+        <span style="flex:1">涉密纪要 → 列表与检索都不出现</span></div>`}
+      ${(() => {
+        const pend = REQ.filter(r => r.st === 'pending' && (canApprove(r) || r.by === ME)).slice(0, 3);
+        const acts = doneGrants().slice(0, 3);
+        const pendRow = r => `<div data-act="nav" data-route="grant" data-k="mine" style="display:flex;align-items:center;gap:7px;padding:5px 0;font-size:11.6px;cursor:pointer">
+            <span style="flex:0 0 auto;width:16px;height:16px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:${canApprove(r) ? '#fdecec' : '#fdf3e0'}"><i style="width:6px;height:6px;border-radius:50%;background:${canApprove(r) ? '#d9363e' : '#d97706'};display:block"></i></span>
+            <span style="flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"><b>${esc(r.by === ME ? '我' : r.by)}</b> 申请的「${esc(midOf(r.mid).title.slice(0, 12))}…」<b style="color:${canApprove(r) ? '#d9363e' : '#d97706'}">${canApprove(r) ? '待你审批' : '等待审批'}</b></span>
+            <span style="color:var(--t3);font-size:10.6px;flex:0 0 auto">${esc(r.when.slice(5, 10))}</span>
+          </div>`;
+        const actRow = r => {
+          const mine = r.by === ME;
+          const stColor = r.st === 'approved' ? 'var(--green)' : '#d9363e';
+          const label = `<b>${esc(mine ? '我' : r.by)}</b> 申请的「${esc(midOf(r.mid).title.slice(0, 12))}…」<b style="color:${stColor}">${r.st === 'approved' ? '已通过' : '未通过'}</b>`;
+          return `<div ${mine ? `data-act="open" data-id="${r.mid}" ` : ''}style="display:flex;align-items:center;gap:7px;padding:5px 0;font-size:11.6px;${mine ? 'cursor:pointer' : ''}"${mine ? ' title="前往该纪要详情"' : ''}>
+            <span style="flex:0 0 auto;width:16px;height:16px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:${r.st === 'approved' ? 'var(--green-s)' : '#f2f3f7'}">${r.st === 'approved'
+              ? '<svg viewBox="0 0 16 16" width="10" height="10" fill="none" stroke="#1a9b57" stroke-width="2.2" stroke-linecap="round"><path d="M3 8.4l3.4 3.4L13 4.8"/></svg>'
+              : '<svg viewBox="0 0 16 16" width="10" height="10" fill="none" stroke="#8d97a8" stroke-width="2.2" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>'}</span>
+            <span style="flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${label}</span>
+            ${mine ? `<span style="color:var(--t3);flex:0 0 auto">${ICON.arrow}</span>` : ''}
+            <span style="color:var(--t3);font-size:10.6px;flex:0 0 auto">${esc((r.at || r.when).slice(5, 10))}</span>
+          </div>`;
+        };
+        return `<div style="border-top:1px dashed var(--line-2);margin-top:10px;padding-top:9px">
+          <div style="font-size:11px;font-weight:600;color:var(--t2);margin-bottom:4px;display:flex;align-items:center;gap:5px">最近授权动态
+            ${pend.some(canApprove) ? `<i style="width:6px;height:6px;border-radius:50%;background:#d9363e;display:block"></i>` : ''}</div>
+          ${pend.length ? pend.map(pendRow).join('') : ''}
+          ${acts.length ? acts.map(actRow).join('')
+            : (pend.length ? '' : '<div class="snote" style="margin:0">暂无授权动态。没参会又需要读？在详情页提「申请查阅」即可。</div>')}
+        </div>`;
+      })()}
+      <div class="row" style="gap:8px;margin-top:auto;padding-top:10px;border-top:1px dashed var(--line-2)">
+        <button class="btn btn-sm" data-act="nav" data-route="grant">查阅授权</button>
+      </div>
+    </div></div>`;
+
+  const qaBlock = `<div class="card" style="margin-bottom:14px">
+    <div class="card-hd"><h3>我最近的问答留档</h3><span class="sub">仅你本人提出的问题</span></div>
+    <div class="card-bd" style="padding:11px 14px">
+      ${QA_LOG.filter(q => q.who === ME).slice(0, 4).map(q => `<div style="padding:8px 0;border-bottom:1px dashed var(--line-2)">
+        <div style="font-size:12.6px;line-height:1.6;display:flex;gap:7px">
+          <span style="color:var(--pri);flex:0 0 auto">${ICON.search}</span>
+          <a data-act="openQa" data-id="${esc(q.refs[0])}" style="cursor:pointer" title="跳到该篇纪要的问答留档">${esc(q.q)}</a></div>
+        <div class="row" style="gap:7px;margin-top:5px;padding-left:22px;font-size:11px;color:var(--t3)">
+          <span>${esc(q.who)}</span><span>·</span><span>${esc(q.when.slice(5, 16))}</span><span>·</span>
+          <span>引用 ${q.refs.length} 篇</span>${domTag(q.domain)}</div>
+      </div>`).join('')}
+    </div></div>`;
+
+  return `<div class="page">
+    ${hello}${kpis}
+    <div class="grid g-2-1" style="align-items:stretch;margin-bottom:14px">${recent}<div class="stack">${visBlock}</div></div>
+    ${qaBlock}
+  </div>`;
+};
+
+/* =====================================================================
+   7.5 集团概览 —— 独立菜单页（数据洞察）。全库视角，与工作台的"我的"
+   口径彻底分离：这里统计的一律是"当前身份可见的纪要集合"，跟随范围筛选。
+   ===================================================================== */
+PAGES.overview = function(){
+  const inRange = m => inDateRange(m, OVF);
+  const all = scopeMinutes().filter(inRange);
+  const domRows = DOMAINS.map(d => {
+    const ms = visibleMinutes().filter(inRange).filter(m => m.domain === d.k);
+    const rd = ms.filter(canRead);
+    const withAudio = ms.filter(m => m.audioSec > 0).length;
+    return { d, n:ms.length, r:rd.length,
+      month:ms.filter(m => m.date.slice(0, 7) === NOW.slice(0, 7)).length,
+      avgDur:ms.length ? Math.round(ms.reduce((a, m) => a + m.dur, 0) / ms.length) : 0,
+      withAudio,
+      tr:rd.reduce((a, m) => a + m.transcriptCount, 0), qa:rd.reduce((a, m) => a + m.qaCount, 0),
+      last:ms.map(m => m.date).sort().slice(-1)[0] };
+  });
+
+  const domBlock = `<div class="card">
+    <div class="card-hd"><h3>五家法人公司横向对比</h3><span class="sp"></span><span class="sub">点击行即切换查看范围</span></div>
+    <div class="card-bd" style="padding:0"><div class="tw"><table class="tbl">
+      <thead><tr>
+        <th style="width:112px">公司</th><th style="width:70px">可见</th><th style="width:70px">你可读</th><th style="width:82px">本月新增</th>
+        <th style="width:92px">最近入库</th><th style="width:82px">平均时长</th>
+        <th style="width:96px">转写句数</th><th style="width:82px">录音覆盖</th><th style="width:66px">问答</th>
+        <th style="width:78px"></th></tr></thead>
+      <tbody>${domRows.map(r => `<tr class="clk" data-act="scope" data-k="${SCOPE === r.d.k ? 'all' : r.d.k}"
+        title="${SCOPE === r.d.k ? '返回全集团' : '切换到 ' + esc(r.d.n)}">
+        <td><span class="row" style="gap:7px"><span class="dot" style="background:${r.d.c}"></span><b style="font-weight:600">${esc(r.d.n)}</b></span></td>
+        <td class="num">${r.n}</td>
+        <td class="num" style="color:${r.r ? 'var(--green)' : '#a8b1c2'};font-weight:${r.r ? '600' : '400'}">${r.r}</td>
+        <td class="num">${r.month}</td>
+        <td class="num" style="font-size:11.6px">${r.last ? r.last.slice(5, 10) : '—'}</td>
+        <td class="num">${r.avgDur}′</td>
+        <td class="num">${r.tr.toLocaleString()}</td>
+        <td class="num">${pct(r.withAudio, r.n)}%</td>
+        <td class="num">${r.qa}</td>
+        <td>${SCOPE === r.d.k ? '<span class="pill" style="color:var(--green);border-color:#bfe6cd;background:var(--green-s)">查看中</span>' : '<span class="btn btn-xs">下钻</span>'}</td>
+      </tr>`).join('')}</tbody>
+    </table></div></div></div>`;
+
+  const domC = countBy(all, m => m.domain);
+  const domItems = DOMAINS.map(d => ({ n:d.n, v:domC[d.k] || 0, c:d.c }));
+  const catItems = CATS.map(c => ({ n:c.n, v:countBy(all, m => m.cat)[c.k] || 0, c:c.c })).sort((a, b) => b.v - a.v).slice(0, 6);
+  let trendN = { all:6, '90':3, '30':2, '7':2 }[OVF.range];
+  let trendLabel = { all:'近 6 个月', '90':'近一季 · 按月', '30':'近 30 天 · 按月', '7':'近 7 天 · 按月' }[OVF.range] || '近 6 个月';
+  let trend = OVF.range === 'all' ? trendData() : trendData().slice(-(trendN || 6));
+  if (OVF.range === 'custom'){
+    const f = OVF.from.slice(0, 7), t = OVF.to.slice(0, 7);
+    trend = trendData().filter(d => (!f || d.m >= f) && (!t || d.m <= t));
+    trendLabel = `自定义 ${OVF.from || '起始'} ~ ${OVF.to || '至今'}`;
+  }
+
+  return `<div class="page">
+    <div class="row" style="margin-bottom:14px;align-items:flex-start">
+      <div class="note" style="flex:1;margin:0">${ICON.dom}　本页统计<b>你有权看见的全部纪要</b>（全集团口径），与工作台的"我的"口径互不混算。
+        转写与问答等资产指标只按你可读正文的篇目累计。当前日期范围内命中 <b>${all.length}</b> 篇。</div>
+      <select class="inp" data-ovf="range" style="width:126px" title="日期范围">
+        ${RANGE_OPTIONS.map(([v, n]) => `<option value="${v}" ${OVF.range === v ? 'selected' : ''}>${n}</option>`).join('')}
+      </select>
+      ${dateRangeInputs('ovf', OVF)}
+      ${scopeChip()}
+      <button class="btn btn-sm" data-act="nav" data-route="library">进入纪要管理库 ${ICON.arrow}</button>
+    </div>
+    <div class="grid g-2-1" style="margin-bottom:14px">
+      <div class="card"><div class="card-hd"><h3>纪要入库趋势</h3><span class="sp"></span><span class="pill">${trendLabel}</span></div>
+        <div class="card-bd">${lineChart(trend)}</div></div>
+      <div class="card"><div class="card-hd"><h3>公司分布</h3></div>
+         <div class="card-bd">${donut(domItems, all.length)}</div></div>
+    </div>
+    <div class="card" style="margin-bottom:14px"><div class="card-hd"><h3>会议类别分布</h3><span class="sp"></span><span class="sub">全部纪要由散会 AI 自动生成归档，无其他来源</span></div>
+      <div class="card-bd">${barList(catItems)}</div></div>
+    ${domBlock}
+  </div>`;
+};
+
+/* =====================================================================
+   8. 纪要管理库
+   ===================================================================== */
+function libFiltered(){
+  let list = scopeMinutes().filter(m => {
+    if (LIBF.vis === 'full' && visOf(m) !== 'full') return false;
+    if (LIBF.vis === 'meta' && visOf(m) === 'full') return false;
+    /* 「我的会议」合并进库后的角色筛选：
+     * host/attendee 按我在会中的角色过滤；req 只保留我发起过查阅申请的篇目 */
+    if (LIBF.role){
+      if (LIBF.role === 'req'){
+        if (!REQ.some(r => r.by === ME && r.mid === m.id)) return false;
+      } else if (myRole(m) !== LIBF.role) return false;
+    }
+    if (LIBF.cat && m.cat !== LIBF.cat) return false;
+      if (LIBF.host && m.host !== LIBF.host) return false;
+    if (!inDateRange(m, LIBF)) return false;
+    if (LIBF.kw){
+      const k = LIBF.kw.toLowerCase();
+      /* 仅目录（meta）的纪要只按目录字段匹配 —— 若拿正文摘要/关键词参与匹配，
+         一句只在正文出现的短语会把上锁篇目的标题"钓"出来，从搜索侧泄漏正文线索 */
+      const hay = visOf(m) === 'full'
+        ? [m.id, m.title, m.background, m.aiSummary, m.host, m.recorder, m.dept,
+           (m.keywords || []).join(' '), (m.attendees || []).join(' ')].join(' ').toLowerCase()
+        : [m.id, m.title, m.host, m.recorder].join(' ').toLowerCase();
+      if (hay.indexOf(k) < 0) return false;
+    }
+    return true;
+  });
+  const s = LIBSORT;
+  list.sort((a, b) =>
+    s === 'date_asc'  ? (a.date > b.date ? 1 : -1) :
+    s === 'dur_desc'  ? b.dur - a.dur :
+    s === 'tr_desc'   ? b.transcriptCount - a.transcriptCount :
+    s === 'dom'       ? (a.domain > b.domain ? 1 : -1) :
+                        (a.date < b.date ? 1 : -1));
+  return list;
+}
+
+PAGES.library = function(){
+  const list = libFiltered();
+  const pages = Math.max(1, Math.ceil(list.length / LIBSIZE));
+  if (LIBPAGE > pages) LIBPAGE = pages;
+  const rows = list.slice((LIBPAGE - 1) * LIBSIZE, LIBPAGE * LIBSIZE);
+  const hosts = Array.from(new Set(visibleMinutes().map(m => m.host)));
+  /* 「我的会议」三个角色分组的计数（原独立页合并进库后的快捷筛选） */
+  const mineAll = myMinutes();
+  const hostN = mineAll.filter(m => myRole(m) === 'host').length;
+  const reqN = REQ.filter(r => r.by === ME).length;
+  const reqSt = { pending:['等待处理','#b06c0f','#f2d9b3'], approved:['已批准','#0c8a43','#bfe6cd'], rejected:['已拒绝','#d9363e','#d9363e33'] };
+  const reqPill = id => {
+    const r = REQ.find(x => x.by === ME && x.mid === id);
+    if (!r) return '';
+    const st = reqSt[r.st] || ['未知', '#a8b1c2', '#dfe4ec'];
+    return ` <span class="pill" style="font-size:10.5px;padding:1px 6px;color:${st[1]};border-color:${st[2]};background:transparent" title="我的查阅申请状态">${st[0]}</span>`;
+  };
+
+  const filters = `<div class="card" style="margin-bottom:14px">
+    <div class="card-bd" style="padding:13px 16px">
+      <div class="toolbar">
+        <div class="gsearch" style="width:250px">
+          ${ICON.search.replace('<svg', '<svg style="position:absolute;left:10px;top:9px;width:15px;height:15px;color:var(--t3)"')}
+          <input id="libKw" value="${esc(LIBF.kw)}" placeholder="标题 / 编号 / 关键词 / 出席人" style="padding-left:32px">
+        </div>
+        ${scopeChip()}
+        <select class="inp" data-f="vis">
+          <option value="" ${!LIBF.vis ? 'selected' : ''}>全部可见</option>
+          <option value="full" ${LIBF.vis === 'full' ? 'selected' : ''}>仅可读正文</option>
+          <option value="meta" ${LIBF.vis === 'meta' ? 'selected' : ''}>仅上锁的目录</option></select>
+        <select class="inp" data-f="cat"><option value="">全部类别</option>
+          ${CATS.map(c => `<option value="${c.k}" ${LIBF.cat === c.k ? 'selected' : ''}>${esc(c.n)}</option>`).join('')}</select>
+        <select class="inp" data-f="range" style="min-width:112px">
+          ${RANGE_OPTIONS.map(([v, n]) => `<option value="${v}" ${LIBF.range === v ? 'selected' : ''}>${n}</option>`).join('')}</select>
+        ${dateRangeInputs('f', LIBF)}
+      </div>
+      ${LIBF.host ? `<div class="row" style="gap:8px;margin-top:8px;flex-wrap:wrap">
+        <button class="btn btn-sm" data-act="libReset">${ICON.x}清除主持人筛选</button>
+      </div>` : ''}
+    </div></div>`;
+
+  const table = `<div class="card"><div class="card-hd" style="flex-wrap:wrap;row-gap:6px">
+      <h3>纪要清单</h3>
+      <span class="chip ${LIBF.role === 'host' ? 'on' : ''}" data-act="libRole" data-k="host" title="会议由我发起，AI 纪要生成后正文可编辑">我主持的 ${hostN}</span>
+      <span class="chip ${LIBF.role === 'attendee' ? 'on' : ''}" data-act="libRole" data-k="attendee" title="我在参会名单内，纪要为只读">我参与的 ${mineAll.length - hostN}</span>
+      <span class="chip ${LIBF.role === 'req' ? 'on' : ''}" data-act="libRole" data-k="req" title="我发起过跨公司查阅申请的纪要 · 批准后长期有效">我申请的 ${reqN}</span>
+      ${LIBF.role ? `<span class="chip" data-act="libRole" data-k=""><span class="dot" style="background:#8d97a8"></span>全部纪要</span>` : ''}
+      <span class="sp"></span>
+      <span class="btn btn-sm" data-act="howFlow">纪要怎么进库 ${ICON.arrow}</span>
+      <button class="btn btn-sm btn-pri" data-act="startMeet">${ICON.cam}发起会议</button></div>
+    <div class="card-bd" style="padding:0"><div class="tw" style="overflow:visible"><table class="tbl" style="table-layout:fixed">
+      <thead><tr>
+        <th style="width:134px">纪要编号</th><th style="width:310px">会议主题</th><th style="width:80px">公司</th><th style="width:72px">类别</th>
+        <th style="width:94px">会议时间</th><th style="width:60px">主持人</th>
+        <th style="width:88px">出席人员</th>
+        <th style="width:98px">音频资产</th>
+        <th style="width:58px">操作</th>
+      </tr></thead>
+      <tbody>${rows.length ? rows.map(m => {
+        const meta = visOf(m) === 'meta';
+        return `<tr class="clk ${meta ? 'mrow' : ''}" data-act="open" data-id="${m.id}"${meta ? ' title="仅目录可见，点开可查看申请入口"' : ''}>
+          <td class="mono" style="white-space:nowrap">${esc(m.id)}</td>
+          <td><div style="font-weight:500;line-height:1.45">${esc(m.title)} ${meta ? visTag(m) : ''}${LIBF.role === 'req' ? reqPill(m.id) : ''}</div>
+            ${meta ? `<div style="font-size:11px;color:#a8b1c2;margin-top:4px">你未出席本次会议，正文、转写与录音已上锁</div>`
+                   : `<div class="row" style="gap:6px;margin-top:4px;flex-wrap:wrap">
+              ${(m.keywords || []).slice(0, 3).map(k => `<span style="font-size:10.8px;color:var(--t3);background:var(--panel-2);border:1px solid var(--line-2);border-radius:4px;padding:0 5px">${esc(k)}</span>`).join('')}
+            </div>`}</td>
+          <td>${domTag(m.domain)}</td><td>${catTag(m.cat)}</td>
+          <td class="num" style="white-space:nowrap">${m.date.slice(5, 16)}</td>
+          <td>${esc(m.host)}</td>
+          <td>${meta ? `<span class="pill" style="color:#a8b1c2">${ICON.lock}受保护</span>`
+            : (() => { const vis = m.attendees.slice(0, 3), extra = m.attendees.length - vis.length;
+              return `<span class="att-hold"><span class="row" style="gap:0">${vis.map(a => `<span style="margin-right:-6px;border:2px solid #fff;border-radius:50%">${ava(a, 20)}</span>`).join('')}${extra > 0 ? `<span class="pill" style="margin-left:9px;font-size:10.5px;padding:1px 5px">+${extra}</span>` : ''}</span>
+                <span class="att-pop"><span class="ap-hd">出席人员 · ${m.attendees.length} 人</span>
+                  ${m.attendees.map(a => `<span class="ap-i">${ava(a, 16)}${esc(a)}${a === m.host ? '<span class="role">主持人</span>' : ''}</span>`).join('')}</span></span>`; })()}</td>
+          <td><div class="row" style="gap:5px;flex-wrap:wrap">
+              ${meta ? `<span class="pill" style="color:#a8b1c2">${ICON.lock}受保护</span>` : ''}
+              ${!meta && m.transcriptCount ? `<span class="pill">${ICON.mic}${m.transcriptCount}</span>` : ''}
+              ${!meta && m.audioSec ? (m.audioFrom
+                ? `<span class="pill" style="color:#b06c0f;border-color:#f2d9b3;background:var(--orange-s)" title="录音中途开启，仅覆盖会议末段 ${Math.round(m.audioSec/60)} 分钟">${ICON.audio}${Math.round(m.audioSec/60)}′ / ${m.dur}′</span>`
+                : `<span class="pill">${ICON.audio}${fmtDur(m.audioSec)}</span>`) : ''}
+              ${!meta && !m.audioSec ? `<span class="pill" style="color:#a8b1c2;border-color:#dfe4ec" title="本会议未开启混音录音">${ICON.audio}无录音</span>` : ''}
+            </div></td>
+          <td>${meta ? `<span class="muted" style="font-size:11.6px">—</span>`
+            : `<button class="ask-btn" data-act="askDetail" data-id="${m.id}" title="跳到本篇纪要的问答留档直接提问">${ICON.ai}提问</button>`}</td>
+        </tr>`;
+      }).join('') : `<tr><td colspan="9"><div class="empty">没有符合条件的纪要${LIBF.kw ? `（关键词「${esc(LIBF.kw)}」）` : ''}</div></td></tr>`}</tbody>
+    </table></div></div>
+    <div class="card-bd" style="border-top:1px solid var(--line-2);padding:11px 16px">
+      <div class="row" style="gap:9px"><span class="muted" style="font-size:11.8px">共 ${list.length} 篇 · 第 ${LIBPAGE} / ${pages} 页</span><span class="sp"></span>
+        ${Array.from({ length: pages }, (_, i) => i + 1).map(p =>
+          `<button class="btn btn-sm ${p === LIBPAGE ? 'btn-pri' : ''}" data-act="libPage" data-k="${p}" ${p === LIBPAGE ? 'disabled' : ''}>${p}</button>`).join('')}
+      </div></div></div>`;
+
+  return `<div class="page">${filters}${table}</div>`;
+};
+
+/* =====================================================================
+   10. 纪要详情
+   ===================================================================== */
+/* 目录级可见时给的头卡：只放本来就该公开的定位信息，不放关键词与摘要 */
+function metaHead(m){
+  return `<div class="card" style="margin-bottom:14px">
+    <div class="card-bd" style="padding:16px 18px">
+      <div class="row" style="gap:10px;margin-bottom:10px">
+        <button class="btn btn-sm" data-act="nav" data-route="library" title="返回管理库" style="padding:5px 7px">${ICON.back}</button>
+        <h2 style="font-size:19px;font-weight:700;letter-spacing:-.3px;line-height:1.4">${esc(m.title)}</h2>
+        <span class="mono muted" style="font-size:12px">${esc(m.id)}</span>
+      </div>
+      <div class="row" style="gap:9px;flex-wrap:wrap">
+        ${domTag(m.domain)}${catTag(m.cat)}<span class="pill" style="color:#a8b1c2;border-color:#dfe4ec">${ICON.lock}仅目录可见</span>
+        <span class="pill">${ICON.cal}${esc(m.date)}</span>
+        <span class="pill">${ICON.clock}${m.dur} 分钟</span>
+        <span class="pill">${ICON.people}${m.attendees.length} 人</span>
+      </div>
+    </div></div>`;
+}
+function lockPanel(m){
+  const mine = REQ.find(r => r.mid === m.id && r.by === ME && r.st === 'pending');
+  return `<div class="card"><div class="card-bd"><div class="locked">
+      <div class="li">${ICON.lock}</div>
+      <h3>正文、转写原文与录音未对你开放</h3>
+      <p>你没有出席这场会议，按当前规则只能看到目录。这条规则的依据是
+         <b>参会名单</b>，不是人工配置 —— 你在这份名单里，就自动全文可见：</p>
+      <p class="mono" style="font-size:11.6px;color:var(--t3)">${esc([m.host].concat(m.attendees).filter(Boolean).join(' · '))}</p>
+      ${mine ? `<div class="snote" style="max-width:520px;margin:14px auto 0;text-align:left">
+          ${ICON.check}　你已提交查阅申请，等待 <b>管理员或该场会议的参会人</b> 处理。批准后长期有效，并留一条审计。</div>`
+        : `<div style="margin-top:14px"><button class="btn btn-pri btn-sm" data-act="askReq" data-id="${m.id}">${ICON.key}申请查阅</button>
+             <div class="snote" style="max-width:520px;margin:10px auto 0;text-align:left">
+               填写理由提交申请，管理员同意后长期可读，全程留痕。涉密纪要对非参会人完全隐身，不在可申请之列。</div></div>`}
+    </div></div></div>`;
+}
+
+PAGES.detail = function(){
+  const m = MINUTES.find(x => x.id === CTX.id) || MINUTES[0];
+
+  /* ---- 权限闸门：none 当作不存在；meta 只给目录 + 申请入口 ---- */
+  if (visOf(m) === 'none') return `<div class="page"><div class="card"><div class="card-bd"><div class="locked">
+      <div class="li">${ICON.shield}</div><h3>这篇纪要不存在于你的可见范围</h3>
+      <p>它被标记为涉密，且你不在参会名单内。系统不会向你暴露它的标题、时间与参会人，
+         因此这里与"链接失效"表现一致 —— 这正是要的效果。</p>
+      <button class="btn btn-sm" style="margin-top:12px" data-act="nav" data-route="library">${ICON.back}返回纪要管理库</button>
+    </div></div></div></div>`;
+  if (!canRead(m)) return `<div class="page">${metaHead(m)}${lockPanel(m)}</div>`;
+
+  const tr = transcriptOf(m);
+  const qa = QA_LOG.filter(q => q.refs.indexOf(m.id) >= 0 && q.who === ME && canRead(m));
+
+  const head = `<div class="card" style="margin-bottom:14px">
+    <div class="card-bd" style="padding:16px 18px">
+      <div class="row" style="gap:10px;margin-bottom:10px">
+        <button class="btn btn-sm" data-act="nav" data-route="library" title="返回管理库" style="padding:5px 7px">${ICON.back}</button>
+        <h2 style="font-size:19px;font-weight:700;letter-spacing:-.3px;line-height:1.4">${esc(m.title)}</h2>
+        <span class="mono muted" style="font-size:12px">${esc(m.id)}</span>
+      </div>
+      <div class="row" style="gap:9px;flex-wrap:wrap">
+        ${domTag(m.domain)}${catTag(m.cat)}
+        <span class="pill">${ICON.cal}${esc(m.date)}</span>
+        <span class="pill">${ICON.clock}${m.dur} 分钟</span>
+        <span class="pill">${ICON.people}${m.attendees.length} 人</span>
+        ${m.room ? `<span class="pill mono">房间 ${esc(m.room)}</span>` : ''}
+        <span class="sp"></span>
+        ${myRole(m) === 'host' ? `<button class="btn btn-sm" data-act="toggleRestricted" data-id="${m.id}">${ICON.lock}${m.restricted ? '取消涉密' : '设为涉密'}</button>` : ''}
+      </div>
+    </div></div>`;
+
+  const player = m.audioSec ? `<div class="card" style="margin-bottom:14px"><div class="card-bd" style="padding:12px 16px">
+      <div class="player" id="player">
+        <span class="p-play" data-act="pp">${ICON.play}</span>
+        <span class="p-cur" id="pCur">0:00</span>
+        <span class="p-track" id="pTrack" data-act="seek"><i id="pFill" style="width:0%"></i><b id="pKnob" style="left:0%"></b></span>
+        <span class="p-tot">${fmtDur(m.audioSec)}</span>
+        <select class="p-rate" data-act="rate"><option value="1">1.0×</option><option value="1.5">1.5×</option><option value="2">2.0×</option></select>
+        <span class="pill">${ICON.audio}混音录音 MP3 · ${m.speakers.length} 位发言人</span>
+      </div>
+      ${m.audioFrom ? `<div class="snote" style="margin-top:9px">${ICON.clock}录音于会议第 ${fmtDur(m.audioFrom)} 处开启，仅覆盖 ${fmtDur(m.audioFrom)}–${fmtDur(m.audioFrom + m.audioSec)}；此前内容仅存转写，播放器时间轴对应录音本身。</div>` : ''}
+    </div></div>`
+    : m.transcriptCount ? `<div class="card" style="margin-bottom:14px"><div class="card-bd" style="padding:11px 16px">
+      <div class="row" style="gap:10px;align-items:center;flex-wrap:wrap">
+        <span class="pill" style="color:#a8b1c2;border-color:#dfe4ec">${ICON.audio}本会议未开启录音</span>
+        <span class="snote" style="margin:0">转写与 AI 纪要来自逐人 PCM 流，不受影响；如需回听，下次发起会议时勾选「同时开启我的录制」。</span>
+      </div></div></div>` : '';
+
+  const tabDefs = [
+    { k:'body', n:'纪要正文', c:null },
+    { k:'trans', n:'转写原文', c:tr.length },
+    { k:'qa', n:'问答留档', c:qa.length }
+  ];
+  const tabs = `<div class="tabs">${tabDefs.map(t => `<div class="tab ${DETAIL_TAB === t.k ? 'on' : ''}" data-act="dtab" data-k="${t.k}">
+    ${esc(t.n)}${t.c !== null ? `<span class="c">${t.c}</span>` : ''}</div>`).join('')}</div>`;
+
+  let panel = '';
+  if (DETAIL_TAB === 'body'){
+    panel = `<div class="card-bd">
+      <div class="sec-t">会议背景</div>
+      <div style="font-size:13.2px;color:#26303f;line-height:1.8;margin-bottom:14px">${esc(m.background)}</div>
+      <div class="sec-t">会议纪要正文
+        <button class="link-btn" data-act="editBody">修改</button>
+      </div>
+      <div class="doc" id="docBody">${m.content}</div>
+      <div class="snote" style="margin-top:10px">生成即归档：散会由 AI 自动生成初稿；主持人 ${esc(m.host)} 可修订正文，改动留修订记录但不设审批环节。</div>
+      <div class="sec-t" style="margin-top:16px">关键词
+        <button class="link-btn" data-act="editKw" data-id="${m.id}">修改</button>
+      </div>
+      <div class="row wrap" id="kwWrap" style="gap:7px">${m.keywords && m.keywords.length ? m.keywords.map(k => `<span class="chip" data-act="searchKw" data-q="${esc(k)}">${esc(k)}</span>`).join('') : '<span class="muted" style="font-size:11.8px">暂无</span>'}</div>
+      <div class="sec-t" style="margin-top:16px">附件
+        <button class="link-btn" data-act="editAtt" data-id="${m.id}">修改</button>
+      </div>
+      <div id="attList">${m.attachments && m.attachments.length ? m.attachments.map((a, i) => `<div class="file-i" data-idx="${i}"><span class="ic ${a.n.endsWith('.xlsx') ? 'ic-xls' : 'ic-doc'}">${a.n.split('.').pop().toUpperCase()}</span>
+          <div style="flex:1"><div class="att-name" style="font-size:12.8px">${esc(a.n)}</div><div class="muted" style="font-size:11.2px">${esc(a.s)}</div></div>
+          <button class="btn btn-sm att-del" data-act="attDel" style="display:none">删除</button>
+          <span class="btn btn-sm">下载</span></div>`).join('') : '<div class="muted" style="font-size:11.8px;padding:4px 0">暂无附件</div>'}</div>
+      <button class="link-btn" id="attAdd" data-act="attAdd" style="display:none;margin-top:8px">+ 上传附件</button>
+      <input type="file" id="attFile" style="display:none" multiple>
+    </div>`;
+  } else if (DETAIL_TAB === 'trans'){
+    panel = `<div class="card-bd">
+      <div class="row" style="gap:9px;margin-bottom:9px;flex-wrap:wrap">
+        <span class="pill">${ICON.mic}双模型转写 · paraformer / SenseVoice 热切换</span>
+        <span class="pill">声纹归属 ${m.speakers.length} 人</span>
+        <span class="sp"></span>
+        <span class="muted" style="font-size:11.8px">点击任意一句跳到录音对应位置</span>
+        <button class="link-btn" style="display:inline-flex;align-items:center;gap:4px;padding:2px 10px;background:rgba(28,82,222,.06)" data-act="exportTrans" data-id="${m.id}">${ICON.out}导出 txt</button>
+      </div>
+      ${tr.length ? `<div class="tr-list" id="trList">${tr.map((s, i) => `<div class="tr-i" data-act="jump" data-i="${i}" data-t="${Math.round(s.t)}">
+        <span class="tr-t">${fmtDur(s.t)}</span>
+        <span class="tr-sp">${ava(s.sp, 20)}</span>
+        <div style="flex:1;min-width:0"><div class="tr-nm">${esc(s.sp)}</div>
+          <div class="tr-x">${esc(s.x).replace(/[【】]/g, '')}</div></div>
+      </div>`).join('')}</div>
+      <div class="snote" style="margin-top:8px">演示数据：${tr.length} 条节选，全量 ${m.transcriptCount} 条。真实实现读取 audio-gateway 的 Transcript 表（含 speaker、起止毫秒）。</div>`
+      : '<div class="empty">该会议无转写数据</div>'}
+    </div>`;
+  } else {
+    panel = `<div style="flex:1;display:flex;flex-direction:column;min-height:420px">
+      <div style="flex:1">${qa.length ? qa.map(q => `<div class="qa-i">
+        <div class="row" style="gap:8px;align-items:flex-start">
+          <span style="color:var(--pri);flex:0 0 auto;margin-top:2px">${ICON.search}</span>
+          <div style="flex:1;min-width:0"><div style="font-size:13px;font-weight:500">${esc(q.q)}</div>
+            <div class="muted" style="font-size:11.4px;margin-top:3px">${esc(q.who === ME ? '我' : q.who)} 提问于 ${esc(q.when)} · <span class="qa-hint">悬停查看当时的 AI 回答</span></div></div>
+        </div>
+        <div class="qa-pop">
+          <div class="qa-pop-hd">${ICON.ai}AI 回答 · ${esc(q.when)}</div>
+          <div class="qa-pop-tx">${esc(q.a || '（该记录未存留回答快照）')}</div>
+          <div class="qa-pop-ref">依据 ${q.refs.length} 篇纪要：${q.refs.map(r => `<span class="mono">${esc(r)}</span>`).join('、')}</div>
+        </div>
+      </div>`).join('') : '<div class="empty">本篇还没有问答记录</div>'}</div>
+      <div>
+        <div class="note" style="margin-top:12px">问答支持<b>按发言人过滤</b>（服务端参数，不写进提示词），且跨轮不沿用该过滤条件。</div>
+        <div class="row" style="margin-top:12px;gap:9px">
+          <input class="inp" id="inlineQ" placeholder="就本篇纪要提问，例如：客户要的样片节点是哪天？" style="flex:1;min-width:200px">
+          <button class="btn btn-pri" data-act="askInline">${ICON.send}提问</button>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  const side = `<div class="stack">
+    <div class="card"><div class="card-hd"><h3>会议信息</h3></div><div class="card-bd" style="padding:12px">
+      <div class="flds" style="grid-template-columns:1fr">
+        <div class="fld"><div class="k">主持人</div><div class="v"><span class="row" style="gap:6px">${ava(m.host, 20)}${esc(m.host)}</span></div></div>
+        <div class="fld"><div class="k">纪要生成</div><div class="v"><span class="row" style="gap:6px">${ICON.ai}AI 自动生成 · 主持人可修订</span></div></div>
+        <div class="fld"><div class="k">归属</div><div class="v">${esc(domOf(m.domain).n)} · ${esc(m.dept)}</div></div>
+        <div class="fld"><div class="k">会议地点</div><div class="v">${esc(m.location)}${m.room ? ` <span class="mono muted">(${esc(m.room)})</span>` : ''}</div></div>
+        <div class="fld full"><div class="k">出席（${m.attendees.length}）</div>
+          <div class="row wrap" style="gap:6px;margin-top:4px">${m.attendees.map(a => `<span class="pill" style="padding-right:8px">${ava(a, 18)}${esc(a)}</span>`).join('')}</div></div>
+        </div></div></div>
+
+    <div class="card"><div class="card-hd"><h3>音频与转写资产</h3></div><div class="card-bd" style="padding:12px">
+      <div class="grid g2" style="gap:9px">
+        <div class="kpi" style="padding:11px 12px;box-shadow:none"><div class="lb">转写句数</div><div class="vl" style="font-size:20px;color:var(--pri)">${m.transcriptCount}</div></div>
+        <div class="kpi" style="padding:11px 12px;box-shadow:none"><div class="lb">录音时长</div><div class="vl" style="font-size:20px;color:var(--cyan)">${m.audioSec ? fmtDur(m.audioSec) : '—'}</div></div>
+        <div class="kpi" style="padding:11px 12px;box-shadow:none"><div class="lb">发言人</div><div class="vl" style="font-size:20px;color:var(--purple)">${m.speakers.length}</div></div>
+        <div class="kpi" style="padding:11px 12px;box-shadow:none"><div class="lb">我的问答</div><div class="vl" style="font-size:20px;color:var(--green)">${qa.length}</div></div>
+      </div>
+      ${m.audioFrom ? `<div class="snote" style="margin-top:9px">录音区间 ${fmtDur(m.audioFrom)}–${fmtDur(m.audioFrom + m.audioSec)} · 覆盖会议 ${Math.round(m.audioSec / 60 / m.dur * 100)}%</div>`
+        : !m.audioSec ? `<div class="snote" style="margin-top:9px">本会议无混音录音，仅逐路转写。</div>` : ''}
+    </div></div>
+  </div>`;
+
+  return `<div class="page">
+    ${head}${player}
+    <div class="grid g-2-1" style="align-items:stretch">
+      <div class="card" style="${DETAIL_TAB === 'qa' ? 'display:flex;flex-direction:column' : ''}">${tabs}<div class="card-bd" style="padding:16px 18px;${DETAIL_TAB === 'qa' ? 'flex:1;display:flex;flex-direction:column;min-height:0' : ''}">${panel}</div></div>
+      <div class="stack" style="display:flex;flex-direction:column">${side}</div>
+    </div></div>`;
+};
+
+/* =====================================================================
+   11. AI 跨纪要检索
+   ===================================================================== */
+const AI_SUGGEST = [
+  '客户 A 的样片节点和年用量承诺分别是什么？',
+  '最近三个月质量域有哪些 CPK 相关结论？',
+  '研发域 12 月送样受哪些因素影响？',
+  '财务域 Q4 资本开支的结论是什么？',
+  '秋招放行了多少编制，怎么分布？'
+];
+/* 召回集严格等于"可读正文"的集合，绝不能用目录集 —— 否则问答就成了越权通道：
+   UI 上锁住的正文，从检索这里又被摘要出来了。 */
+function findRefs(q){
+  /* 聚焦模式：从操作列「提问」进来，召回只落在该篇 */
+  if (AI_FOCUS){ const fm = midOf(AI_FOCUS); return fm ? [fm] : []; }
+  /* 书名号点名的提问：精确锁定该篇，不走关键词召回 */
+  const exact = scopeFull().find(m => q.indexOf('《' + m.title + '》') >= 0);
+  if (exact) return [exact];
+  const ks = ['样片','客户','CPK','质量','研发','送样','资本开支','预算','编制','校招','防错','8D','集成','密级','良率','降本','绩效','DOE','交期','物料'];
+  const hit = ks.filter(k => q.indexOf(k) >= 0);
+  const pool = scopeFull();
+  let list = pool.filter(m => hit.length === 0 ||
+    hit.some(k => (m.title + m.aiSummary + (m.keywords || []).join(' ')).indexOf(k) >= 0));
+  if (!list.length) list = pool;
+  return list.slice(0, 3);
+}
+function answerOf(q, refs){
+  const hidden = scopeMinutes().length - scopeFull().length;
+  const tail = hidden ? `<div class="snote" style="margin-top:9px">${ICON.lock}　另有 <b>${hidden}</b> 篇在可见范围内的纪要未纳入本次检索
+      —— 它们的正文对你上锁。这里给出的不是"全部答案"，只是"你有权看到的全部答案"。</div>` : '';
+  if (!refs.length) return `在你可读的纪要里没有与该问题直接相关的内容。可以放宽公司范围，或确认会议是否已经归档。${tail}`;
+  const lines = refs.map((m, i) => `<li><b>${esc(m.title)}</b>（${esc(domOf(m.domain).n)} · ${esc(m.date.slice(0, 10))}）：${esc(m.aiSummary)}</li>`).join('');
+  const head = refs.length === 1
+    ? `结论直接来自 <b>${esc(refs[0].title)}</b>：`
+    : `综合 ${refs.length} 篇纪要（${refs.map(m => domOf(m.domain).n).join('、')}）的正文与结论：`;
+  return `<h4>${head}</h4><ul>${lines}</ul>
+    <div class="cite"><div class="ct">原文出处（点击查看对应段落与录音位置）</div>
+      ${refs.map(m => `<a data-act="open" data-id="${m.id}">${ICON.doc}${esc(m.id)} · ${esc(m.title.slice(0, 14))}</a>`).join('')}</div>${tail}`;
+}
+PAGES.ai = function(){
+  const inScopeRefs = scopeFull().length;
+  const lockedN = scopeMinutes().length - inScopeRefs;
+  const msgs = AI_MSGS.length ? AI_MSGS.map(m => m.role === 'me'
+    ? `<div class="msg me"><span class="av">${esc(initials(ME))}</span><div class="bx"><div class="who">${esc(ME)}</div>
+        <div class="bub">${esc(m.text)}</div></div></div>`
+    : `<div class="msg ai"><span class="av">${ICON.ai}</span><div class="bx"><div class="who">纪要检索助手 · 范围 ${esc(m.scope)}</div>
+        <div class="bub">${m.text}</div></div></div>`).join('')
+    : `<div class="empty" style="padding:44px 20px">
+        <div style="width:44px;height:44px;border-radius:13px;background:linear-gradient(135deg,#eef3ff,#f5efff);border:1px solid #d9e3fb;color:var(--pri);display:flex;align-items:center;justify-content:center;margin:0 auto 12px">${ICON.ai}</div>
+        <div style="font-size:13.4px;font-weight:600;color:var(--t2)">就你有权阅读的纪要与转写原文提问</div>
+        <div class="snote" style="margin-top:5px">检索范围限定在「${scopeName()}」内你可读正文的 ${inScopeRefs} 篇纪要${lockedN ? `；另有 ${lockedN} 篇仅目录可见，不会进入召回` : ''}。回答附原文出处，可跳转到对应录音时间轴。</div></div>`;
+
+  return `<div class="page"><div class="card"><div class="card-hd">
+      <h3>AI 智能检索</h3><span class="sp"></span>
+      ${AI_FOCUS ? (() => { const fm = midOf(AI_FOCUS);
+        return `<span class="pill" style="color:var(--pri);border-color:#c9d8fb;background:#eef3ff" title="提问将只针对本篇纪要召回">${ICON.ai}针对《${esc(fm.title)}》${ICON.x}</span>`
+          + `<span class="btn btn-xs" data-act="focusClear">取消聚焦</span>`; })()
+        : scopeChip()}
+      <span class="pill">${ICON.lib}你可读 ${inScopeRefs} 篇 · ${scopeFull().reduce((a, m) => a + m.transcriptCount, 0).toLocaleString()} 句转写</span>
+      ${lockedN ? `<span class="pill" style="color:#a8b1c2;border-color:#dfe4ec">${ICON.lock}${lockedN} 篇未索引</span>` : ''}</div>
+    <div class="card-bd" style="padding:14px 18px">
+      <div class="chat">
+        <div class="chat-log" id="chatLog">${msgs}</div>
+        <div class="row wrap" style="gap:7px;margin-bottom:11px">
+          <span class="muted" style="font-size:11.6px">试试</span>
+          ${AI_SUGGEST.map(s => `<span class="chip" data-act="ask" data-q="${esc(s)}">${esc(s)}</span>`).join('')}
+        </div>
+        <div class="chat-in">
+          <textarea id="aiQ" placeholder="${AI_FOCUS ? `针对《${esc((midOf(AI_FOCUS) || {}).title || '')}》提问，回车发送` : '用自然语言提问，回车发送；例如「客户 A 要求的样片节点是哪天？」'}"></textarea>
+          <button class="btn btn-pri" data-act="askGo">${ICON.send}提问</button>
+        </div>
+      </div>
+    </div></div></div>`;
+};
+
+/* =====================================================================
+   12. 纪要怎么进库（弹窗说明）
+   ===================================================================== */
+const MODALS = {};
+MODALS.howFlow = function(){
+  const steps = [
+    ['🏢', '开会', '会议在自家系统开', '音视频、转写、录音全部由自建会议系统承载，就像平时开会一样，不需要做任何额外操作。'],
+    ['🎙️', '转写', 'AI 边听边记', '散会后 AI 立刻"听写"整场会议：谁在什么时间说了什么，逐句带时间轴存下来，还能分清是哪位发言人。'],
+    ['📝', '出纪要', '散会即得初稿', '会议结束几分钟内，AI 自动整理出摘要、关键词和结构化正文——不用任何人动手写。'],
+    ['🗂️', '归档', '自动入库、标注归属', '纪要生成后直接进入管理库，按所属公司归档。没有审批环节，也不会有人工搬运。'],
+    ['🔎', '复用', '随时检索、可溯源', '之后你可以在管理库查找，或用 AI 对全库提问；每句话都能回跳到录音和原文，出处可查。']
+  ];
+  return { title:'纪要怎么进库', body:`
+    <div class="note" style="margin-bottom:14px">一句话：${'<b>会开完，纪要就有了</b>。'}全流程自动完成，不需要任何人录入。</div>
+    <div style="display:flex;flex-direction:column;gap:10px">
+      ${steps.map((s, i) => `<div style="display:flex;gap:12px;align-items:flex-start;background:var(--panel-2);border:1px solid var(--line-2);border-radius:10px;padding:12px 14px">
+        <div style="flex:0 0 auto;width:38px;height:38px;border-radius:10px;background:#edf2ff;display:flex;align-items:center;justify-content:center;font-size:18px">${s[0]}</div>
+        <div style="flex:1;min-width:0">
+          <div style="font-size:13px;font-weight:600">${esc(s[1])}
+            <span class="pill" style="margin-left:6px;font-size:10.5px;padding:1px 6px;color:var(--pri);border-color:#dbe6fb;background:#edf2ff">第 ${i + 1} 步 · ${esc(s[2])}</span></div>
+          <div style="font-size:12.2px;color:var(--t2);line-height:1.7;margin-top:4px">${esc(s[3])}</div>
+        </div>
+      </div>`).join('')}
+    </div>
+    <div class="note" style="margin-top:13px">${ICON.key}　只有这一条入库通道：<b>不接外部平台归档，也不提供人工导入</b>——保证每篇纪要都有原文、转写与录音可以溯源。</div>`,
+    foot:`<button class="btn btn-pri" data-act="closeModal">我知道了</button>`};
+};
+
+/* =====================================================================
+   13. 权限与治理
+   ===================================================================== */
+/* 查阅授权：一次性的 ACL 放行。批准的是"能不能读"，不是"纪要能不能存在"。 */
+/* 已生效的授权记录（视角=当前登录人）：我发起且已处理的申请 + 别人授权给我的 GRANTED */
+function doneGrants(){
+  return REQ.filter(r => r.st !== 'pending' && r.by === ME)
+    .concat(Object.keys(GRANTED).map(mid => ({ mid, st:'approved', when:GRANTED[mid].at, by:ME, at:GRANTED[mid].at, grantedBy:GRANTED[mid].by })));
+}
+PAGES.grant = function(){
+  const mine = REQ.filter(r => r.by === ME);
+  const todo = REQ.filter(r => r.st === 'pending' && canApprove(r));
+  /* 历史授权：只看「别人授权给我」的——即生效中的 GRANTED 授权 + 我发起且已处理的申请 */
+  const done = doneGrants();
+  const card = (r, can) => {
+    const m = midOf(r.mid);
+    return `<div class="gcard ${can ? 'on' : ''}">
+      <div class="row" style="gap:9px;margin-bottom:7px">
+        <span style="flex:0 0 auto;display:inline-flex;align-items:center;gap:6px;background:var(--pri);color:#fff;border-radius:14px;padding:3px 10px 3px 4px;font-size:11.8px;font-weight:600">
+          ${ava(r.by, 20)}${esc(r.by === ME ? '我' : r.by)}</span>
+        <span style="font-size:12.4px;color:var(--t2);align-self:center">申请查阅</span>
+        <span class="sp"></span>
+        <span style="font-size:11.6px;color:var(--t3)">${ICON.clock} ${esc(r.when)}</span>
+      </div>
+      <div class="gt"><a href="javascript:void(0)" data-act="open" data-id="${r.mid}" style="color:inherit;text-decoration:none">${esc(m.title)}</a>
+        ${m.restricted ? `<span class="pill" style="color:#d9363e;border-color:#d9363e33">${ICON.lock}涉密</span>` : ''}</div>
+      ${r.why ? `<div class="gw">${esc(r.why)}</div>` : ''}
+      <div class="row" style="gap:8px">${can
+        ? `<span class="sp"></span><button class="btn btn-sm btn-pri" data-act="approve" data-id="${r.id}">${ICON.check}同意长期查阅</button>
+           <button class="btn btn-sm" data-act="deny" data-id="${r.id}">拒绝</button>`
+        : `<span class="pill" style="${r.st === 'approved' ? 'color:var(--green);border-color:#bfe6cd;background:var(--green-s)' : r.st === 'rejected' ? 'color:#d9363e;border-color:#d9363e33' : 'color:#e07800;border-color:#f2d9b3'}">
+             ${r.st === 'pending' ? '等待处理' : r.st === 'approved' ? '已批准 · 正文可读' : '已拒绝'}</span>
+           ${r.st === 'pending'
+             ? `<span class="snote" style="margin:0">待 <b>管理员或会议参会人</b> 审批</span>
+                <span class="sp"></span>
+                <button class="btn btn-sm" data-act="withdraw" data-id="${r.id}">撤回申请</button>`
+             : (r.grantedBy || r.by_) ? `<span class="snote" style="margin:0">${ICON.check}由 <b>${esc(r.grantedBy || r.by_)}</b> 审批${r.at ? ' · ' + esc(r.at) : ''}</span>` : ''}`}</div>
+    </div>`;
+  };
+
+  const groups = [
+    { k:'todo', n:'待我授权', s:isAdmin() ? '全部查阅申请由管理员处理' : '你主持或参会的会议，可由你授权', arr:todo, can:true },
+    { k:'mine',    n:'我发起的申请', s:'以当前身份提出的查阅请求',           arr:mine,    can:false },
+    { k:'done',    n:'历史授权',    s:'别人授权给我的纪要',              arr:done,    can:false },
+  ];
+  const cur = groups.find(g => g.k === GRANT_TAB) || groups[0];
+
+  return `<div class="page">
+    <div class="card" style="margin-bottom:14px;padding:0 14px">
+      <div class="tabs" style="padding:0;background:none;border-bottom:none">
+        ${groups.map(g => `<div class="tab ${cur.k === g.k ? 'on' : ''}" data-act="gtab" data-k="${g.k}">${g.n}
+          <span class="pill" style="font-size:10.5px;padding:0 6px">${g.arr.length}</span></div>`).join('')}
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-hd"><h3>${esc(cur.n)}</h3><span class="sub">${esc(cur.s)}</span><span class="sp"></span><span class="pill">${cur.arr.length} 条</span></div>
+      <div class="card-bd">${cur.arr.length ? cur.arr.map(r => card(r, cur.can)).join('') : `<div class="empty" style="padding:26px">暂无</div>`}</div>
+    </div>
+  </div>`;
+};
+
+/* 访问审计不建独立页面：读正文 / 运维查阅 / 授权变更的留痕由后端 @Log 写入，
+   查看复用门户日志中心（system 微应用的「日志管理」）。 */
+
+/* =====================================================================
+   14. 弹窗
+   ===================================================================== */
+MODALS.startMeet = function(){
+  return { title:'发起会议', body:`
+    <div class="note" style="margin-bottom:14px">会议本体（音视频、转写、录音）由<b>自建会议系统</b>承载，本平台负责纪要的归档与检索。点下方按钮直接入会。</div>
+    <div class="fm">
+      <div class="f full"><label>会议主题 <i style="color:var(--red);font-style:normal">*</i></label><input class="inp" id="nmTitle" placeholder="例如：沟槽深度异常复测结果确认"></div>
+      <div class="f"><label>归属公司（归档用，必填）</label>
+        <select class="inp" id="nmDomain">${DOMAINS.map(d => `<option value="${d.k}" ${SCOPE === d.k ? 'selected' : ''}>${esc(d.n)}</option>`).join('')}</select></div>
+      <div class="f"><label>会议类别 <i style="color:var(--red);font-style:normal">*</i></label>
+        <select class="inp" id="nmCat">${CATS.map(c => `<option value="${c.k}">${esc(c.n)}</option>`).join('')}</select></div>
+      <div class="f"><label>主持人 <i style="color:var(--red);font-style:normal">*</i></label><input class="inp" id="nmHost" value="${esc(ME)}"></div>
+      <div class="f full"><label>会议背景（可留空，AI 不会自动补充）</label>
+        <textarea class="inp" id="nmBg" rows="2" placeholder="本次要确认什么问题、需要谁的结论"></textarea></div>
+    </div>
+    <div class="row wrap" style="gap:16px;margin-top:13px;padding-top:12px;border-top:1px dashed var(--line)">
+      <label class="row" style="gap:6px;font-size:12.6px;cursor:pointer"><input type="checkbox" checked>开启逐人转写（每人一路 PCM）</label>
+      <label class="row" style="gap:6px;font-size:12.6px;cursor:pointer"><input type="checkbox" checked>散会自动生成纪要并归档</label>
+      <label class="row" style="gap:6px;font-size:12.6px;cursor:pointer"><input type="checkbox">同时开启我的录制（混音 MP3）</label>
+      <label class="row" style="gap:6px;font-size:12.6px;cursor:pointer"><input type="checkbox" id="nmRestricted">涉密会议（纪要仅参会人可见）</label>
+    </div>`,
+    foot:`<button class="btn" data-act="closeModal">取消</button>
+      <button class="btn" data-act="copyLink">${ICON.out}复制入会链接</button>
+      <button class="btn btn-pri" data-act="goMeet">${ICON.cam}进入会议系统</button>`};
+};
+
+let REQ_FOR = '';   /* 申请查阅弹窗正在针对的纪要 id */
+MODALS.askReq = function(){
+  const m = midOf(REQ_FOR);
+  return { title:'申请查阅', body:`
+    <div class="note" style="margin-bottom:13px">${ICON.key}　<b>${esc(m.title)}</b>
+      <span class="mono muted" style="margin-left:6px">${esc(m.id)}</span></div>
+    <div class="fm">
+      <div class="f full"><label>申请理由 <span class="muted" style="font-weight:400">将展示给审批管理员</span></label>
+        <textarea class="inp" id="reqWhy" rows="3" placeholder="例如：需引用本篇结论推进手头工作"></textarea></div>
+    </div>`,
+    foot:`<button class="btn" data-act="closeModal">取消</button>
+      <button class="btn btn-pri" data-act="submitReq">${ICON.check}提交申请</button>`};
+};
+
+/* =====================================================================
+   15. 渲染与交互
+   ===================================================================== */
+function toast(msg, warn){
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.innerHTML = `<span class="tk" ${warn ? 'style="background:var(--orange)"' : ''}>${warn
+    ? `<svg viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><path d="M8 4v5M8 11.4v.1"/></svg>`
+    : `<svg viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3.4 8.4l3.2 3.2L12.6 5"/></svg>`}</span><span>${esc(msg)}</span>`;
+  document.getElementById('toastRoot').appendChild(el);
+  setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity .25s'; setTimeout(() => el.remove(), 260); }, 2600);
+}
+function openModal(key){
+  const mk = MODALS[key]; if (!mk) return;
+  const m = mk();
+  document.getElementById('modalRoot').innerHTML = `<div class="mask" data-act="maskClose">
+    <div class="modal" data-stop="1">
+      <div class="modal-hd"><h3>${esc(m.title)}</h3><span class="sp"></span>
+        <span class="x" data-act="closeModal">${ICON.x}</span></div>
+      <div class="modal-bd">${m.body}</div>
+      <div class="modal-ft">${m.foot}</div>
+    </div></div>`;
+}
+function closeModal(){ document.getElementById('modalRoot').innerHTML = ''; stopPlayer(); }
+function exportMd(){ toast('演示原型：导出功能未接后端'); }
+function exportTrans(id){
+  const m = DATA.find(x => x.id === id);
+  if(!m) return;
+  const lines = m.transcript.map(s => `[${fmtDur(s.t)}] ${s.sp}：${s.x.replace(/[【】]/g, '')}`);
+  const txt = `${m.title}\n${m.id} · ${m.date} · 主持人 ${m.host}\n\n` + lines.join('\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([txt], { type:'text/plain;charset=utf-8' }));
+  a.download = `${m.id}-转写原文.txt`;
+  a.click(); URL.revokeObjectURL(a.href);
+  toast(`已导出 ${lines.length} 条转写记录`);
+}
+
+function go(route, ctx){
+  ROUTE = route; CTX = ctx || {};
+  if (route === 'detail') DETAIL_TAB = (CTX && CTX.tab) || 'body';
+  if (route === 'grant') GRANT_TAB = (CTX && CTX.tab) || 'todo';
+  if (route === 'library' && CTX && CTX.tab) { LIBF.role = CTX.tab; LIBPAGE = 1; }
+  SCOPE_MENU = false; LIBPAGE = LIBPAGE || 1;
+  stopPlayer();
+  render();
+  document.getElementById('view').scrollTop = 0;
+}
+function render(){
+  renderNav();
+  const fn = PAGES[ROUTE] || PAGES.dashboard;
+  const view = document.getElementById('view');
+  view.classList.toggle('fill', ROUTE === 'ai');
+  view.innerHTML = fn();
+  renderScopeMenu();
+  if (ROUTE === 'ai') scrollChat();
+  if (ROUTE === 'detail' && PLAYER.cur) syncPlayer();
+}
+function scrollChat(){ const el = document.getElementById('chatLog'); if (el) el.scrollTop = el.scrollHeight; }
+
+/* ---- 播放器（演示：用计时器推进，不加载真实音频） ---- */
+function stopPlayer(){ if (PLAYER.timer){ clearInterval(PLAYER.timer); PLAYER.timer = null; } PLAYER.playing = false; }
+function syncPlayer(){
+  const fill = document.getElementById('pFill'); if (!fill) return;
+  const p = PLAYER.dur ? PLAYER.cur / PLAYER.dur : 0;
+  fill.style.width = (p * 100).toFixed(2) + '%';
+  document.getElementById('pKnob').style.left = (p * 100).toFixed(2) + '%';
+  document.getElementById('pCur').textContent = fmtDur(PLAYER.cur);
+  document.querySelector('.p-play').innerHTML = PLAYER.playing ? ICON.pause : ICON.play;
+  const act = PLAYER.playing ? 'jumpOn' : null;
+  document.querySelectorAll('.tr-i').forEach(r => {
+    if (act && +r.dataset.t <= PLAYER.cur) r.classList.add('on');
+    else if (PLAYER.cur === 0) r.classList.remove('on');
+  });
+}
+function togglePlay(){
+  if (!PLAYER.dur) return;
+  PLAYER.playing = !PLAYER.playing;
+  if (PLAYER.playing){
+    PLAYER.timer = setInterval(() => {
+      PLAYER.cur += 0.5 * PLAYER.rate;
+      if (PLAYER.cur >= PLAYER.dur){ PLAYER.cur = PLAYER.dur; stopPlayer(); }
+      syncPlayer();
+    }, 500);
+  } else stopPlayer();
+  syncPlayer();
+}
+
+/* ---- 事件委托 ---- */
+document.addEventListener('change', e => {
+  /* 附件上传：选中文件后即插入列表（原型不真正上传，仅取文件名与大小） */
+  if (e.target.id === 'attFile' && e.target.files.length){
+    const list = document.getElementById('attList');
+    const empty = list.querySelector('.muted');
+    if (empty) empty.remove();
+    [...e.target.files].forEach(f => {
+      const kb = f.size > 1048576 ? (f.size / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(f.size / 1024)) + ' KB';
+      const ext = f.name.includes('.') ? f.name.split('.').pop().toUpperCase() : 'FILE';
+      list.insertAdjacentHTML('beforeend',
+        `<div class="file-i" data-idx="-1"><span class="ic ${ext === 'XLSX' ? 'ic-xls' : 'ic-doc'}">${esc(ext)}</span>
+          <div style="flex:1"><div class="att-name" contenteditable="true" style="font-size:12.8px;border:1px dashed var(--line);border-radius:4px;padding:1px 5px">${esc(f.name)}</div><div class="muted" style="font-size:11.2px">${kb}</div></div>
+          <button class="btn btn-sm att-del" data-act="attDel">删除</button>
+          <span class="btn btn-sm">下载</span></div>`);
+    });
+    toast(`已添加 ${e.target.files.length} 个附件，点「保存」确认`);
+  }
+});
+document.addEventListener('click', e => {
+  const modal = e.target.closest('[data-stop]');
+  const maskHit = e.target.classList && e.target.classList.contains('mask');
+  const el = e.target.closest('[data-act],[data-route]');
+
+  if (maskHit && !modal){ closeModal(); return; }
+  if (!el){
+    if (!e.target.closest('.dsel')){ SCOPE_MENU = false; renderScopeMenu(); }
+    if (!e.target.closest('#libKw')) { /* noop */ }
+    return;
+  }
+  const act = el.dataset.act || (el.dataset.route ? 'nav' : '');
+  const stop = () => { e.preventDefault(); e.stopPropagation(); };
+
+  switch (act){
+    case 'nav': stop(); go(el.dataset.route, el.dataset.k ? { tab: el.dataset.k } : undefined); break;
+    case 'open': {
+      stop();
+      go('detail', { id: el.dataset.id });
+      break;
+    }
+    /* ---- 查阅申请与授权（动作留痕由后端写入门户日志中心，见文件头第 4 条） ---- */
+    case 'askReq': {
+      stop();
+      const id = el.dataset.id;
+      if (REQ.some(r => r.mid === id && r.by === ME && r.st === 'pending')){ toast('你已经申请过这篇，正在等待处理', true); break; }
+      REQ_FOR = id;
+      openModal('askReq');
+      break;
+    }
+    case 'submitReq': {
+      stop();
+      const why = (document.getElementById('reqWhy').value || '').trim();
+      REQ.unshift({ id:'R' + (REQ.length + 1) + '-' + Date.now().toString().slice(-4), mid:REQ_FOR, by:ME,
+        when:NOW + ' ' + new Date().toTimeString().slice(0, 5), why: why || '（未填写理由）', st:'pending' });
+      closeModal();
+      render(); toast('申请已提交，待管理员处理');
+      break;
+    }
+    case 'approve': {
+      stop();
+      const r = REQ.find(x => x.id === el.dataset.id); if (!r) break;
+      r.st = 'approved'; r.by_ = ME; r.at = NOW;
+      GRANTED[r.mid] = { by:ME, reason:r.why, at:NOW };
+      render(); toast('已同意：' + r.by + ' 现在可以读这篇的正文与录音');
+      break;
+    }
+    case 'deny': {
+      stop();
+      const r = REQ.find(x => x.id === el.dataset.id); if (!r) break;
+      r.st = 'rejected'; r.by_ = ME; r.at = NOW;
+      render(); toast('已拒绝该申请，申请人可在「我发起的申请」中看到状态', true);
+      break;
+    }
+    case 'withdraw': {
+      stop();
+      const i = REQ.findIndex(x => x.id === el.dataset.id && x.by === ME && x.st === 'pending');
+      if (i < 0) break;
+      REQ.splice(i, 1);
+      render(); toast('已撤回申请');
+      break;
+    }
+    case 'scopeMenu': {
+      stop(); SCOPE_MENU = !SCOPE_MENU; renderScopeMenu(); break;
+    }
+    case 'scope': {
+      stop(); SCOPE = el.dataset.k; SCOPE_MENU = false;
+      if (ROUTE === 'detail') ROUTE = 'library';
+      LIBPAGE = 1; render(); toast(SCOPE === 'all' ? '已切换到全集团' : `数据范围：${domOf(SCOPE).n}`); break;
+    }
+    case 'libReset': stop(); LIBF = { kw:'', cat:'', range:'all', from:'', to:'', host:'', vis:'', role:'' }; LIBSORT = 'date_desc'; LIBPAGE = 1; render(); break;
+    case 'libPage': { stop(); LIBPAGE = +el.dataset.k; render(); break; }
+    case 'dtab': stop(); DETAIL_TAB = el.dataset.k; render(); break;
+    case 'gtab': stop(); GRANT_TAB = el.dataset.k; render(); break;
+    case 'libRole': stop(); LIBF.role = el.dataset.k; LIBPAGE = 1; render(); break;
+    /* 会议卡片上的快捷提问：带着该篇标题跳到 AI 检索直接发问 */
+    case 'focusClear': stop(); AI_FOCUS = ''; render(); break;
+    /* 管理库操作列「提问」：直接跳到该篇详情的问答留档 Tab */
+    case 'askDetail': {
+      stop();
+      const mm = midOf(el.dataset.id);
+      if (!mm.id) break;
+      go('detail', { id: mm.id, tab: 'qa' });
+      break;
+    }
+    /* 工作台「我最近的问答留档」：跳到该问题所属纪要的问答留档 Tab */
+    case 'openQa': {
+      stop();
+      const mm = midOf(el.dataset.id);
+      if (!mm.id) break;
+      go('detail', { id: mm.id, tab: 'qa' });
+      break;
+    }
+    case 'askMeeting': {
+      stop();
+      AI_FOCUS = el.dataset.id;
+      AI_MSGS = [];
+      go('ai');
+      break;
+    }
+    case 'toggleRestricted': {
+      stop();
+      const mm = midOf(el.dataset.id);
+      if (!mm || myRole(mm) !== 'host') { toast('只有主持人可以调整涉密状态', true); break; }
+      mm.restricted = !mm.restricted;
+      toast(mm.restricted ? '已设为涉密：非参会人一律不可见，查阅申请由管理员审批' : '已取消涉密：恢复默认可见性推导');
+      render();
+      break;
+    }
+    case 'editBody': {
+      stop(); const d = document.getElementById('docBody'); if (!d) return;
+      const on = d.getAttribute('contenteditable') === 'true';
+      d.setAttribute('contenteditable', on ? 'false' : 'true');
+      if (!on){ d.focus(); el.innerHTML = `${ICON.check}保存`; toast('已进入编辑：正文可直接改写，保存后仅留修订记录'); }
+      else { el.innerHTML = `${ICON.doc}修改`; toast('修改已保存（演示）· 修订人 ' + ME); }
+      break;
+    }
+    case 'editKw': {
+      stop();
+      const wrap = document.getElementById('kwWrap'); if (!wrap) return;
+      if (el.dataset.on !== '1'){
+        el.dataset.on = '1';
+        el.innerHTML = `${ICON.check}保存`;
+        const cur = (midOf(el.dataset.id).keywords || []).join('，');
+        wrap.innerHTML = `<input class="inp" id="kwInput" style="width:100%" value="${esc(cur)}" placeholder="多个关键词用逗号分隔，例如：CPK，沟槽深度">`;
+        document.getElementById('kwInput').focus();
+        toast('已进入编辑：多个关键词用逗号分隔');
+      } else {
+        const mm = midOf(el.dataset.id);
+        mm.keywords = (document.getElementById('kwInput').value || '').split(/[,，\s]+/).map(s => s.trim()).filter(Boolean);
+        render(); toast('关键词已更新（演示）· 修订人 ' + ME);
+      }
+      break;
+    }
+    case 'editAtt': {
+      stop();
+      const wrap = document.getElementById('attList'); if (!wrap) return;
+      if (el.dataset.on !== '1'){
+        el.dataset.on = '1';
+        el.innerHTML = `${ICON.check}保存`;
+        wrap.querySelectorAll('.att-name').forEach(n => { n.setAttribute('contenteditable', 'true'); n.style.border = '1px dashed var(--line)'; n.style.borderRadius = '4px'; n.style.padding = '1px 5px'; });
+        wrap.querySelectorAll('.att-del').forEach(n => n.style.display = '');
+        const add = document.getElementById('attAdd'); if (add) add.style.display = '';
+        toast('已进入编辑：可直接改名，也可删除或新增附件');
+      } else {
+        const mm = midOf(el.dataset.id);
+        const next = [];
+        wrap.querySelectorAll('.file-i').forEach(row => {
+          const name = (row.querySelector('.att-name').textContent || '').trim();
+          if (!name) return;
+          const sizeEl = row.querySelector('.muted');
+          next.push({ n: name, s: sizeEl ? sizeEl.textContent.trim() : '0 KB' });
+        });
+        mm.attachments = next;
+        render(); toast('附件已更新（演示）· 修订人 ' + ME);
+      }
+      break;
+    }
+    case 'attDel': stop(); el.closest('.file-i').remove(); break;
+    case 'attAdd': {
+      stop();
+      const fi = document.getElementById('attFile');
+      fi.value = ''; fi.click();
+      break;
+    }
+    case 'exportOne': case 'exportLib': stop(); exportMd(); break;
+    case 'exportTrans': stop(); exportTrans(p.id); break;
+    case 'modal': stop(); openModal(el.dataset.k); break;
+    case 'howFlow': stop(); openModal('howFlow'); break;
+    case 'startMeet': stop(); openModal('startMeet'); break;
+    case 'closeModal': stop(); closeModal(); break;
+    case 'goMeet': {
+      stop();
+      /* 必填校验：主题 / 主持人 / 类别；背景可留空且 AI 不补 */
+      const need = [['nmTitle', '会议主题'], ['nmHost', '主持人'], ['nmCat', '会议类别']];
+      let first = null;
+      const bad = need.filter(([id]) => {
+        const f = document.getElementById(id);
+        const empty = !f || !f.value.trim();
+        if (empty && !first) first = f;
+        f && (f.style.borderColor = empty ? 'var(--red)' : '');
+        return empty;
+      });
+      if (bad.length) {
+        toast('请填写：' + bad.map(([, n]) => n).join('、'));
+        first && first.focus();
+        break;
+      }
+      const res = document.getElementById('nmRestricted');
+      toast(res && res.checked ? '已按「涉密会议」创建：纪要仅参会人可见，查阅申请由管理员审批' : '已进入会议系统，散会后纪要自动归档');
+      window.open(LIVEKIT_URL, '_blank');
+      break;
+    }
+    case 'copyLink': stop(); navigator.clipboard && navigator.clipboard.writeText(LIVEKIT_URL + '/join?room=silan-new'); toast('入会链接已复制'); break;
+    case 'searchKw': stop(); LIBF.kw = el.dataset.q; LIBPAGE = 1; go('library'); break;
+    case 'ask': { stop(); go('ai'); ask(el.dataset.q); break; }
+    case 'askGo': { const ta = document.getElementById('aiQ'); if (ta && ta.value.trim()) { ask(ta.value.trim()); ta.value = ''; } break; }
+    case 'askInline': {
+      stop(); const i = document.getElementById('inlineQ');
+      if (i && i.value.trim()){ go('ai'); ask(i.value.trim()); }
+      break;
+    }
+    case 'pp': stop(); togglePlay(); break;
+    case 'seek': {
+      stop(); const tr = document.getElementById('pTrack');
+      const r = tr.getBoundingClientRect();
+      PLAYER.cur = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * PLAYER.dur;
+      syncPlayer(); break;
+    }
+    case 'jump': {
+      stop(); const t = +el.dataset.t;
+      PLAYER.cur = t; PLAYER.dur = PLAYER.dur || 1; PLAYER.playing = false; stopPlayer(); syncPlayer();
+      document.querySelectorAll('.tr-i').forEach(r => r.classList.toggle('on', +r.dataset.t <= t));
+      break;
+    }
+  }
+});
+document.addEventListener('change', e => {
+  const el = e.target.closest('[data-f],[data-ovf],[data-act="rate"]');
+  if (!el) return;
+  if (el.dataset.f === 'sort'){ LIBSORT = el.value; LIBPAGE = 1; render(); return; }
+  if (el.dataset.act === 'rate'){ PLAYER.rate = +el.value; return; }
+  if (el.dataset.ovf){ OVF[el.dataset.ovf] = el.value; render(); return; }
+  if (el.dataset.f){ LIBF[el.dataset.f] = el.value; LIBPAGE = 1; render(); return; }
+});
+document.addEventListener('input', e => {
+  /* 输入法（拼音）合成期间不重渲染，否则 DOM 重建会打断组词 */
+  if (e.target.id === 'libKw' && !e.isComposing){ LIBF.kw = e.target.value; LIBPAGE = 1; render(); const i = document.getElementById('libKw'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }
+});
+document.addEventListener('compositionend', e => {
+  /* 选完候选词后再应用过滤 */
+  if (e.target.id === 'libKw'){ LIBF.kw = e.target.value; LIBPAGE = 1; render(); const i = document.getElementById('libKw'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Enter'){
+    if (e.target.id === 'aiQ' && e.target.value.trim() && !e.shiftKey){ e.preventDefault(); ask(e.target.value.trim()); e.target.value = ''; }
+    else if (e.target.id === 'inlineQ' && e.target.value.trim()){ const q = e.target.value.trim(); go('ai'); ask(q); }
+  }
+  if (e.key === 'Escape'){ closeModal(); }
+});
+/* 详情播放器时长初始化 */
+const _render = render;
+render = function(){
+  _render();
+  const m = MINUTES.find(x => x.id === CTX.id);
+  PLAYER.dur = (ROUTE === 'detail' && m) ? m.audioSec : 0;
+  PLAYER.cur = 0; PLAYER.playing = false;
+  if (PLAYER.dur) syncPlayer();
+};
+
+/* 提问 → 打字机式返回（演示） */
+function ask(q){
+  AI_MSGS.push({ role:'me', text:q });
+  AI_MSGS.push({ role:'ai', scope:scopeName(), text:'<span class="typing"><i></i><i></i><i></i></span>' });
+  render();
+  const refs = findRefs(q);
+  const full = answerOf(q, refs);
+  let i = 0;
+  const box = () => document.querySelectorAll('#chatLog .msg.ai .bub');
+  const timer = setInterval(() => {
+    i += 46;
+    const bs = box(); const last = bs[bs.length - 1];
+    if (!last){ clearInterval(timer); return; }
+    last.innerHTML = full.slice(0, i) + (i < full.length ? '<span class="typing" style="margin-left:4px"><i></i><i></i><i></i></span>' : '');
+    scrollChat();
+    if (i >= full.length){
+      clearInterval(timer);
+      QA_LOG.unshift({ q:q, who:ME, when:NOW + ' ' + '10:30', refs:refs.map(r => r.id), domain:refs[0] ? refs[0].domain : 'office' });
+    }
+  }, 42);
+}
+
+/* 演示身份切换（嵌入门户后由 SSO 注入取代） */
+const meSwitch = document.getElementById('meSwitch');
+meSwitch.value = ME;
+meSwitch.addEventListener('change', e => { ME = e.target.value; render(); });
+
+render();
+</script>
+</body>
+</html>

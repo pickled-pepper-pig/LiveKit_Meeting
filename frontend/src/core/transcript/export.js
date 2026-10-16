@@ -90,7 +90,9 @@ export function buildTxt(doc) {
   const lines = [
     "会议转写",
     "────────────────────────────────────────",
-    `房间: ${doc.room || "—"}`,
+    // 房间名缺省时整行不印: 历史页与"未获全文权限"的详情页都拿不到它(那是入会门票,
+    // 服务端不下发), 留一行「房间: —」只会让人以为文件坏了。场次号那行足够定位。
+    doc.room ? `房间: ${doc.room}` : null,
     `主题: ${doc.title || "(未命名会议)"}`,
     doc.meetingId != null ? `场次: #${doc.meetingId}` : null,
     `开始: ${formatWallClock(toMs(doc.startedAt))}`,
@@ -124,7 +126,9 @@ export function buildFilename(doc, ext) {
       .replace(/[\\/:*?"<>|\s]+/g, "_")
       .replace(/^_+|_+$/g, "")
       .slice(0, 60);
-  const room = clean(doc.room) || "meeting";
+  // 文件名优先用房间名(会中导出时手里就有), 其次用主题 —— 历史页拿不到房间名,
+  // 全部落到 "meeting" 的话一天导五份就分不出谁是谁了。
+  const room = clean(doc.room) || clean(doc.title) || "meeting";
   const t = toMs(doc.startedAt);
   const d = Number.isFinite(t) ? new Date(t) : null;
   const stamp = d

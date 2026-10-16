@@ -1,9 +1,9 @@
-// 平台级共享状态: 字典(法人公司/会议类别) + 当前用户 + 数据范围
+// 平台级共享状态: 字典(集团组织/会议类别) + 当前用户 + 数据范围
 //
-// 为什么要有这个 provider: 公司/类别字典和"我现在看哪家公司的数据"这件事被侧栏、
+// 为什么要有这个 provider: 集团组织/类别字典和"我现在看哪家组织的数据"这件事被侧栏、
 // 页头切换器、工作台两张分布图、管理库筛选器共用。各页自己 fetch 会出现两个后果 ——
 // 一是进一次平台打 4~6 次重复请求, 二是各页对"当前范围"的理解可能不一致(切换器显示
-// 全集团、列表却按某家公司过滤, 这类错位极难在验收时发现)。
+// 全集团、列表却按某家组织过滤, 这类错位极难在验收时发现)。
 //
 // 数据范围(scope)是**服务端过滤参数**并按 localStorage 持久化, 与问答的 speaker
 // 同一套口径思路: 前端只负责带上它, 不参与"这篇纪要算不算这个范围"的判断。
@@ -76,7 +76,7 @@ export function MinutesProvider({ children }) {
       setCompanies(cs);
       setCategories(ks);
     } catch (e) {
-      // 字典拉不到不该把整页打死: 页面仍能渲染数据, 只是公司/类别标签退化成裸 key
+      // 字典拉不到不该把整页打死: 页面仍能渲染数据, 只是集团组织/类别标签退化成裸 key
       setDictError(e.message || "字典加载失败");
     } finally {
       setDictLoading(false);
@@ -136,7 +136,7 @@ export function MinutesProvider({ children }) {
     }
   }, []);
 
-  // 存过的公司 key 可能已被后端下线(字典里没有): 不清掉就会一直拿一个查不到数据的范围
+  // 存过的集团组织 key 可能已被后端下线(字典里没有): 不清掉就会一直拿一个查不到数据的范围
   useEffect(() => {
     if (dictLoading || !companies.length) return;
     if (scope !== SCOPE_ALL && !companies.some((c) => c.key === scope)) setScope(SCOPE_ALL);

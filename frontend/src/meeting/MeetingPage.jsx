@@ -30,10 +30,14 @@ import MeetingRoom from "./MeetingRoom.jsx";
 function resolveBootParams(fallbackSearch) {
   let room = "";
   let name = "";
+  let invite = "";
   let transcribe = false;
   try {
     const q = new URLSearchParams(window.location.search || fallbackSearch || "");
     room = q.get("room") || "";
+    // 邀请凭证(主持人链接带来): 与 room 一样只在挂载瞬间取一次并冻结。
+    // 它绝不能进 MeetingRoom 的进房依赖 —— 值一变就是 disconnect + 重连, 会中掉线。
+    invite = q.get("invite") || "";
     // 建档页勾了「语音转文字」才带这个参数(没勾 = 不带, 与历史默认一致)
     transcribe = q.get("transcribe") === "1";
     name =
@@ -45,13 +49,18 @@ function resolveBootParams(fallbackSearch) {
   } catch {
     /* 隐私模式等异常环境: 取不到就当没参数, 交给下面的回退分支 */
   }
-  return { room, name, transcribe };
+  return { room, name, invite, transcribe };
 }
 
 /** 回入会页时把还有效的参数原样带回去, 让 JoinPage 按旧规则继续处理(锁定房间/回填名字) */
-function joinHref(room) {
-  const q = room ? `?room=${encodeURIComponent(room)}` : "";
-  return `${PLATFORM_PATHS.join}${q}`;
+function joinHref(room, invite) {
+  const q = new URLSearchParams();
+  if (room) q.set("room", room);
+  // 凭证要一起带回: 否则"参数不全 → 退回入会页 → 再点进去"这一跳会把受邀身份丢掉,
+  // 用户在两页之间来回, 每一跳都要重新找主持人要链接。
+  if (invite) q.set("invite", invite);
+  const qs = q.toString();
+  return `${PLATFORM_PATHS.join}${qs ? `?${qs}` : ""}`;
 }
 
 export default function MeetingPage() {
@@ -88,10 +97,13 @@ export default function MeetingPage() {
 
   // 参数不全: replace 回入会页(不该在历史里留一条进不去的 /meeting)
   useEffect(() => {
-    if (!ready) navigate(joinHref(boot.room), { replace: true });
-  }, [ready, boot.room, navigate]);
+    if (!ready) navigate(joinHref(boot.room, boot.invite), { replace: true });
+  }, [ready, boot.room, boot.invite, navigate]);
 
-  // 会中把房间号同步进 URL(?room=), 地址栏即邀请链接, 复制就能喊人。
+  // 会中把房间号同步进 URL(?room=)。
+  // 注意口径变化: 入会收紧后**光有 ?room= 不再是有效邀请**(服务端不再凭房间名发令牌),
+  // 链接要能用必须再带一枚 ?invite=。凭证由 MeetingRoom 的「邀请」按钮现签并补进地址栏,
+  // 所以"复制地址栏"这件事仍然成立, 只是前提是主持人事先点过一次邀请。
   // 用 replaceState 而不是 router 的 navigate: 既不能产生历史记录(后退=掉线),
   // 也不能触发重渲染(会让 MeetingRoom 的进房 effect 依赖发生变化)。
   //
@@ -122,14 +134,18 @@ export default function MeetingPage() {
       <MeetingRoom
         roomName={boot.room}
         identity={boot.name}
+        // 邀请凭证(可空): 主持人直接建档进会时没有它, 靠 vis=full 也能进;
+        // 受邀者从 ?invite= 链接进来时带着它, 断线重连与令牌续期都靠这条来路。
+        invite={boot.invite}
         micOn={devices.micOn}
         camOn={devices.camOn}
         // 建档页的「语音转文字」意图(只在这一跳为 true); MeetingRoom 首次入会消费一次
         autoTranscribe={boot.transcribe}
-        // 离开会议 replace 回入会页, 并把房间号带回去 —— 旧版离开后房间名仍留在输入框里
-        // (误点离开的人可以立刻点「加入会议」回到同一场会)。用 replace 是因为旧版切 view
-        // 不产生历史记录; 若 push, 用户按后退会重新进房 —— 像"退不出去"。
-        onLeave={() => navigate(joinHref(boot.room), { replace: true })}
+        // 离开/结束会议统一回平台的「发起 / 加入会议」页(/new-meeting)。
+        // 用 replace 是沿用旧口径: 若 push, 用户按后退会重新进房 —— 像"退不出去"。
+        // (旧版这里回的是 /join 卡片并把房间号回填; 平台占根后"结束会议"的归宿
+        //  就是平台开会页, 重进靠它的「加入会议」页签或邀请链接, 不再回旧卡片。)
+        onLeave={() => navigate(PLATFORM_PATHS.newMeeting, { replace: true })}
       />
       {updateReady && (
         <div className="update-banner">

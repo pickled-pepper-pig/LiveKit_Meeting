@@ -31,6 +31,9 @@ function visibleNav(isAdmin) {
       continue;
     }
     if (n.adminOnly && !isAdmin) continue;
+    // 功能整体未开放(见 routes.jsx 的 AI_SEARCH_ENABLED): 与 adminOnly 不同, 它不看身份,
+    // 对谁都不出这一项。空分组由上面的 pendingGrp 逻辑连带丢掉, 不会留下孤立标题。
+    if (n.off) continue;
     if (pendingGrp) {
       out.push(pendingGrp);
       pendingGrp = null;

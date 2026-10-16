@@ -25,6 +25,9 @@ async function req(path, { method = "GET", body, timeout = 20000 } = {}) {
   if (!r.ok) {
     const err = new Error(data?.error || data?.message || `HTTP ${r.status}`);
     err.status = r.status;
+    // 结构化载荷: 有些拒绝不只是"一句话", 还带着调用方要用上的字段(如 409 已散场时的
+    // endedAt)。只透出 status + message 的话, 调用方要么去 parse 文案、要么放弃区分。
+    err.payload = data;
     throw err;
   }
   return data;
@@ -41,7 +44,7 @@ function qs(params = {}) {
   return s ? `?${s}` : "";
 }
 
-// ---------------- 字典(法人公司 / 会议类别) ----------------
+// ---------------- 字典(集团组织 / 会议类别) ----------------
 //
 // 刻意做一层内存缓存: 侧栏的范围切换器、工作台的两张分布图、管理库的筛选器都要用
 // 同一份字典, 各页各拉一次会让"进平台"变成 4~6 次重复请求。字典改动频率是"季度级",
@@ -51,8 +54,8 @@ const DICT_TTL_MS = 10 * 60 * 1000; // 长会话(门户里开着不关)也不至
 let dictAt = 0;
 
 /**
- * 清掉字典缓存(管理员改了公司/类别配置、或字典拉取失败后重试时调用)。
- * 参数保留是为了调用方语义清晰("我想让公司字典重新生效"), 但失效粒度是整份 ——
+ * 清掉字典缓存(管理员改了集团组织/类别配置、或字典拉取失败后重试时调用)。
+ * 参数保留是为了调用方语义清晰("我想让组织字典重新生效"), 但失效粒度是整份 ——
  * 两个字典接口总是一起 Promise.all 拉、且都很轻, 拆成两半缓存只会多一份不一致状态。
  */
 export function expireDictCache(_key) {
@@ -71,7 +74,7 @@ async function ensureDict() {
   return dictCache;
 }
 
-/** 法人公司分区字典 @returns {Promise<Array<{key,name,color,bg,desc}>>} */
+/** 集团组织分区字典 @returns {Promise<Array<{key,name,color,bg,desc}>>} */
 export async function listCompanies() {
   return (await ensureDict()).companies;
 }
@@ -87,7 +90,7 @@ export async function listCategories() {
  * 工作台/概览的聚合统计。字段名即前端契约(见 DashboardPage 的用点), 缺字段会渲染成
  * 0 或空图 —— 所以后端**不要**省略值为 0 的字段, 也不要改名。
  *
- * @param {{scope?: string}} [query] scope: 'all' | 公司 key —— 与列表接口同一口径,
+ * @param {{scope?: string}} [query] scope: 'all' | 集团组织 key —— 与列表接口同一口径,
  *   由各页卡头内嵌的「数据范围」切换器带下来(原型只在概览/管理库/AI 检索三页放它);
  *   缺省等价 'all'。
  * @returns {Promise<{
@@ -101,7 +104,8 @@ export async function listCategories() {
  *   mine.*  全部按"我"(当前身份)口径; byCompany/byCategory/trend 按当前 scope 的全库口径,
  *   两者刻意不混算 —— 工作台上下两段讲的是两件事。
  *   attendedTotal  参会名单内的篇数(原型 vrow「参会名单内 → 全文」的数)
- *   mineTotal      我发起的查阅申请总数(含已处理), 管理库「我申请的 N」chip 用它
+ *   mineTotal      我发起的查阅申请总数(含已处理)。管理库原先那枚「我申请的 N」chip 用它,
+ *                  现已撤掉(申请归 查阅授权 页), 字段留着给以后要数申请的入口用。
  */
 export function getPlatformStats(query = {}) {
   return req(`${BASE}/stats${qs({ scope: query.scope })}`);
@@ -125,15 +129,20 @@ export function getPlatformStats(query = {}) {
  *     title           标题
  *     startedAt       会议开始时间(ISO 或 'YYYY-MM-DD HH:mm', 前端只截到天)
  *     durationMin     会议时长(分钟)
- *     companyKey      归属法人公司(对应 listCompanies 的 key)
+ *     companyKey      归属集团组织(对应 listCompanies 的 key)
  *     categoryKey     会议类别(对应 listCategories 的 key)
  *     hostName        主持人
  *     attendeeCount   出席人数
  *     attendees       [{name, role:'host'|'attendee'}] —— 管理库「出席人员」列要显示头像与
  *                   悬停名单。meta 行不给(null): 出席名单同样是目录之外的信息。
  *     myRole          'host' | 'attendee' | ''(我与会的关系, 服务端算)
+ *     isHost          这行是我主持的(服务端 personMatch 双路判定; 管理库据此画删除按钮)
  *     transcriptCount 转写句数
  *     audioSec        录音时长(秒), 无录音给 0
+ *     recCount        录音段数(会中反复开关「语音转文字」会留下多段), 无录音给 0。
+ *                   与 audioSec 出自后端同一条归属谓词, 因此恒有 "audioSec=0 <=> recCount=0";
+ *                   段数**只能**问这个字段 —— 用 audioSec 与 durationMin 的比值反推段数, 在
+ *                   多次开关时必然推出错的结论(见 LibraryPage 的 AudioCell)。
  *     qaCount         该场问答条数
  *     summary         AI 摘要(vis=meta 时前端不渲染)
  *     keywords        string[](vis=meta 时前端不渲染)
@@ -163,7 +172,7 @@ export function listMinutes(query = {}) {
 /** 单篇纪要详情 @returns {Promise<{minute:object, vis:string, contentMasked:boolean}>} */
 export const getMinute = (code) => req(`${BASE}/minutes/${encodeURIComponent(code)}`);
 
-/** 人工修订纪要(标题/正文/类别/归属公司等)。正文改动只留一条修订提示, 不构成审批流。 */
+/** 人工修订纪要(标题/正文/类别/集团组织等)。正文改动只留一条修订提示, 不构成审批流。 */
 export const updateMinute = (code, patch) =>
   req(`${BASE}/minutes/${encodeURIComponent(code)}`, { method: "PUT", body: patch });
 
@@ -173,6 +182,18 @@ export const regenerateMinute = (code) =>
 
 /** 手工建库(导入外部会议平台的纪要) */
 export const createMinute = (body) => req(`${BASE}/minutes`, { method: "POST", body });
+
+/**
+ * 「加入会议」输编号 → 服务端换出入会凭据 `{room, invite, expiresIn}`。
+ *
+ * 为什么不让前端直接读详情的 roomName: 房间名就是那间会议室的地址, 而列表/详情对
+ * 无权限的人只该给目录(vis=meta)。此前前端"拿编号查详情→读 roomName→跳 /join"这条链,
+ * 把每个能看到目录的人都变成了能走进会议室的人。改由服务端兑换后, 它顺手做了两件事:
+ * 只有对该场 vis=full 的人才换得出票, 且换出的票自带邀请凭证(见 /api/token 的准入判定)。
+ * 403 的 error 文案由服务端给(涉密与"查无此档"同形, 普通未授权才提示去要链接)。
+ */
+export const fetchJoinTicket = (code) =>
+  req(`${BASE}/minutes/${encodeURIComponent(code)}/join-ticket`, { method: "POST", body: {} });
 
 // ---------------- 查阅授权 ----------------
 

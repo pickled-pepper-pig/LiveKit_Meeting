@@ -43,6 +43,74 @@ export function recWindowMs(rec, audioDurationSec) {
   return { startMs, endMs: Number.isFinite(durMs) && durMs > 0 ? startMs + durMs : null };
 }
 
+/** 墙上时间戳 -> 相对轴零点的秒数（钳负为零：录音早于首句转写时轴上没有负刻度） */
+export function wallOffsetSec(ms, originMs) {
+  const a = toMs(ms), o = toMs(originMs);
+  if (!Number.isFinite(a) || !Number.isFinite(o)) return NaN;
+  return Math.max(0, (a - o) / 1000);
+}
+
+/**
+ * 多段录音 -> 一条「会议真实时间」轴上的区间集合。
+ *
+ * 为什么不再是首尾相接压平（旧 PlayerCard 的做法）: 压平后轴上的读数与转写时间列的读数
+ * 不是同一把尺 —— 转写列相对会议零点, 轴相对"录音累计秒", 主持人中途开关过转文字就会差出
+ * 几分钟, 于是"点一句转写跳过去, 播放器显示的时刻与那一行写着的时刻不一致"。改成墙上时间后
+ * 两者同源同尺; 代价是轴上必须显式露出没录的那几分钟 —— 而那正是本次要让人看见的事实。
+ *
+ * 相邻段允许有 1~2 秒重叠（上一路 egress 还在收尾、新一路已起, 见 egress-ctl 的 stopping
+ * 语义）: 后段的显示起点被钳到前段终点, 重叠部分不重复铺在轴上（轴是给人读的, 不是给人听两遍的）。
+ *
+ * @param {Array} recordings 可播段（调用方先过滤）；用到 id/startedAt/endedAt/durationMs
+ * @param {{originMs?:number|string, totalSec?:number, durations?:object}} [opt]
+ *   originMs  轴零点（墙上毫秒）, 必须与转写时间列同一个零点, 否则读数又对不上
+ *   totalSec  轴的总长（会议时长）; 取不到时退到最后一段终点
+ *   durations recId -> <audio> 实测秒数（比库里 durationMs 准, 拿到后回传重算）
+ * @returns {{spans: Array<{rec,fromSec,toSec,localFromSec,durSec,gapBeforeSec}>, coveredSec:number, totalSec:number, gapSec:number}}
+ *   localFromSec: 该段音频文件里应当从第几秒开始播（轴上被削掉的开头, 主要用于前段重叠钳制）
+ */
+export function buildPlaybackAxis(recordings, { originMs, totalSec, durations = {} } = {}) {
+  const o = toMs(originMs);
+  if (!Number.isFinite(o)) return { spans: [], coveredSec: 0, totalSec: 0, gapSec: 0 };
+  const raw = [];
+  for (const rec of recordings ?? []) {
+    const startMs = toMs(rec?.startedAt);
+    if (!Number.isFinite(startMs)) continue;
+    // 实测时长优先: 库里 durationMs 是 egress 收尾时写的, 与文件真实长度可能差 1~2 秒
+    const w = recWindowMs(rec, Number(durations[rec?.id]));
+    const fileSec = w?.endMs != null
+      ? Math.max(0, (w.endMs - w.startMs) / 1000)
+      : Number(rec?.durationMs) > 0 ? Number(rec.durationMs) / 1000 : 0;
+    // 这里**不能**钳负: 录音早于零点(转写比录音晚开始)时, 那几分钟要靠 localFromSec
+    // 从文件里跳过, 钳成 0 就等于把整段音频往右平移 —— 轴与转写又对不上了。
+    raw.push({ rec, startMs, rawFrom: (startMs - o) / 1000, fileSec });
+  }
+  raw.sort((a, b) => a.startMs - b.startMs);
+
+  const spans = [];
+  let cursor = 0;   // 从零点起算, 所以 rawFrom<0 的段自然被截到零点
+  for (const s of raw) {
+    const rawTo = s.rawFrom + s.fileSec;
+    const fromSec = Math.max(s.rawFrom, cursor);
+    const toSec = Math.max(fromSec, rawTo);
+    spans.push({
+      rec: s.rec,
+      fromSec,
+      toSec,
+      // 文件内起点 = 轴起点 - 文件真实起点（与前段重叠被削掉时这才是正数, 从削后的那一秒接着听）
+      localFromSec: fromSec - s.rawFrom,
+      durSec: s.fileSec,
+      gapBeforeSec: Math.max(0, fromSec - cursor),
+    });
+    cursor = toSec;
+  }
+
+  const coveredSec = spans.reduce((n, s) => n + Math.max(0, s.toSec - s.fromSec), 0);
+  const lastTo = spans.length ? spans[spans.length - 1].toSec : 0;
+  const tot = Math.max(Number(totalSec) || 0, lastTo);
+  return { spans, coveredSec, totalSec: tot, gapSec: Math.max(0, tot - coveredSec) };
+}
+
 /**
  * 为每条转写算出它在**当前录音文件内**的起止秒数。
  * 返回数组与入参 segments 等长同序（便于按原下标渲染），落在录音窗口外的标 playable=false。

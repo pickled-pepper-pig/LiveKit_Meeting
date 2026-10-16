@@ -1,4 +1,5 @@
 /* 平台外围页面的补充样式: AI 跨纪要检索 / 集团概览 / 查阅授权 / 发起会议弹窗
+ * (+ 纪要详情页的「问答」页签 —— 它复用同一套会中问答组件, 因而依赖下面 §①)
  *
  * 为什么不并进 platform.css: 那份是"原型 CSS 的逐行移植件"(选择器与原型 HTML 对得上),
  * 混入原型没有的布局类之后, 照着原型改页面的人就分不清哪条来自原型、哪条是后加的。
@@ -31,15 +32,23 @@
 
 /* 深色板上"半透明黑"堆出来的层次, 在白底上会变成脏灰块 —— 这几处只能逐个显式改 */
 .plf .qa-composer { padding: 0; }
-.plf .qa-quick { background: #fff; border-color: var(--line); color: var(--t1); }
-.plf .qa-quick:hover:not(:disabled) { border-color: var(--pri-b); background: var(--pri-s); }
-.plf .qa-quick-off { background: var(--panel-2); border-style: dashed; color: var(--t3); }
+/* 空态问候卡的两行字全走令牌(--fg/--muted), §① 那组重映射就够了, 这里不再单独补 */
 /* index.css 给发送钮配的是"亮青底 + 近黑字", 换成主蓝后必须是白字才够对比度 */
 .plf .qa-send:not(:disabled) { background: var(--pri); color: #fff; }
 .plf .qa-send:not(:disabled):hover { background: var(--pri-d); }
 .plf .qa-slash { background: #fff; border-color: var(--line); box-shadow: var(--sd-lg); }
 /* 覆盖范围提示在暗色面板里按 92% 收着(气泡右侧留白), 平台的卡片本身就是宽度上限 */
 .plf .qa-coverage-note { max-width: 100%; }
+/* 下面三处的颜色在 index.css 里是**写死的字面量**(不是 var()), 上面那组令牌重映射管不到,
+   只能逐条改 —— 深色板上的"半透明青气泡 + #bfe6f7 亮字"落在白卡上就是一块刺眼的青色块。
+   输入卡那圈粉紫→青的渐变描边同样是硬编码: 它是会中黑底上的"霓虹"手法, 平台的卡片只有
+   1px 中性描边这一种语言(渐变在 /ai 上也还没被人看见过 —— 那一页当前是关着的)。 */
+.plf .qa-bubble-user { background: var(--pri-s); border-color: var(--pri-b); color: var(--t1); }
+.plf .qa-bubble-ai { background: var(--panel-2); border-color: var(--line); color: var(--t1); }
+.plf .qa-composer-box { background: var(--line); }
+.plf .qa-composer-box:focus-within { background: var(--pri-b); }
+/* 斜杠菜单的选中态在暗板上是"压黑一层", 白底上会变成一个深灰实心块把名字吃掉 */
+.plf .qa-slash-item.sel { background: var(--pri-s); }
 
 /* ---------- ② AI 跨纪要检索 ----------
  * 这一页只有一个卡片(与原型 PAGES.ai 同形状: 聊天流 + 「试试」+ 输入卡), 撑满可视区
@@ -62,9 +71,15 @@
 .plf .ovf-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 /* 原型给 range select 的是内联 width:126px(两枚日期输入框另有 148px, 由 JSX 内联给) */
 .plf .ovf-tools .inp { width: 126px; }
-/* 公司横向对比表里"未确认分区"那一行: 它不是一家公司, 用中性色并给一句解释, 别让它
+/* 集团组织横向对比表里"未确认集团组织"那一行: 它不是一家组织, 用中性色并给一句解释, 别让它
    看起来像统计出错(概览突然多出一大块没人认领的数是会被当 bug 报的) */
 .plf .row-unconfirmed td { background: #fbfbfd; }
+/* 概览页下半区的滚动容器(两张图 + 类别分布 + 横向对比表整片在其中滚, 见 JSX 那段注释)。
+   定高/overflow 由 platform.css 的 .fit.fit-body 骨架给出, 这里只补两件骨架管不到的事:
+   1) scrollbar-gutter 恒定留位 —— 不加它, 内容从"刚好放得下"变成"放不下"的那一刻, 出现
+      的滚动条会从容器里抠走约 15px, 上面那排 KPI(不在滚动区内)与下面几张卡立刻错位。
+   2) 上下各留 2px 余量, 免得卡片的阴影被滚动容器的边线齐刷刷裁掉。 */
+.plf .ovf-scroll { scrollbar-gutter: stable; padding: 2px 0; }
 .plf .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: 0 0 8px; }
 
 /* ---------- ④ 查阅授权 ---------- */
@@ -139,6 +154,29 @@
 .plf .nm-heading p { margin-top: 1px; font-size: 12.5px; color: var(--t3); }
 .plf .nm-sep { height: 1px; margin: 17px 0 16px; background: linear-gradient(90deg, rgba(21, 27, 43, .12), rgba(21, 27, 43, .02)); }
 
+/* 模式切换(发起新会议 / 加入会议)= 卡片上方两颗圆钮。刻意放在卡外: 它决定的是"这一屏
+   答哪道题", 属于标题之上的层, 卡片只该装那道题的字段; 嵌进卡里就成了一条和字段抢视线
+   的表单项(先前那版 antd Segmented 正是这样把卡头撑出一截灰条)。
+   未选中态留一圈可见描边 + 白底(图标用 --t3), 是为了读得出"这是颗能点的钮"而不是个装饰
+   圆点; 选中态直接借用下方主按钮那道渐变, 于是"选中的圆"与"接下来要点的那颗按钮"同一语言。
+   ⚠️ .on 必须写在 :hover 之后 —— 两者特异度相同((0,3,0)), 靠顺序赢, 否则悬停会把渐变刷白。 */
+.plf .nm-modes { display: flex; gap: 10px; margin: 0 0 14px 7px; }
+.plf .nm-mode {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 34px; height: 34px; padding: 0; border-radius: 50%; cursor: pointer;
+  background: rgba(255, 255, 255, .78); border: 1px solid rgba(21, 27, 43, .13);
+  color: var(--t3); box-shadow: 0 2px 8px rgba(23, 43, 99, .06);
+  transition: color .18s, background .18s, border-color .18s, box-shadow .18s, transform .12s;
+}
+.plf .nm-mode svg { width: 16px; height: 16px; }
+.plf .nm-mode:hover { background: #fff; border-color: rgba(21, 27, 43, .26); color: var(--t2); }
+.plf .nm-mode:active { transform: translateY(1px); }
+.plf .nm-mode:focus-visible { outline: 2px solid var(--pri); outline-offset: 2px; }
+.plf .nm-mode.on {
+  background: linear-gradient(135deg, #00a4e0, #2f6fed); border-color: transparent; color: #fff;
+  box-shadow: 0 6px 16px rgba(0, 140, 220, .3), inset 0 1px 0 rgba(255, 255, 255, .3);
+}
+
 /* 栅格本身沿用 platform.css 的 .fm(一行两列), 这里只把行距放宽一档 */
 .plf .nm-card .fm { gap: 15px 13px; }
 .plf .nm-card .fm label { font-size: 11.8px; font-weight: 600; letter-spacing: .3px; color: var(--t2); }
@@ -182,6 +220,33 @@
 }
 .plf .nm-alert svg { width: 14px; height: 14px; flex: 0 0 14px; margin-top: 3px; }
 .plf .nm-alert-err { background: rgba(217, 54, 62, .06); border-color: rgba(217, 54, 62, .28); color: #a3282e; }
+/* 提示条里跟着句子走的行内链接(如"查看该场纪要")。antd 的 link 按钮自带 15px 横向
+   padding 与 24px 行高, 直接嵌进句子会把那行撑高、字距裂开 —— 这里只把它压回一个
+   普通链接的盒子, 颜色/下划线仍由 antd 的主题给。 */
+.plf .nm-alert > span { flex: 1; }
+.plf .nm-alert-link.ant-btn { height: auto; padding: 0 2px; border: 0; vertical-align: baseline; }
+
+/* 设备开关(进房那一刻的麦克风/摄像头)。形状沿用 /join 的 .pj-dev-btn, 只把配色从
+   深空翻成白玻璃: 开启态是"中性可用"(白底 + 主色图标), 关闭态借 --red/--red-s 这组
+   现成令牌, 一眼读成"这一路是断的", 不另开第三套红。
+   ⚠️ .off 系列必须写在 :hover 之后 —— 两者特异度相同((0,3,0)), 靠顺序赢, 否则悬停
+   会把淡红底刷回白底, 关着的按钮看起来像开着。 */
+.plf .nm-dev { display: flex; gap: 12px; margin-top: 18px; }
+.plf .nm-dev-btn {
+  flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  padding: 11px 10px; border-radius: 11px; cursor: pointer; font-family: inherit;
+  border: 1px solid rgba(21, 27, 43, .13); background: rgba(255, 255, 255, .8);
+  transition: border-color .15s, background .15s, transform .1s;
+}
+.plf .nm-dev-btn svg { width: 16px; height: 16px; flex: 0 0 16px; color: var(--pri); }
+.plf .nm-dev-btn span { font-size: 12.8px; color: var(--t2); white-space: nowrap; }
+.plf .nm-dev-btn:hover { border-color: rgba(21, 27, 43, .26); background: #fff; }
+.plf .nm-dev-btn:active { transform: scale(.985); }
+.plf .nm-dev-btn:focus-visible { outline: 2px solid var(--pri); outline-offset: 2px; }
+.plf .nm-dev-btn.off { border-color: rgba(217, 54, 62, .34); background: var(--red-s); }
+.plf .nm-dev-btn.off svg { color: var(--red); }
+.plf .nm-dev-btn.off span { color: #a3282e; }
+.plf .nm-dev-btn.off:hover { border-color: rgba(217, 54, 62, .5); background: rgba(217, 54, 62, .12); }
 
 .plf .nm-actions { display: grid; justify-items: center; gap: 4px; margin-top: 20px; }
 /* 主按钮 = 入会页那颗渐变钮(135° 青→蓝 + 顶部内高光 + 悬停辉光加深) */
@@ -199,9 +264,6 @@
 .plf .nm-submit:hover { background: linear-gradient(135deg, #10b0ec, #4079f0); box-shadow: 0 12px 30px rgba(0, 140, 220, .42), inset 0 1px 0 rgba(255, 255, 255, .3); }
 .plf .nm-submit:active { transform: translateY(1px); box-shadow: 0 4px 12px rgba(0, 140, 220, .3), inset 0 1px 0 rgba(255, 255, 255, .3); }
 .plf .nm-submit:disabled { opacity: .6; cursor: not-allowed; transform: none; }
-.plf .nm-ghost { padding: 4px 10px; border: none; background: none; font-family: inherit; font-size: 12.5px; color: var(--t3); cursor: pointer; transition: color .15s ease; }
-.plf .nm-ghost:hover { color: var(--pri); }
-.plf .nm-ghost:disabled { opacity: .5; cursor: not-allowed; }
 
 @media (prefers-reduced-motion: reduce) {
   .plf .nm-card { animation: none; }

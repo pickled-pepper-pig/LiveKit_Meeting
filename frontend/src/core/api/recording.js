@@ -1,14 +1,18 @@
 // 会议录制 / 历史会议 API 封装
 //
 // 前端只与 token-service(:18890, 与页面同源)通信, 由其转发:
-//   /api/recording/*  -> egress-ctl(:18889)   启停需主持人(token-service 侧校验)
-//   /api/recordings*  -> egress-ctl(:18889)   全员可看
+//   /api/recordings*  -> egress-ctl(:18889)   本场录音全员可见可试听
 //   /api/meetings     -> audio-gateway(:18882) 会议场次列表
 //   /api/transcript-history?meetingId= -> gateway 指定场次转写
 //
+// 本模块**不提供**启停/删除录音的封装: 录音跟随会议级 AI 转写开关自动启停
+// (联动发生在 /api/room-state 那一次请求里, 见 MeetingRoom.jsx 的 applyAiTranscribe),
+// 会中也不提供删除。服务端仍保留 /api/recording/start|stop(仅主持人)作为运维逃生口,
+// 但前端没有对应入口, 也就不再封装一份"没人会调、却与产品规则相悖"的 API。
+//
 // 录制状态机(egress-ctl): starting -> recording -> stopping -> completed | failed | aborted
 // 注意 stop 只把状态推进到 stopping, 终态由 LiveKit egress_ended webhook 异步写入,
-// 因此调用 stop 后必须继续轮询列表, 不能据响应判定"录制已完成"。
+// 因此关闭转写后必须继续轮询列表, 不能据开关那一刻判定"录音已完成"。
 
 import { authedFetch } from "./joinToken.js";
 
@@ -25,9 +29,47 @@ export const REC_STATUS = {
 export const recStatusLabel = (s) => REC_STATUS[s]?.label ?? s;
 export const isRecordingLive = (s) => !!REC_STATUS[s]?.live;
 
-/** 进行中的录制(用于恢复"别人已开的录制"状态) */
+/** 进行中的录制(用于恢复"本场已在录"状态: 晚入会/刷新页面也要看到主持人已开启的录音) */
 export const activeRecording = (list) =>
   (list ?? []).find((r) => isRecordingLive(r.status)) ?? null;
+
+/**
+ * 「这一段的声音现在能不能播」的唯一判据。
+ *
+ * 后端两条录音列表(/api/recordings 与 /api/meetings 行内的 recordings)都只给一个
+ * `playable` 布尔, 不再下发 `filePath` —— 那个路径按房间名分目录, 发出去等于把入会门票
+ * 换个字段名再发一遍。所以正常路径下本函数只会走到第一行。
+ * 后面两分支是给"前端已更新、后端还是旧包"的发布空档兜底(两侧不同容器、分两次发):
+ * 判据退回旧的 `status==='completed' && filePath` 时表现与从前一致, 不至于整列变灰。
+ */
+export function isPlayable(rec) {
+  if (!rec) return false;
+  if (typeof rec.playable === "boolean") return rec.playable;
+  if (rec.status) return rec.status === "completed" && Boolean(rec.filePath);
+  return Boolean(rec.filePath);
+}
+
+/**
+ * 分段录音的统一展示顺序: **开始时间正序**(第 1 段在最上)。
+ *
+ * 三个后端列表的排序方向本就不一致 —— /api/recordings 是 StartedAt DESC、历史行与纪要详情是
+ * ASC, 而前端各处都原样渲染, 于是会中面板"最新在上"、历史抽屉"最早在上", 段号还会两边对不上。
+ * 分段这件事必须有一个全场一致的编号口径(段号 = 本函数排序后的下标 + 1), 所以在前端收口一次。
+ */
+export function sortRecordings(list) {
+  return [...(list ?? [])].sort((a, b) => {
+    const ta = a?.startedAt ? new Date(a.startedAt).getTime() : NaN;
+    const tb = b?.startedAt ? new Date(b.startedAt).getTime() : NaN;
+    if (!Number.isFinite(ta) && !Number.isFinite(tb)) return (a?.id ?? 0) - (b?.id ?? 0);
+    if (!Number.isFinite(ta)) return 1;   // 时间取不到的排最后, 不打乱已有段的人读顺序
+    if (!Number.isFinite(tb)) return -1;
+    return ta - tb || (a?.id ?? 0) - (b?.id ?? 0);
+  });
+}
+
+/** 分段录音的累计时长(秒): 各段之和, 不含段间空档 —— 与后端 audioSec 同口径 */
+export const sumDurationSec = (list) =>
+  (list ?? []).reduce((n, r) => n + Math.max(0, Number(r?.durationMs) / 1000 || 0), 0);
 
 /**
  * 把"本房间录音"限定到当前会议(房间名会被复用, 只按 room 查会带出历次录音)。
@@ -42,7 +84,7 @@ export const activeRecording = (list) =>
  * 都拿不到 -> 不过滤, 退回全量(该房间无任何本轮依据)。
  *
  * 保留规则:
- *   - 进行中的录制始终保留(别人先开的必须可见)
+ *   - 进行中的录制始终保留(本场只有一路, 任何人入会都必须看得见)
  *   - meetingId 精确命中当前场次 -> 保留(覆盖"录制先发起、场次后注册导致
  *     meetingId 归到上一场"的错归场景之外的正常归属)
  *   - 开始时间不早于分界(容差 1 分钟) -> 保留
@@ -60,8 +102,8 @@ export function filterCurrentMeet(recordings, { meeting, sessionStartMs, roomCre
   });
 }
 
-// 特权接口(录制启停/删除)由 token-service 验签 join token 取操作者身份,
-// 因此必须经 authedFetch 附 Authorization —— 请求体里的 caller 已不参与鉴权。
+// 录制启停/删除不在这里: 启停跟随 /api/room-state 的会议级 AI 转写开关(服务端联动),
+// 会中不提供删除。所以下面只有只读查询。
 async function req(path, { method = "GET", body, timeout = 20000 } = {}) {
   const r = await authedFetch(path, {
     method,
@@ -78,17 +120,19 @@ async function req(path, { method = "GET", body, timeout = 20000 } = {}) {
   return data;
 }
 
-// ---------------- 录制控制(需主持人) ----------------
+// ---------------- 录制查询(本场全员) ----------------
 
-export const startRecording = ({ room, title }) =>
-  req("/api/recording/start", { method: "POST", body: { room, title } });
-
-export const stopRecording = ({ room }) =>
-  req("/api/recording/stop", { method: "POST", body: { room } });
-
-// ---------------- 录制查询(全员) ----------------
-
-/** @param {{ room?: string, meetingId?: number }} [f] */
+/**
+ * 本场的录音列表。
+ *
+ * 两条契约(都在 token-service 那一层落实, 见 /api/recording* 的闸门与 stripRecordingTicket):
+ *   - **必须带 room**: 录音按房间归属, 服务端不再提供"不带房间的全库列举"(那是收口前
+ *     匿名拖走整场录音的入口)。行内不含 roomName / filePath / downloadUrl, 能不能播看 playable。
+ *   - 需要可信身份(本场 join token 或门户登录态且该场 vis=full), 否则 401/403。
+ *     authedFetch 会自动带令牌, 无需传参; 会中面板靠这一条天然通过。
+ *
+ * @param {{ room?: string, meetingId?: number }} [f]
+ */
 export async function listRecordings(f = {}) {
   const q = new URLSearchParams();
   if (f.room) q.set("room", f.room);
@@ -100,34 +144,9 @@ export async function listRecordings(f = {}) {
 /**
  * 单条 presigned 试听/下载 URL(TTL 3600s)。
  * 列表接口不返回 downloadUrl —— 播放哪条就签哪条, 避免列表随条数线性做 S3 签名。
+ * 服务端按**这条录音自己的房间**判权(不信调用方自报的 room), 响应里也不含 filePath。
  */
 export const getRecordingUrl = (id) => req(`/api/recordings/${id}/url`);
-
-/**
- * 删除一条录音(连带删除 MinIO 文件, 不可恢复)。
- * room 供 token-service 定位房间做主持人校验; 身份取自入会 token, 不再自报。
- * 会议已结束(历史页)时房间已消失 -> 后端无从校验只记审计日志。
- */
-export const removeRecording = (id, { room } = {}) => {
-  const q = new URLSearchParams();
-  if (room) q.set("room", room);
-  const qs = q.toString();
-  return req(`/api/recordings/${id}${qs ? `?${qs}` : ""}`, { method: "DELETE" });
-};
-
-/**
- * 按 id 批量删除录音(含 MinIO 文件)。孤儿(仅录音)行多选删除走这里。
- * 经 token-service 透传 egress-ctl 的 /api/recordings/bulk-delete。
- * @param {number[]} ids
- * @returns {Promise<{deleted:number, skipped:number[], failed:Array}>}
- */
-export const removeRecordings = (ids) =>
-  req("/api/recordings/bulk-delete", {
-    method: "POST",
-    // 与 deleteMeetings 同理: 这里传对象即可, req() 内部会 JSON.stringify 一次。
-    body: { ids },
-    timeout: 25000,
-  });
 
 /**
  * 批量删除会议场次(历史页多选删除): 整场连转写/问答/聊天/参与人/录音(含 MinIO 文件)一起删。
@@ -154,8 +173,13 @@ export const deleteMeetings = (meetingIds) =>
  * 混排与"孤儿录音"判定都在 gateway 的 SQL 里做(见 sqlServerStore.listHistoryRows):
  * 本页只持有当页若干行, 判定若放前端, 不在当页的会议其录音会被全部误判成孤儿。
  *
+ * 两条契约(都在 token-service 的 /api/meetings 那一层落实, 见 stripHistoryTicket):
+ *   - 行与行内 recordings 都**不含 roomName / filePath** —— 房间名就是入会门票, 不再经手
+ *     前端; 录音能不能播看 recordings[].playable。
+ *   - 需要可识别身份(门户登录态或入会令牌), 否则 401。authedFetch 会自动带令牌, 无需传参。
+ *
  * @param {{page?: number, pageSize?: number, from?: number|null, to?: number|null, q?: string|null}} [f]
- *   from/to: 本地日边界的 epoch 毫秒; q: 房间名/会议名模糊词
+ *   from/to: 本地日边界的 epoch 毫秒; q: 会议名模糊词(服务端也匹配房间名, 但界面不再提示)
  * @returns {Promise<{total: number, page: number, pageSize: number, rows: Array}>}
  */
 export async function listMeetingHistory(f = {}) {
@@ -170,6 +194,8 @@ export async function listMeetingHistory(f = {}) {
 
 /**
  * 指定场次的转写 @returns {Promise<{room,meetingId,meeting,count,segments}>}
+ * 按 meetingId 取时 `room` 恒为 null(服务端不给凭场次 id 反查房间名留门), meeting 对象里
+ * 也没有 roomName —— 别指望这里能拿回入会地址。
  * @param {boolean} [all] 取整场不截断(导出与问答上下文都用)。默认后端按 HISTORY_MAX 只回
  *   最近 500 条, 那是给 LLM 问答上下文设的窗口, 导出长会议会被悄悄截掉开头。
  * @param {boolean} [isExport] 声明这是导出(才会记 transcript.export 审计)。问答上下文也

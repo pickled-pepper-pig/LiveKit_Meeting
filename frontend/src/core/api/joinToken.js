@@ -54,6 +54,16 @@ function scheduleRefresh() {
   }, delay);
 }
 
+/**
+ * 当前持有的令牌(没有则空串)。
+ * 除了给特权接口做 Authorization, 入会重签也要带上它 —— 服务端据此认出"这个人本来就在
+ * 这间房里"(令牌到期自动续签、断线重连), 那条来路不查台账, 所以台账故障时也不会把人锁在
+ * 自己正开着的会议外面(见 token-service 的 admissionOfJoin)。
+ */
+export function getJoinToken() {
+  return currentToken;
+}
+
 export function setJoinToken(token) {
   currentToken = typeof token === "string" ? token : "";
   try {
@@ -95,3 +105,25 @@ export async function authedFetch(input, opts = {}) {
   if (res.status === 401 && (await refreshOnce())) res = await send();
   return res;
 }
+
+/**
+ * 会中生成邀请链接的凭证: POST /api/platform/rooms/:room/invite -> {room, invite, expiresIn}
+ *
+ * 为什么必须由服务端签: 此前"邀请链接"就是裸 `?room=<房间名>`, 而 /api/token 对任何人凭
+ * 房间名都发令牌 —— 等于门票无需背书。现在链接里多一枚带签名与有效期的凭证, 服务端只认
+ * 验签通过的 invite(或请求者本来对该场就是 full)。
+ * 用 authedFetch 而非裸 fetch: 权限判定要看"我是谁", 而浏览器唯一可信的身份就是这把令牌。
+ */
+export async function issueRoomInvite(room) {
+  const res = await authedFetch(`/api/platform/rooms/${encodeURIComponent(room)}/invite`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw Object.assign(new Error(body?.error || `邀请链接生成失败(HTTP ${res.status})`), { status: res.status });
+  }
+  return res.json();
+}
+

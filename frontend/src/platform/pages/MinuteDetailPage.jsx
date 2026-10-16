@@ -17,14 +17,14 @@
 //    在附件块里显示"尚未建档", 上锁块里也不给「申请查阅」按钮。
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { Button, Input, Modal, Select, Tabs } from "antd";
+import { Button, Input, Modal, Popover, Select, Tabs } from "antd";
 import { useMinutes } from "../MinutesContext.jsx";
 import {
   getMinute, updateMinute, regenerateMinute, createAccessRequest,
   deleteAttachment, attachmentDownloadUrl, requestAttachmentUploadUrl,
-  fmtDur, fmtYMDHM,
+  fmtDur, fmtYMDHM, fmtMD,
 } from "../api.js";
-import { PLATFORM_PATHS } from "../routes.jsx";
+import { PLATFORM_PATHS, AI_SEARCH_ENABLED } from "../routes.jsx";
 import { POPUP_CLASS } from "../antdTheme.js";
 import useResource from "../useResource.js";
 import Icon from "../icons.jsx";
@@ -33,31 +33,52 @@ import { CompanyTag, CategoryTag, Avatar } from "../components/Tags.jsx";
 import { Failed, Loading } from "../components/PageState.jsx";
 import ConfirmModal from "../components/ConfirmModal.jsx";
 import { useTranscript, speakerOf } from "../components/useTranscript.js";
-import { getMeetingQa, fmtSize, getRecordingUrl } from "../../core/api/recording.js";
+import { getMeetingQa, getMeetingChat, fmtSize, getRecordingUrl, isPlayable } from "../../core/api/recording.js";
+import { askQaStream } from "../../core/api/qa.js";
+import { QaComposer, QaWelcome } from "../../meeting/QaShared.jsx";
+import { avColor } from "../../meeting/avatarColor.js";
 import { exportTranscript } from "../../core/transcript/export.js";
-import { buildTimeline, findActiveIndex, findCoveringRecording } from "../../core/transcript/playback.js";
+import { buildPlaybackAxis, findActiveIndex, wallOffsetSec } from "../../core/transcript/playback.js";
 import Markdown from "../../meeting/Markdown.jsx";
+// peripherals.css 不是"别的页面才需要"的样式: 它 §① 那一组 `.plf .qa-*` 浅色化中和正是
+// 本页「提问」页签要复用会中问答组件的前提。曾经这里只靠 routes.jsx 静态 import 了
+// AiSearchPage 才"顺带"把这份 CSS 带进来 —— 一旦哪天改成按路由懒加载, 详情页的问答就会
+// 变成白底白字。显式 import 才对(样式在 Vite 里是全局副作用, 不受模块图裁剪)。
+import "./peripherals.css";
 import "./detail.css";
 
-/** 原型 tabDefs 只有这三项 */
+/**
+ * 页签定义: 前两个照原型 tabDefs; 后两个是"动作"与"记录"的一对 —— 刻意不让它们都叫"问答"
+ * (两者装的都是**你自己**的提问, "我的"这个词分不开它们, 能分开的是"现在要问的"和"已经存下来的")。
+ * 「提问」即本加的当场提问入口(见 AskTab), 排在「问答记录」前面: 想问的人不必先划过一屏旧答案。
+ * 「聊天」是把会中「聊天」面板的留档搬进来到此回看(见 ChatTab) —— 排在最后: 它是那场比赛的
+ * 旁路记录, 排在纪要/转写/问答这些主内容前面会本末倒置。
+ */
 const TABS = [
   { k: "body", n: "纪要正文" },
   { k: "trans", n: "转写原文" },
-  { k: "qa", n: "问答留档" },
+  { k: "ask", n: "提问" },
+  { k: "qa", n: "问答记录" },
+  { k: "chat", n: "聊天" },
 ];
+/** 内容区是 flex 列(列表在上、输入卡在下)的那两个页签: 需要 .pane-fill 把高度链续到底 */
+const FILL_PANES = new Set(["qa", "ask"]);
 /** 页签卡体的内边距(与右侧各卡一致) */
 const BD_STYLE = { padding: "16px 18px" };
 /**
- * 「问答正文撑满卡片」这条高度链在换 antd Tabs 之后会断: detail.css 用的是
- * `.card-flex > .card-bd` / `.card-flex > .card-bd > .tab-pane` 两组直系子选择器,
- * 而 Tabs 在中间插了 `.ant-tabs-body` 与页签节点(`.ant-tabs-content`),  css 文件不在
- * 本次改动范围内 —— 所以把同一组 flex 值就地写进行内样式, 只给需要它的问答页签。
- * (另外两个页签按自然高度排: 内容比容器高时套 flex 反而会被压扁。)
+ * 转写屏例外: 上内边距必须是 0。
+ * 卡体是两层 .card-bd 嵌套(外层 16/18 + 内层 16), 而 sticky 的悬浮条爬不出自己包含块的
+ * padding box —— .tr-bar 的 margin-top:-16 只顶掉了内层那 16px, 外层这 16px 成了它的天花板。
+ * 留着就会在页签条下方露出 16px 高的缝, 滚过的正文从缝里切成半行(实测现象)。
+ * 详见 detail.css 的 .tr-bar。
  */
-const QA_TABS_STYLES = { body: { display: "flex", flexDirection: "column", minHeight: 0, height: "100%" } };
-const QA_PANE_STYLE = { flexGrow: 1, minHeight: 0 };
-const QA_BD_STYLE = { ...BD_STYLE, display: "flex", flexDirection: "column", minHeight: 0, height: "100%" };
-const QA_FLEX_STYLE = { flex: 1, display: "flex", flexDirection: "column", minHeight: 0 };
+const BD_STYLE_TRANS = { padding: "0 18px 16px" };
+/**
+ * 页签的高度链全在 detail.css 的「左栏页签卡撑满页面剩余高度」一段: 三个页签共用同一条,
+ * 卡片高度与当前停在哪个页签无关。原先这里有一组只给问答页签用的 QA_* 行内 flex, 是因为
+ * 换 antd Tabs 后 CSS 的直系子选择器够不到 .ant-tabs-body-holder 等中间层 —— 现在那几层
+ * 已按类名在 CSS 里补齐, JSX 侧只留内边距这类真正的"内容样式"。
+ */
 /** 密级三态; 取值必须是 gateway 认的那三个词, 标签只是给人看的解释 */
 const VIS_OPTIONS = [
   { k: "normal", n: "常规 · 按参会名单放行", tip: "主持人、门单内的人、管理员可读" },
@@ -93,12 +114,32 @@ const hhmm = (ms) => {
   const d = new Date(ms);
   return Number.isNaN(d.getTime()) ? "—" : `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 };
-/** 会议开始 -> 首段录音开始 的偏移(原型 m.audioFrom 的等价物; 算不出给 0 即"全程覆盖") */
-function audioFromOf(startedAt, firstRecStartedAt) {
-  const a = toMs(startedAt);
-  const b = toMs(firstRecStartedAt);
-  if (!Number.isFinite(a) || !Number.isFinite(b)) return 0;
-  return Math.max(0, (b - a) / 1000);
+/**
+ * 时长秒 -> 人话("9 分 04 秒")。侧栏「会议时长」专用: fmtDur 的 "9:04" 挨着
+ * "09:10–09:15" 会被读成钟表时刻(2026-10 用户反馈"内容不够具体"), 数字没错, 载体错了。
+ * 播放器/转写行那些 m:ss 保持原样 —— 那里的上下文(进度条、时间列)不会误读。
+ */
+const durCn = (sec) => {
+  const n = Math.max(0, Math.round(Number(sec) || 0));
+  const h = Math.floor(n / 3600), m = Math.floor((n % 3600) / 60), s = n % 60;
+  if (h) return `${h} 小时 ${m} 分`;
+  return m ? `${m} 分 ${String(s).padStart(2, "0")} 秒` : `${s} 秒`;
+};
+/**
+ * 会议时长的秒数(轴总长的候选之一)。三个来源各有可能缺失, 取最大:
+ *   durationMin  列表派生列, 恒有但只精确到分钟
+ *   startedAt→endedAt  场次墙钟, 未结束时没有
+ *   末句转写     转写还没加载时没有
+ * 取最大而不是取"最权威的那个", 是因为轴必须容得下所有已有的刻度 —— 轴短于内容就等于
+ * 把最后那几分钟挤出画面外, 而那正是"录音没覆盖到"最该被看见的地方。
+ */
+function meetingSpanSec(m, segments, originMs) {
+  const byMin = Math.round(Math.max(0, Number(m?.durationMin) || 0) * 60);
+  const a = toMs(m?.startedAt), b = toMs(m?.endedAt);
+  const byClock = Number.isFinite(a) && Number.isFinite(b) && b > a ? Math.round((b - a) / 1000) : 0;
+  const last = toMs(segments?.[segments.length - 1]?.endMs);
+  const byTr = Number.isFinite(last) && Number.isFinite(originMs) ? Math.round((last - originMs) / 1000) : 0;
+  return Math.max(byMin, byClock, byTr);
 }
 
 /**
@@ -165,7 +206,7 @@ function HeadCard({ m, masked, companyOf, categoryOf, onBack, children }) {
           <Button size="small" title="返回管理库" onClick={onBack} style={{ padding: "5px 7px" }}>
             <Icon name="back" />
           </Button>
-          <h2 style={{ fontSize: 19, fontWeight: 700, letterSpacing: "-.3px", lineHeight: 1.4, margin: 0 }}>{m.title}</h2>
+          <h2 style={{ fontSize: 19, fontWeight: 700, letterSpacing: "-.3px", lineHeight: 1.4, margin: 0 }}>{m.title || "（未命名会议）"}</h2>
           <span className="mono muted" style={{ fontSize: 12 }}>{m.code || `会议 #${m.meetingId} · 未建档`}</span>
         </div>
         <div className="row" style={{ gap: 9, flexWrap: "wrap" }}>
@@ -177,7 +218,6 @@ function HeadCard({ m, masked, companyOf, categoryOf, onBack, children }) {
           <span className="pill"><Icon name="cal" />{fmtYMDHM(m.startedAt)}</span>
           {m.durationMin ? <span className="pill"><Icon name="clock" />{m.durationMin} 分钟</span> : null}
           <span className="pill"><Icon name="people" />{m.attendeeCount || 0} 人</span>
-          {!masked && m.roomName ? <span className="pill mono">房间 {m.roomName}</span> : null}
           <span className="sp" />
           {children}
         </div>
@@ -245,23 +285,45 @@ function LockPanel({ m, onApplied }) {
 }
 
 /**
- * 录音播放器(原型第 1468-1478 行的 .player)。
+ * 录音播放器(原型第 1468-1478 行的 .player) —— 轴是**会议真实时间**, 不是"录音累计"。
  *
- * 原型假设整场只有一份混音 MP3; 真实后端按「开始/停止录制」切成多段 Recording, 所以这里
- * 把它们**按完成顺序首尾相接**成同一条时间轴: 全局秒 = 该段在全局轴上的起点 + 段内
- * currentTime。服务端给的 audioSec 正是各段 DurationMs 之和, 于是 p-tot 与
- * 「混音录音 MP3」这句话都仍然站得住。代价: 段与段之间的空档被压平, 轴上没有"没录的那几分钟"。
+ * 为什么必须换掉旧口径: 后端按「语音转文字」的每次开/关切成多段 Recording, 旧实现把它们
+ * 首尾相接压平成一条轴, 于是轴上读数与「转写原文」那一列的读数不是同一把尺(转写相对会议
+ * 零点, 轴相对录音累计秒)。主持人中途关过一次再打开, 两者就差出几分钟 —— 点一句写着 1:24
+ * 的话跳过来, 播放器显示 0:58, 用户只能判断成"跳转错了"。现在两边共用同一个零点
+ * (见轴构造处的 originMs), 灰底斜纹那几段就是"这里没有录音"的事实本身, 不再被抹平。
+ *
+ * 一次只播一段: 播完自动接后一段的起点(空档不播也不等)。段多时给一排「第 N 段」筹码做直达
+ * 入口 —— 靠拖那条轴去命中某个 20 秒的段, 是不指望得住的。
  *
  * <audio> 全部 display:none 挂在 .player 外面(控件条不能进 flex)。签名直接取而不走
  * useSignedAudioUrl —— 那个 hook 靠 IntersectionObserver 判定"这一行看得见的", 隐藏的
  * audio 元素永远不 intersect, 链接就永远取不到。
  */
-function PlayerCard({ spans, tot, speakerN, audioFrom, seek, onProgress }) {
+function PlayerCard({ spans, tot, coveredSec, gapSec, seek, onProgress, onMeasured, onPlaying }) {
   const els = useRef([]);
   const appliedRef = useRef(0);
+  const railRef = useRef(null);
+  // 拖拽开始时的播放态。不能读 ui.playing: 为拖拽而 pause() 会让 onPause 先把它写成 false,
+  // 松手时就成了"本来在播, 结果停了"。
+  const dragRef = useRef(null);
+  // idx -> 待补拨的局部秒。<audio preload="none"> 在元数据到位前设 currentTime 会被浏览器丢掉,
+  // 而"拖一下就松手"正是最常见的动作 —— 不记账就会表现为"指针回到开头"。
+  const pendRef = useRef({});
   const [src, setSrc] = useState({}); // recId -> { url } | { error }
   const [ui, setUi] = useState({ playing: false, idx: 0, cur: 0, rate: 1 });
+  const [scrub, setScrub] = useState(null);  // 拖拽中的轴上秒(只显示, 不动音频)
+  const [hover, setHover] = useState(null);  // 悬停预览的轴上秒
+  // —— 播放中的 60fps 进度(不经过 React state) ——
+  // 浏览器只保证 ~4Hz 发一次 timeupdate, 旧实现里滑块就跟着它一跳一跳; 渲染时滑块取值
+  // 走 railPos(RAF 刚写进 DOM 的真值), 4Hz 的重渲染才不会把旋钮拽回旧位置再"闪"一下。
+  const knobRef = useRef(null);
+  const emRefs = useRef([]);
+  const railPos = useRef(0);
+  const scrubRef = useRef(null);
+  scrubRef.current = scrub;
   const idKey = spans.map((s) => s.rec.id).join(",");
+  const canScrub = spans.length > 0 && tot > 0;
 
   useEffect(() => {
     let alive = true;
@@ -274,33 +336,112 @@ function PlayerCard({ spans, tot, speakerN, audioFrom, seek, onProgress }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [idKey]);
 
-  const cur = (spans[ui.idx]?.from ?? 0) + ui.cur;
-  const pct = tot > 0 ? Math.min(100, (cur / tot) * 100) : 0;
+  /** 轴上位置(秒) = 该段在轴上的起点 + 文件内已播掉的部分(被削掉的重叠头部不算) */
+  const gsec = (i, local) => {
+    const s = spans[i];
+    if (!s) return 0;
+    return Math.min(s.toSec, s.fromSec + Math.max(0, local - s.localFromSec));
+  };
+  const pctOf = (sec) => (tot > 0 ? Math.max(0, Math.min(100, (sec / tot) * 100)) : 0);
+  const cur = gsec(ui.idx, ui.cur);
+  // 视觉位置的单一口径: 拖拽中跟指针; 播放中跟 railPos(RAF 逐帧推进, 比 timeupdate 写的
+  // ui.cur 新至多一帧); 停着才用 ui.cur。旋钮/填充/读数全部从这里取值, 三方不会互相打架。
+  const shown = scrub != null ? scrub : (ui.playing ? railPos.current : cur);
+  /** 单段内部的已播比例: 浅蓝=录过但还没听, 实心蓝=听过。空洞不填充, 一眼能分开 */
+  const fillOf = (s, at = cur) => {
+    const w = s.toSec - s.fromSec;
+    if (!(w > 0)) return 0;
+    return Math.max(0, Math.min(1, (at - s.fromSec) / w)) * 100;
+  };
+  /** 轴上某一秒落在哪。空档要在**松手前**就说清会跳到哪一段, 而不是跳完再解释 */
+  const describe = (sec) => {
+    if (!canScrub) return "本场没有可播的录音";
+    const i = spans.findIndex((s) => sec >= s.fromSec && sec < s.toSec);
+    if (i >= 0) return `第 ${i + 1} 段 · 已录`;
+    const next = spans.findIndex((s) => s.fromSec > sec);
+    return next >= 0 ? `未录音 · 松手跳到第 ${next + 1} 段` : "会议末尾 · 无录音";
+  };
 
-  const playAt = async (i, local) => {
+  /**
+   * 播放中用 requestAnimationFrame 逐帧推进滑块: 读 audio.currentTime 直写旋钮 left 与
+   * 各段填充 width。timeupdate 只有 ~4Hz(且旧代码还有 0.25s 丢帧阈值), 是"闪动"的根源;
+   * 它降级去管低频的事(文字读数、转写高亮)。拖拽中 scrubRef 有值 -> 本循环让位给指针。
+   */
+  useEffect(() => {
+    if (!ui.playing) return undefined;
+    let raf = 0;
+    const tick = () => {
+      const el = els.current[ui.idx];
+      if (el && scrubRef.current == null) {
+        const g = gsec(ui.idx, el.currentTime);
+        railPos.current = g;
+        if (knobRef.current) knobRef.current.style.left = `${pctOf(g)}%`;
+        spans.forEach((s, k) => {
+          const em = emRefs.current[k];
+          if (em) em.style.width = `${fillOf(s, g)}%`;
+        });
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+    // gsec/pctOf/fillOf 是随 spans/tot 重建的纯函数, 依赖收敛到这两者即可
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ui.playing, ui.idx, idKey, tot]);
+
+  /** 把第 i 段拨到局部秒(带钳位), 并同步读数与转写高亮 */
+  const dial = (i, local) => {
+    const el = els.current[i];
+    const s = spans[i];
+    if (!el || !s) return;
+    const hi = s.durSec > 0 ? Math.max(s.localFromSec, s.durSec) : Number.MAX_SAFE_INTEGER;
+    const v = Math.min(Math.max(local, s.localFromSec), hi);
+    if (el.readyState >= 1) el.currentTime = v;
+    else pendRef.current[i] = v;
+    railPos.current = gsec(i, v);   // seek 后视觉口径立即跟到新位置, 不等第一帧 RAF
+    setUi((x) => ({ ...x, idx: i, cur: v }));
+    onProgress?.(gsec(i, v));
+  };
+
+  /**
+   * autoplay=false 是本轮交互的关键分工: 拖动/点击是"挪指针", 不是"开始播放"。
+   * 之前点轨道必定播起来, 想先找个位置再听的人只能立刻再点一次暂停。
+   */
+  const playAt = async (i, local, { autoplay = true } = {}) => {
     const el = els.current[i];
     const s = spans[i];
     if (!el || !s) return;
     const got = src[s.rec.id];
     if (!got?.url) { toast.error(got?.error || "录音地址尚未就绪，请稍后重试"); return; }
-    el.currentTime = Math.max(0, local);
+    // 不早于 localFromSec: 与前段重叠的那几秒已经在上一段里听过了
+    // 单段播放的互斥在这里兜底, 而不是只在 seekGlobal 里做: 「第 N 段」筹码是直接调
+    // playAt 的, 漏这一步会让旧段继续播 —— 两段 audio 的 timeupdate 各自 4Hz 抢写
+    // ui.idx, 轴上的高亮与填充就来回横跳(表现为两条进度条不停闪烁)。
+    spans.forEach((_, k) => { if (k !== i) els.current[k]?.pause(); });
     el.playbackRate = ui.rate;
-    setUi((x) => ({ ...x, idx: i, cur: local }));
-    try { await el.play(); } catch { /* 浏览器自动播放策略: 用户再点一次就好 */ }
+    dial(i, local);
+    if (autoplay) { try { await el.play(); } catch { /* 浏览器自动播放策略: 用户再点一次就好 */ } }
+    else el.pause();
   };
 
-  const seekGlobal = (sec) => {
+  /**
+   * 跳到轴上的某一秒。落在空档里不报"没有录音"就完事 —— 那样用户得自己算哪一段在右边,
+   * 所以顺到**后一段的起点**(整条轴右侧都没有段了才退回最后一段的末尾)。
+   */
+  const seekGlobal = (sec, opts = {}) => {
     if (!spans.length) return;
     const t = Math.max(0, Math.min(tot || 0, sec));
-    let i = spans.length - 1;
-    for (let k = 0; k < spans.length; k += 1) {
-      if (t < spans[k].from + spans[k].dur) { i = k; break; }
+    let i = spans.findIndex((s) => t >= s.fromSec && t < s.toSec);
+    if (i < 0) {
+      const next = spans.findIndex((s) => s.fromSec > t);
+      i = next >= 0 ? next : spans.length - 1;
     }
     spans.forEach((_, k) => { if (k !== i) els.current[k]?.pause(); });
-    playAt(i, Math.max(0, t - spans[i].from));
+    playAt(i, spans[i].localFromSec + Math.max(0, t - spans[i].fromSec), opts);
   };
 
   // 从转写页签跳过来(nonce 保证同一次点击只生效一遍, 重渲染不会重复 seek)
+  // 这条路 autoplay 恒真: 点一句就是"我要听这句"。
   useEffect(() => {
     if (!seek || seek.nonce === appliedRef.current) return;
     appliedRef.current = seek.nonce;
@@ -308,32 +449,123 @@ function PlayerCard({ spans, tot, speakerN, audioFrom, seek, onProgress }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [seek]);
 
-  const onTrack = (e) => {
-    const box = e.currentTarget.getBoundingClientRect();
-    if (!box.width || !tot) return;
-    seekGlobal(Math.max(0, Math.min(1, (e.clientX - box.left) / box.width)) * tot);
+  /** 指针横坐标 -> 轴上秒; 轨道宽度为 0 时返回 null 而不是把播放头甩回开头 */
+  const secAt = (clientX) => {
+    const box = railRef.current?.getBoundingClientRect();
+    if (!box?.width || !canScrub) return null;
+    return Math.max(0, Math.min(1, (clientX - box.left) / box.width)) * tot;
+  };
+
+  const onDown = (e) => {
+    if (!canScrub) return;
+    e.preventDefault();
+    railRef.current?.setPointerCapture?.(e.pointerId);   // 拖出轨道外面也要接得住松手
+    dragRef.current = { wasPlaying: ui.playing };
+    if (ui.playing) els.current[ui.idx]?.pause();
+    setScrub(secAt(e.clientX) ?? 0);
+  };
+
+  /**
+   * 拖拽中只改预览, 一次 currentTime 都不设。
+   * MP3 是签名直链、边下边播, 每个 pointermove 都 seek 就是每次从最近的关键帧重新缓冲
+   * —— 那正是"滑动条很难用"的根源: 手在动, 声音在卡, 松手还落在一个错的点上。
+   */
+  const onMove = (e) => {
+    const s = secAt(e.clientX);
+    if (s == null) return;
+    if (dragRef.current) setScrub(s);
+    else setHover(s);
+  };
+
+  const onUp = (e) => {
+    if (!dragRef.current) return;
+    const { wasPlaying } = dragRef.current;
+    dragRef.current = null;
+    const to = secAt(e.clientX) ?? scrub;
+    setScrub(null);
+    if (to != null) seekGlobal(to, { autoplay: wasPlaying });
+  };
+
+  /** 键盘是拖动之外的第二条精修路径: 5s 一档, 按住 Shift 30s 粗调 */
+  const onKey = (e) => {
+    if (!canScrub) return;
+    if (e.key === " " || e.key === "Enter") { e.preventDefault(); toggle(); return; }
+    const step = e.shiftKey ? 30 : 5;
+    let to = null;
+    if (e.key === "ArrowRight") to = Math.min(tot, shown + step);
+    else if (e.key === "ArrowLeft") to = Math.max(0, shown - step);
+    else if (e.key === "Home") to = 0;
+    else if (e.key === "End") to = tot;
+    if (to == null) return;
+    e.preventDefault();
+    seekGlobal(to, { autoplay: ui.playing });
+  };
+
+  const toggle = () => {
+    if (ui.playing) { els.current[ui.idx]?.pause(); return; }
+    seekGlobal(shown);
   };
 
   return (
-    <div className="card" style={{ marginBottom: 14 }}>
+    <div className="card" id="minute-player" style={{ marginBottom: 14 }}>
       <div className="card-bd" style={{ padding: "12px 16px" }}>
-        <div className="player">
+        <div className="player p-row">
           <span
             className="p-play"
+            role="button"
+            tabIndex={0}
+            aria-label={ui.playing ? "暂停" : "播放"}
             title={ui.playing ? "暂停" : "播放"}
-            onClick={() => {
-              if (ui.playing) { els.current[ui.idx]?.pause(); return; }
-              playAt(ui.idx, ui.cur);
-            }}
+            onClick={toggle}
+            onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); toggle(); } }}
           >
             <Icon name={ui.playing ? "pause" : "play"} />
           </span>
-          <span className="p-cur">{fmtDur(cur)}</span>
-          <span className="p-track" onClick={onTrack}>
-            <i style={{ width: `${pct}%` }} />
-            <b style={{ left: `${pct}%` }} />
-          </span>
-          <span className="p-tot">{fmtDur(tot)}</span>
+          <div className="p-main">
+            <span className="p-cur" title="会议开始后的第几秒(与「转写原文」时间列同一把尺)">{fmtDur(shown)}</span>
+            <div
+              ref={railRef}
+              className={`p-rail${scrub != null ? " scrub" : ""}${canScrub ? "" : " off"}`}
+              role="slider"
+              tabIndex={canScrub ? 0 : -1}
+              aria-label="会议时间轴"
+              aria-valuemin={0}
+              aria-valuemax={Math.round(tot)}
+              aria-valuenow={Math.round(shown)}
+              aria-valuetext={describe(shown)}
+              aria-disabled={!canScrub}
+              title={canScrub ? "整条轴是这场会议的时间，实心块才是录下来的声音；可拖动，聚焦后用 ←/→ 微调" : "本场没有可播的录音"}
+              onPointerDown={onDown}
+              onPointerMove={onMove}
+              onPointerUp={onUp}
+              onPointerCancel={onUp}
+              onPointerLeave={() => setHover(null)}
+              onKeyDown={onKey}
+            >
+              <i className="p-slot" />
+              {spans.map((s, i) => (
+                <i
+                  key={s.rec.id}
+                  className={`p-seg${i === ui.idx ? " on" : ""}`}
+                  style={{
+                    left: `${pctOf(s.fromSec)}%`,
+                    width: `${Math.max(pctOf(s.toSec) - pctOf(s.fromSec), 0.4)}%`,
+                  }}
+                >
+                  <em ref={(n) => { emRefs.current[i] = n; }} style={{ width: `${fillOf(s, shown)}%` }} />
+                </i>
+              ))}
+              {hover != null && scrub == null ? <i className="p-ghost" style={{ left: `${pctOf(hover)}%` }} /> : null}
+              {canScrub ? <b className="p-knob" ref={knobRef} style={{ left: `${pctOf(shown)}%` }} /> : null}
+              {(hover != null || scrub != null) ? (
+                <span className="p-tip" style={{ left: `${Math.max(5, Math.min(95, pctOf(scrub ?? hover)))}%` }}>
+                  {fmtDur(scrub ?? hover)}
+                  <em>{describe(scrub ?? hover)}</em>
+                </span>
+              ) : null}
+            </div>
+            <span className="p-tot" title="会议时长">{fmtDur(tot)}</span>
+          </div>
           <Select
             // 倍速：原型的 .p-rate 是个 26px 高的小 select，换成 antd 的紧凑尺寸
             size="small"
@@ -347,12 +579,31 @@ function PlayerCard({ spans, tot, speakerN, audioFrom, seek, onProgress }) {
             }}
             options={[1, 1.5, 2].map((r) => ({ value: r, label: `${r.toFixed(1)}×` }))}
           />
-          <span className="pill"><Icon name="audio" />混音录音 MP3 · {speakerN} 位发言人</span>
         </div>
-        {audioFrom > 1 ? (
-          <div className="snote" style={{ marginTop: 9 }}>
-            <Icon name="clock" />录音于会议第 {fmtDur(audioFrom)} 处开启，仅覆盖 {fmtDur(audioFrom)}–{fmtDur(audioFrom + tot)}；
-            此前内容仅存转写，播放器时间轴对应录音本身。
+        {/* 轴下面只留这一行: 左边点段跳转, 右边用轴上那两种颜色的色块标出各自的量。
+            此前"几段 / 有多长空档 / 与转写同一把尺"这三件事在图例行、段条行和长说明段落里
+            各说了一遍(末句几乎逐字重复), 现在各自只出现一次; 段数由段条自己数得, 不必再写。
+            单段且几乎没空档时这一行没有信息可加, 整行不渲染。 */}
+        {spans.length > 1 || gapSec > 30 ? (
+          <div className="p-meta">
+            {spans.map((s, i) => (
+              <span
+                key={s.rec.id}
+                className={`chip${i === ui.idx ? " on" : ""}`}
+                onClick={() => playAt(i, s.localFromSec)}
+                title={`播这一段：会议第 ${fmtDur(s.fromSec)} 起${s.gapBeforeSec > 20 ? `（前面 ${fmtDur(s.gapBeforeSec)} 未录音）` : ""}`}
+              >
+                第 {i + 1} 段 {fmtDur(s.fromSec)}–{fmtDur(s.toSec)}
+              </span>
+            ))}
+            <span className="p-sum" title="整条轴是会议的时间，实心块才是录下来的声音">
+              <i className="lg seg" />已录 {fmtDur(coveredSec)}
+              {gapSec > 30 ? (
+                <>
+                  <i className="lg hole" />未录 {fmtDur(gapSec)}
+                </>
+              ) : null}
+            </span>
           </div>
         ) : null}
         {spans.map((s, i) => (
@@ -362,16 +613,44 @@ function PlayerCard({ spans, tot, speakerN, audioFrom, seek, onProgress }) {
             src={src[s.rec.id]?.url ?? undefined}
             preload="none"
             style={{ display: "none" }}
-            onPlay={() => setUi((x) => ({ ...x, playing: true, idx: i }))}
-            onPause={() => setUi((x) => (x.idx === i ? { ...x, playing: false } : x))}
-            onTimeUpdate={(e) => {
+            onPlay={() => { setUi((x) => ({ ...x, playing: true, idx: i })); onPlaying?.(true); }}
+            onPause={(e) => {
+              // 暂停一刻 RAF 交还给 state 驱动: cur 必须写精确 currentTime(而非上一拍
+              // timeupdate 的旧值), 否则旋钮会先跳回 ≤250ms 前的位置再停住。
               const t = e.currentTarget.currentTime;
-              setUi((x) => (x.idx === i && Math.abs(x.cur - t) < 0.25 ? x : { ...x, idx: i, cur: t }));
-              onProgress?.((spans[i]?.from ?? 0) + t);
+              setUi((x) => (x.idx === i ? { ...x, playing: false, cur: t } : x));
+              // 只有"当前在播那一段"停了才算停了: 换段时 seekGlobal 会顺手 pause 掉别的 <audio>,
+              // 那些 onPause 一并上报的话, 转写侧的动画会闪一下就停了。
+              if (i === ui.idx && ui.playing) onPlaying?.(false);
+            }}
+            onLoadedMetadata={(e) => {
+              // 实测时长回传上层重算轴: 库里 durationMs 是 egress 收尾时写的, 与文件真实
+              // 长度能差 1~2 秒, 段多时这个偏差会累积成"轴上最后一段被截短一截"。
+              const d = e.currentTarget.duration;
+              if (Number.isFinite(d) && d > 0) onMeasured?.(s.rec.id, d);
+              // 补拨: 拖拽/点击发生在元数据到位之前时, 那一次 currentTime 被浏览器丢掉了,
+              // 不补就会"拖到 3:10 松手, 播放头弹回开头"。
+              const v = pendRef.current[i];
+              if (v != null) {
+                delete pendRef.current[i];
+                try { e.currentTarget.currentTime = v; } catch { /* 时长不符等极端情况, 保持在段首 */ }
+                setUi((x) => ({ ...x, idx: i, cur: v }));
+                onProgress?.(gsec(i, v));
+              }
+            }}
+            onTimeUpdate={(e) => {
+              // 只认「当前在播那一段」的事件: 别段的 timeupdate 不许改 idx/读数/高亮。
+              // (互斥已在 playAt 兜底; 这里是第二层防线 —— 万一哪天又双开, 症状只会是
+              // 声音重叠这种一听就能查的问题, 而不是轴上无法解释的闪烁。)
+              if (ui.idx !== i) return;
+              const t = e.currentTarget.currentTime;
+              setUi((x) => (x.idx === i && Math.abs(x.cur - t) < 0.25 ? x : { ...x, cur: t }));
+              onProgress?.(gsec(i, t));
             }}
             onEnded={() => {
-              if (i + 1 < spans.length) playAt(i + 1, 0);
-              else { setUi((x) => ({ ...x, playing: false, cur: 0 })); onProgress?.(0); }
+              // 只往后一段接, 空档那几分钟既不放也不等(等就变成"卡住了")
+              if (i + 1 < spans.length) playAt(i + 1, spans[i + 1].localFromSec);
+              else { setUi((x) => ({ ...x, playing: false, cur: 0 })); onProgress?.(0); onPlaying?.(false); }
             }}
             onError={() => {
               if (src[s.rec.id]?.url) setSrc((m) => ({ ...m, [s.rec.id]: { error: "音频加载失败（链接可能已过期）" } }));
@@ -403,7 +682,7 @@ function NoRecordingCard() {
  * 会议信息修订(归档字段)。
  *
  * 原型详情页没有这一屏(它只给了正文/关键词/附件三处行内「修改」), 但这几个字段
- * (归属公司 / 会议类别 / 记录人 / 密级)在本平台**只有这里能改** ——
+ * (集团组织 / 会议类别 / 记录人 / 密级)在本平台**只有这里能改** ——
  * 列表页只有筛选器, 没有写入口; 而未归档的行必须能被补上归属才进得了检索与分区统计。
  * 正文的修订不在这儿: 那按原型走行内 contenteditable(见 BodyTab)。
  */
@@ -416,7 +695,7 @@ function EditPane({ draft, setDraft, companies, categories, busy, onSave, onCanc
       <div className="sec-t">会议信息</div>
       <div className="fm">
         <div className="f">
-          <label>法人公司</label>
+          <label>集团组织</label>
           <Select
             className="fm-ctl"
             popupClassName={POPUP_CLASS}
@@ -474,9 +753,23 @@ function EditPane({ draft, setDraft, companies, categories, busy, onSave, onCanc
   );
 }
 
-/** 侧栏两张卡(原型 side 第 1559-1580 行): 会议信息 + 音频与转写资产 */
-function SideCards({ m, companyOf, speakerN, qaMine, audioFrom, audioSec }) {
-  const coverPct = m.durationMin ? Math.round((audioSec / 60 / m.durationMin) * 100) : 0;
+/**
+ * 侧栏两张卡(原型 side 第 1559-1580 行): 会议信息 + 音频与转写资产
+ *
+ * `audio` 是页级那条「会议真实时间」轴的摘要(见 PlayerCard 的轴注释):
+ *   { hasAudio, segN, coveredSec, totalSec, gapSec, firstFromSec }
+ * 这里刻意只吃这一份派生结果, 不再自己从 m.audioSec / m.recordings 各算一遍 —— 从前
+ * 「主区给不给播放器」看 spans、「侧栏说没说没录音」看 audioSec, 两个判据不同源, 就会出现
+ * 侧栏写"本会议无混音录音"而主区什么入口都没有(或反过来)那种自相矛盾的屏。
+ */
+function SideCards({ m, companyOf, speakerN, qaMine, audio, audioSec }) {
+  const coverPct = audio.totalSec ? Math.round((audio.coveredSec / audio.totalSec) * 100) : 0;
+  const shownSec = audio.hasAudio ? audio.coveredSec : audioSec;
+  // 会议时长取 audio.totalSec: 它已经是 meetingSpanSec 的结果(页头那三个来源取最大),
+  // 在这里再算一遍就会和播放器右侧那个读数分叉 —— 一个说 5:29 一个说 5:17 是最难查的错。
+  const spanSec = Math.round(Number(audio.totalSec) || 0);
+  const startMs = toMs(m?.startedAt);
+  const endMs = toMs(m?.endedAt);
   return (
     <div className="stack" style={{ display: "flex", flexDirection: "column" }}>
       {/* flex:0 覆盖 platform.css 对 .g-2-1 侧栏卡的 flex:1 拉伸: 左栏正文很长时,
@@ -507,6 +800,28 @@ function SideCards({ m, companyOf, speakerN, qaMine, audioFrom, audioSec }) {
                 {companyOf(m.companyKey).name}
               </div>
             </div>
+            {/* 页头那个「5 分钟」来自 durationMin, 只精确到分钟; 这里给到秒并与播放器同一口径,
+                免得"轴走到 5:29 而信息卡说会议只有 5 分钟"这种两头不认账的读数。
+                两行显示: 时长说人话("9 分 04 秒"), 起止单独一行带日期("2026-10-16 09:10 开始
+                → 09:15 结束", 跨天才给结束补 MM-DD)—— 原先"9:04 09:10–09:15"挤一行,
+                既像钟表又像时长, 用户要求"内容具体点"(2026-10)。 */}
+            <div className="fld">
+              <div className="k">会议时长</div>
+              <div className="v">
+                {spanSec > 0 ? (
+                  <div title="与播放器时间轴同一口径（起止墙钟 / 台账分钟数 / 末句转写取最大）">
+                    <div style={{ fontVariantNumeric: "tabular-nums" }}>{durCn(spanSec)}</div>
+                    {Number.isFinite(startMs) ? (
+                      <div className="muted" style={{ fontSize: 11.5, marginTop: 2, fontVariantNumeric: "tabular-nums" }}>
+                        {fmtYMDHM(m.startedAt)} 开始 → {Number.isFinite(endMs)
+                          ? `${fmtMD(m.endedAt) === fmtMD(m.startedAt) ? "" : `${fmtMD(m.endedAt)} `}${hhmm(endMs)} 结束`
+                          : "进行中"}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : "—"}
+              </div>
+            </div>
             <div className="fld full">
               <div className="k">出席（{m.attendees?.length ?? m.attendeeCount ?? 0}）</div>
               <div className="row wrap" style={{ gap: 6, marginTop: 4 }}>
@@ -532,8 +847,13 @@ function SideCards({ m, companyOf, speakerN, qaMine, audioFrom, audioSec }) {
               <div className="vl" style={{ fontSize: 20, color: "var(--pri)" }}>{m.transcriptCount || 0}</div>
             </div>
             <div className="kpi" style={{ padding: "11px 12px", boxShadow: "none" }}>
-              <div className="lb">录音时长</div>
-              <div className="vl" style={{ fontSize: 20, color: "var(--cyan)" }}>{audioSec ? fmtDur(audioSec) : "—"}</div>
+              <div className="lb">录音</div>
+              <div className="vl" style={{ fontSize: 20, color: "var(--cyan)" }}>{shownSec ? fmtDur(shownSec) : "—"}</div>
+              {/* 段数是这场"开开关关"唯一的直白交代: 时长 12:34 既可能是整场一路, 也可能是
+                  五段拼的。前者不用打扰, 后者必须让人看见(与播放器下方「第 N 段」同一口径)。 */}
+              <div className="fo">
+                {audio.segN > 1 ? `共 ${audio.segN} 段` : audio.segN === 1 ? "1 段" : audioSec ? "处理中" : "无"}
+              </div>
             </div>
             <div className="kpi" style={{ padding: "11px 12px", boxShadow: "none" }}>
               <div className="lb">发言人</div>
@@ -544,11 +864,21 @@ function SideCards({ m, companyOf, speakerN, qaMine, audioFrom, audioSec }) {
               <div className="vl" style={{ fontSize: 20, color: "var(--green)" }}>{qaMine}</div>
             </div>
           </div>
-          {audioFrom > 1 ? (
-            <div className="snote" style={{ marginTop: 9 }}>
-              录音区间 {fmtDur(audioFrom)}–{fmtDur(audioFrom + audioSec)} · 覆盖会议 {coverPct}%
-            </div>
-          ) : !audioSec ? (
+          {audio.hasAudio ? (
+            audio.segN > 1 ? (
+              <div className="snote" style={{ marginTop: 9 }}>
+                分 {audio.segN} 段录制 · 覆盖会议 {coverPct}%，未录约 {fmtDur(audio.gapSec)}
+              </div>
+            ) : audio.firstFromSec > 60 ? (
+              <div className="snote" style={{ marginTop: 9 }}>
+                录音于会议第 {fmtDur(audio.firstFromSec)} 处开启 · 覆盖会议 {coverPct}%，此前内容仅存转写
+              </div>
+            ) : null
+          ) : audioSec > 0 ? (
+            /* 「有时长但没有可播文件」既不是"未开启录音"也不该被说成有录音 —— 收尾中的那
+               一阵子(状态已 completed 之外)如实说"处理中", 别拿一句会被拿去对质的话充数。 */
+            <div className="snote" style={{ marginTop: 9 }}>录音处理中，尚未落定成可回听的文件。</div>
+          ) : (m.transcriptCount || 0) > 0 ? (
             <div className="snote" style={{ marginTop: 9 }}>本会议无混音录音，仅逐路转写。</div>
           ) : null}
         </div>
@@ -564,27 +894,80 @@ function SideCards({ m, companyOf, speakerN, qaMine, audioFrom, audioSec }) {
  * (startMs 本身就是墙上时间戳，见 core/transcript/playback.js 文件头的实测说明，
  * 所以点一句跳到录音的位置是按墙上时间换算的，不受这里显示成相对值的影响)。
  *
- * 高亮"正在播的那一句"要求把每条转写映射到播放器的全局轴上(见 PlayerCard 的拼接口径):
- * 逐条 findCoveringRecording + buildTimeline, 得到它落在第几段录音的哪一秒, 再叠上该段
- * 的全局起点。findActiveIndex 取"最后一条 t0 <= 当前秒", 句间静音时保持上一条高亮。
+ * 高亮"正在播的那一句"要求把每条转写映射到播放器的轴上。轴就是**会议真实时间**
+ * (见 PlayerCard 文件头), 所以这里只需一件事: 那句话的墙上时刻相对 `axisOriginMs` 的偏移秒数,
+ * 再看它是否落在某一段录音的区间内(落在段间空档就是"这句没有声音")。
+ * 零点必须由上层同一个值传进来 —— 时间列与轴各算各的零点, 就是这次要修的"两把尺"毛病。
+ * findActiveIndex 取"最后一条 t0 <= 当前秒", 句间静音时保持上一条高亮。
+ *
+ * `canPlay=false` 时这一列是**点不动的**（PCM 只转写没开混音录音，或各段还没落定）。
+ * 工具栏那行提示与逐行 title 必须跟着改口：从前无论有没有录音都写着"点击任意一句跳到
+ * 录音对应位置"，而 jumpToRecording 在无音频时直接 return —— 挂一个必然落空的承诺，
+ * 比不写这句话更糟（本场纪要就是这种状态）。
  */
-function TranscriptTab({ tr, meetingId, minute, speakerN, spans, playT, onJump }) {
+function TranscriptTab({ tr, meetingId, minute, speakerN, spans, axisOriginMs, playT, playing, onJump, canPlay, audioPending }) {
   const [limit, setLimit] = useState(TRANSCRIPT_CHUNK);
+  // 自动跟随默认开; 用户往上翻着看时会被"下一句"拽回底部, 所以任何一次用户手动滚动就把它关掉。
+  const [follow, setFollow] = useState(true);
+  const activeRef = useRef(null);
+  const listRef = useRef(null);
   const segs = tr.segments;
-  const origin = Number(segs[0]?.startMs);
-  const recs = useMemo(() => spans.map((s) => s.rec), [spans]);
+  const origin = Number(axisOriginMs);
   const wantCues = playT != null && spans.length > 0;
+  /** 轴上某一秒有没有声音: 命中某一段的显示区间即可(区间已由墙上时间算好并削掉重叠) */
+  const coveredAt = useCallback((sec) => spans.some((s) => sec >= s.fromSec && sec < s.toSec), [spans]);
   const cues = useMemo(() => {
     if (!wantCues) return null;
     return segs.map((s) => {
-      const rec = findCoveringRecording(recs, Number(s.startMs));
-      if (!rec) return { t0: NaN, playable: false };
-      const span = spans.find((x) => x.rec.id === rec.id);
-      const cue = buildTimeline([s], rec).cues?.[0];
-      return cue?.playable && span ? { t0: span.from + cue.t0, playable: true } : { t0: NaN, playable: false };
+      const t0 = wallOffsetSec(Number(s.startMs), origin);
+      return Number.isFinite(t0) && coveredAt(t0) ? { t0, playable: true } : { t0: NaN, playable: false };
     });
-  }, [wantCues, segs, recs, spans]);
+  }, [wantCues, segs, origin, coveredAt]);
   const activeIdx = cues ? findActiveIndex(cues, playT) : -1;
+  // activeIdx 是**全量下标**; 列表按 limit 分页渲染, 越界的这一句压根没在屏上, 不能去找节点
+  const activeShown = activeIdx >= 0 && activeIdx < limit ? activeIdx : -1;
+  // 我们自己滚出来的 scroll 事件也会冒泡回来, 靠"有没有指针在动"区分太脆弱(惯性滚、键盘翻页都会),
+  // 所以每次程序滚动前开一个 700ms 的时间窗: 窗内的 scroll 不算用户翻页。
+  const autoUntilRef = useRef(0);
+
+  /** 滚到当前句: 用 "nearest" 只在它真的不在视口里时才动, 且只挪最小距离 —— 写 "center"
+   *  会变成每换一句就把整屏挪一次, 读起来像有人在抢你的滚动条。 */
+  const scrollToActive = () => {
+    if (activeShown < 0) return;
+    autoUntilRef.current = Date.now() + 700;
+    activeRef.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  };
+
+  useEffect(() => {
+    if (follow) scrollToActive();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [follow, activeShown]);
+
+  // 列表是分页渲染的(默认 36 条起)。当前句走到没渲染的那一段时, 高亮和跟随会一起静默失效 ——
+  // 播到第 40 句却什么都不动, 比不跟随更让人以为是坏了。所以跟着播放把窗口撑过去。
+  // 只在 follow 开着时撑: 用户自己翻到别处了, 就没必要为一句看不见的正文加渲染量。
+  useEffect(() => {
+    if (!follow || activeIdx < limit) return;
+    setLimit((n) => Math.max(n + TRANSCRIPT_CHUNK, activeIdx + 1));
+  }, [follow, activeIdx, limit]);
+
+  // 用户手动滚动 = 他要看别处, 别再拽他回来(点某一句或点「跟随播放」即恢复跟随)。
+  // 依赖用 segs.length 而不是 activeShown: 滚动容器是稳定的那层 .card-bd, 没必要每换一句就
+  // 摘挂一次监听; 但它必须等列表真的渲染出来(loading 期 .tr-list 还不存在)才挂得上。
+  useEffect(() => {
+    if (!follow) return undefined;
+    const scroller = listRef.current?.closest(".card-bd");
+    if (!scroller) return undefined;
+    const stop = () => { if (Date.now() > autoUntilRef.current) setFollow(false); };
+    scroller.addEventListener("wheel", stop, { passive: true });
+    scroller.addEventListener("touchmove", stop, { passive: true });
+    scroller.addEventListener("keydown", stop);
+    return () => {
+      scroller.removeEventListener("wheel", stop);
+      scroller.removeEventListener("touchmove", stop);
+      scroller.removeEventListener("keydown", stop);
+    };
+  }, [follow, segs.length]);
 
   const doExport = async () => {
     try {
@@ -605,11 +988,26 @@ function TranscriptTab({ tr, meetingId, minute, speakerN, spans, playT, onJump }
   const shown = segs.slice(0, limit);
   return (
     <>
-      <div className="row" style={{ gap: 9, marginBottom: 9, flexWrap: "wrap" }}>
+      {/* tr-bar: 卡体滚动时这条工具栏置顶悬浮(样式见 detail.css), 长转写里滚到中部也能
+          随时导出/切筛选, 不用先滚回顶部 */}
+      <div className="row tr-bar" style={{ gap: 9, flexWrap: "wrap" }}>
         <span className="pill"><Icon name="mic" />双模型转写 · paraformer / SenseVoice 热切换</span>
         <span className="pill">声纹归属 {speakerN} 人</span>
         <span className="sp" />
-        <span className="muted" style={{ fontSize: "11.8px" }}>点击任意一句跳到录音对应位置</span>
+        {/* 跟随开关: 用户手动往上翻就会被自动关掉(见上面的 scroll 监听), 但没有开关的话他就
+            只能靠"重新点一句"找回跟随 —— 而且他根本不知道发生了什么。开始播之后才出现。 */}
+        {canPlay && playT != null ? (
+          <span
+            className={`pill follow${follow ? " on" : ""}`}
+            onClick={() => setFollow((v) => !v)}
+            title={follow ? "列表跟着播放自动滚动；点一下关掉，你就能自己翻" : "自动跟随已暂停；点一下回到当前句"}
+          >
+            <Icon name="arrow" />跟随播放
+          </span>
+        ) : null}
+        <span className="muted" style={{ fontSize: "11.8px" }}>
+          {canPlay ? "点击任意一句跳到录音对应位置" : audioPending ? "录音处理中，暂不可回听" : "本会议无混音录音，逐句不可回听"}
+        </span>
         <Button
           type="link"
           style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "2px 10px", background: "rgba(28,82,222,.06)" }}
@@ -618,21 +1016,33 @@ function TranscriptTab({ tr, meetingId, minute, speakerN, spans, playT, onJump }
           <Icon name="out" />导出 txt
         </Button>
       </div>
-      <div className="tr-list">
+      <div className="tr-list" ref={listRef}>
         {shown.map((s, i) => {
           const who = speakerOf(s);
           const wallMs = Number(s.startMs);
+          const wall = `墙上时刻 ${Number.isFinite(wallMs) ? hhmm(wallMs) : "未知"}`;
           return (
             <div
               key={s.id ?? `${i}-${s.startMs}`}
-              className={`tr-i${i === activeIdx ? " on" : ""}`}
-              title={`跳到录音对应位置 · 墙上时刻 ${Number.isFinite(wallMs) ? hhmm(wallMs) : "未知"}`}
-              onClick={() => onJump(s)}
+              ref={i === activeShown ? activeRef : null}
+              className={`tr-i${canPlay ? "" : " no-jump"}${i === activeIdx ? " on" : ""}`}
+              title={canPlay ? `跳到录音对应位置 · ${wall}` : `${wall} · 无可回听录音`}
+              onClick={canPlay ? () => { setFollow(true); onJump(s); } : undefined}
             >
               <span className="tr-t">{Number.isFinite(wallMs) ? clockOf(wallMs - origin) : "—"}</span>
               <span className="tr-sp"><Avatar name={who} size={20} /></span>
               <div style={{ flex: 1, minWidth: 0 }}>
-                <div className="tr-nm">{who}</div>
+                <div className="tr-nm">
+                  {who}
+                  {/* 三根竖条 = 这一句正在播。它放在发言人那一列(名字长短都会换行留不住位置),
+                      暂停时靠 animation-play-state 冻在原样而不是删掉 —— 删了会让人以为
+                      "当前句的标记没了=是不是播完了"。 */}
+                  {i === activeIdx && canPlay ? (
+                    <i className={`tr-eq${playing ? " go" : ""}`} aria-hidden>
+                      <i /><i /><i />
+                    </i>
+                  ) : null}
+                </div>
                 <div className="tr-x">{String(s.text ?? "").replace(/[【】]/g, "")}</div>
               </div>
             </div>
@@ -654,17 +1064,20 @@ function TranscriptTab({ tr, meetingId, minute, speakerN, spans, playT, onJump }
 }
 
 /**
- * 问答留档页签(原型第 1535-1557 行)。
+ * 「问答记录」页签(原型第 1535-1557 行) —— 只回看, 不在这里起流。
  *
- * 面板只负责"回看": 每一条 .qa-i 悬停给出当时的 AI 回答快照与依据编号, 底部的输入框
- * 是**离开本页**的入口 —— 按原型的 askInline 把问题交给 AI 跨纪要检索页并自动发送
- * (带本篇档案号做聚焦, 等价于原型的 AI_FOCUS; 平台侧的流式问答与发言人过滤在那一页)。
- * 这里不再就地起流: 原型详情页没有"当场回答"这件事, 两套问答入口只会让同一句话有两种答法。
+ * 每一条 .qa-i 悬停给出当时的 AI 回答快照与依据编号。底部那个输入框是**离开本页**的入口
+ * (按原型的 askInline 把问题交给 AI 跨纪要检索页并自动发送, 带本篇档案号做聚焦), 且只在
+ * AI_SEARCH_ENABLED 时出现 —— 那一页当前是关着的, 所以线上看不到这一行。
+ *
+ * 早期这里写过"不再就地起流: 两套问答入口会让同一句话有两种答法"。那个前提在 /ai 关闭后
+ * 已不成立, 当场提问于是挪进了独立的「提问」页签(见 AskTab), 两页的分工变成清楚的
+ * "已入库的记录 / 现在问的会话", 不再是两个都能问的重复入口。
  *
  * 清单由上层取(见 MinuteDetailPage 里 qaHist 那段): 页签徽标与右侧「我的问答」两个数字
  * 都要用它, 放在本页里就得为了一个数字把整张列表再拉一遍。
  */
-function QaTab({ items, loading, error, onRetry, me, refs, onAsk }) {
+function QaTab({ items, loading, error, onRetry, me, refs, onAsk, canAsk }) {
   const [q, setQ] = useState("");
 
   const submit = () => {
@@ -676,12 +1089,20 @@ function QaTab({ items, loading, error, onRetry, me, refs, onAsk }) {
   return (
     <div style={{ flex: 1, display: "flex", flexDirection: "column", minHeight: 420 }}>
       <div style={{ flex: 1 }}>
-        {loading && !items.length ? <Loading text="读取问答留档…" /> : error ? (
-          <Failed error={error} onRetry={onRetry} text="问答留档加载失败" />
+        {loading && !items.length ? <Loading text="读取问答记录…" /> : error ? (
+          <Failed error={error} onRetry={onRetry} text="问答记录加载失败" />
         ) : items.length ? items.map((t) => {
           const when = fmtYMDHM(t.createdAt);
           const answer = String(t.answer ?? "").trim();
           const who = t.actorKnown ? (t.actor === me ? "我" : t.actor) : "未验签";
+          /* 浮层交给 antd Popover(portal 到 body), 不再是 .qa-i 内的 position:absolute:
+             页签卡体是"定高 + 卡内滚"(见 detail.css), 绝对定位的浮层会被裁在滚动容器下沿、
+             也压不住右侧卡片; portal 出去才在最顶层。root 上必须带 plf —— 弹层在 .plf 子树
+             之外, 不带就丢了设计令牌与 platform.css 里那些 .plf .qa-pop-* 规则(同 ScopeChip)。
+             触发元素是「悬停查看当时的 AI 回答」那一小段文字, 不是整行: placement 是贴着
+             触发元素的右边缘弹的, 挂整行就等于弹到卡片右沿外(离提示语十万八千里), 挂在这段
+             文字上才是"话音刚落就在旁边展开"。何况这句话本来就带虚线下划线 + cursor:pointer,
+             它自己就是那个 affordance。 */
           return (
             <div className="qa-i" key={t.id ?? t.question}>
               <div className="row" style={{ gap: 8, alignItems: "flex-start" }}>
@@ -689,40 +1110,277 @@ function QaTab({ items, loading, error, onRetry, me, refs, onAsk }) {
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ fontSize: 13, fontWeight: 500 }}>{t.question}</div>
                   <div className="muted" style={{ fontSize: "11.4px", marginTop: 3 }}>
-                    {who} 提问于 {when || "—"} · <span className="qa-hint">悬停查看当时的 AI 回答</span>
+                    {who} 提问于 {when || "—"} ·{" "}
+                    <Popover
+                      trigger={["hover"]}
+                      placement="rightTop"
+                      mouseLeaveDelay={0.12}
+                      classNames={{ root: `plf ${POPUP_CLASS} qa-pop` }}
+                      content={(
+                        <div className="qa-pop-bd">
+                          <div className="qa-pop-hd"><Icon name="ai" />AI 回答 · {when || "—"}</div>
+                          <div className="qa-pop-tx">{answer ? <Markdown md={answer} /> : "（该记录未存留回答快照）"}</div>
+                          <div className="qa-pop-ref">
+                            {refs.length ? (
+                              <>
+                                依据 {refs.length} 篇纪要：
+                                {refs.map((r, i) => (
+                                  <React.Fragment key={r}>{i ? "、" : ""}<span className="mono">{r}</span></React.Fragment>
+                                ))}
+                              </>
+                            ) : (
+                               /* 当场问答的依据是这一场的转写本身(服务端组上下文), 不是跨纪要
+                                  检索 —— 写死"依据 0 篇纪要"是句错话 */
+                               <>依据：本场会议转写</>
+                             )}
+                          </div>
+                        </div>
+                      )}
+                    >
+                      <span className="qa-hint">悬停查看当时的 AI 回答</span>
+                    </Popover>
                   </div>
-                </div>
-              </div>
-              <div className="qa-pop">
-                <div className="qa-pop-hd"><Icon name="ai" />AI 回答 · {when || "—"}</div>
-                <div className="qa-pop-tx">{answer ? <Markdown md={answer} /> : "（该记录未存留回答快照）"}</div>
-                <div className="qa-pop-ref">
-                  依据 {refs.length} 篇纪要：
-                  {refs.map((r, i) => (
-                    <React.Fragment key={r}>{i ? "、" : ""}<span className="mono">{r}</span></React.Fragment>
-                  ))}
                 </div>
               </div>
             </div>
           );
-        }) : <div className="empty">本篇还没有问答记录</div>}
+        }) : <div className="empty">你还没有在本篇提问的记录（问答按人隔离，看不到别人的）</div>}
       </div>
-      <div>
-        <div className="note" style={{ marginTop: 12 }}>
-          问答支持<b>按发言人过滤</b>（服务端参数，不写进提示词），且跨轮不沿用该过滤条件。
+      {/* 提问是跳到 AI 跨纪要检索去问的, 那一页未开放时这里一并收掉(见 routes.jsx 的
+          AI_SEARCH_ENABLED) —— 留一个点下去只会把自己弹回工作台的输入框, 比没有更迷惑。
+          上面的留档列表照旧展示: 历史问答是已经发生的事实, 不跟着入口一起消失。 */}
+      {canAsk ? (
+        <div>
+          <div className="note" style={{ marginTop: 12 }}>
+            问答支持<b>按发言人过滤</b>（服务端参数，不写进提示词），且跨轮不沿用该过滤条件。
+          </div>
+          <div className="row" style={{ marginTop: 12, gap: 9 }}>
+            <Input
+              placeholder="就本篇纪要提问，例如：客户要的样片节点是哪天？"
+              style={{ flex: 1, minWidth: 200 }}
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+              onPressEnter={submit}
+            />
+            <Button type="primary" onClick={submit}><Icon name="send" />提问</Button>
+          </div>
         </div>
-        <div className="row" style={{ marginTop: 12, gap: 9 }}>
-          <Input
-            placeholder="就本篇纪要提问，例如：客户要的样片节点是哪天？"
-            style={{ flex: 1, minWidth: 200 }}
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-            onPressEnter={submit}
-          />
-          <Button type="primary" onClick={submit}><Icon name="send" />提问</Button>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * 「聊天」页签 —— 会中「聊天」面板那批消息的留档回看, **只读**。
+ *
+ * 只读是有意的: 消息在会中经 LiveKit DataChannel 实时广播, 落库(/api/chat)只是旁路抄一份;
+ * 散场之后再往里写一条不是"补记录", 是伪造当时的聊天记录。
+ *
+ * 归属沿用问答记录的口径: actor 是服务端从 join token 验签出来的身份, 与右侧「出席」同一个
+ * 命名空间, 所以能直接和 me 比出"我"。验签失败时 actor 可能是 null(聊天是人人高频的动作,
+ * token 过期窗口内的消息照常存档、只是 ActorKnown=0), 那种标"未验签"而不是编个名字。
+ * 头像取色按 actor 原文走(不用展示名): 同一个人的"我"和"魏楚洁"两种写法该是同一个颜色。
+ */
+function ChatTab({ items, loading, error, onRetry, me }) {
+  if (loading && !items.length) return <Loading text="读取聊天记录…" />;
+  if (error) return <Failed error={error} onRetry={onRetry} text="聊天记录加载失败" />;
+  if (!items.length) return <div className="empty">这场会议没有人发过聊天消息</div>;
+  return (
+    <div>
+      <div className="note">
+        会中「聊天」面板的留档，共 <b>{items.length}</b> 条 · 只读回看，不能事后补写
+      </div>
+      {items.map((c, i) => {
+        const known = Boolean(c.actorKnown && c.actor);
+        const who = known ? (c.actor === me ? "我" : c.actor) : "未验签";
+        const when = fmtYMDHM(c.createdAt);
+        return (
+          <div className="qa-i" key={c.id ?? `${c.actor}-${c.createdAt}-${i}`}>
+            <div className="row" style={{ gap: 9, alignItems: "flex-start" }}>
+              <Avatar name={c.actor || "?"} size={22} title={who} />
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div className="muted" style={{ fontSize: "11.4px" }}>
+                  <span style={{ color: "var(--t1)", fontWeight: 500 }}>{who}</span>
+                  {when ? `　${when}` : ""}
+                </div>
+                {/* pre-wrap: 会中聊天里换行是常见输入(输入框是单行回车即发, 但粘贴会带进来) */}
+                <div style={{ marginTop: 3, fontSize: 13, lineHeight: 1.7, whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
+                  {c.text}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+/**
+ * 「提问」页签 —— 就着**这一场**当场提问、流式看答案。
+ *
+ * 交互与后端全部复用既有实现, 本页不重写一份(项目规则: 改问答交互只改 QaShared 一处):
+ *   · 输入卡/欢迎卡 = meeting/QaShared.jsx(会中面板与历史抽屉同款)
+ *   · 流式协议      = core/api/qa.js 的 askQaStream → /api/qa(上下文由 gateway 自组装,
+ *                     前端从不上传转写; 超长转写的 map-reduce 压缩也在服务端)
+ *   · 发言人候选    = 转写段(useTranscript 的 speakers), 它是服务端过滤参数而不是提示词
+ *
+ * 留档(persist)与它落在哪一栏:
+ * 问出的每一轮都写进 MeetingQa, 于是它会出现在「问答记录」页签与右侧「我的问答」里 ——
+ * 这两处读的是 /api/qa-history, 而它按**验签身份**过滤(viewer 取自门户会话 Cookie)。
+ * 写侧过去只认 join token(入会凭证, 会后必然没有), 那样这里问出的记录会以"未验签"入库,
+ * 转头就被读侧的 actor 条件滤掉: 答是答出来了, 记录里却永远没有它。现已让 /api/qa 的
+ * actor 与读侧同口径补认门户身份(见 token-service 里 qaActor 那段)。
+ * 仍然存在的边界: 门户身份也拿不到时(直接开 URL、未从门户进来), 写入会归到"未验签"名下,
+ * 而「问答记录」本身也会因认不出你而 401 —— 那种情况下两栏都空, 不会只空一半。
+ *
+ * 为什么不看 AI_SEARCH_ENABLED: 那个开关管的是「AI 跨纪要检索」(/ai, 多条纪要一起召回)。
+ * 本页问的是单场转写, 走的是会中/历史那条老链路, 与它无关。早期版本这里写过
+ * "两套问答入口会让同一句话有两种答法"(见 QaTab 的注释), 那个前提在 /ai 关闭后已不成立
+ * —— 现在这是唯一的当场提问入口, 收掉它就等于本篇只能读、不能问。
+ */
+function AskTab({ meetingId, speakers, onPersisted }) {
+  // 本次会话问出的轮次。列表本身只活在本页签里(切页签不丢, 离开本页即弃),
+  // 但每一轮都已落库 —— 「问答记录」那边靠 onPersisted 重取一遍才看得到。
+  const [asked, setAsked] = useState([]);
+  // 在飞的一轮: 流式期间不进 asked, 否则每个 token 都要重渲染整个列表。
+  const [asking, setAsking] = useState(null);
+  const askingRef = useRef(null);
+  askingRef.current = asking;
+  const logRef = useRef(null);
+
+  useEffect(() => {
+    // 页签只藏不卸(见下方 Tabs 注释): 换一篇时必须清掉上一篇的会话, 否则答案会跟着人走。
+    setAsked([]);
+    setAsking(null);
+  }, [meetingId]);
+
+  /**
+   * 滚到最新一条。滚动层不是本屏的某个 div, 而是页签卡体 .card-bd —— detail.css 把整条
+   * 高度链上"唯一真正出滚动条的一层"就定在那里, 这里再开一个滚动容器就会变成"鼠标停在
+   * 列表上究竟滚哪一层"那种破事, 所以直接问最近的那一层要 scrollTop。
+   *
+   * 一律过一层 rAF: setState 之后 DOM 还没长出来, 同帧读 scrollHeight 量到的是旧高度,
+   * 于是"刚发出去的那条问题"停在视口外、要等下一个 token 才被顶进来看见。
+   * 流式期间每个 token 都滚一次, 合并到帧尾也刚好是一帧一次。
+   */
+  const scrollPending = useRef(false);
+  const toBottom = useCallback(() => {
+    if (scrollPending.current) return;
+    scrollPending.current = true;
+    requestAnimationFrame(() => {
+      scrollPending.current = false;
+      const el = logRef.current?.closest(".card-bd");
+      if (el) el.scrollTop = el.scrollHeight;
+    });
+  }, []);
+
+  const finish = useCallback((turn) => {
+    setAsked((prev) => [...prev, turn]);
+    setAsking(null); // 失败轮也并入列表: 留在 asking 里会让 busy 永远为真、输入框锁死
+    toBottom();
+  }, [toBottom]);
+
+  /**
+   * 让「问答记录」页签与右侧「我的问答」重取一次。
+   *
+   * 刻意延后 ~1s 而不是在 [DONE] 到的那一刻立刻刷: 服务端的落库(saveQa)是**旁路 fire-and-forget**
+   * —— 它排在流结束之前发起, 但不被等待(留档失败绝不能把用户已等了几十秒的答案扣回来)。
+   * 于是"流完了"并不等于"库里有了一行", 立刻重取有相当概率恰好读在写入之前, 表现为
+   * "刚问的那条不见了, 再过几秒自己冒出来"。宁可慢一拍, 也不要这种抖一下才有的数。
+   */
+  const refreshTimer = useRef(0);
+  useEffect(() => () => clearTimeout(refreshTimer.current), []);
+  const refreshed = useCallback(() => {
+    clearTimeout(refreshTimer.current);
+    refreshTimer.current = setTimeout(() => onPersisted?.(), 1000);
+  }, [onPersisted]);
+
+  const ask = useCallback(async (question, speaker = null) => {
+    const q = String(question ?? "").trim();
+    if (!q || askingRef.current || meetingId == null) return;
+    const base = {
+      id: `ask-${Date.now()}`, question: q, answer: "",
+      createdAt: new Date().toISOString(), speakerFilter: speaker ?? null,
+    };
+    setAsking({ ...base, pending: true, coverage: null });
+    toBottom();
+    let answer = "";
+    try {
+      const r = await askQaStream({ meetingId, question: q, speaker, persist: true }, {
+        onDelta: (d) => { answer += d; setAsking((cur) => (cur ? { ...cur, answer } : cur)); toBottom(); },
+        onCoverage: (c) => setAsking((cur) => (cur ? { ...cur, coverage: c } : cur)),
+      });
+      // errored=true 时 text 是服务端的错误文案(LLM 未配置 / 场次没有转写 / 上游 502),
+      // 必须标成失败态: 让它以正文铺开, 看起来就像助手在正经回答"LLM_API_KEY 未配置"。
+      finish({
+        ...base,
+        answer: r.text || "（没有返回内容）",
+        contextSegs: r.coverage?.coveredSegs ?? null,
+        truncated: !!r.coverage?.truncated,
+        failed: r.errored,
+      });
+      // 失败轮服务端不落库(saveQa 只在真正产出正文后调用), 因此也不去重取记录 ——
+      // 刷一次只会让人以为"这条应该在里面, 是不是丢了"。
+      if (!r.errored) refreshed();
+    } catch (e) {
+      finish({ ...base, answer: `网络错误：${e.message}`, failed: true });
+    }
+  }, [meetingId, toBottom, finish, refreshed]);
+
+  const busy = !!asking;
+  const turnNode = (it, isLive) => (
+    <div className="qa-turn" key={isLive ? "live" : it.id}>
+      <div className="muted ask-meta">
+        {isLive ? "刚刚" : fmtYMDHM(it.createdAt ?? new Date().toISOString())}
+        {it.speakerFilter ? ` · 仅 ${it.speakerFilter} 的发言` : ""}
+        {(isLive ? it.coverage?.coveredSegs : it.contextSegs)
+          ? ` · 基于 ${isLive ? it.coverage.coveredSegs : it.contextSegs} 条转写` : ""}
+      </div>
+      <div className="qa-msg qa-msg-user">
+        <div className="qa-bubble qa-bubble-user">
+          {it.speakerFilter && (
+            <span className="qa-tag" style={{ borderColor: avColor(it.speakerFilter) }}>🙋 {it.speakerFilter}</span>
+          )}
+          {it.question}
         </div>
+      </div>
+      <div className="qa-msg qa-msg-ai">
+        <div className="qa-bubble qa-bubble-ai">
+          {isLive && it.pending && !it.answer ? (
+            <span className="qa-thinking"><span className="qa-spinner" />思考中…</span>
+          ) : (
+            <>
+              <Markdown md={it.answer || (it.pending ? "思考中…" : "（空）")} />
+              {isLive && it.pending && <span className="qa-cursor" />}
+            </>
+          )}
+        </div>
+        {it.failed ? <div className="qa-coverage-note">回答失败，可换个提法重新提问。</div> : null}
+        {!isLive && !it.failed && it.truncated ? (
+          <div className="qa-coverage-note">本场材料超出上下文预算，已压缩后作答。</div>
+        ) : null}
       </div>
     </div>
+  );
+
+  return (
+    <>
+      <div className="qa-msgs ask-log" ref={logRef}>
+        {asked.length === 0 && !asking ? (
+          <QaWelcome />
+        ) : (
+          <>
+            {asked.map((it) => turnNode(it, false))}
+            {asking && turnNode(asking, true)}
+          </>
+        )}
+      </div>
+      <QaComposer speakers={speakers} busy={busy} onAsk={ask} />
+      <div className="snote" style={{ marginTop: 8 }}>
+        这里的每一轮都会存入「问答记录」，计入右侧「我的问答」；本页的会话列表在离开后不再保留，以「问答记录」为准。
+      </div>
+    </>
   );
 }
 
@@ -910,19 +1568,47 @@ function AttachmentSection({ code, minuteExists, canEdit, list, onChanged }) {
  */
 function BodyTab({
   m, canEdit, code, minuteExists, attachments, onChanged,
-  conflict, onSaveContent, onSaveKeywords, onKeyword,
+  conflict, onSaveContent, onSaveKeywords, onSaveBackground, onKeyword,
 }) {
   const docRef = useRef(null);
   const kwRef = useRef(null);
   const [bodyOn, setBodyOn] = useState(false);
   const [kwOn, setKwOn] = useState(false);
   const [kwText, setKwText] = useState("");
+  const [bgOn, setBgOn] = useState(false);
+  const [bgText, setBgText] = useState("");
 
   const gen = m.genStatus;
   const noContent = !m.content;
 
+  /**
+   * 取编辑框里的 HTML 并换算成正文白名单认识的形状。
+   *
+   * contentEditable 按回车造的是 <div>、Shift+回车造的是 <br>, 而服务端只放行
+   * p/h4/ul/li/strong/span.hl(见 token-service 的 sanitizeMinuteHtml) —— 清洗策略是
+   * "丢标签留内容", 不换算的话手工写的多段正文存完会并成一整段, 而且页面上看不出发生过什么。
+   * 空 <p> 由服务端那句"删空块"的正则收掉, 所以这里连续两个 br 也只是多空行, 不会留垃圾。
+   */
+  const docHtml = () => String(docRef.current?.innerHTML ?? "")
+    .replace(/<div\b/gi, "<p").replace(/<\/div>/gi, "</p>")
+    .replace(/<br\s*\/?>/gi, "</p><p>")
+    // execCommand('bold') 造的是 <b>, 白名单认的是 strong —— 同 div→p 的道理: 不换算
+    // 就是"页面上加粗了、保存后变回平文"。(<br>/<blockquote> 不会被这条误伤: b 后面
+    // 必须直接跟 > 或空格才替换)
+    .replace(/<b(\s[^>]*?)?>/gi, "<strong$1>").replace(/<\/b>/gi, "</strong>");
+
+  const startBody = () => {
+    setBodyOn(true);
+    // 空正文时框里只有占位文字, 不聚焦的话光标落在页面上、用户不知道该往哪打字
+    setTimeout(() => docRef.current?.focus(), 0);
+  };
+
   const saveBody = async () => {
-    const html = docRef.current?.innerHTML ?? "";
+    const html = docHtml();
+    if (!html.replace(/<[^>]*>/g, "").trim()) {
+      toast.warn("正文还是空的，没有提交");
+      return;
+    }
     if (await onSaveContent(html)) setBodyOn(false);
   };
 
@@ -938,54 +1624,117 @@ function BodyTab({
     if (await onSaveKeywords(list)) setKwOn(false);
   };
 
+  const startBg = () => {
+    setBgText(m.background ?? "");
+    setBgOn(true);
+  };
+
+  // 清空也算一次有效修订(背景本就可能填错), 提交 null 由服务端落回空
+  const saveBg = async () => {
+    if (await onSaveBackground(bgText ?? "")) setBgOn(false);
+  };
+
+  // ---- 编辑态工具栏 ----
+  // 命令集刻意对齐服务端白名单(见 token-service 的 sanitizeMinuteHtml): 工具栏只放
+  // "存得下来"的格式, 不做斜体/颜色/字体 —— 那些洗一遍就没了, 比没有按钮更糟。
+  // 工具栏按钮的 mousedown 统一 preventDefault(见 JSX): 否则按钮抢走焦点、
+  // 选区塌缩, execCommand 会作用不到用户刚选中的那几个字。
+  const exec = (cmd, arg) => {
+    docRef.current?.focus();
+    document.execCommand(cmd, false, arg);
+  };
+
+  /** 用 span.fs-lg / fs-sm 包住选区: 字号没有白名单标签可映射, 只能走 class 通道 */
+  const wrapSel = (cls) => {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      toast.warn("先选中要改字号的文字，再点这个按钮");
+      return;
+    }
+    const box = document.createElement("div");
+    box.appendChild(sel.getRangeAt(0).cloneContents());
+    // 保留选区里已有的 strong 等行内格式, 所以塞的是克隆出的 HTML 而不是纯文本
+    exec("insertHTML", `<span class="${cls}">${box.innerHTML}</span>`);
+  };
+
+  // 没有 AI 正文时框里那句话: 说清"为什么空"，同时给出下一步(手写)——正文框本身始终保留，
+  // 见下面 .doc 的两个分支。
+  const voidHint = gen === "running" || gen === "pending"
+    ? "正文还在生成中，散会后由 AI 自动出稿，稍后刷新即可；也可以点右上「修改」先手写。"
+    : gen === "failed"
+      ? `正文生成失败：${m.genError || "未知原因"}。可以点右上「修改」直接手写正文。`
+      : "这篇还没有正文，点右上「修改」可直接手写。";
+
   return (
     <>
-      {m.background ? (
+      {(m.background || canEdit) ? (
         <>
-          <div className="sec-t">会议背景</div>
-          <div style={{ fontSize: "13.2px", color: "#26303f", lineHeight: 1.8, marginBottom: 14 }}>{m.background}</div>
+          <div className="sec-t">
+            会议背景
+            {canEdit ? (
+              <Button type="link" onClick={() => (bgOn ? saveBg() : startBg())}>
+                {bgOn ? <><Icon name="check" />保存</> : "修改"}
+              </Button>
+            ) : null}
+          </div>
+          {bgOn ? (
+            <Input.TextArea
+              autoFocus
+              value={bgText}
+              onChange={(e) => setBgText(e.target.value)}
+              rows={3}
+              maxLength={1000}
+              placeholder="本场会议的背景，建议两句话以内"
+              style={{ marginBottom: 14 }}
+            />
+          ) : m.background ? (
+            <div style={{ fontSize: "13.2px", color: "#26303f", lineHeight: 1.8, marginBottom: 14 }}>{m.background}</div>
+          ) : (
+            <div className="snote" style={{ marginBottom: 14 }}>还没有填写背景，点右上「修改」可补写。</div>
+          )}
         </>
       ) : null}
 
       <div className="sec-t">
         会议纪要正文
-        {canEdit && !noContent ? (
-          <Button type="link" onClick={() => (bodyOn ? saveBody() : setBodyOn(true))}>
+        {canEdit ? (
+          <Button type="link" onClick={() => (bodyOn ? saveBody() : startBody())}>
             {bodyOn ? <><Icon name="check" />保存</> : "修改"}
           </Button>
         ) : null}
       </div>
 
-      {bodyOn ? (
-        <div className="note note-warn" style={{ marginBottom: 9 }}>
-          正文是 <b>受限 HTML</b>：服务端只放行 <span className="mono">p / h4 / ul / li / strong / span.hl</span>，
-          其余标签与属性在保存时被丢弃。
-        </div>
-      ) : null}
       {conflict ? (
         <div className="note note-warn" style={{ marginBottom: 9 }}>{conflict}</div>
       ) : null}
-
-      {noContent ? (
-        <div className="state-box">
-          {gen === "running" || gen === "pending"
-            ? "正文还在生成中，散会后由 AI 自动出稿，稍后刷新即可。"
-            : (gen === "failed"
-              ? `正文生成失败：${m.genError || "未知原因"}。可用「重新生成」再试一次。`
-              : "这篇还没有正文。")}
+      {bodyOn ? (
+        <div className="doc-tools" onMouseDown={(e) => e.preventDefault()}>
+          <button type="button" onClick={() => exec("bold")} title="粗体（作用于选中文字或光标处新输入的文字）"><b>B</b></button>
+          <button type="button" onClick={() => exec("formatBlock", "h4")} title="把当前行变成小标题">小标题</button>
+          <button type="button" onClick={() => exec("formatBlock", "p")} title="把当前行恢复为正文段落">正文</button>
+          <button type="button" onClick={() => exec("insertUnorderedList")} title="项目符号列表（再点一次取消）">• 列表</button>
+          <span className="dt-sep" />
+          <button type="button" onClick={() => wrapSel("fs-lg")} title="选中文字后加大字号">A+</button>
+          <button type="button" onClick={() => wrapSel("fs-sm")} title="选中文字后减小字号">A-</button>
         </div>
+      ) : null}
+
+      {noContent && !bodyOn ? (
+        <div className="doc doc-void"><p className="doc-hint">{voidHint}</p></div>
       ) : (
         // 信任边界在服务端: 落库前必过 sanitizeMinuteHtml(白名单 p/h4/ul/li/strong/span.hl，
         // 属性一律丢，注释与 CDATA 先整段删)，AI 生成与人工修订两条路径共用同一份实现。
         // 前端刻意不做二次清洗: 再洗一遍就是第二套口径, 两边规则一旦漂开, 症状是
         // "服务端认为合法的排版在页面上凭空消失", 而没人能从报错里看出是这个原因。
+        // (docHtml() 把 contentEditable 造的 div/br 换成 p, 那是"喂给白名单的形状", 不是清洗)
         <div
-          className="doc"
+          className={`doc${noContent ? " doc-void" : ""}`}
           id="docBody"
           ref={docRef}
+          data-ph={noContent ? voidHint : undefined}
           contentEditable={bodyOn || undefined}
           suppressContentEditableWarning
-          dangerouslySetInnerHTML={{ __html: m.content }}
+          dangerouslySetInnerHTML={{ __html: m.content ?? "" }}
         />
       )}
       <div className="snote" style={{ marginTop: 10 }}>
@@ -1067,51 +1816,101 @@ export default function MinuteDetailPage() {
   const [regen, setRegen] = useState({ busy: false, tries: 0, exhausted: false });
   const [playT, setPlayT] = useState(null);  // 播放器当前秒(只在转写页签可见时上报)
   const [seek, setSeek] = useState(null);    // { sec, nonce }
+  // 最后一次听到的播放位置。切走转写页签时 playT 会清成 null 少一半重渲染(每 ~250ms 一次
+  // setState 会重绘两三百行转写), 但位置本身得留着 —— 在别的页签里按下播放时靠它补回,
+  // 切回转写那一屏高亮才是立刻在的, 不用等下一次 timeupdate。
+  const lastTRef = useRef(null);
+  // 是否在播由 PlayerCard 上报: <audio> 只在它手里, 而"在播"要点亮两处(当前句的竖条、页签上的
+  // 圆点), 那两处都在别的子树里。
+  const [playing, setPlaying] = useState(false);
+  /** recId -> <audio> 实测秒数: 各段真实长度回传后重算轴(见下方轴构造) */
+  const [measuredDur, setMeasuredDur] = useState({});
   const aliveRef = useRef(true);
   useEffect(() => () => { aliveRef.current = false; }, []);
 
-  // 兜底引用要稳定: 直接在渲染里写 `|| []` 会让下面 spans 的 memo 每次渲染都重算
+  // 兜底引用要稳定: 直接在渲染里写 `|| []` 会让下面轴构造的 memo 每次渲染都重算
   const recSrc = m?.recordings;
   const recordings = useMemo(() => (Array.isArray(recSrc) ? recSrc : []), [recSrc]);
-  // 可播段拼成的全局时间轴(见 PlayerCard 文件头): 无 filePath 的段(未录完/上锁)自然被滤掉
-  const { spans, tot } = useMemo(() => {
-    let acc = 0;
-    const list = recordings.filter((r) => r.filePath).map((rec) => {
-      const dur = Number(rec.durationMs) > 0 ? Number(rec.durationMs) / 1000 : 0;
-      const from = acc;
-      acc += dur;
-      return { rec, from, dur };
-    });
-    return { spans: list, tot: acc > 0 ? acc : (Number(m?.audioSec) || 0) };
-  }, [recordings, m?.audioSec]);
+  /** 服务端算的各段时长之和(列表派生列)。轴上用的是实测/库值逐段算出的 coveredSec,
+   *  两者只在"一段都还没落定成文件"时才有分工: 那时轴是空的, 只有这个数还能说话。 */
   const audioSec = Number(m?.audioSec) || 0;
-  const hasAudio = spans.length > 0;
-  const audioFrom = hasAudio ? audioFromOf(m?.startedAt, spans[0].rec.startedAt) : 0;
 
   // 页签只藏不卸(见下方渲染), 转写取数也必须跟着"打开过"而不是"当前在看": 从别的页签
   // 切回来时不该再等一次网络, 而没打开过就不该发请求(正文上锁时更是根本不该拉转写)。
-  const needTr = !masked && seen.has("trans");
+  // 「提问」页签也在意这份数据: 斜杠菜单里的发言人必须是**真的发过言**的人, 而发言人
+  // 只能从转写段里取(见 useTranscript 头) —— 拿门单当名单会问出空答案。
+  const needTr = !masked && (seen.has("trans") || seen.has("ask"));
   const tr = useTranscript(m?.meetingId, { all: true, enabled: needTr });
   // 优先服务端算好的 speakerCount(全量口径); 转写拉回来后在没有该字段时才退回本地人数
   const speakerN = Number(m?.speakerCount) || tr.speakers.length;
+
+  /**
+   * 播放轴 = 「会议真实时间」，与「转写原文」那一列同一把尺(见 PlayerCard 文件头)。
+   *
+   * 零点取**首句转写的墙上时刻**：时间列显示的就是"相对首句"的偏移，两者必须同一个零点，
+   * 否则"点一句 1:24 的话、播放器显示 0:58"这个 bug 只是换了个地方。转写还没加载(默认停在
+   * 纪要正文页签)时退回会议开始时间 —— 实测首句与会议开始只相差几十毫秒(见 playback.js 头)。
+   */
+  const axisOriginMs = useMemo(() => {
+    const first = Number(tr.segments?.[0]?.startMs);
+    if (Number.isFinite(first) && first > 0) return first;
+    const meet = toMs(m?.startedAt);
+    if (Number.isFinite(meet)) return meet;
+    const firstRec = recordings.find((r) => Number.isFinite(toMs(r?.startedAt)));
+    return firstRec ? toMs(firstRec.startedAt) : NaN;
+  }, [tr.segments, m?.startedAt, recordings]);
+
+  /**
+   * 可播段先过滤再交给轴(上锁 meta 态与未落定段都没有文件, 自然被滤掉)。
+   * `measuredDur` 是播放器从 <audio> 实测到的各段真实秒数: 轴先用库里 durationMs 画出来,
+   * 元数据到位后逐段校正 —— 段多时这个校正决定"最后一段有没有被画短一截"。
+   */
+  const { spans, coveredSec, totalSec: tot, gapSec } = useMemo(() => buildPlaybackAxis(
+    recordings.filter(isPlayable),
+    {
+      originMs: axisOriginMs,
+      totalSec: meetingSpanSec(m, tr.segments, axisOriginMs),
+      durations: measuredDur,
+    },
+  ), [recordings, axisOriginMs, m, tr.segments, measuredDur]);
+  const hasAudio = spans.length > 0;
+  /** 侧栏那张卡吃的摘要: 与主区播放器同一个来源, 不再各自判一遍(见 SideCards 注释) */
+  const audioState = {
+    hasAudio,
+    segN: spans.length,
+    coveredSec,
+    totalSec: tot,
+    gapSec,
+    firstFromSec: spans[0]?.fromSec ?? 0,
+  };
 
   /**
    * 问答留档清单在**页级**取, 不在页签里取。
    *
    * 原因不是性能: 右侧那张卡的 kpi 叫「我的问答」, 而服务端详情给的 qaCount 是**这一场
    * 全部人**的问答条数(sqlServerStore.minuteDerivedCols 里那条 COUNT 没有按 Actor 过滤)。
-   * 拿它填「我的问答」就是句假话 —— 只有把清单本身拉下来按验签身份数一遍才是对的数。
-   * 上锁态(masked)不去拉: /api/qa-history 走的是"能看到转写的人就能看到它的衍生"那套
-   * 口径, 平台这边替一个只该看见目录的人去试探它, 等于绕过刚判给他的可见性。
+   * 拿它填「我的问答」就是句假话 —— 只有把清单本身拉下来数一遍才是对的数。
+   * (2026-10-15 起 /api/qa-history 已按验签身份只返回本人提问, qaItems 即"我的"清单,
+   *  徽标与 kpi 同源; 上锁态(masked)不拉取的判断保持不变。)
    */
-  const qaMeetingId = masked ? null : (m?.meetingId ?? null);
+  const openMeetingId = masked ? null : (m?.meetingId ?? null);
   const qaHist = useResource(
-    () => (qaMeetingId ? getMeetingQa(qaMeetingId) : Promise.resolve({ items: [] })),
-    [qaMeetingId],
+    () => (openMeetingId ? getMeetingQa(openMeetingId) : Promise.resolve({ items: [] })),
+    [openMeetingId],
+  );
+  // 聊天留档同样在页级取: 只为页签上那个条数徽标, 与问答一个道理(藏在页签里取,
+  // 未点开的页签就永远显示不出"这场其实聊过 3 句")。
+  const chatHist = useResource(
+    () => (openMeetingId ? getMeetingChat(openMeetingId) : Promise.resolve({ items: [] })),
+    [openMeetingId],
   );
   const qaItems = useMemo(
     () => (Array.isArray(qaHist.data?.items) ? qaHist.data.items : []),
     [qaHist.data],
+  );
+  const chatItems = useMemo(
+    () => (Array.isArray(chatHist.data?.items) ? chatHist.data.items : []),
+    [chatHist.data],
   );
   // "我"只认服务端验签出来的身份(与 MeetingQa.Actor 同一个命名空间); 匿名提问不可归属
   const qaMine = qaItems.filter((t) => t.actorKnown && t.actor && t.actor === identity).length;
@@ -1182,6 +1981,22 @@ export default function MinuteDetailPage() {
       return true;
     } catch (e) {
       handleWriteError(e, "关键词保存失败");
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** 会议背景行内修订; 与正文一样是纯文本 PATCH, 不带动 ContentRev(口径同关键词) */
+  const saveBackground = async (text) => {
+    setBusy(true);
+    try {
+      await updateMinute(editableKey, { background: text.trim() || null });
+      toast.success("会议背景已更新");
+      res.reload();
+      return true;
+    } catch (e) {
+      handleWriteError(e, "背景保存失败");
       return false;
     } finally {
       setBusy(false);
@@ -1287,15 +2102,31 @@ export default function MinuteDetailPage() {
     else doRegenerate();
   };
 
-  /** 点一句转写 -> 播放器跳到那一句对应的录音位置(没有录音时按原型不响应, 不报错) */
+  /**
+   * 点一句转写 -> 播放器跳到那一刻。轴本身就是会议时间, 所以"那一行写着 1:24"与"播放器
+   * 显示 1:24"是同一个数, 不再需要任何段内/全局换算(那正是旧压平轴对不上的地方)。
+   *
+   * 没命中段落时分三种说法讲清"为什么没声音": 夹在两段之间(这场中途关过转文字)、早于第一段、
+   * 晚于最后一段。只回一句"不在时间区间内"等于让人自己拿计算器对段与段的边界。
+   */
   const jumpToRecording = (seg) => {
     if (!hasAudio) return;
-    const rec = findCoveringRecording(spans.map((s) => s.rec), Number(seg.startMs));
-    if (!rec) { toast.info("这句话不在任何一段已完成录音的时间区间内"); return; }
-    const cue = buildTimeline([seg], rec).cues?.[0];
-    const span = spans.find((s) => s.rec.id === rec.id);
-    if (!cue?.playable || !span) { toast.info("这句话落在录音窗口之外"); return; }
-    setSeek({ sec: span.from + cue.t0, nonce: Date.now() });
+    const g = wallOffsetSec(Number(seg.startMs), axisOriginMs);
+    if (!Number.isFinite(g)) { toast.info("这句话没有时间戳，无法定位到录音"); return; }
+    if (spans.some((s) => g >= s.fromSec && g < s.toSec)) {
+      setSeek({ sec: g, nonce: Date.now() });
+      return;
+    }
+    const nextI = spans.findIndex((s) => s.fromSec > g);
+    const prevI = spans.reduce((acc, s, i) => (s.toSec <= g ? i : acc), -1);
+    if (nextI < 0) {
+      toast.info(`这句话晚于第 ${spans.length} 段录音的结尾，那段没有录到声音`);
+      return;
+    }
+    toast.info(prevI >= 0
+      ? `第 ${prevI + 1} 段与第 ${nextI + 1} 段之间没有录音，已跳到第 ${nextI + 1} 段开头`
+      : `录音从会议第 ${fmtDur(spans[nextI].fromSec)} 才开始，已跳到第 ${nextI + 1} 段开头`);
+    setSeek({ sec: g, nonce: Date.now() });
   };
 
   if (res.loading && !res.data) {
@@ -1330,8 +2161,12 @@ export default function MinuteDetailPage() {
     );
   }
 
-  // 页签徽标是"这一屏能看到几条", 与右侧「我的问答」是两个口径(前者含他人的提问留档)
-  const counts = { trans: m.transcriptCount || 0, qa: qaItems.length };
+  // 页签徽标 = 「问答记录」这一屏实际列出的条数, 与右侧「我的问答」那个 kpi 同一个数、
+  // 同一个来源(不是两个口径): /api/qa-history 会把验签出来的 actor 带给 gateway 的 /qa,
+  // 返回的本就是"这一场里你提过的"。所以徽标不能改填服务端详情给的 qaCount —— 那个 COUNT
+  // 没有按 Actor 过滤(sqlServerStore.minuteDerivedCols), 填进来就变成一个比列表大的数,
+  // 而人点进去只会看到自己那几条, 差额看起来像"有几条被藏起来了"。
+  const counts = { trans: m.transcriptCount || 0, qa: qaItems.length, chat: chatItems.length };
   const canEdit = !masked && !denied;
   // 问答留档的"依据编号": 本平台的 MeetingQa 是按场次存的(一次提问只召回这一场),
   // 所以等价于原型 findRefs 的聚焦态 —— refs 恒等于本篇。未建档时没有档案号, 给会议号。
@@ -1364,6 +2199,7 @@ export default function MinuteDetailPage() {
         conflict={conflict}
         onSaveContent={saveContent}
         onSaveKeywords={saveKeywords}
+        onSaveBackground={saveBackground}
         onKeyword={(kw) => navigate(`${PLATFORM_PATHS.library}?${new URLSearchParams({ q: kw }).toString()}`)}
       />
     ),
@@ -1374,8 +2210,12 @@ export default function MinuteDetailPage() {
         minute={m}
         speakerN={speakerN}
         spans={spans}
+        axisOriginMs={axisOriginMs}
         playT={playT}
+        playing={playing}
         onJump={jumpToRecording}
+        canPlay={hasAudio}
+        audioPending={!hasAudio && audioSec > 0}
       />
     ),
     qa: (
@@ -1387,31 +2227,53 @@ export default function MinuteDetailPage() {
         me={identity}
         refs={qaRefs}
         onAsk={(q) => navigate(PLATFORM_PATHS.aiAsk(m.code ? [m.code] : [], q))}
+        canAsk={AI_SEARCH_ENABLED}
+      />
+    ),
+    ask: (
+      <AskTab
+        meetingId={m.meetingId}
+        speakers={tr.speakers}
+        // 问完一轮就把「问答记录」的清单重取一遍: 页签徽标与右侧「我的问答」都数这个,
+        // 不刷就成了"明明问了, 数字还是 0"。reload 保留旧数据只翻 loading, 不会闪空态。
+        onPersisted={qaHist.reload}
+      />
+    ),
+    chat: (
+      <ChatTab
+        items={chatItems}
+        loading={chatHist.loading}
+        error={chatHist.error}
+        onRetry={chatHist.reload}
+        me={identity}
       />
     ),
   };
 
   /** 页签条与内容区都交给 antd Tabs; activeKey/onChange 仍只认 URL 里的 ?tab=(见 useTabs) */
   const tabItems = TABS.map((t) => {
-    const stretch = t.k === "qa";
     return {
       key: t.k,
       label: (
         <>
           {t.n}
           {counts[t.k] != null ? <span className="c">{counts[t.k]}</span> : null}
+          {/* 录音还在播而这一屏看不见当前句 = 用户随时可能丢掉上下文; 页签上留个呼吸点,
+              切去「纪要正文」改字时也还看得见进度没停。 */}
+          {t.k === "trans" && playing ? <i className="tab-live" aria-hidden /> : null}
         </>
       ),
       // 刻意不给页签节点写行内 display: antd 靠 `.ant-tabs-content-hidden{display:none}`
       // 藏切走的面板, 行内样式会把它顶掉、让三个页签同时可见
-      ...(stretch ? { style: QA_PANE_STYLE } : null),
-      // 保持原有 DOM 层级: 卡体 .card-bd 包着页签容器 .tab-pane, 再是各页签内容。
-      // 正文/转写两屏的 .tab-pane 额外挂一个 .card-bd —— 原型这两个 panel 的根节点本身就是
-      // `<div class="card-bd">`(1495 / 1518 行), 于是内容离卡片左边是 18+16=34px;
-      // 问答那屏的根节点是个纯 flex 容器(1536 行), 不叠这 16px。
       children: (
-        <div className="card-bd" style={stretch ? QA_BD_STYLE : BD_STYLE}>
-          <div className={stretch ? "tab-pane" : "tab-pane card-bd"} style={stretch ? QA_FLEX_STYLE : undefined}>
+        <div className="card-bd" style={t.k === "trans" ? BD_STYLE_TRANS : BD_STYLE}>
+          {/* 保持原有 DOM 层级: 卡体 .card-bd 包着页签容器 .tab-pane, 再是各页签内容。
+              正文/转写两屏的 .tab-pane 额外挂一个 .card-bd —— 原型这两个 panel 的根节点本身就是
+              `<div class="card-bd">`(1495 / 1518 行), 于是内容离卡片左边是 18+16=34px。
+              问答两屏(留档 / 当场提问)的根节点是个纯 flex 容器(1536 行), 不叠这 16px, 改用
+              .pane-fill 把 detail.css 的高度链一路续到它身上(输入条才贴得到卡片下沿)。
+              卡片本身撑满剩余高度对各页签一致, 见 detail.css。 */}
+          <div className={FILL_PANES.has(t.k) ? "tab-pane pane-fill" : "tab-pane card-bd"}>
             {panes[t.k]}
           </div>
         </div>
@@ -1420,7 +2282,7 @@ export default function MinuteDetailPage() {
   });
 
   return (
-    <div className="page detail-page">
+    <div className="page detail-page page-fit">
       <HeadCard
         m={m}
         masked={masked}
@@ -1429,25 +2291,11 @@ export default function MinuteDetailPage() {
         onBack={() => navigate(PLATFORM_PATHS.library)}
       >
         {masked ? null : (
-          <>
-            {isHost ? (
-              <Button size="small" onClick={toggleRestricted} disabled={visBusy}>
-                <Icon name="lock" />{restricted ? "取消涉密" : "设为涉密"}
-              </Button>
-            ) : null}
-            {canEdit ? (
-              <>
-                {editing ? null : (
-                  <Button size="small" onClick={startEdit} title="修订会议信息与密级">
-                    <Icon name="doc" />修订
-                  </Button>
-                )}
-                <Button size="small" onClick={clickRegen} disabled={regen.busy} title="让 AI 按当前转写重出正文">
-                  <Icon name="ai" />{regen.busy ? `生成中（第 ${regen.tries} 次确认）` : "重新生成"}
-                </Button>
-              </>
-            ) : null}
-          </>
+          isHost ? (
+            <Button size="small" onClick={toggleRestricted} disabled={visBusy}>
+              <Icon name="lock" />{restricted ? "取消涉密" : "设为涉密"}
+            </Button>
+          ) : null
         )}
       </HeadCard>
 
@@ -1474,32 +2322,31 @@ export default function MinuteDetailPage() {
             <PlayerCard
               spans={spans}
               tot={tot}
-              speakerN={speakerN}
-              audioFrom={audioFrom}
+              coveredSec={coveredSec}
+              gapSec={gapSec}
               seek={seek}
               // 只在转写页签可见时上报播放进度: 每 ~250ms 一次 setState 会重渲染整页
-              // (含两三百行转写), 而高亮只有在那一屏才看得见。
-              onProgress={(t) => setPlayT(tab === "trans" ? t : null)}
+              // (含两三百行转写), 而高亮只有在那一屏才看得见。位置本身仍记进 lastTRef。
+              onProgress={(t) => { lastTRef.current = t; setPlayT(tab === "trans" ? t : null); }}
+              // 各段真实长度回传 → 重算轴。等值直接返回原对象, 省掉一次无谓的整页重渲染。
+              onMeasured={(id, sec) => setMeasuredDur((prev) => (prev[id] === sec ? prev : { ...prev, [id]: sec }))}
+              // 播放态要冒上来点亮两处: 当前句的竖条、页签上的小圆点。在别的页签时顺手把
+              // playT 补回来, 切回转写那一屏高亮才是立刻在的, 不用等下一次 timeupdate。
+              onPlaying={(v) => { setPlaying(v); if (v && tab !== "trans") setPlayT(lastTRef.current); }}
             />
           // 无录音引导条只在「确实没有录音」时出现(原型第 1479 行的条件是 !m.audioSec):
           // audioSec>0 但各段还没落定成可下载文件时宁可不给播放器, 也不能说"本会议未开启
-          // 录音" —— 那是句会被拿去对质的事实错误。
+          // 录音" —— 那是句会被拿去对质的事实错误(侧栏那句话说的是"处理中", 见 SideCards)。
           ) : (!audioSec && (m.transcriptCount || 0) > 0) ? (
             <NoRecordingCard />
           ) : null}
 
           <div className="grid g-2-1" style={{ alignItems: "stretch" }}>
-            <div className={`card${tab === "qa" ? " card-flex" : ""}`}>
+            {/* card-flex = 本页卡片撑满剩余高度的开关, 三个页签一律挂上(样式见 detail.css) */}
+            <div className="card card-flex">
               {/* 页签条与内容区都交给 antd Tabs: 未访问过不挂载, 访问过的切走只藏不卸 ——
-                  播放器在页签外面, 转写列表卸掉再装回来要重取一次全量、高亮位置也会丢。
-                  style/styles 两组行内值是为问答页签补的高度链(见 QA_TABS_STYLES 上方注释)。 */}
-              <Tabs
-                activeKey={tab}
-                onChange={goTab}
-                items={tabItems}
-                style={tab === "qa" ? { flex: 1, minHeight: 0 } : undefined}
-                styles={tab === "qa" ? QA_TABS_STYLES : undefined}
-              />
+                  播放器在页签外面, 转写列表卸掉再装回来要重取一次全量、高亮位置也会丢。 */}
+              <Tabs activeKey={tab} onChange={goTab} items={tabItems} />
             </div>
 
             <SideCards
@@ -1507,7 +2354,7 @@ export default function MinuteDetailPage() {
               companyOf={companyOf}
               speakerN={speakerN}
               qaMine={qaMine}
-              audioFrom={hasAudio ? audioFrom : 0}
+              audio={audioState}
               audioSec={audioSec}
             />
           </div>

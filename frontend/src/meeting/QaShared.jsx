@@ -225,67 +225,27 @@ export function QaComposer({ speakers = [], busy = false, onAsk, placeholder, qu
 }
 
 /**
- * 空态欢迎卡: 助手介绍 + 「总结会议」按钮 + 观点总结发言人 + 输入提示。
- * 空态下没有可回看的问答流, 用这张卡把"能做什么"一次讲清, 并给出最常用的一键总结。
+ * 空态问候卡: 一句居中大字 + 一行能力说明, 不带任何按钮。
  *
- * 四个文案位(intro/quick/speakerTips/hint)都可以被调用方换掉或关掉, 默认值就是
- * 会中/历史原来那段硬编码 —— 平台的「跨纪要检索」没有"本场会议", 拿同一张卡却挂着
- * "总结本次会议 / 观点总结"是错的, 但为它另画一张空态卡更是错的(两处实现必然漂移)。
+ * 这里原来挂着「为你推荐」一列(总结会议内容 / 观点总结选发言人 / 输入提示)。它们和下面的
+ * 输入卡是同一件事的两个入口: 那颗「📝 总结会议」chip 发的就是同一句话, 限定发言人统一走
+ * 输入 / + 胶囊(见 QaComposer 里"刻意不再逐个列出发言人"那段)。同一个动作摆两处, 只会让人
+ * 怀疑下面那颗 chip 是不是别的功能 —— 所以空态只负责"等你开口", 动作全交给输入卡。
+ *
+ * 两个文案位仍可由调用方盖掉(跨纪要问答没有"本场会议"这个前提), 但实现只有一份。
  *
  * @param {object} p
- * @param {number} [p.count]     本场转写条数(按钮副标)
- * @param {string[]} [p.speakers] 发过言的人(观点总结 chips; 空则显示"有人发言后")
- * @param {boolean} [p.busy]
- * @param {(question:string, speaker?:string|null)=>void} [p.onAsk]
- * @param {string} [p.intro]     首行介绍文案
- * @param {{label:string,sub?:string,question:string}|false|null} [p.quick] 一键提问按钮
- * @param {boolean} [p.speakerTips] 是否展示"观点总结"那一块(无发言人概念时关掉)
- * @param {string|false|null} [p.hint] 末行输入提示
+ * @param {string} [p.intro]     大字问候
+ * @param {string|false|null} [p.introSub] 问候下面那行能力说明
  */
 export function QaWelcome({
-  count = 0,
-  speakers = [],
-  busy = false,
-  onAsk,
-  intro = "👋 嗨，这里是会议AI，可以实时总结会议内容，回答各种会议相关问题",
-  quick,
-  speakerTips = true,
-  hint,
+  intro = "有什么我能帮你的吗？",
+  introSub = "这里是会议AI，可以实时总结会议内容，回答各种会议相关问题",
 }) {
-  const quickCard =
-    quick === undefined
-      ? { label: "📝 总结会议内容：快速回顾会议", sub: `基于本场会议 ${count} 条转写记录`, question: SUMMARIZE_QUESTION }
-      : quick;
-  const hintText =
-    hint === undefined ? "💬 也可以直接在下方输入问题，例如：这次会议决定了什么？" : hint;
-
   return (
     <div className="qa-welcome">
       <div className="qa-welcome-hi">{intro}</div>
-      {quickCard ? (
-        <button className="qa-quick" disabled={busy} onClick={() => onAsk?.(quickCard.question, null)}>
-          {quickCard.label}
-          {quickCard.sub ? <span className="qa-quick-sub">{quickCard.sub}</span> : null}
-        </button>
-      ) : null}
-      {speakerTips ? (
-        speakers.length > 0 ? (
-          <div className="qa-quick qa-quick-speakers">
-            🙋 观点总结：选择发言人，总结其观点与立场
-            <div className="qa-spk-row">
-              {speakers.map((s) => (
-                <button key={s} className="qa-spk-chip" disabled={busy} title={`总结 ${s} 的观点`}
-                  onClick={() => onAsk?.(`请只总结「${s}」在本次会议中的观点和立场。`, s)}>
-                  {s}
-                </button>
-              ))}
-            </div>
-          </div>
-        ) : (
-          <div className="qa-quick qa-quick-off">🙋 观点总结：有人发言后可总结其观点</div>
-        )
-      ) : null}
-      {hintText ? <div className="qa-quick qa-quick-off">{hintText}</div> : null}
+      {introSub ? <div className="qa-welcome-sub">{introSub}</div> : null}
     </div>
   );
 }
