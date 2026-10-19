@@ -30,6 +30,7 @@ import { MemoryTranscriptStore } from "./persistence/transcriptStore.js";
 import { SqlServerTranscriptStore } from "./persistence/sqlServerStore.js";
 import { createRollingSummary } from "./rollingSummary.js";
 import { createMinuteGenerate } from "./minuteGenerate.js";
+import { createRecordingFinalizer } from "./recordingFinalize.js";
 import { installShutdown, runSteps } from "../../../shared/shutdown.mjs";
 
 // 加载 .env(DB_* 等配置; 与 token-service 一致)
@@ -255,6 +256,18 @@ const minuteGenerate = createMinuteGenerate({
   scanOlderThanSec: MINUTE_GEN_SCAN_OLDER_THAN_SEC,
   maxAttempts: MINUTE_GEN_MAX_ATTEMPTS,
   concurrency: MINUTE_GEN_CONCURRENCY,
+});
+
+// ---- 散会收尾音频资产(见 recordingFinalize.js) ----
+// 与滚动摘要/正文生成同一个触发点(链路A 归零), 但出站对象是 egress-ctl 而非 token-service:
+// 要停的录制本就由 egress-ctl 维护。默认值与 token-service 的 EGRESS_CTL_HTTP 同口径,
+// 容器里由 compose 覆盖成 http://egress-ctl:18889。
+const EGRESS_CTL_HTTP = (process.env.EGRESS_CTL_HTTP ?? "http://localhost:18889").trim().replace(/\/$/, "");
+const recordingFinalize = createRecordingFinalizer({
+  egressCtlHttp: EGRESS_CTL_HTTP,
+  internalToken: INTERNAL_TOKEN,
+  // 宽限期结束时若链路A 又有连接了(刷新/重连), 这场会还在进行, 不能停录制
+  stillActive: (room) => roomALinks.has(room),
 });
 
 // ---- Phase 1-A: ASR Session Manager (链路A -> backend/asr-service) ----
@@ -1852,6 +1865,11 @@ wss.on("connection", (ws, req) => {
           roomLastEmptyAt.set(identity.room, Date.now());
           transcriptStore.endMeeting(identity.room);
           console.log(`[persist] meeting ended room=${identity.room}`);
+          // 音频资产收尾: 这一路录制(RoomCompositeEgress)绑在房间上, 而房间还要等
+          // empty_timeout 才销毁 —— 不在此刻主动停, 它就会被销毁动作中止、文件不落盘。
+          // 「结束全员会议」有 token-service 那份 stop-all 兜着, 而「主持人点结束会议/全员
+          // 关页面」这条最常见的路径后端收不到任何请求, 只有这里够得着(内含重连宽限期)。
+          recordingFinalize.onMeetingEnded(identity.room);
           // 收尾摘要: 把最后不足一个阈值的尾巴也摘掉(会议尾声往往正是敲定决议的段落)。
           // 刻意**只**挂在这里, 不挂到启动时的孤儿场次对账循环 —— 那会在进程一起来就为
           // 一堆陈年会议打 LLM, 既贵又像"没人碰它它自己动了"的诡异行为。
@@ -2012,6 +2030,10 @@ httpServer.listen(PORT, () => {
           // 对账结掉的场次同样是"散会", 不触发就会出现"客户端网络直接消失的那几场永远没有
           // 正文"。真正的重复投递由 in-flight 去重与下游 claim 兜住, 这里宁多勿漏。
           minuteGenerate.onMeetingEnded(m.roomName, m.id, "stale-reconcile");
+          // 同理收尾录制: 上面 `roomALinks.get(m.roomName) continue` 已经排除了"会还在开",
+          // 故这里不必再等宽限期, 直接发。漏掉的下场与 close 钩子那条一样 —— egress 被
+          // 房间销毁中止, 整场录音没了。
+          recordingFinalize.finalizeNow(m.roomName);
         }
       }
     } catch (e) {

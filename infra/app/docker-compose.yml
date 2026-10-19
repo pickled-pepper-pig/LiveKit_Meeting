@@ -160,18 +160,10 @@ services:
       # 刻意不写 depends_on: token-service: gateway：二者会成环(token-service 已依赖
       # gateway)，而摘要派单失败本就是可重试的(游标不动，下一轮转写再触发)。
       TOKEN_SERVICE_HTTP: http://token-service:18890
+      # 散会(链路A 归零)时由 gateway 通知 egress-ctl 停掉进行中的录制, 否则那路
+      # RoomCompositeEgress 会一直录到房间被 empty_timeout 销毁、文件不落盘(录音丢失)。
+      EGRESS_CTL_HTTP: http://egress-ctl:18889
       ROLLING_SUMMARY_EVERY_SEGS: ${ROLLING_SUMMARY_EVERY_SEGS:-150}
-    ports:
-      - "127.0.0.1:${GATEWAY_PUBLISH_PORT:-18882}:18882"
-    # ASR 不参与 depends_on: 模型冷启动要几十秒(首次还要下权重)，把整条链路押在它身上
-    # 会让"ASR 挂了"放大成"会议系统整体起不来"。网关本身有重连(见 asrSessionManager)。
-    healthcheck:
-      test: ["CMD", "node", "/healthcheck.mjs", "18882"]
-      interval: 15s
-      timeout: 5s
-      retries: 3
-      # 冷启动要连 SQL Server 并幂等建表，这段失败不算失败
-      start_period: 40s
       # 摘要**补偿扫描**: 散会后把摘失败的轮次捞回来。实时触发只挂在"新转写落库"上, 会一散
       # 那个动作就永远停了 —— 最后那轮要是失败(LLM 抖/429/进程重启), 游标卡死, 症状却在别处:
       # 那场会的问答安静地退化成"只有滚动摘要 + 最近 400 条", 答案照样给、措辞照样自信。
@@ -186,6 +178,17 @@ services:
       # 同一场连败几轮就暂停补偿(退避 5m→10m→20m, 一天后自动再试)。摘要没有人工入口,
       # 熔断不是"到此为止"而是"缓一缓"—— 见 /metrics 的 livekit_rolling_summary_capped_meetings。
       ROLLING_SUMMARY_MAX_ATTEMPTS: ${ROLLING_SUMMARY_MAX_ATTEMPTS:-3}
+    ports:
+      - "127.0.0.1:${GATEWAY_PUBLISH_PORT:-18882}:18882"
+    # ASR 不参与 depends_on: 模型冷启动要几十秒(首次还要下权重)，把整条链路押在它身上
+    # 会让"ASR 挂了"放大成"会议系统整体起不来"。网关本身有重连(见 asrSessionManager)。
+    healthcheck:
+      test: ["CMD", "node", "/healthcheck.mjs", "18882"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      # 冷启动要连 SQL Server 并幂等建表，这段失败不算失败
+      start_period: 40s
 
   egress-ctl:
     <<: *app-common
