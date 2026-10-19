@@ -2176,6 +2176,58 @@ export class SqlServerTranscriptStore {
   }
 
   /**
+   * 已结束、但滚动摘要还欠着一批转写的场次(补偿扫描用)。
+   *
+   * 为什么需要它: maybeFire 只挂在"新转写落库"这个动作上, 会一散落库就停了 —— 最后那轮
+   * 摘要要是失败(LLM 抖、网关 429、进程正好重启), 再没人回头看第二眼, 游标就永远停在那儿,
+   * 而问答只会**安静地**退化成"只看最近 400 条"。这里给那条死路补一个周期性入口。
+   *
+   * 判据不新增任何状态: 游标本来就是 MeetingRollingSummary 的 MAX(ToSegId)(见上面
+   * appendRollingSummary 的注释), 欠账 = "游标之后的链路A 条数", 一条 SELECT 算得出 ——
+   * 于是也就不存在"补偿队列与游标不一致"这种新故障面。
+   *
+   * 四条护栏都是在省钱: withinDays 只碰最近几天的会(没有它, 进程一启动就为库里几百场
+   * 陈年会议挨个打 LLM, 与启动对账刻意不触发摘要同一立场); minLag 让"只差几条尾巴"的会
+   * 不值得一次调用; olderThanSec 把刚散会的让给 flushMeeting; Status=ended 是与实时
+   * maybeFire 的**分界线** —— 两条路径按它划界, 永远不会抢同一场、也就不会插出重叠轮次。
+   *
+   * @returns {Promise<Array<{meetingId:number,room:string,coveredToSegId:number,pending:number}>|null>}
+   *   按欠账从多到少排(欠得最狠的那场也是问答失忆最严重的那场); 库不可用时回 null
+   */
+  async listMeetingsPendingSummary({ limit = 10, olderThanSec = 300, minLag = 50, withinDays = 7 } = {}) {
+    return this._run(async (pool) => {
+      const r = await pool
+        .request()
+        .input("limit", sql.Int, Math.min(100, Math.max(1, Math.trunc(Number(limit) || 10))))
+        .input("olderSec", sql.Int, Math.max(0, Math.trunc(Number(olderThanSec) || 0)))
+        .input("minLag", sql.Int, Math.max(1, Math.trunc(Number(minLag) || 50)))
+        .input("withinDays", sql.Int, Math.max(1, Math.trunc(Number(withinDays) || 7)))
+        .query(`
+          SELECT TOP (@limit) m.Id AS MeetingId, m.RoomName,
+                 ISNULL(c.CoveredTo, 0) AS CoveredTo, COUNT(s.Id) AS Pending
+            FROM dbo.${this._tbl('Meeting')} m
+            LEFT JOIN (SELECT MeetingId, MAX(ToSegId) AS CoveredTo
+                         FROM dbo.${this._tbl('MeetingRollingSummary')}
+                        GROUP BY MeetingId) c ON c.MeetingId = m.Id
+            LEFT JOIN dbo.${this._tbl('TranscriptSegment')} s
+                   ON s.MeetingId = m.Id AND s.Link = N'A' AND s.Id > ISNULL(c.CoveredTo, 0)
+           WHERE m.Status = N'ended'
+             AND m.EndedAt IS NOT NULL
+             AND m.EndedAt <  DATEADD(second, -@olderSec, SYSUTCDATETIME())
+             AND m.EndedAt >  DATEADD(day,    -@withinDays, SYSUTCDATETIME())
+           GROUP BY m.Id, m.RoomName, ISNULL(c.CoveredTo, 0)
+          HAVING COUNT(s.Id) >= @minLag
+           ORDER BY COUNT(s.Id) DESC;`);
+      return r.recordset.map((x) => ({
+        meetingId: Number(x.MeetingId),
+        room: String(x.RoomName ?? ""),
+        coveredToSegId: Number(x.CoveredTo),
+        pending: Number(x.Pending),
+      }));
+    }, null);
+  }
+
+  /**
    * 某场最早一条转写(链路A)的墙上时间; 无转写返回 null。
    * 问答的"覆盖范围"要写"本次答案自何时起", 而滚动摘要恒从第 0 条起连续推进,
    * 所以摘要覆盖区间的左端点 == 全场首条时间。有这个数就不必给摘要表另存时间列。
@@ -3574,6 +3626,9 @@ export class SqlServerTranscriptStore {
         // 失败原因截 500(列宽 512): 超长交给驱动会抛"字符串将被截断"而让整次回写失败,
         // 那等于把"为什么失败"这个唯一有用的信息一起丢掉, 而且失败会一直重试不成功。
         .input("err", sql.NVarChar(500), ok ? null : String(r.error ?? "生成失败(未提供原因)").slice(0, 500))
+        // 成功时的"留痕"(不是错误): 超长转写的降级稿用它记下缺口, 详情页据此提示可重新生成。
+        // 排在人工稿保护之后 —— 那种情况下落不下去的根本不是这次的稿子, 报"覆盖不全"是错的。
+        .input("note", sql.NVarChar(500), ok ? clip(r.note, 500) : null)
         .query(`
           UPDATE dbo.${this._tbl('Minute')}
              SET GenStatus   = CASE WHEN @ok = 1 THEN N'ready' ELSE N'failed' END,
@@ -3585,6 +3640,7 @@ export class SqlServerTranscriptStore {
                  Keywords      = CASE WHEN @ok = 1 AND ContentSource <> N'manual' THEN @kw     ELSE Keywords END,
                  GenError      = CASE WHEN @ok = 0 THEN @err
                                       WHEN ContentSource = N'manual' THEN N'kept-manual-content(人工稿未覆盖)'
+                                      WHEN @note IS NOT NULL THEN @note
                                       ELSE NULL END
            OUTPUT inserted.Code, inserted.GenStatus, inserted.ContentSource
            WHERE ${minuteKeyWhere()};`);

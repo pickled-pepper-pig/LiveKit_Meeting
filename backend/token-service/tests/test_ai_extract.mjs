@@ -1,4 +1,4 @@
-// aiExtract.js 纯函数回归(分块 / 抽取解析 / 预算分配 / 问答 prompt 覆盖范围)
+// aiExtract.js 纯函数回归(分块 / 块采样 / 抽取解析 / 预算分配 / 问答 prompt 覆盖范围)
 //
 // 为什么必须有这个文件: aiExtract.js 是"长会议失忆"改动里唯一"错了也看不出来"的部分
 // (见 docs/技术方案.md §11 4.4) —— 分块切在半句话中间、JSON 解析漏掉一条待办,
@@ -8,6 +8,7 @@
 // 依赖: 无(不碰网络/数据库, 与 test_meeting_ai.mjs 的 HTTP/SQL 段不同)
 import {
   buildChunks,
+  pickChunks,
   parseExtraction,
   planQaBudget,
   buildQaUserPrompt,
@@ -162,6 +163,47 @@ console.log("\n== formatLine / msOf: 时间口径与兜底 ==");
   ok("msOf 优先 ts", msOf({ ts: 5, startMs: 9 }) === 5);
   ok("msOf 缺字段按 0", msOf({}) === 0);
   ok("formatLine 缺 speaker 兜底 unknown", formatLine({ text: "hi" }).endsWith("unknown：hi"));
+}
+
+// ---------------- 6. pickChunks: 超长转写降级时的块采样 ----------------
+// 这个函数决定"降级稿到底看了哪些内容", 而它的产物是喂给模型的文本 —— 采错一块不会报错,
+// 只会让一份稿子看起来完整而实际上缺了某段。所以断言的重点不是"取了几块", 而是
+// **缺口有没有被如实算出来**(gaps 必须与 picked 互补, 且时间端点取自真实块边界)。
+console.log("\n== pickChunks: 均匀采样、首尾必取、gaps 与 picked 互补 ==");
+{
+  const mk = (n) => Array.from({ length: n }, (_, i) => ({
+    text: `块${i} 正文`, count: 10, fromMs: i * 60_000, toMs: i * 60_000 + 55_000,
+  }));
+
+  const noCut = pickChunks(mk(5), 12);
+  ok("块数不超上限时原样返回且无缺口", noCut.picked.length === 5 && noCut.gaps.length === 0);
+  ok("不降级时 pickedSegs = totalSegs", noCut.pickedSegs === 50 && noCut.totalSegs === 50);
+  ok("空输入不炸", pickChunks([], 6).picked.length === 0 && pickChunks(null, 6).picked.length === 0);
+
+  const s = pickChunks(mk(30), 6);
+  ok("采到上限块数", s.picked.length === 6);
+  ok("首块必取(开头定议题)", s.picked[0].fromMs === 0);
+  ok("末块必取(结论与分工几乎总在尾声)", s.picked[5].toMs === 29 * 60_000 + 55_000);
+  ok("picked 保持时间升序", s.picked.every((c, i) => i === 0 || c.fromMs > s.picked[i - 1].fromMs));
+  ok("段数自洽(picked + gaps = 全场)", s.pickedSegs + s.gaps.reduce((a, g) => a + g.count, 0) === s.totalSegs);
+  ok("gaps 是连续块区间而非逐块", s.gaps.length === 5 && s.gaps.every((g) => g.count > 0));
+  // 均匀性: 采样索引应大致等距(30 块取 6 -> 0,6,12,18,23/24,29)。取"相邻间隔极差 <=2"作判据:
+  // 既挡住"取前 6 块"那种退化, 也不把四舍五入的合法抖动写死成断言。
+  const idx = s.picked.map((c) => c.fromMs / 60_000);
+  const gapsBetween = idx.slice(1).map((v, i) => v - idx[i]);
+  ok("采样在时间上均匀(间隔极差 <=2)", Math.max(...gapsBetween) - Math.min(...gapsBetween) <= 2,
+    `间隔=${gapsBetween.join(",")}`);
+
+  const one = pickChunks(mk(30), 1);
+  ok("max=1 不除零且只取首块", one.picked.length === 1 && one.picked[0].fromMs === 0 && one.gaps.length === 1);
+  ok("max=1 时缺口覆盖其余全部", one.gaps[0].count === 290);
+  const zero = pickChunks(mk(4), 0);
+  ok("max 非法(0/负)按 1 块兜底而非取空", zero.picked.length === 1);
+
+  // 空白块被过滤: 否则会占掉一个采样名额却给模型一个字都没有
+  const dirty = mk(10).map((c, i) => (i === 3 ? { ...c, text: "   " } : c));
+  const d = pickChunks(dirty, 10);
+  ok("空白块不占名额", d.picked.length === 9 && d.totalSegs === 90);
 }
 
 console.log(`\n结果: ${pass} passed, ${fail} failed`);

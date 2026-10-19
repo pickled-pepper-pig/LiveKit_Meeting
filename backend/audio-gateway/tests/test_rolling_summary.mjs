@@ -1,11 +1,11 @@
-// rollingSummary.js 触发器逻辑回归(阈值 / 粗筛 / 并发 / 失败游标 / 收尾强制)
+// rollingSummary.js 触发器逻辑回归(阈值 / 粗筛 / 并发 / 失败游标 / 收尾强制 / 补偿扫描)
 //
 // 不 spawn 服务、不打外部 LLM: 触发器唯一的外部依赖是 token-service 的
 // /internal/summarize, 这里用 stub fetch 扮演。store 用内存假实现, 只暴露
-// getRollingSummary / countSegmentsAfter 两个触发器用到的接口。
+// getRollingSummary / countSegmentsAfter / listMeetingsPendingSummary 三个触发器用到的接口。
 //
-// 为什么值得有测试: 触发器写错的表现是"纪要静默缺内容"(该摘的没摘 / 并发摘重),
-// 界面上没有任何报错, 只会在事后发现决议少了 —— 与 docs/技术方案.md §11 4.4 同型。
+// 为什么值得有测试: 触发器写错的表现是"纪要静默缺内容"(该摘的没摘 / 并发摘重 /
+// 散后再也没人补), 界面上没有任何报错, 只会在事后发现决议少了 —— 与 docs/技术方案.md §11 4.4 同型。
 //
 // 用法: node backend/audio-gateway/tests/test_rolling_summary.mjs
 import { createRollingSummary } from "../src/rollingSummary.js";
@@ -23,17 +23,25 @@ function fakeStore() {
   let pending = 0;
   let view = null;
   let meeting = null;
+  let backlog = [];       // listMeetingsPendingSummary 的返回(补偿扫描的判据)
+  let backlogThrows = null;
   return {
     store: {
       async getRollingSummary(meetingId) { return view ? { ...view } : null; },
       async countSegmentsAfter(meetingId, afterSegId) { return pending; },
       async getMeeting(room) { return meeting; },
+      async listMeetingsPendingSummary() {
+        if (backlogThrows) throw backlogThrows;
+        return backlog;
+      },
     },
     setMeeting(m) { meeting = m; },
     setCovered(n) { covered = n; },
     getCovered() { return covered; },
     setPending(n) { pending = n; },
     setView(v) { view = v; },
+    setBacklog(rows) { backlog = rows; },
+    throwOnList(e) { backlogThrows = e; },
     // 模拟 /internal/summarize 成功后 gateway 回写: 游标推进到 coveredToSegId
     advance(toSegId, remaining) {
       covered = toSegId;
@@ -183,6 +191,196 @@ console.log("\n== 收尾强制: 不足阈值也摘掉剩下的 ==");
   await rs.flushMeeting("r");
   ok("force 时不足阈值也摘", called === 1 && f.getCovered() === 30, `called=${called}`);
   delete globalThis.fetch;
+}
+
+console.log("\n== 补偿扫描: 关闭 / 无能力 / 无欠账 / 查库异常 都安静跳过 ==");
+{
+  let calls = 0;
+  globalThis.fetch = async () => { calls += 1; return { ok: true, json: async () => ({}) }; };
+
+  // 功能关闭(tokenServiceHttp 为空): 连"扫过一次"都不该记
+  const off = fakeStore();
+  off.setBacklog([{ meetingId: 7, room: "r", coveredToSegId: 0, pending: 300 }]);
+  const rsOff = createRollingSummary({ store: off.store, tokenServiceHttp: "", everySegs: 150 });
+  ok("关闭时 scanOnce 不动作", (await rsOff.scanOnce("timer")).size === 0 && calls === 0 && rsOff.stats.scans === 0);
+
+  // 库不支持该查询(老实现): 不报错、不动作
+  const bare = { getRollingSummary: async () => null, countSegmentsAfter: async () => 0 };
+  const rsBare = createRollingSummary({ store: bare, tokenServiceHttp: "http://ts", everySegs: 150 });
+  ok("store 无补偿查询能力时跳过", (await rsBare.scanOnce("timer")).size === 0 && calls === 0);
+
+  // 无欠账: 扫了, 但没有任何动作
+  const f = fakeStore();
+  f.setBacklog([]);
+  const rs = createRollingSummary({ store: f.store, tokenServiceHttp: "http://ts", everySegs: 150, timeoutMs: 500 });
+  ok("无欠账时只记账不抽取", (await rs.scanOnce("timer")).size === 0 && calls === 0 && rs.stats.scans === 1);
+
+  // 库不可用时 store 回 null: 安静跳过, 不计入失败(否则一个库抖动就把场次推向熔断)
+  f.setBacklog(null);
+  await rs.scanOnce("timer");
+  ok("查询回 null 不当成失败", calls === 0 && rs.stats.failed === 0);
+  f.setBacklog([]);
+
+  // 查询抛错: 异常不得冒到调用方(调用方是正文兜底扫描, 它还得接着跑)
+  f.throwOnList(new Error("db down"));
+  let threw = false;
+  try {
+    await rs.scanOnce("timer");
+  } catch {
+    threw = true;
+  }
+  f.throwOnList(null);
+  delete globalThis.fetch;
+  ok("查询抛错被吞掉", !threw && rs.stats.failed === 0);
+}
+
+console.log("\n== 补偿扫描: 成功补摘要回传给正文兜底 ==");
+{
+  const f = fakeStore();
+  f.setView({ coveredToSegId: 120, items: [] });
+  f.setBacklog([{ meetingId: 7, room: "r", coveredToSegId: 120, pending: 300 }]);
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push(JSON.parse(init.body));
+    f.advance(420, 0);
+    return { ok: true, json: async () => ({ coveredToSegId: 420, segCount: 300, decisionsAdded: 1, todosAdded: 1 }) };
+  };
+  const rs = createRollingSummary({ store: f.store, tokenServiceHttp: "http://ts", everySegs: 150, timeoutMs: 500 });
+  const refreshed = await rs.scanOnce("boot");
+  ok("欠账场次被补摘", calls.length === 1 && f.getCovered() === 420, `covered=${f.getCovered()}`);
+  ok("从游标处续摘(不从头再来)", calls[0]?.fromSegId === 120, JSON.stringify(calls[0]));
+  const ids = [...refreshed];
+  ok("只有真补摘成功才回传(供正文生成让路)", ids.length === 1 && ids[0] === 7);
+  ok("stats.compensated/lagMax 计数", rs.stats.compensated === 1 && rs.stats.lagMax === 300);
+  delete globalThis.fetch;
+}
+
+console.log("\n== 补偿扫描: 让位实时路径 / 串行额度 ==");
+{
+  let calls = 0;
+  globalThis.fetch = async () => { calls += 1; return { ok: true, json: async () => ({}) }; };
+  const f = fakeStore();
+  f.setBacklog([{ meetingId: 7, room: "live", coveredToSegId: 0, pending: 200 }]);
+  const rs = createRollingSummary({
+    store: f.store,
+    tokenServiceHttp: "http://ts",
+    everySegs: 150,
+    timeoutMs: 500,
+    isRoomActive: (room) => room === "live",
+  });
+  await rs.scanOnce("timer");
+  ok("本进程正在开的房间不由补偿扫描插手", calls === 0 && rs.stats.compensated === 0);
+  delete globalThis.fetch;
+}
+{
+  const f = fakeStore();
+  f.setBacklog([
+    { meetingId: 7, room: "a", coveredToSegId: 0, pending: 500 },
+    { meetingId: 8, room: "b", coveredToSegId: 0, pending: 300 },
+  ]);
+  const seen = [];
+  globalThis.fetch = async (url, init) => {
+    seen.push(JSON.parse(init.body).meetingId);
+    return { ok: true, json: async () => ({}) };
+  };
+  const rs = createRollingSummary({ store: f.store, tokenServiceHttp: "http://ts", everySegs: 150, timeoutMs: 500, scanConcurrency: 1 });
+  const refreshed = await rs.scanOnce("timer");
+  ok("串行额度用尽的第二场推到下轮", seen.length === 1 && refreshed.size === 1 && rs.stats.deferred === 1, `deferred=${rs.stats.deferred}`);
+  ok("欠得多的先补(依赖 store 按 pending 降序)", seen[0] === 7);
+  delete globalThis.fetch;
+}
+
+console.log("\n== 补偿扫描: 失败退避 与 熔断到期自动解除 ==");
+{
+  const f = fakeStore();
+  f.setBacklog([{ meetingId: 7, room: "r", coveredToSegId: 0, pending: 200 }]);
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    return { ok: false, status: 502, json: async () => ({ error: "LLM down" }) };
+  };
+  const rs = createRollingSummary({ store: f.store, tokenServiceHttp: "http://ts", everySegs: 150, timeoutMs: 500, maxAttempts: 3 });
+  const r1 = await rs.scanOnce("timer");
+  ok("补摘失败不回传(不能让正文永远等下去)", r1.size === 0 && rs.stats.failed === 1);
+  await rs.scanOnce("timer");
+  ok("退避期内不重复撞同一场", calls === 1 && rs.stats.waiting === 1, `waiting=${rs.stats.waiting}`);
+  delete globalThis.fetch;
+}
+{
+  // maxAttempts=1: 一次即熔断。用它可以当场验完"熔断生效 + 到期自动解除",
+  // 不必等真实退避的十几分钟; 线上默认是 3, 走的是同一段代码。
+  const f = fakeStore();
+  f.setBacklog([{ meetingId: 9, room: "r", coveredToSegId: 0, pending: 200 }]);
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    return { ok: false, status: 500, json: async () => ({ error: "boom" }) };
+  };
+  const rs = createRollingSummary({
+    store: f.store,
+    tokenServiceHttp: "http://ts",
+    everySegs: 150,
+    timeoutMs: 500,
+    maxAttempts: 1,
+    capReleaseMs: 60,
+  });
+  await rs.scanOnce("timer");
+  ok("达到 maxAttempts 即熔断", calls === 1 && rs.stats.cappedNow === 0);
+  await rs.scanOnce("timer");
+  ok("熔断期内不再尝试", calls === 1 && rs.stats.failed === 1 && rs.stats.cappedNow === 1);
+  await sleep(80);
+  await rs.scanOnce("timer");
+  ok("熔断到期自动再试(摘要页面上没有人可点)", calls === 2, `calls=${calls}`);
+  delete globalThis.fetch;
+}
+
+console.log("\n== 跨层源码契约(改坏时这里立刻红, 端到端看不出来) ==");
+{
+  const { readFileSync } = await import("node:fs");
+  const ROOT = new URL("../../../", import.meta.url); // backend/audio-gateway/tests → 仓库根
+  const read = (...p) => readFileSync(new URL(p.join("/"), ROOT), "utf8");
+
+  const gwIdx = read("backend", "audio-gateway", "src", "index.js");
+  const mg = read("backend", "audio-gateway", "src", "minuteGenerate.js");
+  const tsIdx = read("backend", "token-service", "src", "index.js");
+  const sql = read("backend", "audio-gateway", "src", "persistence", "sqlServerStore.js");
+  const mem = read("backend", "audio-gateway", "src", "persistence", "transcriptStore.js");
+
+  // --- 时间预算的三角关系。降级后串行 map 要跑二十几次调用, 若投递侧先 abort,
+  //     症状会从"直接判失败"变成"超时失败" —— 换了个死法, 覆盖率一点没变。
+  const num = (s) => Number(String(s ?? "").replace(/_/g, ""));
+  const gwTimeout = num(gwIdx.match(/MINUTE_GEN_TIMEOUT_MS\s*,\s*([\d_]+)/)?.[1]);
+  const tsDeadline = num(tsIdx.match(/MINUTE_GEN_DEADLINE_MS\s*\?\?\s*([\d_]+)/)?.[1]);
+  ok("两侧默认值都能从源码解析出来", Number.isFinite(gwTimeout) && Number.isFinite(tsDeadline), `gw=${gwTimeout} ts=${tsDeadline}`);
+  ok("投递超时 > 生成截止", gwTimeout > tsDeadline, `gw=${gwTimeout} ts=${tsDeadline}`);
+
+  // --- 两条扫描的先后与让路。合并成一个 tick 是让路成立的前提: 各跑各的周期时,
+  //     "摘要刚补好"与"正文正要投"基本不会落在同一轮, deferMeetings 就是封送不到的信。
+  ok("同一个 tick 先摘要后正文",
+    /const scanBoth = async[\s\S]{0,300}?rollingSummary\.scanOnce\([\s\S]{0,200}?minuteGenerate\.scanOnce\(trigger, \{ deferMeetings: refreshed \}\)/.test(gwIdx));
+  ok("没有给摘要扫描单设周期开关(设了就等于拆掉上面那条)",
+    !/const SUMMARY_SCAN_INTERVAL_MS|ROLLING_SUMMARY_SCAN_INTERVAL_MS\s*=\s*envNum/.test(gwIdx));
+  const deferAt = mg.indexOf("deferMeetings?.has");
+  const slotsAt = mg.indexOf("if (slots <= 0)");
+  ok("让路判定排在取额度之前(否则让路会预占名额)", deferAt > 0 && slotsAt > deferAt, `defer=${deferAt} slots=${slotsAt}`);
+
+  // --- 补偿查询必须两版同构: 少一个就是"只有开了库才补偿", 而本地正是关库跑内存版。
+  ok("SQL 与内存两版都实现了补偿查询",
+    /async listMeetingsPendingSummary/.test(sql) && /async listMeetingsPendingSummary/.test(mem));
+
+  // --- 超长正文不得再直接判失败(这一条是整个方案的立论, 退回旧写法等于功能消失)
+  ok("块数超限处不再 throw",
+    !/if \(chunks\.length > MINUTE_GEN_MAX_COMPILES\)\s*\{?\s*throw/.test(tsIdx));
+  ok("超限走 pickChunks 均匀采样", /pickChunks\(use, MINUTE_GEN_DEGRADE_COMPILES\)/.test(tsIdx));
+  ok("问答超上限同样按实际采样数标注", /pickChunks\(chunks, QA_MAX_COMPILES\)/.test(tsIdx));
+
+  // --- 降级必须留下三处痕迹, 且痕迹不能被清洗器吃掉。
+  //     顺序(拼在 sanitize 之后)与"不带 class"都是踩过的坑, 这里各钉一枚钉子。
+  ok("缺口声明拼在 sanitize 之后", /const content = gapNotice\(cov\) \+ clean/.test(tsIdx));
+  const gapFn = tsIdx.slice(tsIdx.indexOf("function gapNotice"), tsIdx.indexOf("\n}\n", tsIdx.indexOf("function gapNotice")));
+  ok("缺口声明只用白名单标签且不带 class", gapFn.length > 0 && !/class=/.test(gapFn) && /<strong>/.test(gapFn), `${gapFn.length} 字符`);
+  ok("缺口写进 GenError 供前端提示",
+    /partial-coverage\(segs=/.test(tsIdx) && /@note IS NOT NULL THEN @note/.test(sql));
 }
 
 console.log(`\n结果: ${pass} passed, ${fail} failed`);

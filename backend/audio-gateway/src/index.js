@@ -176,27 +176,11 @@ const transcriptStore = DB_ENABLED
     })
   : new MemoryTranscriptStore();
 
-// ---- 会中滚动摘要的触发器(见 rollingSummary.js) ----
-// 触发在这里、抽取在 token-service: 本服务知道"哪场会议正在本机进行", 那边才持有 LLM。
-// TOKEN_SERVICE_HTTP 留空即整体关闭(单机开发/未部署 token-service 时不必改代码)。
-const TOKEN_SERVICE_HTTP = (process.env.TOKEN_SERVICE_HTTP ?? "").trim().replace(/\/$/, "");
-const ROLLING_SUMMARY_EVERY = Number(process.env.ROLLING_SUMMARY_EVERY_SEGS ?? 150);
-const rollingSummary = createRollingSummary({
-  store: transcriptStore,
-  tokenServiceHttp: TOKEN_SERVICE_HTTP,
-  internalToken: INTERNAL_TOKEN,
-  everySegs: ROLLING_SUMMARY_EVERY,
-  // 粗筛步长取阈值的 1/3: 触发点最多比阈值晚 1/3 个周期, 而问库的次数降到 1/50 条一次
-  checkStride: Math.max(1, Math.round(ROLLING_SUMMARY_EVERY / 3)),
-});
-
-// ---- 散会后「纪要正文」生成的触发器(见 minuteGenerate.js) ----
-// 与滚动摘要同一套取舍: 触发在这里(它知道哪场会刚在本进程结束), 生成在 token-service。
-// TOKEN_SERVICE_HTTP 留空即整体关闭; DB_ENABLED=false 时 store 没有 Minute 那套方法, 同样关闭。
-// 超时给到 120s: 下游是"抢完就真跑一轮 LLM"的长调用, 掐太短会让它一边生成一边被我们判失败。
-// 六个参数都过 envNum(): 非数字(写错环境变量)会一路 NaN 下去 —— setInterval(NaN) 在 Node 里被
-// 夹成 1ms(等于把兜底扫描变成打满 CPU 与数据库的死循环), concurrency 的 NaN 则让并发护栏
-// 直接失效(一轮打空所有待生成篇目, 顺带拖死会中问答)。二者都不报错, 只会表现为"网关突然很忙"。
+// ---- 环境变量取整的小工具(下面两组触发器的参数都过它) ----
+// 直接 Number(process.env.X) 遇到写错的值会得到 NaN 并一路传下去: setInterval(NaN) 在
+// Node 里被夹成 1ms(兜底扫描变成打满 CPU 与数据库的死循环), concurrency 的 NaN 则让并发
+// 护栏直接失效(一轮打空所有待生成篇目, 顺带拖死会中问答)。两者都不报错, 只会表现为
+// "网关突然很忙" —— 是最难从日志倒推回去的那类故障。
 const envNum = (v, dflt, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) => {
   // 空串先当"没配": Number("") === 0 是有限数, 会被夹到 min 而不是退回默认值 —— 于是
   // "MINUTE_GEN_TIMEOUT_MS="(留了个空值)会变成"每次投递 1 秒超时", 全线静默失败。
@@ -205,7 +189,51 @@ const envNum = (v, dflt, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) => {
   if (!Number.isFinite(n)) return dflt;
   return Math.min(max, Math.max(min, n));
 };
-const MINUTE_GEN_TIMEOUT_MS = envNum(process.env.MINUTE_GEN_TIMEOUT_MS, 120_000, { min: 1_000 });
+
+// ---- 会中滚动摘要的触发器(见 rollingSummary.js) ----
+// 触发在这里、抽取在 token-service: 本服务知道"哪场会议正在本机进行", 那边才持有 LLM。
+// TOKEN_SERVICE_HTTP 留空即整体关闭(单机开发/未部署 token-service 时不必改代码)。
+const TOKEN_SERVICE_HTTP = (process.env.TOKEN_SERVICE_HTTP ?? "").trim().replace(/\/$/, "");
+const ROLLING_SUMMARY_EVERY = Number(process.env.ROLLING_SUMMARY_EVERY_SEGS ?? 150);
+// ---- 摘要补偿扫描(见 rollingSummary.scanOnce: 散会后把摘失败的那几轮捞回来) ----
+// 调度周期跟着下面正文兜底扫描那个 tick 走(理由见 listen 里的 scanBoth), 这里只配额度。
+// 摘要一轮要跑几十秒且很重, 并发默认 1(串行)。
+const SUMMARY_SCAN_LIMIT = envNum(process.env.ROLLING_SUMMARY_SCAN_LIMIT, 10, { min: 1, max: 100 });
+const SUMMARY_SCAN_CONCURRENCY = envNum(process.env.ROLLING_SUMMARY_SCAN_CONCURRENCY, 1, { min: 1, max: 4 });
+// 散会 5min 以内的交给 flushMeeting 那一次尽力(它就在归零回调里), 补偿不与之抢同一场
+const SUMMARY_SCAN_OLDER_THAN_SEC = envNum(process.env.ROLLING_SUMMARY_SCAN_OLDER_THAN_SEC, 300, { min: 0 });
+// 欠 50 条以内不补: 一次摘要调用要占住 LLM 通道几十秒, 而几十条原文问答本来就直接读得下,
+// 补它省下的那点覆盖远不值这次调用的代价。
+const SUMMARY_SCAN_MIN_LAG_SEGS = envNum(process.env.ROLLING_SUMMARY_SCAN_MIN_LAG_SEGS, 50, { min: 1 });
+// 只碰最近 7 天的会。**这一条是钱**: 没有它, 进程每次重启都会为库里几百场陈年会议挨个
+// 打一轮 LLM(与启动对账刻意不触发摘要是同一个立场)。
+const SUMMARY_SCAN_WITHIN_DAYS = envNum(process.env.ROLLING_SUMMARY_SCAN_WITHIN_DAYS, 7, { min: 1, max: 90 });
+const SUMMARY_MAX_ATTEMPTS = envNum(process.env.ROLLING_SUMMARY_MAX_ATTEMPTS, 3, { min: 1 });
+const rollingSummary = createRollingSummary({
+  store: transcriptStore,
+  tokenServiceHttp: TOKEN_SERVICE_HTTP,
+  internalToken: INTERNAL_TOKEN,
+  everySegs: ROLLING_SUMMARY_EVERY,
+  // 粗筛步长取阈值的 1/3: 触发点最多比阈值晚 1/3 个周期, 而问库的次数降到 1/50 条一次
+  checkStride: Math.max(1, Math.round(ROLLING_SUMMARY_EVERY / 3)),
+  scanLimit: SUMMARY_SCAN_LIMIT,
+  scanConcurrency: SUMMARY_SCAN_CONCURRENCY,
+  scanOlderThanSec: SUMMARY_SCAN_OLDER_THAN_SEC,
+  minLagSegs: SUMMARY_SCAN_MIN_LAG_SEGS,
+  withinDays: SUMMARY_SCAN_WITHIN_DAYS,
+  maxAttempts: SUMMARY_MAX_ATTEMPTS,
+  // 本进程正在开这个房间 → 游标由实时路径盯着, 补偿扫描不许插进去摘同一区间
+  isRoomActive: (room) => roomALinks.has(room),
+});
+
+// ---- 散会后「纪要正文」生成的触发器(见 minuteGenerate.js) ----
+// 与滚动摘要同一套取舍: 触发在这里(它知道哪场会刚在本进程结束), 生成在 token-service。
+// TOKEN_SERVICE_HTTP 留空即整体关闭; DB_ENABLED=false 时 store 没有 Minute 那套方法, 同样关闭。
+// 超时给到 600s: 下游是"抢完就真跑一轮 LLM"的长调用, 掐太短会让它一边生成一边被我们判失败。
+// 六个参数都过 envNum()(它定义在上面滚动摘要一节之前, 两组的入参都靠它挡 NaN)。
+// ⚠ MINUTE_GEN_TIMEOUT_MS 必须 > token-service 的 MINUTE_GEN_DEADLINE_MS(默认 540s):
+// 那侧超长转写要串行跑二十几次 map 调用, 这边提前 abort 只会让日志把"正在跑"记成"投递失败"。
+const MINUTE_GEN_TIMEOUT_MS = envNum(process.env.MINUTE_GEN_TIMEOUT_MS, 600_000, { min: 1_000 });
 // 5min 一轮: 再快对"事后补一篇正文"没有意义(用户不会守着), 再慢就是"散会半小时正文还空着"。
 // 下限给到 30s, 是"想调快调试"与"手滑写成 5"之间不至于打爆数据库的距离。
 const MINUTE_GEN_SCAN_INTERVAL_MS = envNum(process.env.MINUTE_GEN_SCAN_INTERVAL_MS, 300_000, { min: 30_000 });
@@ -665,6 +693,18 @@ const httpServer = createServer(async (req, res) => {
     line("livekit_rolling_summary_failed_total", "Summary rounds that failed (cursor unchanged, retried next round).", "counter", "", rollingSummary.stats.failed);
     line("livekit_rolling_summary_busy_total", "Checks skipped because a round was already in flight.", "counter", "", rollingSummary.stats.busy);
     line("livekit_rolling_summary_last_timestamp_seconds", "Unix time of the last dispatched round (0 = never).", "gauge", "", rollingSummary.stats.lastAt ? Math.floor(rollingSummary.stats.lastAt / 1000) : 0);
+
+    // ---- 摘要补偿扫描(散会后把摘失败的轮次捞回来)----
+    // failed_total 说不了的那个问题是"现在有没有一场会正卡着": 摘要卡的期间问答会安静地
+    // 退化成"只看滚动摘要 + 最近 400 条", 答案照样给、措辞照样自信, 从这三个计数器里完全
+    // 看不出来。lag / capped 这两个 gauge 就是把那种静默退化变成一个可告警的数。
+    line("livekit_rolling_summary_scans_total", "Compensation sweeps performed since boot.", "counter", "", rollingSummary.stats.scans);
+    line("livekit_rolling_summary_compensated_total", "Rounds recovered by the compensation sweep (not the live path).", "counter", "", rollingSummary.stats.compensated);
+    // 最近一轮扫描见到的最大欠账(0 = 这轮没见到任何欠账; 扫描失败时保持上次的值, 所以
+    // 它必须和 livekit_store_available 一起看)。阈值参考: 尾巴一次能装约 400 条, 超过它
+    // 就意味着早半场会的内容只能靠摘要, 而摘要正卡着。
+    line("livekit_rolling_summary_lag_segments", "Largest backlog (segments after the cursor) seen by the last sweep.", "gauge", "", rollingSummary.stats.lagMax);
+    line("livekit_rolling_summary_capped_meetings", "Meetings whose compensation is paused after repeated failures (needs a look).", "gauge", "", rollingSummary.stats.cappedNow);
 
     line(
       "livekit_audit_purge_runs_total",
@@ -1455,10 +1495,12 @@ const httpServer = createServer(async (req, res) => {
   //        claimed:false 也回 200(不是 409): 这里的"抢不到"是**预期内的让路** ——
   //        重复点击、或兜底扫描与即时触发撞车。回 4xx 会让调用方把它当故障重试,
   //        而重试的正是它刚让开的那个任务。真正的判别在 store 的单语句 UPDATE 里。
-  //   POST /minute/:code/gen-result     body {ok?,content?,aiSummary?,keywords?,error?}
+  //   POST /minute/:code/gen-result     body {ok?,content?,aiSummary?,keywords?,error?,note?}
   //        -> 200 {ok,code,genStatus,contentSource,applied}
   //        applied:false = 回写成功但正文没落进去(那篇是人工稿, 按产品口径不许覆盖)。
   //        必须把这个位显出来, 否则上游只能记一条"成功", 事后没人知道内容是谁的。
+  //        note 是**成功时**写进 GenError 的留痕(降级稿的 partial-coverage): 那一列平时为空,
+  //        只在"稿子能看但不完整"时才用上 —— 详情页的降级提示读的就是它。
   //   POST /minute/:code/merge-attendees -> 200 {ok,code,added,skipped,merged}
   //        把该场实际入会过的采集端并进门单(Source='joined'), 匿名值(user-827 等)跳过:
   //        门单是权限判定的基准集合, 漏一个真人的代价是他读不到自己参加的会。
@@ -1995,8 +2037,21 @@ httpServer.listen(PORT, () => {
   // 上面那处启动对账(reconcileOrphanMeetings)刻意**不**另挂即时触发: 它一次可能结掉几十场
   // 陈年会议, 挨个投就是"进程一起来先打几十轮 LLM"; 交给这里按 olderThanSec / limit /
   // 并发额度慢慢补, 代价只是那几篇晚几分钟。
-  minuteGenerate.scanOnce("boot");
-  setInterval(() => minuteGenerate.scanOnce("timer"), MINUTE_GEN_SCAN_INTERVAL_MS).unref();
+  // 两条兜底扫描**共用同一个 tick、且串着跑**: 先摘要、后正文。
+  // 为什么必须有先后: 滚动摘要是正文生成的素材之一(compileMinuteInput 的 summaryBlock),
+  // 同一场既欠摘要又待出稿时, 先投正文等于用"缺一块素材"的输入生成一篇纪要 —— 而它生成完
+  // 就不会再有人替它补。scanOnce 因此把"本轮真的补摘成功"的场次回传过来, 正文那侧对它们
+  // 让路一轮(代价只是晚 5 分钟, 且只在摘要确实补齐时才让)。
+  // 为什么共用一个周期: 拆开各配一个 interval 看着更灵活, 但两条链路一旦错开周期,
+  // "摘要刚补好"与"正文正要投"就不再发生在同一轮里, 上面那个让路机制会退化成一封永远
+  // 送不到的信。所以这里刻意不给 ROLLING_SUMMARY_SCAN_INTERVAL_MS —— 一个不能独立生效的
+  // 开关比没有开关更坏。
+  const scanBoth = async (trigger) => {
+    const refreshed = await rollingSummary.scanOnce(trigger);
+    minuteGenerate.scanOnce(trigger, { deferMeetings: refreshed });
+  };
+  scanBoth("boot");
+  setInterval(() => void scanBoth("timer"), MINUTE_GEN_SCAN_INTERVAL_MS).unref();
   console.log(
     AUDIT_RETENTION_DAYS > 0
       ? `[audit] 保留策略: ${AUDIT_RETENTION_DAYS} 天 (每 ${Math.round(AUDIT_PURGE_INTERVAL_MS / 3600000)}h 清理一次)`
@@ -2011,6 +2066,17 @@ httpServer.listen(PORT, () => {
           `熔断 GenAttempts>=${minuteGenerate.maxAttempts})`
       : "[minute-gen] ⚠ 正文生成触发器: 关 (需同时配 TOKEN_SERVICE_HTTP 与 DB_ENABLED=true; " +
           "关着则散会后不会自动生成正文, 只能靠平台上的「重新生成」按钮)"
+  );
+  // 补偿扫描同样要把"额度"打在启动日志里: 它平时一言不发(没欠账就什么都不做), 出问题时
+  // 唯一能核对的就是这几个数配成了什么 —— 排查"这场会的摘要怎么一直不补"不该靠猜环境变量。
+  console.log(
+    rollingSummary.enabled
+      ? `[rolling-summary] 摘要补偿扫描: 开 (随正文兜底同一个 tick; 每轮最多 ${rollingSummary.scanLimit} 场、` +
+          `并发 ${rollingSummary.scanConcurrency}、欠账 >=${rollingSummary.minLagSegs} 条才补、` +
+          `散会 ${rollingSummary.scanOlderThanSec}s 内让给收尾、只碰最近 ${rollingSummary.withinDays} 天; ` +
+          `连败 ${rollingSummary.maxAttempts} 轮熔断一天)`
+      : "[rolling-summary] ⚠ 摘要补偿扫描: 关 (需配 TOKEN_SERVICE_HTTP; 关着则摘失败的轮次无人重试, " +
+          "长会的问答会静默退化成只看最近尾巴)"
   );
 });
 

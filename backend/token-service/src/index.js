@@ -22,6 +22,7 @@ import path from "node:path";
 import { installShutdown, runSteps } from "../../../shared/shutdown.mjs";
 import {
   buildChunks,
+  pickChunks,
   buildExtractUserPrompt,
   buildCompileUserPrompt,
   parseExtraction,
@@ -143,15 +144,26 @@ const PORTAL_SESSION_MAX = Number(process.env.PORTAL_SESSION_MAX ?? 5000);
 // 否则浏览器先 abort、用户看到"失败", 而正文几十秒后悄悄落库 —— 是最容易误判成"接口不稳"
 // 的一种错位。留 5s 给响应回程。超时不代表生成失败: 任务继续在后台跑完并回写。
 const MINUTE_GEN_WAIT_MS = Number(process.env.MINUTE_GEN_WAIT_MS ?? 55_000);
-// 生成本身的硬截止。必须 < gateway 侧投递超时(MINUTE_GEN_TIMEOUT_MS, 默认 120s),
-// 好让本服务在调用方放弃之前还能把 GenStatus 打成 failed 并写明原因; 否则那一轮
-// 会永远停在 running, 只能等 claim 的 30 分钟 stale 例外才解得开。
-const MINUTE_GEN_DEADLINE_MS = Number(process.env.MINUTE_GEN_DEADLINE_MS ?? 100_000);
+// 生成本身的硬截止。**必须 < gateway 侧投递超时(MINUTE_GEN_TIMEOUT_MS)**, 好让本服务在
+// 调用方放弃之前还能把 GenStatus 打成 failed 并写明原因; 否则那一轮会永远停在 running,
+// 只能等 claim 的 30 分钟 stale 例外才解得开。
+// 取值从 100s 抬到 9min: 超长转写的降级档(见 MINUTE_GEN_DEGRADE_COMPILES)最坏要串行跑
+// 二十几次 map 调用, 每次十几秒 —— 沿用 100s 等于把"拒绝出稿"换成"超时失败", 白改一层。
+// 浏览器的同步等待仍由上面的 MINUTE_GEN_WAIT_MS(55s)封顶, 超了就是"后台继续跑完再回写",
+// 那条既有语义正好接上, 不需要为长生成另开进度接口。
+const MINUTE_GEN_DEADLINE_MS = Number(process.env.MINUTE_GEN_DEADLINE_MS ?? 540_000);
 // 超长转写的分段压缩(map 步)最多多少块。比问答的 QA_MAX_COMPILES(6)宽: 问答是
 // "人在等一个回复", 慢就是失败; 正文生成是"这篇迟早要有", 多花几十秒换全覆盖划算。
-// 超过上限**不降级为截断**, 而是直接判失败并写明原因 —— 纪要少了开头一半内容却显示
-// "生成成功", 比生成失败难发现得多。
+// 这个数拦的**不是上下文窗口**而是墙钟与费用(reduce 步吃的是笔记, 12 块约 5 千字, 远没
+// 到预算)。超上限不再直接判失败, 而是走 L1 摊薄 → L2 均匀采样 两级降级, 见 compileMinuteInput。
 const MINUTE_GEN_MAX_COMPILES = Number(process.env.MINUTE_GEN_MAX_COMPILES ?? 12);
+// L1: 摊薄时每块正文的字符上限。刻意不贴着 LLM_MAX_INPUT_CHARS 给: 一次 map 调用的 prompt
+// = 这块正文 + buildCompileUserPrompt 的标注 + COMPILE_SYSTEM_PROMPT(约 600 字), 留不出
+// 余量就会"算好的预算实际超窗" —— 与 LLM_CHUNK_CHARS 上方注释记的是同一个坑。
+const MINUTE_GEN_CHUNK_CHARS_MAX = Number(process.env.MINUTE_GEN_CHUNK_CHARS_MAX ?? 52_000);
+// L2: 摊薄到顶仍然超, 降级稿愿意多等几块。**与上面那个数分开记是刻意的**:
+// 12 是"值得为一篇正文等多久", 24 是"愿意为一篇标注了覆盖不全的稿子多等多久"。
+const MINUTE_GEN_DEGRADE_COMPILES = Number(process.env.MINUTE_GEN_DEGRADE_COMPILES ?? 24);
 // 跨纪要问答一次最多读几篇的正文。每篇一次详情往返, 且正文是几 KB 量级的 token 消耗;
 // 检索召回的 top-N 里第 7 篇往后对答案的边际贡献远小于这两项代价。
 const PLATFORM_QA_MAX_MINUTES = Number(process.env.PLATFORM_QA_MAX_MINUTES ?? 6);
@@ -3285,10 +3297,21 @@ async function answerQuestion({ question, speaker, tail, summaries, coverage, on
     const droppedFrom = speaker ? 0 : coverage.coveredToSegId;
     const dropped = await fetchDroppedSegments(coverage.meetingId, droppedFrom, missingSegs, speaker);
     const chunks = buildChunks(dropped, { maxChars: LLM_CHUNK_CHARS });
-    if (chunks.length && chunks.length <= QA_MAX_COMPILES) {
+    // 块数超上限时**均匀采样, 而不是整体跳过**。旧行为是"压不动就全弃", 于是摘要严重
+    // 落后的长会里, 模型只剩下滚动摘要 + 最近 400 条 —— 覆盖面比采 6 块窄得多, 而两种
+    // 做法同样会标注"部分覆盖", 没有理由选那个更空的。采样后仍按实际算 compressedSegs,
+    // 覆盖声明不会因为多压了几块就变得乐观。
+    const { picked, gaps: skippedChunks } = pickChunks(chunks, QA_MAX_COMPILES);
+    if (skippedChunks.length) {
+      console.warn(
+        `[qa] 未覆盖片段 ${chunks.length} 块超过上限 ${QA_MAX_COMPILES}, ` +
+          `均匀采样压 ${picked.length} 块(答案覆盖范围按实际数标注)`
+      );
+    }
+    if (picked.length) {
       // 串行而不是并发: LLM 网关的 429 就发生在我们对它并发的时候, 而这一层的失败
       // 代价不对称 —— 少压一个片段等于答案少一段内容, 而慢几秒只是用户多等一会儿。
-      for (const c of chunks) {
+      for (const c of picked) {
         const note = await callLlmRaw({
           system: COMPILE_SYSTEM_PROMPT + glossarySection(),
           user: buildCompileUserPrompt(c.text, `${hhmmss(c.fromMs)} - ${hhmmss(c.toMs)}`),
@@ -3298,11 +3321,6 @@ async function answerQuestion({ question, speaker, tail, summaries, coverage, on
         compiledChunks += 1;
         compressedSegs += Number(c.count) || 0;
       }
-    } else if (chunks.length) {
-      console.warn(
-        `[qa] 未覆盖片段 ${chunks.length} 块超过上限 ${QA_MAX_COMPILES}, ` +
-          `跳过压缩(答案将标注为部分覆盖)`
-      );
     }
   }
 
@@ -4643,9 +4661,15 @@ async function fetchTranscriptForGen({ meetingId, room }) {
  * 组装一次"多件套"生成的输入。
  *
  * 超长转写走**分段压缩 + 全量合成**, 不是截断: 与 /api/qa 的 map-reduce 同一套思路
- * (buildChunks 按说话人轮次切块, 切点绝不落在半句话中间)。区别在于这里**没有降级档**:
- * 问答超预算可以退回"只用摘要 + 最近原文"并如实标注覆盖范围(用户能据此判断答案偏在哪),
- * 而纪要少了一半内容却标着"生成成功", 事后没人看得出来 —— 所以块数超上限直接判失败。
+ * (buildChunks 按说话人轮次切块, 切点绝不落在半句话中间)。块数超上限时分三级:
+ *   L1 摊薄每块预算(质量换覆盖, 一段不丢) → L2 均匀采样块数(覆盖换"能出稿", 缺口显式)
+ *   → L3 连一块都取不出来才判失败。
+ *
+ * L2 是对旧"直接判失败"立场的**有意改口**。原来的理由(纪要少了一半内容却标着"生成成功",
+ * 比生成失败难发现得多)依旧成立, 但解法不该是拒发 —— 拒发的下场是这篇永远空白着, 而
+ * 读者只知道"生成失败", 不知道其实有 60% 的内容本可以救回来。所以降级的前提是缺口必须
+ * 出现在三处: 给模型的输入里(禁止它推断)、正文首段(gapNotice 拼的声明)、台账的 GenError
+ * (partial-coverage 标记, 供详情页提示与后续人工判断)。缺任何一处, 这一档就不该开。
  */
 async function compileMinuteInput({ code, meetingId, meta, segments, summaries, decisions, todos, deadlineAt, source = "auto" }) {
   const tail = (v) => (Date.now() > v ? "生成超时(已达本轮硬截止), 提前终止取材" : "取材失败");
@@ -4687,19 +4711,43 @@ async function compileMinuteInput({ code, meetingId, meta, segments, summaries, 
   const joined = lines.join("\n");
 
   if (joined.length <= budget) {
-    return { facts, aiBlock, summaryBlock, body: `【会议转写原文(${segments.length} 段)】\n${joined}`, segs: segments.length, notes: 0 };
+    // 一次调用就装得下: 这是绝大多数会议的常态, 覆盖天然完整
+    return {
+      facts, aiBlock, summaryBlock,
+      body: `【会议转写原文(${segments.length} 段)】\n${joined}`,
+      segs: segments.length, notes: 0,
+      coverage: { partial: false, totalSegs: segments.length, pickedSegs: segments.length, notes: 0, gaps: [], gapText: "", spread: false },
+    };
   }
 
   const chunks = buildChunks(segments, { maxChars: LLM_CHUNK_CHARS });
   if (!chunks.length) throw new Error(tail(deadlineAt));
+
+  // ---- L1 摊薄: 只超一点点时, 把每块正文预算抬到"刚好落在块数上限内" ----
+  // 块数 = 总长 / 每块预算, 所以想少开几次 map 调用就把分母放大。代价是每次 map 要压缩
+  // 更多原文(笔记粒度变粗) —— 这是"质量换覆盖", 但仍**一段没丢**, 比下面 L2 划算得多。
+  let use = chunks;
   if (chunks.length > MINUTE_GEN_MAX_COMPILES) {
-    throw new Error(
-      `转写过长(${segments.length} 段 / ${chunks.length} 块)超过单次生成上限 ${MINUTE_GEN_MAX_COMPILES} 块, ` +
-        `拒绝以截断方式出稿; 可调 MINUTE_GEN_MAX_COMPILES 或人工分段录入`
-    );
+    const need = Math.ceil(joined.length / MINUTE_GEN_MAX_COMPILES);
+    if (need <= MINUTE_GEN_CHUNK_CHARS_MAX) {
+      console.log(
+        `[minute-gen] code=${code} 摊薄分块预算 ${LLM_CHUNK_CHARS}->${need}` +
+          `(块数 ${chunks.length}->待定, 仍保全覆盖全部 ${segments.length} 段)`
+      );
+      const spread = buildChunks(segments, { maxChars: need });
+      if (spread.length) use = spread;
+    }
   }
+
+  // ---- L2 均匀采样: 摊薄到顶还超, 才放弃"全覆盖"换取"能出稿" ----
+  // 判失败的旧做法会把整篇正文推给人工(而记录人多半不会去点), 换成分级降级后缺口必须
+  // 变成看得见的东西: gaps 既写进给模型的输入(禁止它推断未纳入区间), 也由调用方拼成
+  // 正文首段的声明(见 gapNotice)。取"前 N 块"是这里最危险的写法 —— 那份稿子长得像完整的。
+  const sel = pickChunks(use, MINUTE_GEN_DEGRADE_COMPILES);
+  if (!sel.picked.length) throw new Error(tail(deadlineAt));
+
   const notes = [];
-  for (const c of chunks) {
+  for (const c of sel.picked) {
     if (Date.now() > deadlineAt) throw new Error(tail(deadlineAt));
     const note = await callLlmRaw({
       system: COMPILE_SYSTEM_PROMPT + glossarySection(),
@@ -4708,14 +4756,57 @@ async function compileMinuteInput({ code, meetingId, meta, segments, summaries, 
     });
     notes.push(`【${hhmmss(c.fromMs)} - ${hhmmss(c.toMs)}】${note}`);
   }
+  const gapText = sel.gaps.map((g) => `${hhmmss(g.fromMs)}-${hhmmss(g.toMs)}`).join("、");
+  const coverage = {
+    partial: sel.gaps.length > 0,
+    totalSegs: segments.length,
+    pickedSegs: sel.pickedSegs,
+    notes: notes.length,
+    gaps: sel.gaps,
+    gapText,
+    // L1 有没有生效也带出去: 排查"这篇为什么比从前粗"时, 摊薄与采样是两种完全不同的原因
+    spread: use !== chunks,
+  };
+  // 这一行是"这篇纪要凭什么只有六成内容"的唯一现场证据: GenError 里只留得下 500 字符的
+  // 结论, 而块数/预算/摊薄与否这些过程量只有这里说得清。
+  console.log(
+    `[minute-gen] code=${code} 分块压缩 ${use.length} 块(预算 ${LLM_CHUNK_CHARS}${coverage.spread ? `→${MINUTE_GEN_CHUNK_CHARS_MAX} 摊薄` : ""})` +
+      ` → 采纳 ${coverage.notes} 块 / 转写 ${coverage.pickedSegs}/${coverage.totalSegs} 段` +
+      `${coverage.partial ? ` **降级稿**, 未纳入 ${sel.gaps.length} 段区间: ${coverage.gapText}` : ""}`
+  );
   return {
     facts,
     aiBlock,
     summaryBlock,
-    body: `【会议内容: 全场分 ${notes.length} 段压缩后的笔记(已覆盖全部 ${segments.length} 段转写)】\n${notes.join("\n\n")}`,
+    body:
+      (coverage.partial
+        ? `【会议内容: 全场 ${segments.length} 段转写，本次只压缩了其中 ${sel.pickedSegs} 段（${notes.length} 段笔记）。`
+          + `以下区间未纳入：${gapText}。这些区间里讨论过什么你完全不知道，禁止推断或补写，`
+          + `也不要在正文里说"会议还讨论了其它议题"这类含糊话糊过去。】`
+        : `【会议内容: 全场分 ${notes.length} 段压缩后的笔记(已覆盖全部 ${segments.length} 段转写)】`)
+      + `\n${notes.join("\n\n")}`,
     segs: segments.length,
     notes: notes.length,
+    coverage,
   };
+}
+
+/**
+ * 降级稿正文首段的覆盖声明。**由服务端拼, 绝不指望模型自觉写**: 模型在少给材料时照样会
+ * 产出一份读起来完整的纪要, 而且它不知道少了什么(见 compileMinuteInput 的 L2 注释)。
+ *
+ * 必须在 sanitizeMinuteHtml **之后**拼接 —— 那个清洗器按标签白名单工作, 先塞进去会被洗掉。
+ * 但用的标签仍限白名单内、且**不带 class**: 清洗器的立场是"属性一律不带过, 唯一例外是
+ * span 的 class 且在名单内"(见 sanitizeMinuteHtml 注释)。为这一条声明去放宽那个名单是
+ * 拿注入面换排版 —— 不值。加粗 + 开头那个符号已经足够扎眼, 前端不必再认它的 class。
+ */
+function gapNotice(coverage) {
+  if (!coverage?.partial) return "";
+  return (
+    `<p><strong>⚠ 覆盖不全：本场转写共 ${coverage.totalSegs} 段，本次只依据其中 `
+    + `${coverage.pickedSegs} 段生成（分 ${coverage.notes} 个片段压缩）。未纳入的区间：${coverage.gapText}。`
+    + `这一稿漏掉了上述时间的讨论，可点右上「重新生成」重试，或按该区间人工补录。</strong></p>`
+  );
 }
 
 /**
@@ -4828,16 +4919,29 @@ async function runMinuteGeneration({ code, meetingId, room, source = "auto" }) {
     if (!parsed.ok) throw Object.assign(new Error(`生成结果不可用: ${parsed.error}`), { status: 502 });
 
     // ---- 4) 清洗 + 落库 ----
-    const content = sanitizeMinuteHtml(parsed.obj.content);
-    if (!content) throw Object.assign(new Error("模型给出的正文清洗后为空(多半是没按白名单写)"), { status: 502 });
-    const aiSummary = String(parsed.obj.aiSummary ?? "").replace(/<[^>]*>/g, "").trim().slice(0, 120);
+    // 降级声明必须拼在 sanitize **之后**: 清洗器按标签白名单工作, 先塞进去会被洗掉。
+    const cov = input.coverage ?? { partial: false, totalSegs: input.segs, pickedSegs: input.segs, notes: input.notes, gapText: "" };
+    const clean = sanitizeMinuteHtml(parsed.obj.content);
+    if (!clean) throw Object.assign(new Error("模型给出的正文清洗后为空(多半是没按白名单写)"), { status: 502 });
+    const content = gapNotice(cov) + clean;
+    let aiSummary = String(parsed.obj.aiSummary ?? "").replace(/<[^>]*>/g, "").trim().slice(0, 120);
+    // 摘要卡(纪要库列表、工作台)只显示这一行、不显示正文, 所以缺口在这儿也得跟着走一遍 ——
+    // 只在正文里声明等于"点进去才知道少了, 列表上看不出来"。前缀放最前面, 截 120 字才切不掉。
+    if (cov.partial) aiSummary = `（覆盖不全：仅依据 ${cov.pickedSegs}/${cov.totalSegs} 段转写）${aiSummary}`.slice(0, 120);
     const keywords = (Array.isArray(parsed.obj.keywords) ? parsed.obj.keywords : [])
       .map((k) => String(k ?? "").trim().slice(0, 40))
       .filter(Boolean)
       .slice(0, 3); // 与提示词第 4 条同一口径: 模型多给了也硬截到 3
     const wrote = await gwPlatform(`/minute/${probe}/gen-result`, {
       method: "POST",
-      body: { ok: true, content, aiSummary: aiSummary || undefined, keywords },
+      body: {
+        ok: true, content, aiSummary: aiSummary || undefined, keywords,
+        // 成功但带缺口时 GenError 不是"错误"而是**留痕**: 沿用 finishMinuteGen 里
+        // kept-manual-content(...) 那个先例(提示写进这一列, 不另加列)。
+        note: cov.partial
+          ? `partial-coverage(segs=${cov.pickedSegs}/${cov.totalSegs} notes=${cov.notes}${cov.spread ? " spread" : ""})`
+          : undefined,
+      },
       timeout: 12_000,
     });
     if (!isOk(wrote.status) || wrote.data?.ok === false) {

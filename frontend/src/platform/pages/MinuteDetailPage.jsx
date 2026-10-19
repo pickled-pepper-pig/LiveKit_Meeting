@@ -1665,6 +1665,14 @@ function BodyTab({
       ? `正文生成失败：${m.genError || "未知原因"}。可以点右上「修改」直接手写正文。`
       : "这篇还没有正文，点右上「修改」可直接手写。";
 
+  // 超长转写的降级稿: 生成状态是 ready(能看、能归档), 但服务端在 GenError 里留了
+  // partial-coverage 的痕。正文首段本来已拼了一句覆盖声明, 这条提示仍然要有, 理由有两个:
+  // 一是声明在正文里, 记录人点「修改」时很容易把那一行连同"⚠"一起删掉, 删完这一篇看起来
+  // 就是一份完整纪要; 二是"该不该重新生成"是个操作决定, 得放在操作按钮旁边而不是文首。
+  const degrade = String(m.genError || "").startsWith("partial-coverage") && gen === "ready"
+    ? /segs=(\d+)\/(\d+)/.exec(String(m.genError))
+    : null;
+
   return (
     <>
       {(m.background || canEdit) ? (
@@ -1706,6 +1714,14 @@ function BodyTab({
 
       {conflict ? (
         <div className="note note-warn" style={{ marginBottom: 9 }}>{conflict}</div>
+      ) : null}
+      {degrade ? (
+        <div className="note note-warn" style={{ marginBottom: 9 }}>
+          这是<b>降级稿</b>：本场转写过长
+          {degrade[1] && degrade[2] ? <>，本次只依据其中 {degrade[1]} / {degrade[2]} 段生成</> : null}，
+          正文首段列出了未纳入的区间。点右上「重新生成」可再试一次（多半是当时 LLM 通道拥塞），
+          或按那些区间人工补录。
+        </div>
       ) : null}
       {bodyOn ? (
         <div className="doc-tools" onMouseDown={(e) => e.preventDefault()}>

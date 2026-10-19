@@ -172,6 +172,20 @@ services:
       retries: 3
       # 冷启动要连 SQL Server 并幂等建表，这段失败不算失败
       start_period: 40s
+      # 摘要**补偿扫描**: 散会后把摘失败的轮次捞回来。实时触发只挂在"新转写落库"上, 会一散
+      # 那个动作就永远停了 —— 最后那轮要是失败(LLM 抖/429/进程重启), 游标卡死, 症状却在别处:
+      # 那场会的问答安静地退化成"只有滚动摘要 + 最近 400 条", 答案照样给、措辞照样自信。
+      # 扫描周期跟着正文兜底扫描同一个 tick(两条必须在同一轮里, 否则"摘要先行、正文让路"失效),
+      # 这里只暴露额度; 其余(并发/让路秒数)见 backend/audio-gateway/.env.example。
+      ROLLING_SUMMARY_SCAN_LIMIT: ${ROLLING_SUMMARY_SCAN_LIMIT:-10}
+      # 欠这么多条才值得补一轮(一次摘要要占住 LLM 通道几十秒)
+      ROLLING_SUMMARY_SCAN_MIN_LAG_SEGS: ${ROLLING_SUMMARY_SCAN_MIN_LAG_SEGS:-50}
+      # ⚠ 只碰最近 N 天的会: 没有这个窗口, gateway 每次重启都会为库里几百场陈年会议挨个
+      # 打一轮 LLM。调大前先估算那一天的会有多少场没摘完。
+      ROLLING_SUMMARY_SCAN_WITHIN_DAYS: ${ROLLING_SUMMARY_SCAN_WITHIN_DAYS:-7}
+      # 同一场连败几轮就暂停补偿(退避 5m→10m→20m, 一天后自动再试)。摘要没有人工入口,
+      # 熔断不是"到此为止"而是"缓一缓"—— 见 /metrics 的 livekit_rolling_summary_capped_meetings。
+      ROLLING_SUMMARY_MAX_ATTEMPTS: ${ROLLING_SUMMARY_MAX_ATTEMPTS:-3}
 
   egress-ctl:
     <<: *app-common

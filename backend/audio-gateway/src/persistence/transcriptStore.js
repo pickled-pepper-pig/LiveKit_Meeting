@@ -801,6 +801,41 @@ class MemoryTranscriptStore {
   }
 
   /**
+   * 与 SqlServerTranscriptStore.listMeetingsPendingSummary 同构: 已结束但滚动摘要还欠着
+   * 一批转写的场次(补偿扫描用)。
+   *
+   * 四条护栏逐条照搬(见 SQL 侧注释的理由) —— **两份实现的判据必须完全一致**, 否则
+   * DB_ENABLED 一开一关会出现"本地永远不补、线上疯狂补"这类无法复现的差异。
+   * 内存模式重启即清空, 游标与轮次也一起没了, 所以这个扫描在本地基本是空转; 保留它是为了
+   * 让两条路径共用同一个调用方, 而不是给内存模式单开一条"反正不跑"的分支。
+   *
+   * @returns {Promise<Array<{meetingId,room,coveredToSegId,pending}>|null>}
+   */
+  async listMeetingsPendingSummary({ limit = 10, olderThanSec = 300, minLag = 50, withinDays = 7 } = {}) {
+    const nowMs = this._now().getTime();
+    const olderThan = nowMs - Math.max(0, Number(olderThanSec) || 0) * 1000;
+    const withinFrom = nowMs - Math.max(1, Number(withinDays) || 7) * 86_400_000;
+    const floor = Math.max(1, Math.trunc(Number(minLag) || 50));
+    const out = [];
+    for (const m of this.meetingLog) {
+      if (m.status !== "ended") continue;
+      const endedMs = m.endedAt ? new Date(m.endedAt).getTime() : NaN;
+      if (!Number.isFinite(endedMs) || endedMs > olderThan || endedMs < withinFrom) continue;
+      const coveredTo = (this.rolling.get(m.id) ?? []).reduce((mx, r) => Math.max(mx, r.toSegId), 0);
+      let pending = 0;
+      for (const rows of this.segments.values()) {
+        for (const r of rows) {
+          if (r.meetingId === m.id && String(r.link ?? "A") === "A" && r.id > coveredTo) pending++;
+        }
+      }
+      if (pending >= floor) out.push({ meetingId: m.id, room: m.roomName, coveredToSegId: coveredTo, pending });
+    }
+    // 与 SQL 侧同一个排序: 欠得最狠的先补(它也是问答失忆最严重的那场)
+    out.sort((a, b) => b.pending - a.pending);
+    return out.slice(0, Math.max(1, Math.trunc(Number(limit) || 10)));
+  }
+
+  /**
    * 人工维护单条纪要 —— 与 SqlServerTranscriptStore.updateMeetingAiItem 同构。
    * 刻意只给"改状态"和"删一条"两个窄口(理由见 SQL 侧注释), 不做整表重写。
    */

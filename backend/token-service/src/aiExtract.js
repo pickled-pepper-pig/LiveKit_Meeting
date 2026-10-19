@@ -361,3 +361,48 @@ export function planQaBudget({ summaryLens, tailLines, maxChars, tailRatio = 0.7
   // 只回条数: 调用方拿 items.slice(-kept) 即可, 不必在这里搬动摘要正文
   return { keptSummaries: kept, tail, droppedSummaries: lens.length - kept, used };
 }
+
+/**
+ * 块数超过上限时, 从 chunks 里最多取 max 块 —— **时间上均匀分布且首尾必取**。
+ *
+ * 为什么不取"前 max 块": 那是最省事的写法, 但它产出的东西长得像完整稿 —— 后半段整段
+ * 消失, 而正文里没有任何一处提到这件事。正是这套逻辑一开始要消灭的"静默失忆"。
+ * 均匀采样把缺口摊开在中间,gaps 又能聚合成人话的一句「某某时段未纳入」, 读的人一眼看得出
+ * 这份稿子偏在哪。首尾必取是因为一场会的结论与分工几乎总落在尾声, 开头则定了议题。
+ *
+ * max 大于等于块数时原样返回且 gaps 为空 —— 调用方因此可以无脑走这一条路径,
+ * "全覆盖"与"降级"在代码里是同一个函数的两个结果, 不存在第二套分支会漂开。
+ *
+ * @param {Array<{text:string,count:number,fromMs:number,toMs:number}>} chunks buildChunks 的产物
+ * @param {number} max 最多采纳几块
+ * @returns {{picked:Array, gaps:Array<{fromMs:number,toMs:number,count:number}>,
+ *   pickedSegs:number, totalSegs:number}} gaps = 未被任何 picked 块覆盖的**连续**块区间
+ */
+export function pickChunks(chunks, max) {
+  const list = Array.isArray(chunks) ? chunks.filter((c) => String(c?.text ?? "").trim()) : [];
+  const cap = Math.max(1, Math.trunc(Number(max) || 0));
+  const totalSegs = list.reduce((n, c) => n + (Number(c?.count) || 0), 0);
+  const segsOf = (arr) => arr.reduce((n, c) => n + (Number(c?.count) || 0), 0);
+  if (list.length <= cap) return { picked: list, gaps: [], pickedSegs: totalSegs, totalSegs };
+
+  // cap===1 时那条等比公式会除以 0, 单独退化成"只取开头一块"
+  const chosen = new Set(
+    cap === 1 ? [0] : Array.from({ length: cap }, (_, i) => Math.round((i * (list.length - 1)) / (cap - 1)))
+  );
+  const picked = [...chosen].sort((a, b) => a - b).map((i) => list[i]);
+
+  const gaps = [];
+  let run = null;
+  for (let i = 0; i < list.length; i++) {
+    const c = list[i];
+    if (chosen.has(i)) {
+      if (run) { gaps.push(run); run = null; }
+      continue;
+    }
+    if (!run) run = { fromMs: Number(c.fromMs) || 0, toMs: Number(c.toMs) || 0, count: Number(c.count) || 0 };
+    else { run.toMs = Number(c.toMs) || run.toMs; run.count += Number(c.count) || 0; }
+  }
+  if (run) gaps.push(run);
+
+  return { picked, gaps, pickedSegs: segsOf(picked), totalSegs };
+}

@@ -212,8 +212,11 @@ export function createMinuteGenerate({
    * 为什么必须有: 即时触发本质是"散会时发一个 HTTP 调用"级别的尽力而为, token-service
    * 正在重启、网络抖一下、pod 被驱逐, 那一篇就永远是空白, 而且界面上没有任何地方显示"少了"。
    * @param {string} [trigger] 本轮来源(boot / timer / manual)
+   * @param {{deferMeetings?:Set<number>|null}} [opt] deferMeetings: 本轮刚补摘过摘要的场次,
+   *   它们的正文**推迟一轮**再投。理由见调用点(scanBoth): 摘要本身是正文生成的素材之一,
+   *   同一场既欠摘要又待出稿时, 先把摘要补齐再出稿才不浪费那一次 LLM 调用。
    */
-  async function scanOnce(trigger = "timer") {
+  async function scanOnce(trigger = "timer", { deferMeetings = null } = {}) {
     if (!enabled) return;
     stats.scans += 1;
     stats.lastScanAt = Date.now();
@@ -229,7 +232,7 @@ export function createMinuteGenerate({
       // 各的 2, 实际峰值就是 4。LLM 在本环境是稀缺资源(llm-proxy 单点在宿主机), 一次打十几个
       // 并发长请求会把同一条出网链路上的会中问答一起拖死 —— 那才是这个功能最贵的失败方式。
       let slots = Math.max(0, concurrency) - inflight.size;
-      let fired = 0, busyNow = 0, deferredNow = 0;
+      let fired = 0, busyNow = 0, deferredNow = 0, yieldNow = 0;
       for (const r of rows) {
         if (r.attempts >= maxAttempts) {
           capped.push(r.code);
@@ -238,6 +241,13 @@ export function createMinuteGenerate({
         if (inflight.has(r.code)) {
           busyNow += 1;
           stats.busy += 1;
+          continue;
+        }
+        // 排在取额度**之前**: 让路不该占掉一个投递名额, 否则一篇刚补完摘要的会能把
+        // 整轮的额度全"预占"了却一个都没投出去。
+        if (deferMeetings?.has(Number(r.meetingId))) {
+          yieldNow += 1;
+          stats.deferred += 1;
           continue;
         }
         if (slots <= 0) {
@@ -262,7 +272,7 @@ export function createMinuteGenerate({
         // 恰好是"这一轮为什么没投出去"。
         console.log(
           `${reasonTag(reason)} 待生成 ${rows.length} 篇: 投递 ${fired}、同篇在途 ${busyNow}、` +
-            `留到下轮 ${deferredNow}、熔断 ${capped.length}(并发上限 ${concurrency}、尝试上限 ${maxAttempts} 次)`
+            `留到下轮 ${deferredNow}、让摘要先行 ${yieldNow}、熔断 ${capped.length}(并发上限 ${concurrency}、尝试上限 ${maxAttempts} 次)`
         );
       }
     } catch (e) {
