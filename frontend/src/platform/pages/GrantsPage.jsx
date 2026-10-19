@@ -82,7 +82,18 @@ function GrantCard({ r, me, can, busy, onDecide, onWithdraw, onRevoke, onOpen })
     <div className={`gcard${can ? " on" : ""}`}>
       <div className="row" style={{ gap: 9, marginBottom: 7 }}>
         <span className="g-user"><Initials name={r.applicant} />{r.applicant === me ? "我" : (r.applicant || "—")}</span>
-        <span style={{ fontSize: "12.4px", color: "var(--t2)" }}>申请{LEVEL_LABEL[r.accessLevel] === "读写" ? "读写" : "查阅"}</span>
+        <span style={{ fontSize: "12.4px", color: "var(--t2)" }}>申请查阅</span>
+        {/* 申请人的诉求级别要一眼可见 —— 混进「申请查阅」那句里时, 审批人只点左边那颗
+            蓝按钮的习惯会把读写诉求看成只读。读写染橙色: 它比只读多给一组写权, 值得多看一眼。 */}
+        <span
+          className="pill"
+          style={r.accessLevel === "write"
+            ? { color: "#b06c0f", borderColor: "#f2d9b3", background: "var(--orange-s)" }
+            : { color: "var(--pri)", borderColor: "var(--pri-b)", background: "var(--pri-s)" }}
+          title={r.accessLevel === "write" ? "申请人希望获得内容修订权" : "申请人仅希望查阅"}
+        >
+          诉求：{LEVEL_LABEL[r.accessLevel] || "只读"}
+        </span>
         <span className="sp" />
         <span style={{ fontSize: "11.6px", color: "var(--t3)" }}><Icon name="clock" /> {fmtYMDHM(r.createdAt)}</span>
       </div>
