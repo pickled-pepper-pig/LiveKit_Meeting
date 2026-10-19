@@ -79,36 +79,33 @@ function GrantCard({ r, me, can, busy, onDecide, onWithdraw, onRevoke, onOpen })
   // 生效级别优先于诉求: 已批准后卡片回答的是"这人现在是什么权"
   const levelText = LEVEL_LABEL[r.grantedLevel || r.accessLevel] || "只读";
   return (
-    <div className={`gcard${can ? " on" : ""}`}>
-      <div className="row" style={{ gap: 9, marginBottom: 7 }}>
-        <span className="g-user"><Initials name={r.applicant} />{r.applicant === me ? "我" : (r.applicant || "—")}</span>
-        <span style={{ fontSize: "12.4px", color: "var(--t2)" }}>申请查阅</span>
-        {/* 申请人的诉求级别要一眼可见 —— 混进「申请查阅」那句里时, 审批人只点左边那颗
-            蓝按钮的习惯会把读写诉求看成只读。读写染橙色: 它比只读多给一组写权, 值得多看一眼。 */}
-        <span
-          className="pill"
-          style={r.accessLevel === "write"
-            ? { color: "#b06c0f", borderColor: "#f2d9b3", background: "var(--orange-s)" }
-            : { color: "var(--pri)", borderColor: "var(--pri-b)", background: "var(--pri-s)" }}
-          title={r.accessLevel === "write" ? "申请人希望获得内容修订权" : "申请人仅希望查阅"}
-        >
-          诉求：{LEVEL_LABEL[r.accessLevel] || "只读"}
-        </span>
-        <span className="sp" />
-        <span style={{ fontSize: "11.6px", color: "var(--t3)" }}><Icon name="clock" /> {fmtYMDHM(r.createdAt)}</span>
+    <div className={`gcard st-${r.status}${can ? " can" : ""}`}>
+      <div className="g-main">
+        <div className="g-head">
+          <span className="g-user"><Initials name={r.applicant} />{r.applicant === me ? "我" : (r.applicant || "—")}</span>
+          <span className="g-ask">申请查阅</span>
+          {/* 申请人的诉求级别要一眼可见 —— 读写比只读多给一组写权, 染橙色让人多看一眼再点。 */}
+          <span
+            className="pill"
+            style={r.accessLevel === "write"
+              ? { color: "#b06c0f", borderColor: "#f2d9b3", background: "var(--orange-s)" }
+              : { color: "var(--pri)", borderColor: "var(--pri-b)", background: "var(--pri-s)" }}
+            title={r.accessLevel === "write" ? "申请人希望获得内容修订权" : "申请人仅希望查阅"}
+          >
+            诉求：{LEVEL_LABEL[r.accessLevel] || "只读"}
+          </span>
+          <span className="sp" />
+          <span className="g-time"><Icon name="clock" /> {fmtYMDHM(r.createdAt)}</span>
+        </div>
+        <div className="gt"><a onClick={() => onOpen(r)}>{r.minuteTitle || r.code || "（该篇已不在可见范围）"}</a></div>
+        {r.reason ? <div className="gw">{r.reason}</div> : null}
       </div>
-      <div className="gt"><a onClick={() => onOpen(r)}>{r.minuteTitle || r.code || "（该篇已不在可见范围）"}</a></div>
-      {r.reason ? <div className="gw">{r.reason}</div> : null}
-      <div className="row g-act" style={{ gap: 8, flexWrap: "wrap" }}>
+      {/* 决策栏: 三种处境各给一列 —— 待我批=三颗决定钮; 我的待批=状态+撤回; 已决=结果+审批人+撤销。
+          与内容列用虚线隔开, 动作区一眼可寻址。 */}
+      <div className="g-side">
         {can ? (
           <>
-            <span className="sp" />
-            <Button
-              type="primary"
-              size="small"
-              disabled={!!busy}
-              onClick={() => onDecide(r, "approved", "read")}
-            >
+            <Button type="primary" size="small" disabled={!!busy} onClick={() => onDecide(r, "approved", "read")}>
               <Icon name="check" />同意查阅
             </Button>
             <Button
@@ -123,43 +120,35 @@ function GrantCard({ r, me, can, busy, onDecide, onWithdraw, onRevoke, onOpen })
               拒绝
             </Button>
           </>
+        ) : !decided ? (
+          <>
+            <span className="pill" style={st.style}>{st.text}</span>
+            <span className="g-by">待管理员或参会人审批</span>
+            <Button size="small" disabled={!!busy} onClick={() => onWithdraw(r)}>
+              撤回申请
+            </Button>
+          </>
         ) : (
           <>
             <span className="pill" style={st.style}>
               {r.status === "approved" && r.grantedLevel === "write" ? "已批准 · 可修订" : st.text}
             </span>
-            {!decided ? (
-              <>
-                <span className="snote" style={{ margin: 0 }}>待 <b>管理员或会议参会人</b> 审批</span>
-                <span className="sp" />
-                <Button size="small" disabled={!!busy} onClick={() => onWithdraw(r)}>
-                  撤回申请
-                </Button>
-              </>
-            ) : (
-              <>
-                <span className="snote" style={{ margin: 0 }}>
-                  <Icon name="check" />由 <b>{r.decidedBy || "—"}</b> 审批
-                  {r.decidedAt ? ` · ${fmtDay(r.decidedAt)}` : ""}
-                </span>
-                {/* 原型这里没有任何按钮(它的历史授权是只读列表)。撤销放行是接了真接口后才
-                    补上的一颗 —— 服务端没有给出"这条能不能被我撤"的旗标, 所以按钮照旧显示,
-                    点下去由服务端裁决(无权时返回 403 并把它的理由显示出来)。 */}
-                {onRevoke ? (
-                  <>
-                    <span className="sp" />
-                    <Button
-                      size="small"
-                      disabled={!!busy}
-                      title={`撤销后该用户回到「仅目录」状态（当前级别：${levelText}）`}
-                      onClick={() => onRevoke(r)}
-                    >
-                      撤销授权
-                    </Button>
-                  </>
-                ) : null}
-              </>
-            )}
+            <span className="g-by">
+              <Icon name="check" /> {r.decidedBy || "—"}{r.decidedAt ? ` · ${fmtDay(r.decidedAt)}` : ""}
+            </span>
+            {/* 原型这里没有任何按钮(它的历史授权是只读列表)。撤销放行是接了真接口后才
+                补上的一颗 —— 服务端没有给出"这条能不能被我撤"的旗标, 所以按钮照旧显示,
+                点下去由服务端裁决(无权时返回 403 并把它的理由显示出来)。 */}
+            {onRevoke ? (
+              <Button
+                size="small"
+                disabled={!!busy}
+                title={`撤销后该用户回到「仅目录」状态（当前级别：${levelText}）`}
+                onClick={() => onRevoke(r)}
+              >
+                撤销授权
+              </Button>
+            ) : null}
           </>
         )}
       </div>
