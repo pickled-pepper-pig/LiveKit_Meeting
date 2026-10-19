@@ -3838,9 +3838,13 @@ export class SqlServerTranscriptStore {
    *   —— /stats 的 mineTotal 要的是"我提过几笔(含已处理)", 让调用方拉一页回来自己筛会把
    *   超过扫描窗口的历史申请漏掉, 而 total 必须是准数(KPI 与点进去的列表对不上是最先
    *   被发现的那类错)。
+   * @param {boolean} [liveGrantOnly] 只保留"当前仍有生效授权"的行: 申请单批准后长期是
+   *   approved, 而撤销是物理删除 AccessGrant 行 ——「我发出的授权」页签若只按 status 过滤,
+   *   撤销后卡片会阴魂不散。以 EXISTS 生效授权为判据(过期由 ExpiresAt 表达), COUNT 与
+   *   分页共用同一谓词, total 才不会与列表对不上。
    * @returns {Promise<{total,page,pageSize,items}|null>}
    */
-  async listAccessRequests({ status, viewer, viewerEmployeeId, isAdmin, requester, page = 1, pageSize = 20 } = {}) {
+  async listAccessRequests({ status, viewer, viewerEmployeeId, isAdmin, requester, liveGrantOnly, page = 1, pageSize = 20 } = {}) {
     return this._run(async (pool) => {
       const size = Math.min(200, Math.max(1, Math.trunc(Number(pageSize) || 20)));
       const cur = Math.max(1, Math.trunc(Number(page) || 1));
@@ -3849,6 +3853,12 @@ export class SqlServerTranscriptStore {
       const pageSql = `
         ORDER BY CASE WHEN r.Status = N'pending' THEN 0 ELSE 1 END, r.CreatedAt DESC, r.Id DESC
         OFFSET @off ROWS FETCH NEXT @size ROWS ONLY`;
+      // 生效授权判据只挂在 INSERT 的 WHERE 上: @rows 里先筛掉, COUNT 与分页自然一致。
+      const grantLiveSql = liveGrantOnly
+        ? `AND EXISTS (SELECT 1 FROM dbo.${this._tbl('AccessGrant')} gl
+                       WHERE gl.MinuteId = ar.MinuteId AND gl.Grantee = ar.Requester
+                         AND (gl.ExpiresAt IS NULL OR gl.ExpiresAt > SYSUTCDATETIME()))`
+        : "";
       const rs = (await pool
         .request()
         .input("off", sql.Int, (cur - 1) * size)
@@ -3878,7 +3888,7 @@ export class SqlServerTranscriptStore {
             WHERE (@status IS NULL OR ar.Status = @status)
               -- requester 是"再收窄一格"的过滤器, 与下面的可见范围是 AND 关系:
               -- 它只能在"本来就能看见"的行集里再挑, 不能反过来当通行证用。
-              AND (@requester IS NULL OR ar.Requester = @requester)
+              AND (@requester IS NULL OR ar.Requester = @requester)${grantLiveSql}
               AND (@isAdmin = 1
                    OR ar.Requester = @viewer
                    OR ${personMatch("m.Host", "m.HostEmployeeId")}
