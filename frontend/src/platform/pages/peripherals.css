@@ -93,7 +93,7 @@
   display: inline-flex; align-items: center; justify-content: center;
   font-size: 10px; font-weight: 700; flex: 0 0 20px;
 }
-.plf .gcard .gt a { color: inherit; }
+.plf .gcard .gt a { color: inherit; cursor: pointer; }
 .plf .g-tabs { padding: 0 14px; }
 
 /* ---------- ⑤ 发起会议页(NewMeetingPage)与表单零碎类 ---------- */
