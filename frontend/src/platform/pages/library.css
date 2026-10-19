@@ -9,12 +9,13 @@
 /* 1) 固定表宽 + 中文长标题必须能折行: table-layout:fixed 下不换行的长房间名会把整列挤爆 */
 .plf .lib-page .tbl td { overflow-wrap: anywhere; }
 
-/* 2) 九列(原型列宽合计 994 + 每格 12px 左右内边距)在窄窗口要有横向滚动的下限,
-      否则固定列宽会被等比压缩到"纪要编号"那一列竖着排。
+/* 2) 十列固定列宽之和(见 JSX 的 COLS_ALL: 134+310+88+72+94+78+60+88+110+80 = 1114)在窄
+      窗口要有横向滚动的下限, 否则固定列宽会被等比压缩到"纪要编号"那一列竖着排。
+      改任一列宽都要同步这里 —— 两边不一致时窄窗口下被压缩的就是音频资产那一格。
       这一列宽在**卡体内**滚(横向)而不是整页滚: 表体那层 .card-bd 现在是 .fit-body
       (骨架见 platform.css「页面不出滚动条」那段), 中间那层 .tw 保持 overflow:visible
       才能让表头 sticky 钉在 .fit-body 上。 */
-.plf .lib-page .tw .tbl { min-width: 1102px; }
+.plf .lib-page .tw .tbl { min-width: 1114px; }
 
 /* 3) 筛选条里的原生 date 控件在 Chrome 下会带着自己的内边距, 与同排的 select 差 2px;
       统一高度让这一行不用靠眼睛去对齐 */
@@ -32,3 +33,17 @@
       只抬 column-gap: 窄窗口换行时行距仍由原来的 9px 管, 不该被横向的数一起放大。
       不改 platform.css 的 .toolbar: 那会影响全站每一处工具栏。 */
 .plf .lib-page .toolbar { column-gap: 22px; }
+
+/* 6) 「音频资产」格的两个层次(见 JSX 的 AudioCell): 主行那一枚 .pill 用的是全站样式,
+ *    这里只补容器与次行。
+ *    容器必须是纵向而不是 .row + flex-wrap: 横向排列时三个数在 110px 里必然折行, 折成
+ *    什么形状取决于时长是 4 位还是 5 位 —— 于是同一列每格的断行位置都不一样, 竖着扫不
+ *    成一条线。纵向两层则每格都对齐在同一处。
+ *    次行用 10.5px 灰字(与全站那张 .rchip 属性角标同量级), 刻意不给边框: 它是主行那
+ *    条录音的属性, 不该和主行争"我也是一条资产"。nowrap 兜住"2 段 · 转写 36"这种最长
+ *    组合不被列宽咬掉半截。 */
+.plf .lib-page .aud-cell { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; }
+.plf .lib-page .aud-sub {
+  font-size: 10.5px; line-height: 1.3; color: var(--t3); white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}

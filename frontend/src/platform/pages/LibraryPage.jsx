@@ -143,7 +143,7 @@ const COLS_ALL = [
   { k: "dur", t: "时长", w: 78 },
   { k: "host", t: "主持人", w: 60 },
   { k: "att", t: "出席人员", w: 88 },
-  { k: "assets", t: "音频资产", w: 98 },
+  { k: "assets", t: "音频资产", w: 110 },
   { k: "ops", t: "操作", w: 80 },
 ];
 
@@ -222,54 +222,76 @@ function AttendeeCell({ row }) {
 }
 
 /**
- * 音频资产列的四种状态(原型第 1377-1384 行)：上锁 / 有转写 / 录音(全程或部分) / 无录音。
- * 外加一枚「N 段」角标 —— 原型没有它(它的数据是一行一段), 真实数据里一场会可以有多段录音,
- * 段数只能问服务端的 recCount。
+ * 音频资产列 —— 最多「一枚主胶囊 + 一行灰字」, 有主有次。
+ *
+ * 从前这一格堆的是三枚**同款**药丸(转写句数 / 录音时长 / N 段): 边框字号全一样, 谁也不比
+ * 谁次要, 在 110px 的列里竖着排满三行 —— 想扫一眼比"哪场会录得全"的人, 得先把三种口径
+ * 各自读一遍再自己排序。现在固定成两层:
+ *   · 主行只回答"这场会能不能听": 有录音给时长; 没录满给橙色的「录了多久 / 会议多久」;
+ *     一路都没起给灰色的"无录音"; 起了但时长还没落定(段数 > 0 而累计 0 秒)时把段数升上来
+ *     当主行 —— 那是这一格里唯一站得住的事实, 而此时也绝不能说成"未开启混音录音"。
+ *   · 次行只放**关于那条录音的补充口径**: 分几段、转写多少句。没有可补充的就整行不留,
+ *     所以单段无转写的行高一行, 多段有转写的行高两行。
+ * 段数不再单列一枚: 它既不是另一种资产, 也不决定能不能听, 只是那一路录音的属性。
+ *
+ * "有没有录音"仍问两个证据里任一个: audioSec 是历来的口径, recCount 是后加的 —— 只认后者
+ * 会在"前端已上新包、gateway 还是旧版"那段时间里把每一行都说成"无录音"。
  */
 function AudioCell({ row }) {
   const meta = row.vis === "meta";
   const audioSec = Number(row.audioSec) || 0;
-  // 段数取服务端真数。旧后端没这一列时是 0/undefined -> 按"没分段"渲染, 与改动前的观感一致,
-  // 不会凭空冒出一枚"0 段"胶囊。
+  // 段数取服务端真数(见 api.js 的 recCount 契约)。旧后端没这一列时是 0/undefined ->
+  // 按"没分段"渲染, 与改动前的观感一致, 不会凭空冒出一枚"0 段"。
   const recCount = Number(row.recCount) || 0;
+  const sentences = Number(row.transcriptCount) || 0;
   const multi = recCount > 1;
   const partial = !meta && isPartialAudio(audioSec, row.durationMin);
   const cover = partial ? coverPctOf(audioSec, row.durationMin) : null;
+
+  // meta(未出席, 只有目录)时三样资产全被服务端收敛掉了, 这格只剩一句"受保护"
+  if (meta) return <span className="pill" style={{ color: "#a8b1c2" }}><Icon name="lock" />受保护</span>;
+
+  let main;
+  if (audioSec) {
+    main = partial ? (
+      <span
+        className="pill"
+        style={{ color: "#b06c0f", borderColor: "#f2d9b3", background: "var(--orange-s)" }}
+        // 只有"一段且没录满"才可能是"中途开启、只录到散会"那个形状; 多段时录音的空档夹在
+        // 中间(首段往往从会议开头就开始), 说"仅覆盖末段"就是假的 —— 那种情况只报能证的:
+        // 几段、覆盖多少、累计多久。覆盖率算不出(会议时长未知)时连那半句一起省掉。
+        title={multi
+          ? `分 ${recCount} 段录制${cover == null ? "" : ` · 覆盖会议 ${cover}%`}，累计 ${fmtDur(audioSec)}`
+          : `录音中途开启，仅覆盖会议末段 ${Math.round(audioSec / 60)} 分钟`}
+      >
+        {Math.round(audioSec / 60)}′ / {row.durationMin}′
+      </span>
+    ) : (
+      <span className="pill" title={multi ? `分 ${recCount} 段录制，累计 ${fmtDur(audioSec)}` : "全程混音录音"}>
+        <Icon name="audio" />{fmtDur(audioSec)}
+      </span>
+    );
+  } else if (recCount) {
+    main = <span className="pill" title="录音已起，时长尚未落定">{recCount} 段</span>;
+  } else {
+    main = (
+      <span className="pill" style={{ color: "#a8b1c2", borderColor: "#dfe4ec" }} title="本会议未开启混音录音">
+        <Icon name="audio" />无录音
+      </span>
+    );
+  }
+
+  // 次行。主行已经报过段数的那种(时长还没落定)不再重复一遍。
+  // 分段与"录没录全"是两回事 —— 全程录满的会照样能是 3 段(中途开关过一次), 只录一段的
+  // 会也可能只覆盖 20%, 所以它是补充口径, 不参与主行那句"能不能听"。
+  const extra = [];
+  if (audioSec && multi) extra.push(`${recCount} 段`);
+  if (sentences) extra.push(`转写 ${sentences}`);
+
   return (
-    <div className="row" style={{ gap: 5, flexWrap: "wrap" }}>
-      {meta ? <span className="pill" style={{ color: "#a8b1c2" }}><Icon name="lock" />受保护</span> : null}
-      {!meta && row.transcriptCount ? <span className="pill"><Icon name="mic" />{row.transcriptCount}</span> : null}
-      {!meta && audioSec ? (
-        partial ? (
-          <span
-            className="pill"
-            style={{ color: "#b06c0f", borderColor: "#f2d9b3", background: "var(--orange-s)" }}
-            // 只有"一段且没录满"才可能是"中途开启、只录到散会"那个形状; 多段时录音的空档夹在
-            // 中间(首段往往从会议开头就开始), 说"仅覆盖末段"就是假的 —— 那种情况只报能证的:
-            // 几段、覆盖多少、累计多久。覆盖率算不出(会议时长未知)时连那半句一起省掉。
-            title={multi
-              ? `分 ${recCount} 段录制${cover == null ? "" : ` · 覆盖会议 ${cover}%`}，累计 ${fmtDur(audioSec)}`
-              : `录音中途开启，仅覆盖会议末段 ${Math.round(audioSec / 60)} 分钟`}
-          >
-            {Math.round(audioSec / 60)}′ / {row.durationMin}′
-          </span>
-        ) : (
-          <span className="pill"><Icon name="audio" />{fmtDur(audioSec)}</span>
-        )
-      ) : null}
-      {/* 「N 段」独立成一枚胶囊，而不是塞进时长胶囊: 分段与"录没录全"是两回事 ——
-          全程录满的会照样能是 3 段(中途开关过一次), 只录一段的会也可能只覆盖 20%。 */}
-      {!meta && multi ? (
-        <span className="pill" title={`本场录音分 ${recCount} 段（会中多次开关语音转文字）`}>{recCount} 段</span>
-      ) : null}
-      {/* "有没有录音"问两个证据里任一个: audioSec 是历来的口径, recCount 是后加的 —— 只认后者
-          会在"前端已上新包、gateway 还是旧版"那段时间里把每一行都说成"无录音"。而段数 > 0 却
-          累计 0 秒(那几段没测出时长)时也不该说"未开启混音录音": 明明开过, 只是没录下东西。 */}
-      {!meta && !audioSec && !recCount ? (
-        <span className="pill" style={{ color: "#a8b1c2", borderColor: "#dfe4ec" }} title="本会议未开启混音录音">
-          <Icon name="audio" />无录音
-        </span>
-      ) : null}
+    <div className="aud-cell">
+      {main}
+      {extra.length ? <span className="aud-sub" title="本场录音的分段数与逐路转写句数">{extra.join(" · ")}</span> : null}
     </div>
   );
 }
