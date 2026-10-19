@@ -1428,6 +1428,11 @@ const httpServer = createServer(async (req, res) => {
   //         -> 200 {found:false} (那间房从未开过) | 200 {found:true,vis,isHost,...} | 400 | 503
   //   可选 &meetingId=N: 改按**具体某一场**裁决(删录音用)。房间名会被复用, 同名房间上一场
   //         可能是另一个主持人, 只按房间判就给"本场主持人删掉别人那场"留了口子。
+  //   可选 &atMs=毫秒: 这是一条**录音的起录时刻**, 只在没有 meetingId 时参与选行 ——
+  //         孤儿录音(Recording.MeetingId 为 NULL, 散会与再入会之间那几十秒起的那一路)按
+  //         "房间最新一场"判权会把本人那场的录音算到后来那个空场次头上, 当场把人锁在自己的
+  //         录音外面。带了 atMs 就改按"哪一场的时间窗罩得住这条录音"选场, 且优先本人有权的那场
+  //         (与纪要详情画这条录音用的同一条谓词)。入会路径不传, 行为逐字不变。见 store 注释。
   // 存在的理由: 入会时刻浏览器只有房间名, 而详情接口的钥匙是 Code/Minute.Id/Meeting.Id。
   // 让 token-service 用"房间名去列表里筛"来判准入, 就等于给列表再加一条按 room 开放的入口
   // —— 那正是本端点要避免的泄露面。vis 与列表/详情共用 minuteVisExpr, 口径只有一处。
@@ -1441,6 +1446,7 @@ const httpServer = createServer(async (req, res) => {
       viewerEmployeeId: qpStr(url, "viewerEmployeeId", 64),
       isAdmin: qpBool(url, "isAdmin"),
       meetingId,
+      atMs: qpTs(url, "atMs"),
     }));
   }
 

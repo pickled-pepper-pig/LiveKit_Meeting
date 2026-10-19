@@ -297,6 +297,33 @@ function mkService(rows = []) {
     /mayReadRoomMedia\(/.test(ts));
   ok("转发时扬弃 ?withUrl(列表不得夹带 presigned 地址)", /q\.delete\("withUrl"\)/.test(ts));
   ok("下发的录音行不含 filePath", /const \{ roomName, filePath, downloadUrl, \.\.\.rest \} = r/.test(ts));
+  // ---- 判权认的是"这条录音自己的那一场", 不是"这间房的最新一场" ----
+  //   2026-10-19 实测事故(SL-20261016-16a82d1a): 主持人散会后 26 秒重进同一个房间, 转写开关
+  //   自动起录的那一路因为"那一刻没有 active 场次"而 MeetingId=NULL; 一分钟后的新场次 Host 为空。
+  //   试听闸门只按房间问台账 -> 台账取 TOP 1 ORDER BY Id DESC -> 判的是那个空场次 -> vis=meta
+  //   -> 403「你没有收听本场录音的权限」。而同一页的正文按 Minute Code 归到她自己那场, 读得好好的
+  //   —— "看得见听不见"就是这两条归属口径不一致的直接症状。下面每条各钉一面墙:
+  const readGate = ts.match(/async function mayReadRoomMedia[\s\S]*?\n\}/)?.[0] ?? "";
+  ok("试听判权带上该录音的场次与起录时刻",
+    /roomAccessOf\([^)]*meetingId[^)]*atMs/.test(readGate), "只按房间判就会误挡本人那场");
+  const delGate = ts.match(/async function mayDeleteRoomMedia[\s\S]*?\n\}/)?.[0] ?? "";
+  ok("删除判权与试听同源(同样带 meetingId/atMs)",
+    /roomAccessOf\([^)]*meetingId[^)]*atMs/.test(delGate));
+  ok("归属反查会带出 startedAt(孤儿行唯一的归属线索)",
+    /Date\.parse\(String\(data\?\.recording\?\.startedAt/.test(ts));
+  // 反证: 入会那条路**不许**跟着改。台账在带 atMs 时会"优先本人 vis=full 的那一场",
+  // 那是为录音归属服务的; 若入会也这么挑行, 就成了"拿旧场次的权利签进正在进行的新场次"——
+  // 提权, 而不是降级。所以这里钉死"入会仍是 roomAccessOf(room, actor) 两个参数"。
+  const joinGate = ts.match(/async function admissionOfJoin[\s\S]*?\n\}/)?.[0] ?? "";
+  ok("入会判权仍按房间最新一场(绝不带 atMs)",
+    !/roomAccessOf\([^)]*atMs/.test(joinGate) && /roomAccessOf\(room, actor\)/.test(joinGate));
+  const gwStore = read("backend", "audio-gateway", "src", "persistence", "sqlServerStore.js");
+  ok("台账的时间窗选场只在带 atMs 时生效(不传逐字保持取最新一场)",
+    /CASE WHEN @atMs IS NOT NULL AND NOT \$\{win\} THEN 1 ELSE 0 END/.test(gwStore));
+  ok("时间窗谓词与画时间轴同口径(场次开始-60s ~ 结束+60s, 未结束按 +24h 兜)",
+    /ISNULL\(m\.EndedAt, DATEADD\(hour, 24, m\.StartedAt\)\) >= DATEADD\(second, -60, @atMs\)/.test(gwStore));
+  const gwHttp = read("backend", "audio-gateway", "src", "index.js");
+  ok("/room-access 透传 atMs", /atMs:\s*qpTs\(url,\s*"atMs"\)/.test(gwHttp));
   // 会议列表行上的 isHost 只能由服务端算: 转发前必须抹掉浏览器自报的身份参数,
   // 否则 ?isAdmin=1 就能让每一行都"是我主持的", 前端据此画出整页删除按钮。
   ok("会议列表转发前丢弃自报身份参数",

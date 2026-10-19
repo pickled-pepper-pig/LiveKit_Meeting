@@ -3153,13 +3153,35 @@ export class SqlServerTranscriptStore {
    *      一场新会"的正常形态 —— 令牌必须在 Meeting 行存在之前就能签出来(签到 LiveKit
    *      connect 之前, gateway 一个字节都还没收到)。是否放行由调用方按"可信身份"决定。
    *
+   * ⚠ 第四条(2026-10-19 补): 可选 `atMs` = **某条录音的起录时刻**(毫秒)。它是为"读/删一条
+   *   MeetingId 为 NULL 的孤儿录音"而存在的。这类行按上面第 2 条退化成"取房间最新一场",
+   *   于是出现已实测到的事故: 主持人在自己那场散会后 26 秒又进了同一个房间(转写开关自动
+   *   起录, 但那一刻还没有任何 Meeting 行 -> 录音的 MeetingId 只能留空; 一分钟后的新场次
+   *   Host 是空的), 结果她**自己那场**的第二段录音被算到那个空场次头上 -> vis=meta -> 403
+   *   "你没有收听本场录音的权限", 而同页的正文读得好好的(正文按 Minute Code 走, 归的是 132)。
+   *   也就是说: **页面上把这条录音画进哪一场的时间轴, 判权就必须认那一场**。所以带 atMs 时
+   *   的选行顺序是"时间窗罩得住这条录音的场次优先, 其中本人 vis=full 的再优先"; 一条都罩不
+   *   住才退回最新一场(维持原口径, 绝不因为查不到归属而放行)。时间窗与
+   *   minuteRecordingScopeSql / getMinuteDetail 取 recordings 用的是同一条谓词(±60s)。
+   *   入会路径不传 atMs, 选行行为逐字不变(那条路若也按 vis 优先挑行, 就会拿旧场次的权利
+   *   签进正在进行的新场次 —— 那是提权, 不是降级)。
+   *
    * @returns {Promise<{found:false}|{found:true,room,meetingId,code,minuteExists,host,
    *                    status,active,vis,isHost}>} null = 库不可用
    */
-  async getRoomAccess(room, { viewer = null, viewerEmployeeId = null, isAdmin = false, meetingId = null } = {}) {
+  async getRoomAccess(room, { viewer = null, viewerEmployeeId = null, isAdmin = false, meetingId = null, atMs = null } = {}) {
     const key = clip(room, 128);
     if (!key && meetingId == null) return { error: "room is required", httpStatus: 400 };
     const mid = Number(meetingId);
+    // atMs 越界(new Date 得个 Invalid Date)一律当"没带"处理: 那等于退回按房间最新一场判,
+    // 是**收紧**方向; 若原样丢给驱动则是一次抛错 -> 503 -> 读路径反而降级放行。
+    const at = Number(atMs) > 0 ? new Date(Number(atMs)) : null;
+    const atParam = at && Number.isFinite(at.getTime()) ? at : null;
+    const vis = minuteVisExpr(this.pfx);
+    // "这条录音落在这一场的时间窗内": 场次开始-60s ~ (结束 ?? 开始+24h)+60s。
+    // 未结束的场次按 +24h 兜底, 与 minuteDerivedCols 那条谓词同口径。
+    const win = `(m.StartedAt <= DATEADD(second, 60, @atMs)
+                    AND ISNULL(m.EndedAt, DATEADD(hour, 24, m.StartedAt)) >= DATEADD(second, -60, @atMs))`;
     return this._run(async (pool) => {
       const req = pool
         .request()
@@ -3170,18 +3192,25 @@ export class SqlServerTranscriptStore {
         // 钥匙可以是房间名(入会那一刻只有它), 也可以是具体场次 id(删录音时上游已经按 id
         // 反查过归属)。给 id 时按 id 取那一行 —— 房间名会被复用, 同名房间的**上一场**可能
         // 是另一个主持人, 只按房间判就等于让本场主持人能删掉别人那场的录音。
-        .input("meetingId", sql.BigInt, Number.isFinite(mid) && mid > 0 ? mid : null);
+        .input("meetingId", sql.BigInt, Number.isFinite(mid) && mid > 0 ? mid : null)
+        // 库里的时间是 UTC 字面量(SYSUTCDATETIME 写入), 驱动默认 useUTC 把 Date 的 UTC
+        // 字段原样送出, 两侧口径一致 —— 与本文件其它 DateTime2 入参同一写法。
+        .input("atMs", sql.DateTime2(3), atParam);
       const rs = await req
         .query(`
           SELECT TOP (1)
                  m.Id AS MeetingId, m.RoomName, m.Host, m.Status,
                  mn.Id AS MinuteId, mn.Code, mn.Visibility,
-                 ${minuteVisExpr(this.pfx)} AS Vis,
+                 ${vis} AS Vis,
                  CASE WHEN ${personMatch("m.Host", "m.HostEmployeeId")} THEN 1 ELSE 0 END AS IsHost
           FROM dbo.${this._tbl('Meeting')} m
           LEFT JOIN dbo.${this._tbl('Minute')} mn ON mn.MeetingId = m.Id
           WHERE m.Id = @meetingId OR (@meetingId IS NULL AND m.RoomName = @room)
-          ORDER BY m.Id DESC;`);
+          ORDER BY
+            -- 以下两个键都在 @atMs 缺席时恒为 0(= 逐字保持"取最新一场"的老行为)
+            CASE WHEN @atMs IS NOT NULL AND NOT ${win} THEN 1 ELSE 0 END,
+            CASE WHEN @atMs IS NOT NULL AND ${win} AND (${vis}) <> N'full' THEN 1 ELSE 0 END,
+            m.Id DESC;`);
       const row = rs.recordset[0];
       if (!row) return { found: false };
       return {

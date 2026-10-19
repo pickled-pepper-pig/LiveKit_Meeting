@@ -809,9 +809,18 @@ function verifyInvite(token, room) {
  * 降级不阻断(正文生成失败留 pending 兜底、审计落库失败只记 error)。而放开的那一步是有底线的:
  * 仍然要求门户验签身份或邀请凭证, 匿名裸签在任何分支下都过不去。
  * 每次降级都打 warn + 记审计, 使"准入被跳过"这件事在日志里看得见。
+ *
+ * 第三个参数是**归属钥匙**(而不是位置化的 meetingId), 因为读/删录音还需要第二个钥匙 `atMs`:
+ *   meetingId  这条录音/这场会议明确归属的场次 —— 有它就按它判, 不再猜"最新一场"
+ *   atMs       这条录音的起录时刻, 只在 meetingId 缺席(孤儿行)时参与选场
+ * 入会路径两个都不带, 判的还是"该房间最新一场", 行为逐字不变(选场规则的改动理由见 store)。
  */
-async function roomAccessOf(room, actor, meetingId = null) {
-  const qs = platformQs(actor, new URLSearchParams(), { room, meetingId: meetingId ?? undefined });
+async function roomAccessOf(room, actor, { meetingId = null, atMs = null } = {}) {
+  const qs = platformQs(actor, new URLSearchParams(), {
+    room,
+    meetingId: meetingId ?? undefined,
+    atMs: atMs ?? undefined,
+  });
   try {
     const r = await gwPlatform(`/room-access?${qs.toString()}`, { timeout: 5000 });
     if (r.status === 200 && r.data && typeof r.data === "object") return { state: "ok", access: r.data };
@@ -930,14 +939,23 @@ async function admissionOfJoin(req, { room, bodyIdentity, invite, actor }) {
  *             这一条只是本地验签, 不打内网, 所以会中每 5s 轮询列表不会变成每 5s 查一次库
  *   member    台账里该场对本人 vis=full(主持人 / 名单内 / 已授权 / 公开会 / 管理员)
  * 台账不可用时**放行**, 与入会侧同一个降级方向(宁可少挡, 别把本场成员关在门外)。
+ *
+ * ⚠ 第三参数 `owner`(recordingOwnerOf 的产物)是**这条录音自己的归属**, 判 member 那一档时
+ *   必须带着它。只按房间问台账 = 拿"这间房最新一场"的归属裁决一条更早的录音, 而房间名会被
+ *   复用: 已实测到的事故是主持人散会后 26 秒重进同一个房间(自动起录 → 那一路的 MeetingId
+ *   只能留空, 一分钟后的新场次 Host 为空), 于是她**自己那场**的第二段录音被判给那个空场次
+ *   → vis=meta → 403, 而同页正文(按 Minute Code 归到她自己那场)读得好好的。
+ *   口径应当是"页面上把这条录音画进哪一场的时间轴, 就按那一场判权" —— 传 meetingId/atMs
+ *   给台账正是为了这一条(选场谓词与画时间轴用的同一条, 见 sqlServerStore.getRoomAccess)。
+ *   列表接口(/api/recordings?room=)没有"某一条"可言, 传空 owner, 维持按房间判。
  */
-async function mayReadRoomMedia(req, room, actor) {
+async function mayReadRoomMedia(req, room, actor, owner = {}) {
   const r = String(room ?? "").trim();
   if (!r) return false;
   if (internalBearerOk(req)) return true;
   if (await verifyJoinToken(req, r)) return true;
   if (!actor.viewer) return false;
-  const acc = await roomAccessOf(r, actor);
+  const acc = await roomAccessOf(r, actor, { meetingId: owner.meetingId ?? null, atMs: owner.atMs ?? null });
   if (acc.state === "unavailable") return true;
   if (acc.state !== "ok") {
     console.error(`[recording] room-access 返回异常 room=${r}: HTTP ${acc.status} ${acc.error}`);
@@ -954,10 +972,12 @@ async function mayReadRoomMedia(req, room, actor) {
  * filePath 里的目录名反推 —— 那是 safeRoomName 洗过的(连字符/大小写/中文都被改写),
  * 映射不是一一对应的。
  *
- * meetingId 一并带出是给删除用的: 房间名会被复用, 同名房间上一场可能是另一个主持人,
- * 删录音必须按**这一条录音所属的那一场**判归属, 只按房间判就留了口子。
+ * meetingId / atMs 一并带出是给判权用的(试听与删除都要): 房间名会被复用, 同名房间上一场
+ * 可能是另一个主持人, 只按房间判就留了口子(而且会把本人早场次的录音算给后来那个空场次)。
+ * 有 meetingId 就按那一场判; 为 NULL(孤儿行)时只能拿 atMs 去问台账"这条录音落在哪一场的
+ * 时间窗里" —— 两处都必须与"页面上把它画进哪一场"同源, 否则就是"看得见听不见"。
  *
- * @returns {Promise<{room:string,meetingId:number|null}|{status:number,error:string}>}
+ * @returns {Promise<{room:string,meetingId:number|null,atMs:number|null,operator:string|null}|{status:number,error:string}>}
  */
 async function recordingOwnerOf(id) {
   let r;
@@ -976,9 +996,13 @@ async function recordingOwnerOf(id) {
   // 真出现这种行说明库里有孤儿数据(录音行没有房间), 那是数据问题, 该在这里暴露出来。
   if (!room) return { status: 409, error: "该录音缺少房间归属, 无法校验播放权限" };
   const mid = Number(data?.recording?.meetingId);
+  // 起录时刻: meetingId 为 NULL 的孤儿行靠它反查"这条录音落在哪一场的场次时间窗里"
+  // (见 mayReadRoomMedia 的 ⚠)。取不到就是 null, 由台账退回按房间最新一场判。
+  const started = Date.parse(String(data?.recording?.startedAt ?? ""));
   return {
     room,
     meetingId: Number.isFinite(mid) && mid > 0 ? mid : null,
+    atMs: Number.isFinite(started) ? started : null,
     // 录制发起人: 由服务端在启动录制时按**验签后的身份**写入(见 /api/recording/start 与
     // 转写开关联动那两条路), 浏览器改不了。没有场次的录音只能靠它认归属, 见下面。
     operator: String(data?.recording?.operator ?? "").trim() || null,
@@ -1007,7 +1031,7 @@ async function mayDeleteRoomMedia(req, owner, actor) {
   if (internalBearerOk(req)) return { ok: true };
   // 到这一步还没有 viewer 的, 上面就该被 401 挡下; 这里再兜一次, 不给"空串比中空 host"的机会。
   if (!actor.viewer) return { ok: false, status: 401, error: "需要可识别的身份才能删除录音" };
-  const acc = await roomAccessOf(owner.room, actor, owner.meetingId);
+  const acc = await roomAccessOf(owner.room, actor, { meetingId: owner.meetingId, atMs: owner.atMs });
   if (acc.state === "unavailable") {
     return { ok: false, status: 503, error: "权限台账暂不可用，为避免误删本次删除未执行，请稍后重试" };
   }
@@ -1068,7 +1092,9 @@ async function denyRecordingDelete(req, owner, actor, send, action, target, cach
     return true;
   }
 
-  const accKey = `${owner.room}|${owner.meetingId ?? ""}`;
+  // 缓存键带上 at: 两条 meetingId 都为 NULL 的孤儿录音若落在**不同**场次的时间窗里
+  // (同房间连开两场时常见), 裁决就是两回事, 不能复用第一次的结果。
+  const accKey = `${owner.room}|${owner.meetingId ?? ""}|${owner.atMs ?? ""}`;
   let verdict = accCache.get(accKey);
   if (!verdict) {
     verdict = await mayDeleteRoomMedia(req, owner, actor);
@@ -1952,8 +1978,11 @@ async function handleRequest(req, res) {
     const isList = req.method === "GET" && url.pathname === "/api/recordings";
     const mUrl = req.method === "GET" ? url.pathname.match(/^\/api\/recordings\/(\d+)\/url$/) : null;
     const isUrl = Boolean(mUrl);
-    // 只读链路最终判定用的房间: 后面的响应裁剪与日志都要用它, 提到外层。
+    // 只读链路最终判定用的房间, 以及"这一条录音自己的归属": 后面的响应裁剪、日志与判权都要
+    // 用到它, 所以提到外层。mediaOwner 只有试听路有值(列表是"一整间房", 无单条归属可言)
+    // —— 保持空对象即等于退回"按房间最新一场判"这个旧口径。
     let mediaRoom = "";
+    let mediaOwner = {};
     if (isList || isUrl) {
       const q = new URLSearchParams(url.search);
       q.delete("operator");
@@ -1973,6 +2002,7 @@ async function handleRequest(req, res) {
         const found = await recordingOwnerOf(mUrl[1]);
         if (found.error) return send(found.status, { error: found.error });
         mediaRoom = found.room;
+        mediaOwner = found; // 判权时带上这条录音自己的场次/起录时刻, 见 mayReadRoomMedia 的 ⚠
         q.delete("room"); // 转发的 :id/url 不吃 room, 少一个可能被上游重新启用的参数
       }
       // 「不带房间 = 全库列举」只对浏览器侧禁; 内部令牌本来就是运维/回归的口子
@@ -1981,10 +2011,14 @@ async function handleRequest(req, res) {
       if (!mediaRoom && !internal) {
         return send(400, { error: "查询录音需要带 ?room=(录音按房间归属, 不提供全库列举)" });
       }
-      if (mediaRoom && !(await mayReadRoomMedia(req, mediaRoom, actor))) {
+      if (mediaRoom && !(await mayReadRoomMedia(req, mediaRoom, actor, mediaOwner))) {
         // 不打审计表: 会中面板每 5~15s 轮询一次, 令牌过期/权限变更时会瞬间刷屏,
         // 把真正要查的那几条(谁删了录音)埋掉。留服务端日志足够定位。
-        console.warn(`[recording] 拒绝读取 room=${mediaRoom} viewer=${actor.viewer || "(匿名)"} source=${actor.source || "none"}`);
+        // 带上 rec/meeting/at: 这条闸门判的是"某一场对某个人"的可见性, 只报房间名的话,
+        // 下次再出现"房间里有好几场"的误挡(2026-10-19 那次)就无从对齐到底判了哪一场。
+        console.warn(`[recording] 拒绝读取 room=${mediaRoom} rec=${mUrl?.[1] ?? "(列表)"}`
+          + ` meeting=${mediaOwner.meetingId ?? "无(按时间窗/房间判)"} at=${mediaOwner.atMs ?? "无"}`
+          + ` viewer=${actor.viewer || "(匿名)"} source=${actor.source || "none"}`);
         return send(403, { error: "你没有收听本场录音的权限(仅主持人与参会成员可听)" });
       }
       const qs = q.toString();
