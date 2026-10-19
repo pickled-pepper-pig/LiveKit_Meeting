@@ -128,22 +128,32 @@
   border: 1px solid rgba(255, 255, 255, .85);
   border-radius: 20px;
   background: linear-gradient(180deg, rgba(255, 255, 255, .92), rgba(255, 255, 255, .74));
-  backdrop-filter: blur(18px) saturate(1.35);
-  -webkit-backdrop-filter: blur(18px) saturate(1.35);
+  /* saturate 从 1.35 收到 1.06(2026-10-16 第二轮): backdrop-filter 的 saturate 是把
+     卡片背后那层重新提艳再糊, 底下只要还剩一点彩色, 卡内就会泛出"糖果感"。
+     现在极光已是中性灰云雾, 1.35 提无可提, 但留着等于一颗随时会翻车的旋钮(任何人
+     再往底上加一点颜色, 整页立刻回到"太可爱")。玻璃的通透感主要来自 blur, 不是它。 */
+  backdrop-filter: blur(18px) saturate(1.06);
+  -webkit-backdrop-filter: blur(18px) saturate(1.06);
+  /* 卡影原来是 rgba(23,43,99,...) —— 藏青。底不蓝了之后, 一道蓝紫的投影挂在灰底上
+     会格外显眼(小面积高饱和比大面积更容易被看见), 一并换成近中性(只留一点冷)。 */
   box-shadow:
-    0 24px 64px rgba(23, 43, 99, .13),
-    0 2px 8px rgba(23, 43, 99, .05),
+    0 24px 64px rgba(18, 20, 24, .12),
+    0 2px 8px rgba(18, 20, 24, .05),
     inset 0 1px 0 rgba(255, 255, 255, .9);
   overflow: hidden;
   animation: nm-in .4s cubic-bezier(.2, .7, .3, 1) both;
 }
 /* 顶部一道光沿卡边缓慢横扫。入会页同位置是静止的高光线: 亮底上静止的那条几乎看不见,
-   改成走动的反而读得出"玻璃在受光"。卡本身 overflow:hidden, 不会因此多出滚动区。 */
+   改成走动的反而读得出"玻璃在受光"。卡本身 overflow:hidden, 不会因此多出滚动区。
+   2026-10-16 第二轮: 这道光原来是「青 .9 → 紫 .6」(整页饱和度最高的一处, 也是"太可爱"
+   最直接的来源)。保留"一道受光沿边横扫"这件事本身, 只把色换成 白→浅灰 ——
+   在 rgba(255,255,255,.85) 的卡边上, 靠明暗仍读得出那道光, 不再靠彩。
+   要回有色版: 中段换回 rgba(0, 164, 224, .9)、尾段换回 rgba(106, 63, 209, .6)。 */
 .plf .nm-card::before {
   content: "";
   position: absolute;
   top: 0; left: -42%; width: 42%; height: 1px;
-  background: linear-gradient(90deg, transparent, rgba(0, 164, 224, .9), rgba(106, 63, 209, .6), transparent);
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, .95), rgba(150, 154, 160, .55), transparent);
   animation: nm-sweep 7s ease-in-out infinite;
 }
 @keyframes nm-in { from { opacity: 0; transform: translateY(12px) scale(.985); } to { opacity: 1; transform: none; } }
@@ -166,7 +176,7 @@
   display: inline-flex; align-items: center; justify-content: center;
   width: 34px; height: 34px; padding: 0; border-radius: 50%; cursor: pointer;
   background: rgba(255, 255, 255, .78); border: 1px solid rgba(21, 27, 43, .13);
-  color: var(--t3); box-shadow: 0 2px 8px rgba(23, 43, 99, .06);
+  color: var(--t3); box-shadow: 0 2px 8px rgba(18, 20, 24, .06);
   transition: color .18s, background .18s, border-color .18s, box-shadow .18s, transform .12s;
 }
 .plf .nm-mode svg { width: 16px; height: 16px; }
@@ -174,8 +184,10 @@
 .plf .nm-mode:active { transform: translateY(1px); }
 .plf .nm-mode:focus-visible { outline: 2px solid var(--pri); outline-offset: 2px; }
 .plf .nm-mode.on {
-  background: linear-gradient(135deg, #00a4e0, #2f6fed); border-color: transparent; color: #fff;
-  box-shadow: 0 6px 16px rgba(0, 140, 220, .3), inset 0 1px 0 rgba(255, 255, 255, .3);
+  /* 与下方 .nm-submit 同一道渐变(见那里的中性化说明) —— 两处必须一起改, 否则
+     "选中的圆"和"接下来要点的按钮"就分成两套语言了 */
+  background: linear-gradient(135deg, var(--pri), var(--pri-d)); border-color: transparent; color: #fff;
+  box-shadow: 0 6px 16px rgba(22, 80, 230, .24), inset 0 1px 0 rgba(255, 255, 255, .28);
 }
 
 /* 栅格本身沿用 platform.css 的 .fm(一行两列), 这里只把行距放宽一档 */
@@ -250,20 +262,25 @@
 .plf .nm-dev-btn.off:hover { border-color: rgba(217, 54, 62, .5); background: rgba(217, 54, 62, .12); }
 
 .plf .nm-actions { display: grid; justify-items: center; gap: 4px; margin-top: 20px; }
-/* 主按钮 = 入会页那颗渐变钮(135° 青→蓝 + 顶部内高光 + 悬停辉光加深) */
+/* 主按钮 = 入会页那颗渐变钮(135° 渐变 + 顶部内高光 + 悬停辉光加深)。
+   2026-10-16 第二轮: 原来是「亮青 #00a4e0 → 蓝 #2f6fed」+ 青色辉光 rgba(0,140,220,.3) ——
+   那是全页饱和度最高、最"活泼"的一块, 也是"太可爱"的直接来源。换成品牌蓝
+   --pri #1650e6 → --pri-d #0f3cb8: 仍是可点的主操作(没退成灰按钮), 但收住了。
+   辉光一并换成 rgba(22,80,230,x), 于是它和全站其它主操作(如 .ask-btn)同一族阴影。
+   ⚠ 上面 .nm-mode.on 借用的是同一道渐变, 改这里要同步改那颗圆钮。 */
 .plf .nm-submit {
   display: inline-flex; align-items: center; justify-content: center; gap: 8px;
   width: 100%; padding: 13px;
   border: none; border-radius: 12px;
   font-family: inherit; font-size: 15.5px; font-weight: 600; letter-spacing: 2px; color: #fff;
-  background: linear-gradient(135deg, #00a4e0, #2f6fed);
-  box-shadow: 0 8px 22px rgba(0, 140, 220, .3), inset 0 1px 0 rgba(255, 255, 255, .3);
+  background: linear-gradient(135deg, var(--pri), var(--pri-d));
+  box-shadow: 0 8px 22px rgba(22, 80, 230, .26), inset 0 1px 0 rgba(255, 255, 255, .28);
   cursor: pointer;
   transition: background .18s ease, box-shadow .18s ease, transform .1s ease;
 }
 .plf .nm-submit svg { width: 17px; height: 17px; }
-.plf .nm-submit:hover { background: linear-gradient(135deg, #10b0ec, #4079f0); box-shadow: 0 12px 30px rgba(0, 140, 220, .42), inset 0 1px 0 rgba(255, 255, 255, .3); }
-.plf .nm-submit:active { transform: translateY(1px); box-shadow: 0 4px 12px rgba(0, 140, 220, .3), inset 0 1px 0 rgba(255, 255, 255, .3); }
+.plf .nm-submit:hover { background: linear-gradient(135deg, #2a63ee, #1a49c9); box-shadow: 0 12px 30px rgba(22, 80, 230, .34), inset 0 1px 0 rgba(255, 255, 255, .28); }
+.plf .nm-submit:active { transform: translateY(1px); box-shadow: 0 4px 12px rgba(22, 80, 230, .26), inset 0 1px 0 rgba(255, 255, 255, .28); }
 .plf .nm-submit:disabled { opacity: .6; cursor: not-allowed; transform: none; }
 
 @media (prefers-reduced-motion: reduce) {

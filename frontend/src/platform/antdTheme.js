@@ -37,7 +37,7 @@ export const PLATFORM_ANTD_THEME = {
     colorBorder: "#e3e8f0",    // --line
     colorBorderSecondary: "#eef1f6", // --line-2
     colorSplit: "#e3e8f0",     // 页签条/分隔线画的都是 --line, 不是 antd 默认的 6% 黑
-    colorBgLayout: "#eef1f6",  // --bg
+    colorBgLayout: "#f5f5f5",  // --bg（全站统一页面外底; 与 --line-2 刻意不同值, 见 platform.css 令牌注释）
     colorFillSecondary: "#f7f9fc", // --panel-2
 
     wireframe: false,

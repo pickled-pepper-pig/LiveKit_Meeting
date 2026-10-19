@@ -32,7 +32,21 @@
  * 撑满整屏的灰底 flex 容器(表现是"弹窗贴到页面顶上、中间一大片空白")。
  * 所以下面这两组必须各归各位: .plf 只给变量, .plf-app 才给承载布局。 */
 .plf {
-  --bg: #eef1f6; --panel: #fff; --panel-2: #f7f9fc; --line: #e3e8f0; --line-2: #eef1f6;
+  /* ── 全站统一的页面外底 = #f5f5f5(245), 纯中性无色相 ─────────────────────────
+     两条约定, 改之前先读:
+     1) **中性靠去色相, 不靠压暗。** 2026-10-16 这轮我先误以为"灰就该暗", 一路从
+        #ebebeb 压到 #e6e6e6, 反馈"太暗"——要的从来不是暗。原 #eef1f6 的感知亮度本来就
+        ≈241, 只要把蓝通道拉平(R=G=B), 亮度留在原档就是干净的灰。走过的中间值:
+        #e6e6e6(230)偏暗 / #eaeaea(234)偏暗 / #f2f2f2(242)够了但比极光页深。
+     2) **所有页的底必须是同一个值**, 极光页(发起/加入会议)也不例外。那一页铺的是渐变,
+        很容易在观感上比别的页"白一档"——解法不是给它另定一个色, 而是让渐变**围绕 --bg
+        对称波动**(上下各 ±4), 这样它的均值恰好等于 --bg, 翻页面时底不会跳。
+        见下面 .main-light 的 background; 改 --bg 必须同步把那条渐变的三端整体平移。
+     衬白卡靠明度差(255 vs 245 = 10), 不靠蓝调 —— 去掉蓝不会发平。
+     刻意与 --line-2 分开(两者原本同值 #eef1f6): 那条是次级边线 / .rchip / 进度条轨道 /
+     图表网格线的底色, 一起改会把那些小面积的东西全都拖偏 —— 只动页面底就只动这一处。
+     同步义务: antdTheme.js 的 colorBgLayout 必须与它同值(antd 组件画的 layout 底走那个)。 */
+  --bg: #f5f5f5; --panel: #fff; --panel-2: #f7f9fc; --line: #e3e8f0; --line-2: #eef1f6;
   --t1: #151b2b; --t2: #5a6478; --t3: #8d97a8;
   --pri: #1650e6; --pri-d: #0f3cb8; --pri-s: #edf2ff; --pri-b: #c9d8ff;
   --green: #0f9d58; --green-s: #e8f6ee;
@@ -198,15 +212,24 @@
   background:
     /* 颗粒噪点: 白底上强度要更低, 否则整屏发灰 */
     url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.022'/%3E%3C/svg%3E"),
-    /* 细网格: 极低透明度的蓝灰描线, 只做"隐约可感"的工程感。
+    /* 细网格: 极低透明度的中性灰描线, 只做"隐约可感"的工程感。
        .03 在投影仪/高亮屏上会读成一张明显的蓝格子(已反馈过一次), 收到 .018 ——
-       这个量级在白底上只剩"凑近才看得见"的痕迹, 恰好是想要的那点工程感。 */
-    linear-gradient(rgba(22, 80, 230, .018) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(22, 80, 230, .018) 1px, transparent 1px),
-    /* 顶部提亮: 中间最亮, 视线聚焦表单 */
-    radial-gradient(1100px 620px at 50% -6%, #fff, transparent 62%),
-    /* 亮底 */
-    linear-gradient(165deg, #fff 0%, #f5f8fe 55%, #eaf0fb 100%);
+       这个量级在白底上只剩"凑近才看得见"的痕迹, 恰好是想要的那点工程感。
+       2026-10-16 随页面外底一起中性化: 原来是品牌蓝 rgba(22,80,230)(蓝比红高 208)。
+       换算按"感知暗度等价"做, 不是照抄 alpha —— 蓝色那组的感知亮度 ≈79.8, 对白底的
+       暗度贡献 0.687×.018=.0124; 换成中性灰(≈30.6 → 暗度 .88)后 alpha 取 .016 得 .0141,
+       比原来略强一档。这是因为灰线没有彩色的那点"跳", 等强度换算反而会看不见网格。 */
+    linear-gradient(rgba(28, 30, 34, .016) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(28, 30, 34, .016) 1px, transparent 1px),
+    /* 顶部提亮: 中央最亮、视线聚焦表单。
+       原来是死白 #fff 全强度 —— 在 1100×620 的范围内把整片底抬到接近纯白, 这页就是
+       靠它比别的页"白一档"的。现在压到 .45: 只把中央抬 4~5 个单位, 聚焦感留住, 均值不飘。 */
+    radial-gradient(1100px 620px at 50% -6%, rgba(255, 255, 255, .45), transparent 62%),
+    /* 亮底: 见上面 --bg 的第 2 条约定 —— **围绕 --bg #f5f5f5 对称波动 ±4**, 三端均值
+       正好落回 245, 所以这页铺满后与工作台/管理库是同一张纸, 翻页面底不跳。
+       色相必须是纯灰: 原 #f5f8fe/#eaf0fb 蓝比红高 9/17, 那层冷雾就是从这两端来的。
+       改 --bg 时这三端要整体平移同样的幅度, 别单独动这里。 */
+    linear-gradient(165deg, #f9f9f9 0%, #f5f5f5 55%, #f1f1f1 100%);
   background-size: 160px 160px, 44px 44px, 44px 44px, auto, auto;
 }
 /* 光斑为什么画在 .main 而不是 .view:
@@ -219,7 +242,16 @@
    压在 #fff 上 .22 就已经发紫了 —— 这里取 .16~.3 之间, 四角有色、中央仍读作白。
    色相只用青(≈#00a4e0)与中性蓝灰(#5c7ca8)两档, **不用紫**: 白底上的紫斑混出来偏粉,
    整页会读成"粉紫背景"(实测就是被这样反馈过); 深色底那套之所以能放紫, 是因为
-   #0e131a 会把紫色压成很暗的一点, 白底只会把它放大。要冷而中立, 靠蓝灰就够了。 */
+   #0e131a 会把紫色压成很暗的一点, 白底只会把它放大。要冷而中立, 靠蓝灰就够了。
+   ── 2026-10-16 第二轮: 反馈"太亮太可爱", 这五层从青/蓝灰整体换成**中性石墨灰云雾**
+   (灰阶本身分了五档明度: 亮的在四角、最暗的一点在中央偏下), 于是极光只剩明暗、不再有色。
+   换灰时 alpha 是往下收的, 不是等强度换算 —— 彩色那几组对白底的感知暗度只有 .45~.52,
+   而这里用的灰在 .47~.72, 照抄 alpha 会得到一团比原来重得多的雾, 整页糊成脏灰。
+   底后来提亮了(见 --bg), 灰雾的对比会跟着变强, 所以 alpha 又随之下收一档 ——
+   这四组值是成对的, 动 --bg 就要回来看这里。
+   上面那条"不用紫"的教训仍然有效, 只是现在连青也不放了。要回到有色版:
+   把这五行换回 rgba(0,164,224,.26) / rgba(92,124,168,.22) / rgba(22,80,230,.10) /
+   rgba(0,200,255,.2) / rgba(120,148,184,.18) 即可, 底与光斑是分开调的。 */
 .plf .main.main-light::before,
 .plf .main.main-light::after {
   content: "";
@@ -231,15 +263,15 @@
 }
 .plf .main.main-light::before {
   background:
-    radial-gradient(760px 520px at 18% 12%, rgba(0, 164, 224, .26), transparent 62%),
-    radial-gradient(900px 620px at 86% 88%, rgba(92, 124, 168, .22), transparent 62%),
-    radial-gradient(560px 400px at 56% 54%, rgba(22, 80, 230, .10), transparent 66%);
+    radial-gradient(760px 520px at 18% 12%, rgba(126, 130, 135, .14), transparent 62%),
+    radial-gradient(900px 620px at 86% 88%, rgba(98, 102, 108, .12), transparent 62%),
+    radial-gradient(560px 400px at 56% 54%, rgba(72, 76, 82, .06), transparent 66%);
   animation: pj-aurora-a 18s ease-in-out infinite alternate;
 }
 .plf .main.main-light::after {
   background:
-    radial-gradient(660px 470px at 80% 18%, rgba(0, 200, 255, .2), transparent 62%),
-    radial-gradient(720px 520px at 12% 84%, rgba(120, 148, 184, .18), transparent 62%);
+    radial-gradient(660px 470px at 80% 18%, rgba(138, 142, 146, .11), transparent 62%),
+    radial-gradient(720px 520px at 12% 84%, rgba(106, 110, 116, .1), transparent 62%);
   animation: pj-aurora-b 26s ease-in-out infinite alternate;
 }
 @media (prefers-reduced-motion: reduce) {
