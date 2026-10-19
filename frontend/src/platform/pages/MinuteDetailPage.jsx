@@ -17,7 +17,7 @@
 //    在附件块里显示"尚未建档", 上锁块里也不给「申请查阅」按钮。
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { Button, Input, Modal, Popover, Select, Tabs } from "antd";
+import { Button, Input, Modal, Popover, Radio, Select, Tabs } from "antd";
 import { useMinutes } from "../MinutesContext.jsx";
 import {
   getMinute, updateMinute, regenerateMinute, createAccessRequest,
@@ -145,18 +145,23 @@ function meetingSpanSec(m, segments, originMs) {
 /**
  * 查阅申请弹层。理由必填 —— 后端也必填(sqlServerStore.createAccessRequest 对空 Reason 回
  * 400), 在前端先挡一次是为了让审批人有得看, 而不是把"申请了个寂寞"推给服务端。
+ *
+ * 级别(read/write)是**诉求**不是权利: 审批人可以只批只读。文案刻意写明"读写"只覆盖
+ * 稿件内容 —— 密级、集团组织这类档案字段仍归主持人/管理员, 不然申请人会以为自己
+ * 拿到了整篇档案的处置权。
  */
 function RequestAccessModal({ open, minute, onCancel, onDone }) {
   const [reason, setReason] = useState("");
+  const [level, setLevel] = useState("read");
   const [busy, setBusy] = useState(false);
-  useEffect(() => { if (open) setReason(""); }, [open]);
+  useEffect(() => { if (open) { setReason(""); setLevel("read"); } }, [open]);
 
   const submit = async () => {
     const why = reason.trim();
     if (!why) { toast.warn("请填写申请理由"); return; }
     setBusy(true);
     try {
-      await createAccessRequest({ code: minute.code ?? minute.meetingId, reason: why });
+      await createAccessRequest({ code: minute.code ?? minute.meetingId, reason: why, level });
       toast.success("申请已提交，等待管理员或该场参会人处理");
       onDone();
     } catch (e) {
@@ -170,6 +175,18 @@ function RequestAccessModal({ open, minute, onCancel, onDone }) {
     <Modal className="plf" open={open} title="申请查阅" width={520} onCancel={onCancel} footer={null}>
       <div className="fm" style={{ gridTemplateColumns: "1fr" }}>
         <div className="f full">
+          <label>所需权限</label>
+          <Radio.Group
+            value={level}
+            onChange={(e) => setLevel(e.target.value)}
+            disabled={busy}
+            options={[
+              { value: "read", label: "只读 · 仅查阅正文与录音" },
+              { value: "write", label: "读写 · 可修订正文、摘要与关键词" },
+            ]}
+          />
+        </div>
+        <div className="f full">
           <label>申请理由(审批人据此判断，会随申请一并留档)</label>
           <Input.TextArea
             value={reason}
@@ -181,10 +198,11 @@ function RequestAccessModal({ open, minute, onCancel, onDone }) {
         </div>
       </div>
       <div className="snote" style={{ marginTop: 10 }}>
-        批准后对该篇长期可读，并留一条审计。涉密纪要对非参会人完全隐身，不在可申请之列。
+        批准后长期有效并留一条审计；最终给只读还是读写由审批人决定。「读写」仅指稿件内容，
+        密级与归属仍由该场主持人或管理员管理。涉密纪要对非参会人完全隐身，不在可申请之列。
       </div>
       <div className="row" style={{ justifyContent: "flex-end", marginTop: 16 }}>
-        <Button onClick={onCancel} disabled={busy}>取消</Button>
+        <Button onClick={onCancel} disabled={busy}>取 消</Button>
         <Button type="primary" onClick={submit} disabled={busy}>
           {busy ? "提交中…" : "提交申请"}
         </Button>
@@ -251,13 +269,14 @@ function LockPanel({ m, onApplied }) {
           </p>
           {m.attendees?.length ? (
             <p className="mono" style={{ fontSize: "11.6px", color: "var(--t3)" }}>
-              {[m.hostName, ...m.attendees.map((a) => a.name)].filter(Boolean).join(" · ")}
+              {/* attendees 已含主持人行(Role='host'), hostName 再拼一次就是重名, 用 Set 保序去重 */}
+            {[...new Set([m.hostName, ...m.attendees.map((a) => a.name)].filter(Boolean))].join(" · ")}
             </p>
           ) : null}
 
           {req?.status === "pending" ? (
             <div className="snote" style={{ maxWidth: 520, margin: "14px auto 0", textAlign: "left" }}>
-              <Icon name="check" />　你已提交查阅申请，等待 <b>管理员或该场会议的参会人</b> 处理。批准后长期有效，并留一条审计。
+              <Icon name="check" />　你已提交{req.accessLevel === "write" ? "读写" : "查阅"}申请，等待 <b>管理员或该场会议的参会人</b> 处理。批准后长期有效，并留一条审计。
             </div>
           ) : requestable ? (
             <>
@@ -762,6 +781,11 @@ function EditPane({ draft, setDraft, companies, categories, busy, onSave, onCanc
  * 「主区给不给播放器」看 spans、「侧栏说没说没录音」看 audioSec, 两个判据不同源, 就会出现
  * 侧栏写"本会议无混音录音"而主区什么入口都没有(或反过来)那种自相矛盾的屏。
  */
+/** 侧栏那一列的紧凑度与 detail.css 的「右栏」段是一件事, 数值只在两侧各写一次:
+ *  四个指标盒原先是四份 `{{ padding: "11px 12px", boxShadow: "none" }}` 字面量, 改一处必漏三处。 */
+const KPI_BOX = { padding: "9px 12px", boxShadow: "none" };
+const SIDE_NOTE = { marginTop: 8 };
+
 function SideCards({ m, companyOf, speakerN, qaMine, audio, audioSec }) {
   const coverPct = audio.totalSec ? Math.round((audio.coveredSec / audio.totalSec) * 100) : 0;
   const shownSec = audio.hasAudio ? audio.coveredSec : audioSec;
@@ -776,8 +800,11 @@ function SideCards({ m, companyOf, speakerN, qaMine, audio, audioSec }) {
           被拉伸的两张卡下半截全是空白(内容只有几行)。这里让卡按内容自然高度排布。 */}
       <div className="card" style={{ flex: "0 0 auto" }}>
         <div className="card-hd"><h3>会议信息</h3></div>
-        <div className="card-bd" style={{ padding: 12 }}>
-          <div className="flds" style={{ gridTemplateColumns: "1fr" }}>
+        <div className="card-bd" style={{ padding: 9 }}>
+          {/* 一行一个字段(列数由 detail.css 收成 1fr): 五个字段两列并排时"主持人｜归属"两个
+              标签在 ~360px 的右栏里几乎贴在一起, 是这一卡最先被说"太紧凑"的地方。
+              省下来的高度靠收内边距/行高补回, 不必再用并排换空间。 */}
+          <div className="flds">
             <div className="fld">
               <div className="k">主持人</div>
               <div className="v">
@@ -787,6 +814,12 @@ function SideCards({ m, companyOf, speakerN, qaMine, audio, audioSec }) {
               </div>
             </div>
             <div className="fld">
+              <div className="k">归属</div>
+              <div className="v">
+                {companyOf(m.companyKey).name}
+              </div>
+            </div>
+            <div className="fld full">
               <div className="k">纪要生成</div>
               <div className="v">
                 <span className="row" style={{ gap: 6 }}>
@@ -794,25 +827,19 @@ function SideCards({ m, companyOf, speakerN, qaMine, audio, audioSec }) {
                 </span>
               </div>
             </div>
-            <div className="fld">
-              <div className="k">归属</div>
-              <div className="v">
-                {companyOf(m.companyKey).name}
-              </div>
-            </div>
             {/* 页头那个「5 分钟」来自 durationMin, 只精确到分钟; 这里给到秒并与播放器同一口径,
                 免得"轴走到 5:29 而信息卡说会议只有 5 分钟"这种两头不认账的读数。
                 两行显示: 时长说人话("9 分 04 秒"), 起止单独一行带日期("2026-10-16 09:10 开始
                 → 09:15 结束", 跨天才给结束补 MM-DD)—— 原先"9:04 09:10–09:15"挤一行,
                 既像钟表又像时长, 用户要求"内容具体点"(2026-10)。 */}
-            <div className="fld">
+            <div className="fld full">
               <div className="k">会议时长</div>
               <div className="v">
                 {spanSec > 0 ? (
                   <div title="与播放器时间轴同一口径（起止墙钟 / 台账分钟数 / 末句转写取最大）">
                     <div style={{ fontVariantNumeric: "tabular-nums" }}>{durCn(spanSec)}</div>
                     {Number.isFinite(startMs) ? (
-                      <div className="muted" style={{ fontSize: 11.5, marginTop: 2, fontVariantNumeric: "tabular-nums" }}>
+                      <div className="muted" style={{ fontSize: 11.5, marginTop: 1, fontVariantNumeric: "tabular-nums" }}>
                         {fmtYMDHM(m.startedAt)} 开始 → {Number.isFinite(endMs)
                           ? `${fmtMD(m.endedAt) === fmtMD(m.startedAt) ? "" : `${fmtMD(m.endedAt)} `}${hhmm(endMs)} 结束`
                           : "进行中"}
@@ -824,7 +851,7 @@ function SideCards({ m, companyOf, speakerN, qaMine, audio, audioSec }) {
             </div>
             <div className="fld full">
               <div className="k">出席（{m.attendees?.length ?? m.attendeeCount ?? 0}）</div>
-              <div className="row wrap" style={{ gap: 6, marginTop: 4 }}>
+              <div className="row wrap" style={{ gap: 6, marginTop: 3 }}>
                 {m.attendees?.length
                   ? m.attendees.map((a) => (
                     <span key={a.id ?? a.name} className="pill" style={{ paddingRight: 8 }} title={a.role === "host" ? "主持人" : undefined}>
@@ -840,13 +867,13 @@ function SideCards({ m, companyOf, speakerN, qaMine, audio, audioSec }) {
 
       <div className="card" style={{ flex: "0 0 auto" }}>
         <div className="card-hd"><h3>音频与转写资产</h3></div>
-        <div className="card-bd" style={{ padding: 12 }}>
-          <div className="grid g2" style={{ gap: 9 }}>
-            <div className="kpi" style={{ padding: "11px 12px", boxShadow: "none" }}>
+        <div className="card-bd" style={{ padding: 9 }}>
+          <div className="grid g2" style={{ gap: 8 }}>
+            <div className="kpi" style={KPI_BOX}>
               <div className="lb">转写句数</div>
               <div className="vl" style={{ fontSize: 20, color: "var(--pri)" }}>{m.transcriptCount || 0}</div>
             </div>
-            <div className="kpi" style={{ padding: "11px 12px", boxShadow: "none" }}>
+            <div className="kpi" style={KPI_BOX}>
               <div className="lb">录音</div>
               <div className="vl" style={{ fontSize: 20, color: "var(--cyan)" }}>{shownSec ? fmtDur(shownSec) : "—"}</div>
               {/* 段数是这场"开开关关"唯一的直白交代: 时长 12:34 既可能是整场一路, 也可能是
@@ -855,31 +882,31 @@ function SideCards({ m, companyOf, speakerN, qaMine, audio, audioSec }) {
                 {audio.segN > 1 ? `共 ${audio.segN} 段` : audio.segN === 1 ? "1 段" : audioSec ? "处理中" : "无"}
               </div>
             </div>
-            <div className="kpi" style={{ padding: "11px 12px", boxShadow: "none" }}>
+            <div className="kpi" style={KPI_BOX}>
               <div className="lb">发言人</div>
               <div className="vl" style={{ fontSize: 20, color: "var(--purple)" }}>{speakerN}</div>
             </div>
-            <div className="kpi" style={{ padding: "11px 12px", boxShadow: "none" }}>
+            <div className="kpi" style={KPI_BOX}>
               <div className="lb">我的问答</div>
               <div className="vl" style={{ fontSize: 20, color: "var(--green)" }}>{qaMine}</div>
             </div>
           </div>
           {audio.hasAudio ? (
             audio.segN > 1 ? (
-              <div className="snote" style={{ marginTop: 9 }}>
+              <div className="snote" style={SIDE_NOTE}>
                 分 {audio.segN} 段录制 · 覆盖会议 {coverPct}%，未录约 {fmtDur(audio.gapSec)}
               </div>
             ) : audio.firstFromSec > 60 ? (
-              <div className="snote" style={{ marginTop: 9 }}>
+              <div className="snote" style={SIDE_NOTE}>
                 录音于会议第 {fmtDur(audio.firstFromSec)} 处开启 · 覆盖会议 {coverPct}%，此前内容仅存转写
               </div>
             ) : null
           ) : audioSec > 0 ? (
             /* 「有时长但没有可播文件」既不是"未开启录音"也不该被说成有录音 —— 收尾中的那
                一阵子(状态已 completed 之外)如实说"处理中", 别拿一句会被拿去对质的话充数。 */
-            <div className="snote" style={{ marginTop: 9 }}>录音处理中，尚未落定成可回听的文件。</div>
+            <div className="snote" style={SIDE_NOTE}>录音处理中，尚未落定成可回听的文件。</div>
           ) : (m.transcriptCount || 0) > 0 ? (
-            <div className="snote" style={{ marginTop: 9 }}>本会议无混音录音，仅逐路转写。</div>
+            <div className="snote" style={SIDE_NOTE}>本会议无混音录音，仅逐路转写。</div>
           ) : null}
         </div>
       </div>
@@ -2399,8 +2426,8 @@ export default function MinuteDetailPage() {
   );
 }
 
-/** 页签状态。放在 URL 里而不是 useState: 工作台/列表的「提问」是深链到 ?tab=qa 进来的，
- *  详情页内部再存一份就会出现"链接说 qa、页面显示 body"。 */
+/** 页签状态。放在 URL 里而不是 useState: 工作台的问答条目深链到 ?tab=qa、纪要库的图标按钮
+ *  深链到 ?tab=ask，详情页内部再存一份就会出现"链接说 qa、页面显示 body"。 */
 function useTabs(searchParams, setSearchParams, masked) {
   const want = searchParams.get("tab");
   const tab = masked ? "body" : (TABS.some((t) => t.k === want) ? want : "body");

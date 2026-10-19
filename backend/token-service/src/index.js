@@ -4221,6 +4221,10 @@ function shapeAccessRequestRow(r, actor) {
     //   真要精确值应在 gateway 给申请行补一列, 而不是在这里拼调用。
     applicantCompany: r.companyKey ?? "",
     reason: r.reason ?? "",
+    // 申请时勾的级别(诉求) + 当前生效级别(null = 还没批/授权已撤销), 前端据此显示
+    // "申请:读写"与"已批准 · 可修订"
+    accessLevel: accessLevelWord(r.accessLevel),
+    grantedLevel: r.grantedLevel == null ? null : accessLevelWord(r.grantedLevel),
     status: r.status,
     createdAt: r.createdAt ?? null,
     decidedBy: r.approver ?? null,
@@ -5464,13 +5468,28 @@ async function handlePlatform(req, res, url) {
       if (mine.data?.vis === "none") return send(404, { error: `minute ${code} not found` });
       if (mine.data?.vis !== "full") return send(403, { error: "该篇正文对你上锁，请先申请查阅权限后再修订" });
       const perm = editPermissionOf(mine.data, actor);
-      if (!perm.can) return send(403, { error: perm.reason });
+      // 「读写」授权走这条路放行外人: vis 那道判据只回答"能不能读", 而 editPermissionOf
+      // 压根不看 AccessGrant(它认的是主持人/名单/记录人/建档人 —— 都是"在场的人")。
+      // 不在这里开一道口子, 申请单上那个"读写"选项就是个装饰。
+      const grantWrite = accessLevelWord(mine.data?.grantAccessLevel) === "write";
+      if (!perm.can && !grantWrite) return send(403, { error: perm.reason });
       // 只透传白名单列: 前端若多传 code/meetingId/vis 之类的字段, 到这里一律作废 ——
       // 档案号是台账的主键, 让它被一次修订改掉比多存一列危险得多。
       // dept/location 已下线(不采集不落库), 刻意不在白名单里。
       const patch = {};
-      for (const k of ["content", "aiSummary", "keywords", "background", "companyKey", "categoryKey", "recorder", "visibility"]) {
+      for (const k of [...MINUTE_CONTENT_FIELDS, ...MINUTE_ARCHIVE_FIELDS]) {
         if (body[k] !== undefined) patch[k] = body[k];
+      }
+      // 靠授权进来的人只能改稿, 改不了档案处置权(理由见 MINUTE_ARCHIVE_FIELDS)。
+      // 报"是哪几个字段"而不是笼统一句"无权限": 他刚被 403 过一次的话, 需要的信息是
+      // "我这次动的哪一格超了", 否则只能一个个试。
+      if (!perm.can) {
+        const blocked = Object.keys(patch).filter((k) => MINUTE_ARCHIVE_FIELDS.includes(k));
+        if (blocked.length) {
+          return send(403, {
+            error: `你被授予的是本篇的修订权，改不了${blocked.map((k) => ARCHIVE_FIELD_LABELS[k] ?? k).join("、")}（这几项仍由该场主持人或管理员调整）`,
+          });
+        }
       }
       if (patch.visibility && !["normal", "open", "restricted"].includes(patch.visibility)) {
         return send(400, { error: "visibility 只能是 normal / open / restricted" });
@@ -5510,6 +5529,9 @@ async function handlePlatform(req, res, url) {
     if (mine.data?.vis === "none") return send(404, { error: `minute ${code} not found` });
     if (mine.data?.vis !== "full") return send(403, { error: "该篇正文对你上锁，请先申请查阅权限后再重新生成" });
     const perm = editPermissionOf(mine.data, actor);
+    // 刻意**不**像 PUT 那样给"读写授权"开口子: 重新生成是拿 AI 稿整篇覆盖, 会连带抹掉
+    // 别人已经手改过的正文(ContentSource=manual 那道保护只对没被再次触发生效)。
+    // 「帮着改稿」的授权不需要这个按钮, 需要它的人得是本来就能定这篇稿子的人。
     if (!perm.can) return send(403, { error: perm.reason });
 
     audit(req, {
@@ -5698,15 +5720,18 @@ async function handlePlatform(req, res, url) {
     const body = await readPlatformBody(req, send);
     if (!body) return;
     if (!String(body.reason ?? "").trim()) return send(400, { error: "申请理由必填(审批人要据此判断)" });
+    // level 是**诉求**, 不是权利: 只落到 AccessRequest.AccessLevel 给审批人看,
+    // 批成什么级由审批人点哪颗按钮决定(见下面的 decision 分支)。缺省 read。
+    const level = accessLevelWord(body.level);
     const r = await gwPlatform("/access-requests", {
       method: "POST",
-      body: { code: String(body.code ?? "").trim().slice(0, 64), requester: actor.viewer, reason: String(body.reason).slice(0, 500) },
+      body: { code: String(body.code ?? "").trim().slice(0, 64), requester: actor.viewer, reason: String(body.reason).slice(0, 500), level },
     });
     if (isOk(r.status)) {
       audit(req, {
         action: "access.request",
         target: r.data?.code ?? body.code ?? null,
-        detail: `申请查阅: ${String(body.reason).slice(0, 120)}`,
+        detail: `申请${level === "write" ? "读写" : "查阅"}: ${String(body.reason).slice(0, 120)}`,
         actor: actor.viewer,
         actorKnown: true,
       });
@@ -5724,16 +5749,22 @@ async function handlePlatform(req, res, url) {
     const word = String(body.decision ?? "").trim().toLowerCase();
     const action = /^(approved?|approve)$/.test(word) ? "approve" : /^(reject(ed)?|reject)$/.test(word) ? "reject" : "";
     if (!action) return send(400, { error: "decision 只能是 approved 或 rejected" });
+    // 生效级别由**审批人**定, 不是照抄申请人的诉求: 前端给的是两颗按钮
+    // (同意查阅 / 同意并可修订), 点了哪颗就传哪个 level。
+    // 缺省 read 是这里唯一安全的默认 —— 漏传一个字段就白送一次改写权, 不可接受。
+    const grantLevel = action === "approve" ? accessLevelWord(body.level) : undefined;
     const r = await gwPlatform(`/access-requests/${decisionMatch[1]}/decide`, {
       method: "POST",
       // grantee 缺省时由 store 取申请人本人; 不接受前端指定的第三人
-      body: { approver: actor.viewer, approverEmployeeId: actor.employeeId || undefined, decision: action, comment: body.comment ? String(body.comment).slice(0, 500) : undefined, isAdmin: actor.isAdmin },
+      body: { approver: actor.viewer, approverEmployeeId: actor.employeeId || undefined, decision: action, comment: body.comment ? String(body.comment).slice(0, 500) : undefined, grantLevel, isAdmin: actor.isAdmin },
     });
     if (isOk(r.status)) {
       audit(req, {
         action: "access.decide",
         target: r.data?.code ?? null,
-        detail: `审批申请 #${decisionMatch[1]} -> ${r.data?.status}${body.comment ? `｜${String(body.comment).slice(0, 100)}` : ""}`,
+        detail: `审批申请 #${decisionMatch[1]} -> ${r.data?.status}`
+          + `${r.data?.status === "approved" ? `｜级别=${r.data?.accessLevel ?? grantLevel}` : ""}`
+          + `${body.comment ? `｜${String(body.comment).slice(0, 100)}` : ""}`,
         actor: actor.viewer,
         actorKnown: true,
       });
@@ -5925,6 +5956,27 @@ async function requireReadable(code, actor, sp, send) {
   }
   return r.data;
 }
+
+/**
+ * 查阅授权级别的唯一归一处(与 gateway 的 accessLevelOf 同语义, 两处必须同词):
+ * 只有 'write' 给写权, 其余一切取值落到 'read'。
+ * 刻意"不认识的值往小读": 这一列决定的是能不能改别人的纪要。
+ */
+const accessLevelWord = (v) => (String(v ?? "").trim().toLowerCase() === "write" ? "write" : "read");
+
+/**
+ * 修订接口能碰的字段, 分成两组 —— 这是「只读 / 读写」这个选项能不能成立的关键一刀。
+ *
+ * CONTENT 是稿子本身; ARCHIVE 是这份档案的**归属与处置权**。被授权进来的外人拿到
+ * 'write' 只该是能帮着改稿: 若连 visibility 一起放开, 他能把一场 restricted 的会改成
+ * 全集团公开可读, 再把 companyKey 挪进自己部门 —— 那是权利升级, 不是读写。
+ * 密级/分区/类别/记录人 仍只认 editPermissionOf 那批人(主持人、名单内、记录人、建档人、管理员)。
+ */
+const MINUTE_CONTENT_FIELDS = ["content", "aiSummary", "keywords", "background"];
+const MINUTE_ARCHIVE_FIELDS = ["companyKey", "categoryKey", "recorder", "visibility"];
+const ARCHIVE_FIELD_LABELS = {
+  visibility: "密级", companyKey: "集团组织", categoryKey: "会议类别", recorder: "记录人",
+};
 
 /** 修订/重生成/撤销授权的准入: 管理员、该场主持人、记录人或建档人、该场名单内 */
 function editPermissionOf(detail, actor) {

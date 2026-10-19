@@ -216,11 +216,15 @@ export function listAccessRequests(query = {}) {
   );
 }
 
-/** 发起查阅申请(正文被锁时唯一读正文的合法路径, 由管理员或有参会身份的人审批) */
+/**
+ * 发起查阅申请。body = { code, reason, level? } —— level: 'read'|'write' 只是**诉求**,
+ * 实际给到什么权由审批人决定, 详情接口的 grantAccessLevel 才是生效级别。
+ */
 export const createAccessRequest = (body) =>
   req(`${BASE}/access-requests`, { method: "POST", body });
 
-/** 审批一条申请: body = { decision: 'approved'|'rejected', comment? } */
+/** 审批一条申请: body = { decision: 'approved'|'rejected', comment?, level? }
+ *  level 仅在 approved 时生效('read'|'write'), 是审批人最终给的级别。 */
 export const decideAccessRequest = (id, body) =>
   req(`${BASE}/access-requests/${encodeURIComponent(id)}/decision`, { method: "POST", body });
 

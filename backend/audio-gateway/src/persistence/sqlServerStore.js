@@ -434,6 +434,9 @@ export function buildDDL(pfx) {
   `IF COL_LENGTH(N'dbo.${pfx}MinuteAttendee', N'EmployeeId') IS NULL
      ALTER TABLE dbo.${pfx}MinuteAttendee ADD EmployeeId NVARCHAR(64) NULL;`,
   // AccessRequest (跨公司/非参会 查阅申请) —— 批的是「谁能读」, 不是纪要内容审批流。
+  // AccessLevel = **申请时勾选的级别**(read/write), 只是申请人的一句话, 不产生任何权利;
+  //   真正生效的是 AccessGrant.AccessLevel(审批人点哪颗按钮决定的, 可以比申请的低)。
+  //   默认 read: 存量行与被拒的申请都必须是"没有写权"这个最保守读数。
   `IF OBJECT_ID(N'dbo.${pfx}AccessRequest', N'U') IS NULL
    BEGIN
      CREATE TABLE dbo.${pfx}AccessRequest (
@@ -441,6 +444,7 @@ export function buildDDL(pfx) {
        MinuteId       BIGINT        NOT NULL CONSTRAINT FK_AR_Minute REFERENCES dbo.${pfx}Minute(Id),
        Requester      NVARCHAR(128) NOT NULL,
        Reason         NVARCHAR(512) NOT NULL,
+       AccessLevel    NVARCHAR(8)   NOT NULL CONSTRAINT DF_AR_AccessLevel DEFAULT N'read',   -- read/write(申请诉求)
        Status         NVARCHAR(16)  NOT NULL CONSTRAINT DF_AR_Status DEFAULT N'pending', -- pending/approved/rejected/cancelled
        Approver       NVARCHAR(128) NULL,
        ApproveComment NVARCHAR(512) NULL,
@@ -451,10 +455,16 @@ export function buildDDL(pfx) {
      CREATE INDEX IX_AR_Requester ON dbo.${pfx}AccessRequest (Requester, CreatedAt);
      CREATE INDEX IX_AR_Status_Created ON dbo.${pfx}AccessRequest (Status, CreatedAt);
    END`,
+  `IF COL_LENGTH(N'dbo.${pfx}AccessRequest', N'AccessLevel') IS NULL
+     ALTER TABLE dbo.${pfx}AccessRequest ADD AccessLevel NVARCHAR(8) NOT NULL CONSTRAINT DF_AR_AccessLevel DEFAULT N'read';`,
   // AccessGrant (已放行的查阅权) —— 批准后长期有效, 所以撤销就是删行:
   //   软删(RevokedAt)要么配合「过滤唯一索引」(Azure SQL Edge 上不值得赌这一下兼容性),
   //   要么放任同一 (MinuteId, Grantee) 多行让「当前有没有权」变成一次聚合查询。
   //   授权/撤销的动作痕迹交给 AuditLog, 这张表只表达「现在谁能读」。
+  // AccessLevel='write' 是**内容级**写权(正文/背景/一句话摘要/关键词), 不含档案字段:
+  //   visibility(密级) 与 companyKey(集团组织分区) 仍只认主持人/名单/记录人/管理员。
+  //   外来被授权人若能改这两格, 就等于把别人锁着的纪要改成公开或搬到自己的分区 —— 那是
+  //   提权而不是读写。判据在 token-service 的写侧闸门, 与这里的取值同名同义。
   `IF OBJECT_ID(N'dbo.${pfx}AccessGrant', N'U') IS NULL
    BEGIN
      CREATE TABLE dbo.${pfx}AccessGrant (
@@ -464,12 +474,15 @@ export function buildDDL(pfx) {
        GrantedBy       NVARCHAR(128) NOT NULL,
        Reason          NVARCHAR(512) NULL,
        SourceRequestId BIGINT        NULL,
+       AccessLevel     NVARCHAR(8)   NOT NULL CONSTRAINT DF_AG_AccessLevel DEFAULT N'read',   -- read/write(生效权利)
        ExpiresAt       DATETIME2(3)  NULL,                                          -- NULL = 长期有效
        CreatedAt       DATETIME2(3)  NOT NULL CONSTRAINT DF_AG_Created DEFAULT SYSUTCDATETIME(),
        CONSTRAINT UQ_AG_Minute_Grantee UNIQUE (MinuteId, Grantee)
      );
      CREATE INDEX IX_AG_Grantee_Created ON dbo.${pfx}AccessGrant (Grantee, CreatedAt);
    END`,
+  `IF COL_LENGTH(N'dbo.${pfx}AccessGrant', N'AccessLevel') IS NULL
+     ALTER TABLE dbo.${pfx}AccessGrant ADD AccessLevel NVARCHAR(8) NOT NULL CONSTRAINT DF_AG_AccessLevel DEFAULT N'read';`,
   // Attachment (纪要附件元数据) —— 文件本体在 MinIO, 表里只有对象键(口径同 Recording)
   `IF OBJECT_ID(N'dbo.${pfx}Attachment', N'U') IS NULL
    BEGIN
@@ -918,6 +931,18 @@ function minuteKeyParams(codeOrId) {
   const s = String(codeOrId ?? "").trim();
   const n = /^\d+$/.test(s) ? Number(s) : null;
   return { keyS: n == null ? s.slice(0, 32) : null, keyN: n };
+}
+
+/**
+ * 查阅权限级别的唯一归一处: 只有 'write' 是"能改内容", 其余一切取值(空、乱码、
+ * 未来有人新加的第三种写法)都落到 'read'。
+ *
+ * 刻意不做"未知值报错": 这一列在两侧含义不同 —— AccessRequest 上的是**申请人的一句话**,
+ * 判错了最多少给一次改写机会; AccessGrant 上的是**生效权利**, 那里任何模糊都必须往小了读。
+ * 一个函数两处共用, 才不会申请侧宽松、授权侧严格地各写一半。
+ */
+export function accessLevelOf(v) {
+  return String(v ?? "").trim().toLowerCase() === "write" ? "write" : "read";
 }
 
 // Keywords 列是 NVARCHAR(512) 的 JSON 文本。写入前先按"20 个 × 40 字"收紧,
@@ -3317,6 +3342,16 @@ export class SqlServerTranscriptStore {
                  mn.ContentSource, mn.ContentRev, mn.GenStatus, mn.GenError, mn.GenAttempts,
                  mn.GeneratedAt, mn.Visibility, mn.Archived, mn.UpdatedBy, mn.UpdatedAt, mn.CreatedAt,
                  cp.Name AS CompanyName, ct.Name AS CategoryName,
+                 -- 这个 viewer 从 AccessGrant 拿到的**生效级别**(read/write), 没有授权行则 NULL。
+                 -- 只在写侧闸门用(token-service 据此决定放开不放开内容字段), 不参与 vis:
+                 -- vis 是"能不能读", 有 write 授权的人必然也有 read, 那条 WHEN 已经给他 full。
+                 -- 与 minuteVisExpr 第 4 支同一个匹配口径(Grantee 纯姓名等值、看 ExpiresAt),
+                 -- 绝不在此放宽成 personMatch —— 否则会出现"按工号给了写权、按姓名判读权"两套人。
+                 (SELECT TOP (1) ag.AccessLevel
+                    FROM dbo.${this._tbl('AccessGrant')} ag
+                   WHERE ag.MinuteId = mn.Id AND ag.Grantee = @viewer
+                     AND (ag.ExpiresAt IS NULL OR ag.ExpiresAt > SYSUTCDATETIME())
+                   ORDER BY ag.Id DESC) AS GrantLevel,
                  ${minuteDerivedCols(this.pfx, "m", "mn.Id")},
                  ${minuteVisExpr(this.pfx)} AS Vis
           FROM dbo.${this._tbl('Meeting')} m
@@ -3366,7 +3401,7 @@ export class SqlServerTranscriptStore {
                    OR (MeetingId IS NULL AND RoomName = @room AND StartedAt BETWEEN @ws AND @we))
             ORDER BY StartedAt;
           -- viewer 为 NULL 时该条件恒为 UNKNOWN -> 不返回别人的申请
-          SELECT TOP (1) Id, Requester, Reason, Status, Approver, ApproveComment, DecidedAt, CreatedAt
+          SELECT TOP (1) Id, Requester, Reason, AccessLevel, Status, Approver, ApproveComment, DecidedAt, CreatedAt
             FROM dbo.${this._tbl('AccessRequest')}
             WHERE MinuteId = @minuteId AND Requester = @viewer ORDER BY Id DESC;`)).recordsets;
 
@@ -3409,6 +3444,10 @@ export class SqlServerTranscriptStore {
         createdAt: row.CreatedAt ?? null,
         vis,
         contentMasked: masked,
+        // 从 AccessGrant 拿到的生效级别('read'|'write'), 无授权行 = null。
+        // 主持人/名单内的人本来就有编辑资格, 不经过这一列(见 token-service 的写侧闸门),
+        // 所以它只对"被授权进来的外人"有意义 —— 不要拿它当"能不能改"的唯一判据。
+        grantAccessLevel: row.GrantLevel == null ? null : accessLevelOf(row.GrantLevel),
         transcriptCount: Number(row.TranscriptCount ?? 0),
         speakerCount: Number(row.SpeakerCount ?? 0),
         qaCount: Number(row.QaCount ?? 0),
@@ -3472,6 +3511,8 @@ export class SqlServerTranscriptStore {
               id: Number(rs[5][0].Id),
               requester: rs[5][0].Requester,
               reason: rs[5][0].Reason,
+              // 申请时勾选的诉求; **实际拿到什么权**看同响应里的 grantAccessLevel
+              accessLevel: accessLevelOf(rs[5][0].AccessLevel),
               status: rs[5][0].Status,
               approver: rs[5][0].Approver ?? null,
               approveComment: rs[5][0].ApproveComment ?? null,
@@ -3824,12 +3865,13 @@ export class SqlServerTranscriptStore {
             Title NVARCHAR(256) NULL, RoomName NVARCHAR(128) NOT NULL, Host NVARCHAR(128) NULL,
             CompanyKey NVARCHAR(32) NULL, StartedAt DATETIME2(3) NOT NULL,
             Requester NVARCHAR(128) NOT NULL, Reason NVARCHAR(512) NOT NULL,
+            AccessLevel NVARCHAR(8) NOT NULL,
             Status NVARCHAR(16) NOT NULL, Approver NVARCHAR(128) NULL,
             ApproveComment NVARCHAR(512) NULL, DecidedAt DATETIME2(3) NULL, CreatedAt DATETIME2(3) NOT NULL
           );
           INSERT INTO @rows
             SELECT ar.Id, ar.MinuteId, mn.Code, m.Title, m.RoomName, m.Host, mn.CompanyKey, m.StartedAt,
-                   ar.Requester, ar.Reason, ar.Status, ar.Approver, ar.ApproveComment, ar.DecidedAt, ar.CreatedAt
+                   ar.Requester, ar.Reason, ar.AccessLevel, ar.Status, ar.Approver, ar.ApproveComment, ar.DecidedAt, ar.CreatedAt
             FROM dbo.${this._tbl('AccessRequest')} ar
             JOIN dbo.${this._tbl('Minute')} mn ON mn.Id = ar.MinuteId
             JOIN dbo.${this._tbl('Meeting')} m ON m.Id = mn.MeetingId
@@ -3846,9 +3888,20 @@ export class SqlServerTranscriptStore {
           -- 两处都必须给表变量起别名 r: pageSql 里引用的是 r.Status / r.CreatedAt / r.Id,
           -- 写成 FROM @rows 会让整批编译失败("The multi-part identifier r.Id could not be
           -- bound"), 症状是审批页永远查不出任何申请。
+          --
+          -- GrantedLevel 是「这个人**现在**对这篇是几级」, 不是「这次申请批成了几级」:
+          -- 按 (MinuteId, Grantee=申请人) 关联而不是 SourceRequestId —— 一个人重复申请过
+          -- 两次时, upsert 只留一行且 SourceRequestId 指向最新那次, 按它关联会让**第一次**
+          -- 那张已批准的旧单显示成"授权已撤销", 而这人其实读得好好的。
+          -- 审批页要回答的是"我给出去的权利还在不在", 当前生效级别才是对的读数。
           SELECT r.Id, r.MinuteId, r.Code, r.Title, r.RoomName, r.Host, r.CompanyKey, r.StartedAt,
-                 r.Requester, r.Reason, r.Status, r.Approver, r.ApproveComment, r.DecidedAt, r.CreatedAt
-            FROM @rows r ${pageSql};
+                 r.Requester, r.Reason, r.AccessLevel, r.Status, r.Approver, r.ApproveComment, r.DecidedAt, r.CreatedAt,
+                 ag.AccessLevel AS GrantedLevel
+            FROM @rows r
+            LEFT JOIN dbo.${this._tbl('AccessGrant')} ag
+                   ON ag.MinuteId = r.MinuteId AND ag.Grantee = r.Requester
+                  AND (ag.ExpiresAt IS NULL OR ag.ExpiresAt > SYSUTCDATETIME())
+            ${pageSql};
           -- 名单随当页申请一起带回: 审批人要判断的是"这人该不该看到这篇",
           -- 而最有用的依据就是"谁在那场会上"(逐个 MinuteId 再查一次会打成 N 次往返)。
           SELECT a.MinuteId, a.Name, a.Role
@@ -3874,6 +3927,9 @@ export class SqlServerTranscriptStore {
         startedAt: r.StartedAt,
         requester: r.Requester,
         reason: r.Reason,
+        // 申请诉求的级别 vs 当前生效级别(null = 未批准 / 授权已撤销)
+        accessLevel: accessLevelOf(r.AccessLevel),
+        grantedLevel: r.GrantedLevel == null ? null : accessLevelOf(r.GrantedLevel),
         status: r.Status,
         approver: r.Approver ?? null,
         approveComment: r.ApproveComment ?? null,
@@ -3891,11 +3947,18 @@ export class SqlServerTranscriptStore {
    * 幂等靠"同一 Requester 对同一篇只留一条 pending": 没有这道保护, 用户连点五次申请
    * 审批页就出现五条一样的待批单, 批一条、余下四条永远挂着(且每条都可能被重复批准,
    * 生成四条一样的 AccessGrant)。已出结果的申请允许再提(情况会变), 不拦。
-   * @returns {Promise<{ok,id,minuteId,code,status,reused}|{error,httpStatus}|null>}
+   *
+   * `level`('read'|'write') 只是**诉求**, 不产生任何权利; 权利由审批人决定并落在
+   *   AccessGrant.AccessLevel 上(见 decideAccessRequest 的 grantLevel)。
+   * 复用那条 pending 时把诉求改写成最新一次的: 先点了只读、发现要改稿又改点读写,
+   *   若这里不改写, 审批人看到的仍是"只读", 申请人却以为自己申请到了读写 ——
+   *   两边都对不上, 而这一步不碰任何权利, 改写它是安全的。
+   * @returns {Promise<{ok,id,minuteId,code,status,level,reused}|{error,httpStatus}|null>}
    */
-  async createAccessRequest({ code, requester, reason } = {}) {
+  async createAccessRequest({ code, requester, reason, level } = {}) {
     const req = clip(requester, 128);
     const why = clip(reason, 500);
+    const lvl = accessLevelOf(level);
     if (!req) return { error: "requester is required", httpStatus: 400 };
     // Reason 是 NOT NULL: 空申请单审批人无从判断, 也让"为什么不批"这句话没有落点
     if (!why) return { error: "reason is required", httpStatus: 400 };
@@ -3914,15 +3977,25 @@ export class SqlServerTranscriptStore {
         .input("mid", sql.BigInt, Number(minute.Id))
         .input("req", sql.NVarChar(128), req)
         .query(`
-          SELECT TOP (1) Id, Status, CreatedAt FROM dbo.${this._tbl('AccessRequest')}
+          SELECT TOP (1) Id, Status, AccessLevel, CreatedAt FROM dbo.${this._tbl('AccessRequest')}
             WHERE MinuteId = @mid AND Requester = @req AND Status = N'pending' ORDER BY Id DESC;`);
       if (dup.recordset.length) {
+        const held = dup.recordset[0];
+        const cur = accessLevelOf(held.AccessLevel);
+        if (cur !== lvl) {
+          await pool
+            .request()
+            .input("id", sql.BigInt, Number(held.Id))
+            .input("lvl", sql.NVarChar(8), lvl)
+            .query(`UPDATE dbo.${this._tbl('AccessRequest')} SET AccessLevel = @lvl WHERE Id = @id AND Status = N'pending';`);
+        }
         return {
           ok: true, reused: true,
-          id: Number(dup.recordset[0].Id),
+          id: Number(held.Id),
           minuteId: Number(minute.Id), code: minute.Code,
-          status: dup.recordset[0].Status,
-          createdAt: dup.recordset[0].CreatedAt,
+          status: held.Status,
+          level: lvl,
+          createdAt: held.CreatedAt,
         };
       }
       const ins = await pool
@@ -3930,15 +4003,17 @@ export class SqlServerTranscriptStore {
         .input("mid", sql.BigInt, Number(minute.Id))
         .input("req", sql.NVarChar(128), req)
         .input("why", sql.NVarChar(500), why)
+        .input("lvl", sql.NVarChar(8), lvl)
         .query(`
-          INSERT INTO dbo.${this._tbl('AccessRequest')} (MinuteId, Requester, Reason)
+          INSERT INTO dbo.${this._tbl('AccessRequest')} (MinuteId, Requester, Reason, AccessLevel)
           OUTPUT inserted.Id, inserted.CreatedAt
-          VALUES (@mid, @req, @why);`);
+          VALUES (@mid, @req, @why, @lvl);`);
       return {
         ok: true, reused: false,
         id: Number(ins.recordset[0].Id),
         minuteId: Number(minute.Id), code: minute.Code,
         status: "pending",
+        level: lvl,
         createdAt: ins.recordset[0].CreatedAt,
       };
     }, null);
@@ -3956,14 +4031,22 @@ export class SqlServerTranscriptStore {
    *
    * UPDATE 带 `Status = N'pending'` 条件: 两个审批人同时点(一个批一个拒)时只有先到的
    * 那个生效, 后到的拿到 409 而不是把自己的结论盖上去。
-   * @returns {Promise<{ok,id,status,grantee,granted}|{error,httpStatus}|null>}
+   *
+   * `grantLevel`('read'|'write') 是**审批人最终给的级别**, 与申请单上的诉求可以不一致
+   * (只给读、不给改是常态)。缺省按 'read' —— 漏传只会少给权利, 绝不会多给。
+   * 落库时 UPDATE 分支同样重写这一列: 一个人先拿到只读、后来被批成读写, 若只在新建时
+   * 写级别, 那条老授权行会永远停在 read, 症状是"批过读写却仍改不了"。
+   * @returns {Promise<{ok,id,status,grantee,granted,accessLevel}|{error,httpStatus}|null>}
    */
-  async decideAccessRequest({ id, approver, approverEmployeeId, decision, comment, grantee, isAdmin = false } = {}) {
+  async decideAccessRequest({
+    id, approver, approverEmployeeId, decision, comment, grantee, isAdmin = false, grantLevel,
+  } = {}) {
     const rid = Number(id);
     const by = clip(approver, 128);
     const dec = String(decision ?? "").trim().toLowerCase();
     const approve = dec === "approve" || dec === "approved";
     const reject = dec === "reject" || dec === "rejected";
+    const lvl = accessLevelOf(grantLevel);
     if (!Number.isInteger(rid) || rid <= 0) return { error: "id is required", httpStatus: 400 };
     if (!by) return { error: "approver is required", httpStatus: 400 };
     if (!approve && !reject) return { error: "decision must be approve or reject", httpStatus: 400 };
@@ -4028,22 +4111,28 @@ export class SqlServerTranscriptStore {
             .input("by", sql.NVarChar(128), by)
             .input("reason", sql.NVarChar(500), clip(comment, 500) ?? `审批通过申请 #${rid}`)
             .input("reqId", sql.BigInt, rid)
+            .input("lvl", sql.NVarChar(8), lvl)
             .query(`
               SET NOCOUNT ON;
               DECLARE @x TABLE (N INT);
               UPDATE dbo.${this._tbl('AccessGrant')}
-                 SET GrantedBy = @by, Reason = @reason, SourceRequestId = @reqId, ExpiresAt = NULL
+                 SET GrantedBy = @by, Reason = @reason, SourceRequestId = @reqId,
+                     AccessLevel = @lvl, ExpiresAt = NULL
                OUTPUT 1 INTO @x
                WHERE MinuteId = @mid AND Grantee = @who;
               IF NOT EXISTS (SELECT 1 FROM @x)
-                INSERT INTO dbo.${this._tbl('AccessGrant')} (MinuteId, Grantee, GrantedBy, Reason, SourceRequestId)
+                INSERT INTO dbo.${this._tbl('AccessGrant')} (MinuteId, Grantee, GrantedBy, Reason, SourceRequestId, AccessLevel)
                 OUTPUT 1 INTO @x
-                VALUES (@mid, @who, @by, @reason, @reqId);
+                VALUES (@mid, @who, @by, @reason, @reqId, @lvl);
               SELECT CASE WHEN EXISTS (SELECT 1 FROM @x) THEN 1 ELSE 0 END AS Granted;`);
           granted = Number(g.recordset?.[0]?.Granted ?? 0) > 0;
         }
         await tx.commit();
-        return { ok: true, id: rid, status: approve ? "approved" : "rejected", grantee: approve ? who : null, granted };
+        return {
+          ok: true, id: rid, status: approve ? "approved" : "rejected",
+          grantee: approve ? who : null, granted,
+          accessLevel: approve && granted ? lvl : null,
+        };
       } catch (e) {
         await tx.rollback().catch(() => {});
         throw e;
@@ -4163,7 +4252,7 @@ export class SqlServerTranscriptStore {
         .input("who", sql.NVarChar(128), clip(grantee, 128))
         .query(`
           SELECT g.Id, g.MinuteId, mn.Code, m.Title, m.RoomName, g.Grantee, g.GrantedBy,
-                 g.Reason, g.SourceRequestId, g.ExpiresAt, g.CreatedAt,
+                 g.Reason, g.SourceRequestId, g.AccessLevel, g.ExpiresAt, g.CreatedAt,
                  CASE WHEN g.ExpiresAt IS NULL OR g.ExpiresAt > SYSUTCDATETIME() THEN 1 ELSE 0 END AS Effective
             FROM dbo.${this._tbl('AccessGrant')} g
             JOIN dbo.${this._tbl('Minute')} mn ON mn.Id = g.MinuteId
@@ -4181,6 +4270,7 @@ export class SqlServerTranscriptStore {
           grantedBy: g.GrantedBy,
           reason: g.Reason ?? null,
           sourceRequestId: g.SourceRequestId != null ? Number(g.SourceRequestId) : null,
+          accessLevel: accessLevelOf(g.AccessLevel),
           expiresAt: g.ExpiresAt ?? null,
           // 过期行不会被删(撤销是人工动作), 所以要单独报"现在还不生效",
           // 否则授权页显示"已授权"而当事人读不到 —— 那是最容易查不下去的一种不一致。

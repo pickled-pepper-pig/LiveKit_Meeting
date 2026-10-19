@@ -19,7 +19,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { Button, Modal, Tabs } from "antd";
 import { useMinutes } from "../MinutesContext.jsx";
 import {
-  decideAccessRequest, fmtDay, listAccessRequests, revokeAccessGrant, withdrawAccessRequest,
+  decideAccessRequest, fmtDay, fmtYMDHM, listAccessRequests, revokeAccessGrant, withdrawAccessRequest,
 } from "../api.js";
 import useResource from "../useResource.js";
 import { PLATFORM_PATHS } from "../routes.jsx";
@@ -47,12 +47,16 @@ function tabSub(key, isAdmin) {
 /** 每页取回的行数。三个页签的计数 pill 用的就是这一页里的行数, 超过时要留意(见下方 capped 说明) */
 const PAGE_SIZE = 50;
 
-/** 状态 → 文案与配色(原型 card() 里那三元, 逐字) */
+/** 状态 → 文案与配色(原型 card() 里那三元, 逐字)。approved 的文案在 GrantCard 里按
+ * 生效级别细分: 只读=「正文可读」, 读写=「可修订」—— 申请单本身看不到这个差别。 */
 const STATUS = {
   pending: { text: "等待处理", style: { color: "#e07800", borderColor: "#f2d9b3" } },
   approved: { text: "已批准 · 正文可读", style: { color: "var(--green)", borderColor: "#bfe6cd", background: "var(--green-s)" } },
   rejected: { text: "已拒绝", style: { color: "#d9363e", borderColor: "#d9363e33" } },
 };
+
+/** 申请诉求/生效级别的展示词。后端把一切不认识的值都归成 read, 这里不用再防 */
+const LEVEL_LABEL = { read: "只读", write: "读写" };
 
 const numOr = (v, fallback) => (Number.isFinite(Number(v)) ? Number(v) : fallback);
 
@@ -72,11 +76,13 @@ function Initials({ name }) {
 function GrantCard({ r, me, can, busy, onDecide, onWithdraw, onRevoke, onOpen }) {
   const st = STATUS[r.status] || STATUS.pending;
   const decided = r.status !== "pending";
+  // 生效级别优先于诉求: 已批准后卡片回答的是"这人现在是什么权"
+  const levelText = LEVEL_LABEL[r.grantedLevel || r.accessLevel] || "只读";
   return (
     <div className={`gcard${can ? " on" : ""}`}>
       <div className="row" style={{ gap: 9, marginBottom: 7 }}>
         <span className="g-user"><Initials name={r.applicant} />{r.applicant === me ? "我" : (r.applicant || "—")}</span>
-        <span style={{ fontSize: "12.4px", color: "var(--t2)" }}>申请查阅</span>
+        <span style={{ fontSize: "12.4px", color: "var(--t2)" }}>申请{LEVEL_LABEL[r.accessLevel] === "读写" ? "读写" : "查阅"}</span>
         <span className="sp" />
         <span style={{ fontSize: "11.6px", color: "var(--t3)" }}><Icon name="clock" /> {fmtYMDHM(r.createdAt)}</span>
       </div>
@@ -90,9 +96,17 @@ function GrantCard({ r, me, can, busy, onDecide, onWithdraw, onRevoke, onOpen })
               type="primary"
               size="small"
               disabled={!!busy}
-              onClick={() => onDecide(r, "approved")}
+              onClick={() => onDecide(r, "approved", "read")}
             >
-              <Icon name="check" />同意长期查阅
+              <Icon name="check" />同意查阅
+            </Button>
+            <Button
+              size="small"
+              disabled={!!busy}
+              title="除查阅外，还可修订正文、摘要与关键词（不含密级等档案设置）"
+              onClick={() => onDecide(r, "approved", "write")}
+            >
+              同意并可修订
             </Button>
             <Button size="small" disabled={!!busy} onClick={() => onDecide(r, "rejected")}>
               拒绝
@@ -100,7 +114,9 @@ function GrantCard({ r, me, can, busy, onDecide, onWithdraw, onRevoke, onOpen })
           </>
         ) : (
           <>
-            <span className="pill" style={st.style}>{st.text}</span>
+            <span className="pill" style={st.style}>
+              {r.status === "approved" && r.grantedLevel === "write" ? "已批准 · 可修订" : st.text}
+            </span>
             {!decided ? (
               <>
                 <span className="snote" style={{ margin: 0 }}>待 <b>管理员或会议参会人</b> 审批</span>
@@ -124,7 +140,7 @@ function GrantCard({ r, me, can, busy, onDecide, onWithdraw, onRevoke, onOpen })
                     <Button
                       size="small"
                       disabled={!!busy}
-                      title="撤销后该用户回到「仅目录」状态"
+                      title={`撤销后该用户回到「仅目录」状态（当前级别：${levelText}）`}
                       onClick={() => onRevoke(r)}
                     >
                       撤销授权
@@ -194,14 +210,16 @@ export default function GrantsPage() {
     myList.reload();
   }, [pendingList, myList]);
 
-  const decide = useCallback(async (row, decision) => {
+  const decide = useCallback(async (row, decision, level) => {
     if (busyId) return;
     setBusyId(row.id);
     try {
-      await decideAccessRequest(row.id, { decision });
-      // 两句文案照原型 approve / deny 的 toast
+      await decideAccessRequest(row.id, { decision, level });
+      // 两句文案照原型 approve / deny 的 toast; "同意并可修订"再多说一句权利边界
       if (decision === "approved") {
-        toast.success(`已同意：${row.applicant || "申请人"} 现在可以读这篇的正文与录音`);
+        toast.success(level === "write"
+          ? `已同意：${row.applicant || "申请人"} 可修订这篇的正文与摘要（密级等档案设置除外）`
+          : `已同意：${row.applicant || "申请人"} 现在可以读这篇的正文与录音`);
       } else {
         toast.info("已拒绝该申请，申请人可在「我发起的申请」中看到状态");
       }

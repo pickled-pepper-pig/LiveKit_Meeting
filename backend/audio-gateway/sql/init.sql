@@ -490,6 +490,8 @@ GO
 -- 16. 查阅申请 (AccessRequest)
 --     批的是「谁能读」, 不是纪要内容审批流 —— 纪要本身仍是生成即归档。
 --     审批人: 管理员统管; 该会的主持/参会人也能授权自己会议的内容(见应用层 canApprove)。
+--     AccessLevel 是**申请人勾选的诉求**(read/write), 本身不产生权利; 生效级别写在
+--     Meet_AccessGrant.AccessLevel 上(由审批人决定, 可以低于诉求)。默认 read。
 -- ----------------------------------------------------------------------------
 IF OBJECT_ID(N'dbo.Meet_AccessRequest', N'U') IS NULL
 BEGIN
@@ -498,6 +500,7 @@ BEGIN
         MinuteId       BIGINT        NOT NULL CONSTRAINT FK_AR_Minute REFERENCES dbo.Meet_Minute(Id),
         Requester      NVARCHAR(128) NOT NULL,
         Reason         NVARCHAR(512) NOT NULL,
+        AccessLevel    NVARCHAR(8)   NOT NULL CONSTRAINT DF_AR_AccessLevel DEFAULT N'read', -- read/write(申请诉求)
         Status         NVARCHAR(16)  NOT NULL CONSTRAINT DF_AR_Status DEFAULT N'pending', -- pending/approved/rejected/cancelled
         Approver       NVARCHAR(128) NULL,
         ApproveComment NVARCHAR(512) NULL,
@@ -509,12 +512,18 @@ BEGIN
     CREATE INDEX IX_AR_Status_Created ON dbo.Meet_AccessRequest (Status, CreatedAt);
 END
 GO
+IF COL_LENGTH(N'dbo.Meet_AccessRequest', N'AccessLevel') IS NULL
+    ALTER TABLE dbo.Meet_AccessRequest ADD AccessLevel NVARCHAR(8) NOT NULL CONSTRAINT DF_AR_AccessLevel DEFAULT N'read';
+GO
 
 -- ----------------------------------------------------------------------------
 -- 17. 已放行的查阅权 (AccessGrant)
 --     批准后长期有效, 所以**撤销就是删行**: 软删(RevokedAt)要么配过滤唯一索引
 --     (Azure SQL Edge 上不值得赌这一下兼容性), 要么放任同一 (MinuteId, Grantee) 多行,
 --     让「现在有没有权」退化成一次聚合查询。授权/撤销的痕迹交给 Meet_AuditLog。
+--     AccessLevel='write' 只放开**内容**(正文/背景/一句话摘要/关键词); 密级 visibility
+--     与集团组织 companyKey 这类档案字段仍只认主持人/名单/记录人/管理员 —— 否则被授权人
+--     能把别人锁着的纪要改成公开或搬进自己的分区, 那是提权而不是读写。
 -- ----------------------------------------------------------------------------
 IF OBJECT_ID(N'dbo.Meet_AccessGrant', N'U') IS NULL
 BEGIN
@@ -525,12 +534,16 @@ BEGIN
         GrantedBy       NVARCHAR(128) NOT NULL,
         Reason          NVARCHAR(512) NULL,
         SourceRequestId BIGINT        NULL,
+        AccessLevel     NVARCHAR(8)   NOT NULL CONSTRAINT DF_AG_AccessLevel DEFAULT N'read', -- read/write(生效权利)
         ExpiresAt       DATETIME2(3)  NULL,                  -- NULL = 长期有效
         CreatedAt       DATETIME2(3)  NOT NULL CONSTRAINT DF_AG_Created DEFAULT SYSUTCDATETIME(),
         CONSTRAINT UQ_AG_Minute_Grantee UNIQUE (MinuteId, Grantee)
     );
     CREATE INDEX IX_AG_Grantee_Created ON dbo.Meet_AccessGrant (Grantee, CreatedAt);
 END
+GO
+IF COL_LENGTH(N'dbo.Meet_AccessGrant', N'AccessLevel') IS NULL
+    ALTER TABLE dbo.Meet_AccessGrant ADD AccessLevel NVARCHAR(8) NOT NULL CONSTRAINT DF_AG_AccessLevel DEFAULT N'read';
 GO
 
 -- ----------------------------------------------------------------------------
