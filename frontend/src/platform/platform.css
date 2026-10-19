@@ -461,6 +461,9 @@
 .plf .gcard.st-approved::before { background: var(--green); }
 .plf .gcard.st-rejected::before { background: #d9363e; }
 .plf .gcard.st-pending::before { background: #f0a13c; }
+/* 已批准但授权已撤销: 绿条会让人误以为权利还在, 压成中性灰 */
+.plf .gcard.revoked::before { background: #98a2b3; }
+.plf .gcard.revoked .gt { color: var(--t2); }
 .plf .g-main { flex: 1 1 320px; min-width: 0; }
 .plf .gcard .gt { font-size: 14.5px; font-weight: 650; margin: 0; letter-spacing: -.2px; }
 /* 理由块: 圆角浅灰条(不模仿终端引用的竖线切片), 与标题保持同一条左缘 */

@@ -74,10 +74,13 @@ function Initials({ name }) {
 function GrantCard({ r, me, can, busy, onDecide, onWithdraw, onRevoke, onOpen }) {
   const st = STATUS[r.status] || STATUS.pending;
   const decided = r.status !== "pending";
+  // 已批准但生效级别为空 = 授权已被撤销(撤销删的是 AccessGrant 行, 申请单停在 approved)。
+  // 此时再显示「已批准 · 正文可读」就是在撒谎 —— 用户明明已经读不了。
+  const revoked = r.status === "approved" && r.grantedLevel == null;
   // 生效级别优先于诉求: 已批准后卡片回答的是"这人现在是什么权"
   const levelText = LEVEL_LABEL[r.grantedLevel || r.accessLevel] || "只读";
   return (
-    <div className={`gcard st-${r.status}${can ? " can" : ""}`}>
+    <div className={`gcard st-${r.status}${revoked ? " revoked" : ""}${can ? " can" : ""}`}>
       <div className="g-main">
         <div className="g-head">
           <span className="g-user"><Initials name={r.applicant} />{r.applicant === me ? "我" : (r.applicant || "—")}</span>
@@ -128,16 +131,19 @@ function GrantCard({ r, me, can, busy, onDecide, onWithdraw, onRevoke, onOpen })
           </>
         ) : (
           <>
-            <span className="pill" style={st.style}>
-              {r.status === "approved" && r.grantedLevel === "write" ? "已批准 · 可修订" : st.text}
+            <span className="pill" style={revoked
+              ? { color: "#5a6675", borderColor: "#d7dee8", background: "var(--panel-2, #f2f5f9)" }
+              : st.style}>
+              {revoked ? "授权已撤销" : r.status === "approved" && r.grantedLevel === "write" ? "已批准 · 可修订" : st.text}
             </span>
             <span className="g-by">
-              <Icon name="check" /> {r.decidedBy || "—"}{r.decidedAt ? ` · ${fmtDay(r.decidedAt)}` : ""}
+              {revoked ? <><Icon name="clock" /> 权利已收回，可重新申请</> : <><Icon name="check" /> {r.decidedBy || "—"}{r.decidedAt ? ` · ${fmtDay(r.decidedAt)}` : ""}</>}
             </span>
             {/* 原型这里没有任何按钮(它的历史授权是只读列表)。撤销放行是接了真接口后才
                 补上的一颗 —— 服务端没有给出"这条能不能被我撤"的旗标, 所以按钮照旧显示,
                 点下去由服务端裁决(无权时返回 403 并把它的理由显示出来)。 */}
-            {onRevoke ? (
+            {/* 授权已撤销时按钮没有意义(再点只会删到 0 行), 隐藏。 */}
+            {onRevoke && !revoked ? (
               <Button
                 size="small"
                 disabled={!!busy}
