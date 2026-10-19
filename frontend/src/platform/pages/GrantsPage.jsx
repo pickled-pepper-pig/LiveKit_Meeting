@@ -106,7 +106,7 @@ function GrantCard({ r, me, can, busy, onDecide, onWithdraw, onRevoke, onOpen })
         {can ? (
           <>
             <Button type="primary" size="small" disabled={!!busy} onClick={() => onDecide(r, "approved", "read")}>
-              <Icon name="check" />同意查阅
+              <Icon name="check" />批为只读
             </Button>
             <Button
               size="small"
@@ -114,9 +114,9 @@ function GrantCard({ r, me, can, busy, onDecide, onWithdraw, onRevoke, onOpen })
               title="除查阅外，还可修订正文、摘要与关键词（不含密级等档案设置）"
               onClick={() => onDecide(r, "approved", "write")}
             >
-              同意并可修订
+              批为读写
             </Button>
-            <Button size="small" disabled={!!busy} onClick={() => onDecide(r, "rejected")}>
+            <Button size="small" danger disabled={!!busy} onClick={() => onDecide(r, "rejected")}>
               拒绝
             </Button>
           </>
