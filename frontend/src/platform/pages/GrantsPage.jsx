@@ -99,7 +99,7 @@ function GrantCard({ r, me, can, busy, onDecide, onWithdraw, onRevoke, onOpen })
       </div>
       <div className="gt"><a onClick={() => onOpen(r)}>{r.minuteTitle || r.code || "（该篇已不在可见范围）"}</a></div>
       {r.reason ? <div className="gw">{r.reason}</div> : null}
-      <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+      <div className="row g-act" style={{ gap: 8, flexWrap: "wrap" }}>
         {can ? (
           <>
             <span className="sp" />

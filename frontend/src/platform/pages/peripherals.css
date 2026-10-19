@@ -83,18 +83,19 @@
 .plf .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: 0 0 8px; }
 
 /* ---------- ④ 查阅授权 ---------- */
+/* 申请人名: 不再用实心蓝胶囊(标题/诉求 pill/胶囊三个蓝色块挤一行, 视觉重心全在天灵盖上),
+   改成"浅蓝圆头像 + 加粗姓名", 头部只留一个蓝色焦点(诉求 pill), 谁是申请人反而更清楚 */
 .plf .g-user {
-  display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto;
-  background: var(--pri); color: #fff; border-radius: 14px;
-  padding: 3px 10px 3px 4px; font-size: 11.8px; font-weight: 600;
+  display: inline-flex; align-items: center; gap: 7px; flex: 0 0 auto;
+  color: var(--t1); font-size: 13px; font-weight: 650;
 }
 .plf .g-user .ini {
-  width: 20px; height: 20px; border-radius: 50%; background: rgba(255, 255, 255, .22);
+  width: 22px; height: 22px; border-radius: 50%;
+  background: var(--pri-s); color: var(--pri);
   display: inline-flex; align-items: center; justify-content: center;
-  font-size: 10px; font-weight: 700; flex: 0 0 20px;
+  font-size: 10.5px; font-weight: 700; flex: 0 0 22px;
 }
-/* 卡片标题是个真链接(点开详情), 但继承正文色又没有下划线, 看不出可点。
-   染主色 + hover 下划线: 链接最朴素的两种 affordance, 不用再加图标。 */
+/* 卡片标题是个真链接(点开详情), 染主色 + hover 下划线: 链接最朴素的 affordance */
 .plf .gcard .gt a { color: var(--pri); cursor: pointer; text-decoration: none; }
 .plf .gcard .gt a:hover { text-decoration: underline; }
 .plf .g-tabs { padding: 0 14px; }

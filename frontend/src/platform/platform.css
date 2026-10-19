@@ -444,10 +444,13 @@
 .plf .locked .li svg { width: 22px; height: 22px; }
 .plf .locked h3 { font-size: 14.5px; margin-bottom: 7px; }
 .plf .locked p { font-size: 12.4px; color: var(--t2); max-width: 520px; margin: 0 auto 5px; line-height: 1.75; }
-.plf .gcard { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; background: #fff; margin-bottom: 10px; }
-.plf .gcard.on { border-color: var(--pri-b); box-shadow: 0 3px 12px rgba(22, 80, 230, .08); }
-.plf .gcard .gt { font-size: 13.2px; font-weight: 600; margin-bottom: 4px; }
-.plf .gcard .gw { font-size: 12.2px; color: var(--t2); background: var(--panel-2); border-left: 2px solid #cfd6e4; padding: 7px 10px; border-radius: 0 6px 6px 0; margin: 9px 0; }
+.plf .gcard { border: 1px solid var(--line); border-radius: 12px; padding: 13px 16px; background: #fff; margin-bottom: 10px; transition: border-color .15s ease, box-shadow .15s ease; }
+.plf .gcard.on { border-color: var(--pri-b); box-shadow: 0 4px 14px rgba(22, 80, 230, .10); }
+.plf .gcard .gt { font-size: 14px; font-weight: 650; margin: 9px 0 0; letter-spacing: -.2px; }
+/* 理由块: 圆角浅灰条取代"左竖线切片"(那是在模仿终端引用, 在卡片里显得生硬); 与操作行之间
+   用 .g-act 的细分隔线隔开 —— 内容归内容, 动作归动作, 不再悬在半空 */
+.plf .gcard .gw { font-size: 12.4px; color: var(--t2); background: var(--panel-2); border-left: none; padding: 8px 12px; border-radius: 8px; margin: 8px 0 0; }
+.plf .gcard .g-act { margin-top: 11px; padding-top: 10px; border-top: 1px solid var(--line); }
 .plf .vrow { display: flex; align-items: center; gap: 9px; padding: 10px 12px; border-bottom: 1px solid var(--line-2); font-size: 12.4px; }
 .plf .vrow:last-child { border-bottom: none; }
 .plf .who { display: inline-flex; align-items: center; gap: 6px; }
