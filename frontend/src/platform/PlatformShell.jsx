@@ -14,6 +14,7 @@ import { NavLink, Outlet, useLocation } from "react-router-dom";
 import { MinutesProvider, useMinutes } from "./MinutesContext.jsx";
 import Icon from "./icons.jsx";
 import { NAV, PLATFORM_PATHS, resolvePageMeta } from "./routes.jsx";
+import { IS_EMBEDDED } from "../core/embedMode.js";
 import { version as APP_VERSION } from "../../version.json";
 import "./platform.css";
 
@@ -44,28 +45,9 @@ function visibleNav(isAdmin) {
 }
 
 /**
- * 是否处于「嵌入模式」: 被别的页面(门户)用 iframe 整页嵌进来时, 只渲染内容区、不画自己的侧栏。
- *
- * 这是「像发票审核那样逐页嵌入」的前提: 门户侧栏每个叶子各配一条 livekit 子路由
- * (…/library、…/grants…) 作 iframe 地址, 若 livekit 仍带自己的侧栏, 就与门户双层导航冲突
- * (门户侧 infra/migration/portal-invoice-menus.mjs 就是靠被嵌方支持 embed 参数才干净的)。
- *
- * 判据用 window.self !== window.top 而非只认查询参数: livekit 在门户里恒处于 iframe 中,
- * 且站内 react-router 跳其它页时不会保留 ?embed= —— 用「是否在 iframe」判, 内部跳转后
- * 依旧无壳, 不会跳一页就把侧栏又冒出来。?embed / ?embedded 再作显式兜底, 便于在本机
- * 直接开着这个端口也能预览嵌入态(非 iframe 时想看无壳效果时手动带参)。
- * 模块级算一次即可: 顶层是否 iframe 在整段 SPA 生命周期内不会变。
+ * 「嵌入模式」的判据在 core/embedMode.js(被门户用 iframe 整页嵌进来时只渲染内容区、
+ * 不画自己的侧栏); 页面级"嵌入时不展示某块内容"同样用它, 不要各页再判一遍 URL。
  */
-const IS_EMBEDDED = (() => {
-  try {
-    if (window.self !== window.top) return true;
-  } catch {
-    return true; // 跨源访问 window.top 抛 SecurityError 也说明在 iframe 里
-  }
-  const qs = new URLSearchParams(window.location.search);
-  return qs.has("embed") || qs.has("embedded");
-})();
-
 function Sidebar({ navCounts }) {
   const { isAdmin } = useMinutes();
   const items = useMemo(() => visibleNav(isAdmin), [isAdmin]);

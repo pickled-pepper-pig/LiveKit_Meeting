@@ -17,6 +17,7 @@ import { Button, Tooltip } from "antd";
 import { useMinutes } from "../MinutesContext.jsx";
 import { getPlatformStats, listMinutes, listAccessRequests, listMyQa, fmtDur, fmtMDHM, fmtMD } from "../api.js";
 import { PLATFORM_PATHS, AI_SEARCH_ENABLED } from "../routes.jsx";
+import { IS_EMBEDDED } from "../../core/embedMode.js";
 import useResource from "../useResource.js";
 import Icon from "../icons.jsx";
 import { CompanyTag, CategoryTag } from "../components/Tags.jsx";
@@ -141,7 +142,12 @@ export default function DashboardPage() {
   // 授权动态: 不传 status = 全部状态, 由渲染分 pending / 已处理 两拨。
   // mine=1 只回"我提的" —— 别人提给我审批的那些不在这里, 它们的量由 KPI「待我授权」兜着。
   const activity = useResource(() => listAccessRequests({ mine: true, pageSize: 6 }), []);
-  const qa = useResource(() => listMyQa({ limit: 4 }), []);
+  // 嵌入门户时整卡不渲染(问答留档是"回到本平台接着看"的东西, 门户那一屏没地方放),
+  // 取数一并跳过 —— 不为不显示的内容发请求。
+  const qa = useResource(
+    () => (IS_EMBEDDED ? Promise.resolve({ items: [] }) : listMyQa({ limit: 4 })),
+    [],
+  );
 
   const s = stats.data;
   const mine = s?.mine || {};
@@ -395,56 +401,60 @@ export default function DashboardPage() {
         </div>
       </div>
 
-      {/* ---------- qaBlock: 我最近的问答留档(服务端按验签身份过滤, 只回本人提过的) ---------- */}
-      <div className="card fit" style={{ marginBottom: 14 }}>
-        <div className="card-hd">
-          <h3>我最近的问答留档</h3>
-          <span className="sub">仅你本人提出的问题</span>
-        </div>
-        <div className="card-bd fit-body" style={{ padding: "11px 14px" }}>
-          {qa.loading && !qa.data ? (
-            <Loading />
-          ) : qa.error ? (
-            <Failed error={qa.error} onRetry={qa.reload} />
-          ) : qaItems.length ? qaItems.map((q, i) => {
-            const refs = Array.isArray(q.refs) ? q.refs : [];
-            const first = refs[0] || {};
-            // 上锁或已删的那篇没有 code 可跳 —— 降级成纯文本, 不给一个点了没反应的链接
-            const linkable = !!first.code;
-            return (
-              <div key={`${q.askedAt || "qa"}-${i}`} style={{ padding: "8px 0", borderBottom: "1px dashed var(--line-2)" }}>
-                <div className="qa-line">
-                  <span className="qa-ico"><Icon name="search" /></span>
-                  {linkable ? (
-                    <a
-                      className="qa-q"
-                      style={{ cursor: "pointer" }}
-                      title="跳到该篇纪要的问答记录"
-                      onClick={() => navigate(`${PLATFORM_PATHS.minute(first.code)}?tab=qa`)}
-                    >
-                      {q.question}
-                    </a>
-                  ) : <span className="qa-q">{q.question}</span>}
+      {/* ---------- qaBlock: 我最近的问答留档(服务端按验签身份过滤, 只回本人提过的) ----------
+          嵌入门户时整块不展示(判据见 core/embedMode.js): 那一屏是门户在自己导航里开的位置,
+          而这里每一条点下去都会跳进本平台的纪要详情, 等于把人从门户上下文里拽出来。 */}
+      {!IS_EMBEDDED && (
+        <div className="card fit" style={{ marginBottom: 14 }}>
+          <div className="card-hd">
+            <h3>我最近的问答留档</h3>
+            <span className="sub">仅你本人提出的问题</span>
+          </div>
+          <div className="card-bd fit-body" style={{ padding: "11px 14px" }}>
+            {qa.loading && !qa.data ? (
+              <Loading />
+            ) : qa.error ? (
+              <Failed error={qa.error} onRetry={qa.reload} />
+            ) : qaItems.length ? qaItems.map((q, i) => {
+              const refs = Array.isArray(q.refs) ? q.refs : [];
+              const first = refs[0] || {};
+              // 上锁或已删的那篇没有 code 可跳 —— 降级成纯文本, 不给一个点了没反应的链接
+              const linkable = !!first.code;
+              return (
+                <div key={`${q.askedAt || "qa"}-${i}`} style={{ padding: "8px 0", borderBottom: "1px dashed var(--line-2)" }}>
+                  <div className="qa-line">
+                    <span className="qa-ico"><Icon name="search" /></span>
+                    {linkable ? (
+                      <a
+                        className="qa-q"
+                        style={{ cursor: "pointer" }}
+                        title="跳到该篇纪要的问答记录"
+                        onClick={() => navigate(`${PLATFORM_PATHS.minute(first.code)}?tab=qa`)}
+                      >
+                        {q.question}
+                      </a>
+                    ) : <span className="qa-q">{q.question}</span>}
+                  </div>
+                  <div className="row" style={{ gap: 7, marginTop: 5, paddingLeft: 22, fontSize: 11, color: "var(--t3)" }}>
+                    <span>{me}</span><span>·</span>
+                    <span>{fmtMDHM(q.askedAt)}</span>
+                    {/* 那一场还没建档时服务端不会给 ref(给了也点不进详情), 此时"引用 0 篇"
+                        是一句没有信息量的假数字 —— 宁可不显示这一段, 也不显示 0 */}
+                    {refs.length ? <><span>·</span><span>引用 {refs.length} 篇</span></> : null}
+                    {first.companyKey ? <CompanyTag companyOf={companyOf} k={first.companyKey} /> : null}
+                  </div>
                 </div>
-                <div className="row" style={{ gap: 7, marginTop: 5, paddingLeft: 22, fontSize: 11, color: "var(--t3)" }}>
-                  <span>{me}</span><span>·</span>
-                  <span>{fmtMDHM(q.askedAt)}</span>
-                  {/* 那一场还没建档时服务端不会给 ref(给了也点不进详情), 此时"引用 0 篇"
-                      是一句没有信息量的假数字 —— 宁可不显示这一段, 也不显示 0 */}
-                  {refs.length ? <><span>·</span><span>引用 {refs.length} 篇</span></> : null}
-                  {first.companyKey ? <CompanyTag companyOf={companyOf} k={first.companyKey} /> : null}
-                </div>
-              </div>
-            );
-          }) : <div className="empty">{
-            // 这句话会把用户指向侧栏里的「AI 跨纪要检索」，功能未开放时那条路径不存在，
-            // 就成了指错路。收掉引导，只陈述事实(见 routes.jsx 的 AI_SEARCH_ENABLED)。
-            AI_SEARCH_ENABLED
-              ? "还没有你提过的问题。去「AI 跨纪要检索」问一句，这里就会留下记录。"
-              : "还没有你提过的问题。"
-          }</div>}
+              );
+            }) : <div className="empty">{
+              // 这句话会把用户指向侧栏里的「AI 跨纪要检索」，功能未开放时那条路径不存在，
+              // 就成了指错路。收掉引导，只陈述事实(见 routes.jsx 的 AI_SEARCH_ENABLED)。
+              AI_SEARCH_ENABLED
+                ? "还没有你提过的问题。去「AI 跨纪要检索」问一句，这里就会留下记录。"
+                : "还没有你提过的问题。"
+            }</div>}
+          </div>
         </div>
-      </div>
+      )}
 
       <HowFlowModal open={howFlowOpen} onClose={() => setHowFlowOpen(false)} />
     </div>
