@@ -211,6 +211,7 @@ export function listAccessRequests(query = {}) {
       status: query.status,
       scope: query.scope,
       mine: query.mine ? "1" : undefined,
+      granted: query.granted ? "1" : undefined,
       page: query.page,
       pageSize: query.pageSize,
     })}`,

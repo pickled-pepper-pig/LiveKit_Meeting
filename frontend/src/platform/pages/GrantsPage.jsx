@@ -10,10 +10,9 @@
 // "待我审批"的集合会随身份与范围变化, 前端自算等于把权限判断又写一遍。唯一在前端做的一次
 // 显隐过滤是"pending 行里挑出 canDecide 为真的那些"(见 todoRows) —— 判据仍是服务端的旗标。
 //
-// 「历史授权」的口径与原型的差别(原型注释第 1705 行也这么写): 原型的 doneGrants 还把
-// GRANTED(别人直接授权给我的篇目)并进来, 而真实系统里**没有"不经申请直接授权"这条路**
-// —— 每一次放行都是一条被批准的申请。所以这一页签 = 我发起的、已经处理完(批准或拒绝)的申请,
-// 全部来自 listAccessRequests(mine), 没有第二种数据源。
+// 「我发出的授权」(key=done) 的口径: **我批准放行**的申请(服务端 granted=1 按 decidedBy=me
+// 过滤, 只取 approved) —— 每一条都是一笔真实生效的授权, 卡上带「撤销授权」可随时收回。
+// 它与「我发起的申请」是两个方向: 前者是我给别人的权利, 后者是我向别人要的权利。
 import React, { useCallback, useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { Button, Modal, Tabs } from "antd";
@@ -32,16 +31,15 @@ import "./peripherals.css";
 const GRANT_TABS = [
   { key: "todo", label: "待我授权" },
   { key: "mine", label: "我发起的申请" },
-  { key: "done", label: "历史授权" },
+  { key: "done", label: "我发出的授权" },
 ];
 
 /** 页签副标(原型 groups[].s)。todo 那句按管理员/普通成员分两写, 与原型 isAdmin() 一致 */
 function tabSub(key, isAdmin) {
   if (key === "todo") return isAdmin ? "全部查阅申请由管理员处理" : "你主持或参会的会议，可由你授权";
   if (key === "mine") return "以当前身份提出的查阅请求";
-  // 原型这里写「别人授权给我的纪要」—— 那条路径在真实系统里不存在(见文件头), 不能照抄一句
-  // 会让用户以为"有人能直接塞给我"的话, 所以按实际口径写。
-  return "我发起并已处理的查阅申请";
+  // done 页签列的是"我批出去的权利", 与"我发起的申请"方向相反, 副标把这层关系点明。
+  return "你批准放行的查阅授权，可随时收回";
 }
 
 /** 每页取回的行数。三个页签的计数 pill 用的就是这一页里的行数, 超过时要留意(见下方 capped 说明) */
@@ -175,23 +173,28 @@ export default function GrantsPage() {
     () => listAccessRequests({ scope, mine: true, page: 1, pageSize: PAGE_SIZE }),
     [scope],
   );
+  // 我发出的授权 = 我批准放行的申请(服务端 granted=1: approved ∨ decidedBy=me)。
+  // 独立于 mine 取: 两页签方向相反(给别人 / 向别人要), 混用一份行集会把口径搅在一起。
+  const grantedList = useResource(
+    () => listAccessRequests({ scope, granted: true, page: 1, pageSize: PAGE_SIZE }),
+    [scope],
+  );
 
   const pendingRows = useMemo(() => (Array.isArray(pendingList.data?.rows) ? pendingList.data.rows : []), [pendingList.data]);
   const mineRows = useMemo(() => (Array.isArray(myList.data?.rows) ? myList.data.rows : []), [myList.data]);
   // 待我授权 = 服务端 pending 集合里 canDecide 为真的那些(只是显隐过滤, 判断本身没重写)
   const todoRows = useMemo(() => pendingRows.filter((r) => r.canDecide), [pendingRows]);
-  // 历史授权 = 我发起且已处理完的申请(见文件头的口径说明)
-  const doneRows = useMemo(() => mineRows.filter((r) => r.status !== "pending"), [mineRows]);
+  const grantedRows = useMemo(() => (Array.isArray(grantedList.data?.rows) ? grantedList.data.rows : []), [grantedList.data]);
 
   // 当前页签的数据源: 加载态与错误态各跟各的, 一块挂了不会把另两个页签也打死
-  const src = tab === "todo" ? pendingList : myList;
-  const rows = tab === "todo" ? todoRows : tab === "done" ? doneRows : mineRows;
+  const src = tab === "todo" ? pendingList : tab === "done" ? grantedList : myList;
+  const rows = tab === "todo" ? todoRows : tab === "done" ? grantedRows : mineRows;
   const counts = {
     todo: todoRows.length,
     // 「我发起的申请」的总数取服务端 total(含已处理), 而不是这一页的行数 —— 历史攒多了
     // 之后页内计数必然偏小, 而它同时是工作台跳过来的深链要核对的那个数。
     mine: numOr(myList.data?.total, mineRows.length),
-    done: doneRows.length,
+    done: grantedRows.length,
   };
 
   const [busyId, setBusyId] = useState("");
@@ -204,11 +207,12 @@ export default function GrantsPage() {
     setParams(next, { replace: true });
   }, [params, setParams]);
 
-  /** 审批完/撤回完都要把两份行集一起重取: 一行会从 todo 消失、同时改变 mine/done 的内容 */
+  /** 审批/撤回/撤销后三份行集一起重取: 同一行会同时改变 todo、mine 与 done 的内容 */
   const refresh = useCallback(() => {
     pendingList.reload();
     myList.reload();
-  }, [pendingList, myList]);
+    grantedList.reload();
+  }, [pendingList, myList, grantedList]);
 
   const decide = useCallback(async (row, decision, level) => {
     if (busyId) return;

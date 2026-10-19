@@ -5588,7 +5588,8 @@ async function handlePlatform(req, res, url) {
     if (Number.isFinite(size) && size > ATTACH_MAX_MB * 1024 * 1024) {
       return send(413, { error: `附件超过 ${ATTACH_MAX_MB}MB 上限` });
     }
-    const gate = await requireReadable(code, actor, sp, send);
+    // 上传 = 改档案: 用编辑资格闸门(可读之外还须可编辑), 不再是"能看就能传"。
+    const gate = await requireEditable(code, actor, sp, send);
     if (!gate) return;
     const objectKey = attachmentObjectKey(code, fileName);
     const signed = await s3Presign({ key: objectKey, expiresIn: ATTACH_PUT_TTL_SEC });
@@ -5638,6 +5639,7 @@ async function handlePlatform(req, res, url) {
     const id = Number(attGetMatch[1]);
     const code = normAttachmentCode(sp.get("code"));
     if (!code) return send(400, { error: "缺少 code: 请按 ?code=<档案号> 带上该附件所属的纪要(权限判定要先知道是哪一篇)" });
+    // 下载只泄露已授权可读的内容, 保持"可读即可下", 不进编辑资格闸门。
     const gate = await requireReadable(code, actor, sp, send);
     if (!gate) return;
     const found = await findAttachment(code, id);
@@ -5676,7 +5678,8 @@ async function handlePlatform(req, res, url) {
     const id = Number(attDelMatch[1]);
     const code = normAttachmentCode(sp.get("code"));
     if (!code) return send(400, { error: "缺少 code: 请按 ?code=<档案号> 带上该附件所属的纪要(权限判定要先知道是哪一篇)" });
-    const gate = await requireReadable(code, actor, sp, send);
+    // 删除同样是改档案: 先过编辑资格(与 canEditContent 同源), 再看"管理员或上传者本人"。
+    const gate = await requireEditable(code, actor, sp, send);
     if (!gate) return;
     const found = await findAttachment(code, id);
     if (found.error) return send(found.status ?? 502, { error: found.error });
@@ -5705,11 +5708,19 @@ async function handlePlatform(req, res, url) {
     };
     // mine=1 只能在本层做: gateway 的可见范围是"我提的 ∨ 我能批的", 而 mine 的语义
     // 是前者。先用一次取回(已含 requester 列)再筛, 不必额外往返。
-    const r = await gwPlatform(`/access-requests?${platformQs(actor, sp, over).toString()}`, { timeout: 10_000 });
+    // granted=1 同理: "我发出的授权" = 我批准放行的申请( decidedBy=me ), 强制
+    // status=approved 再取 —— 被拒的单子不是授权, 不能混进这个页签。
+    const grantedMode = sp.get("granted") === "1";
+    const fetchOver = grantedMode ? { ...over, status: "approved" } : over;
+    const r = await gwPlatform(`/access-requests?${platformQs(actor, sp, fetchOver).toString()}`, { timeout: 10_000 });
     if (!isOk(r.status)) return replyUpstream(send, r);
     let rows = (Array.isArray(r.data?.items) ? r.data.items : []).map((x) => shapeAccessRequestRow(x, actor));
     if (sp.get("mine") === "1") {
       rows = actor.viewer ? rows.filter((x) => x.applicant === actor.viewer) : [];
+      return send(200, { total: rows.length, page: over.page, pageSize: over.pageSize, rows });
+    }
+    if (grantedMode) {
+      rows = actor.viewer ? rows.filter((x) => x.status === "approved" && x.decidedBy === actor.viewer) : [];
       return send(200, { total: rows.length, page: over.page, pageSize: over.pageSize, rows });
     }
     return send(200, {
@@ -5961,6 +5972,23 @@ async function requireReadable(code, actor, sp, send) {
     return false;
   }
   return r.data;
+}
+
+/**
+ * 编辑资格闸门: 与详情接口的 canEditContent / PUT 修订**同一套判定** ——
+ * editPermissionOf 那批人(管理员/主持人/名单内/记录人/建档人), 或被批了「读写」授权。
+ * 附件的上传/删除都是对档案的改动, 只读授权的人不该能传也不能删(下载仍只需可读)。
+ * 命中时返回该篇详情(调用方还要用它的 code 等字段), 不命中时已把 4xx 发回。
+ */
+async function requireEditable(code, actor, sp, send) {
+  const d = await requireReadable(code, actor, sp, send);
+  if (!d) return false;
+  const perm = editPermissionOf(d, actor);
+  if (!perm.can && accessLevelWord(d.grantAccessLevel) !== "write") {
+    send(403, { error: "你只有本篇的查阅权限，上传或删除附件需要编辑资格（该场主持人/参会人，或被批「读写」授权）" });
+    return false;
+  }
+  return d;
 }
 
 /**
