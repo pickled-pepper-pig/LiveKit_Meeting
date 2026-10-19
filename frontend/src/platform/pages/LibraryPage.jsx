@@ -72,30 +72,6 @@ function presetBounds(days) {
 }
 
 /**
- * 「部分录音」的判定 —— 它回答的是**覆盖**问题(录音有没有罩住整场会), 与"分了几段"无关:
- * 一场只录一段但中途才开的会, 和一场反复开关五次的会, 覆盖率可能都是 60%。
- * 原型有 m.audioFrom(录音中途开启的时刻)可以直接问; 真实数据里
- * 只有 audioSec(混音录音累计秒)与 durationMin(会议墙钟分钟), 只能倒推:
- * 录音时长不足会议时长的 90% 就当"没录全"。留 10% 而不是按 1.0 判, 是给分段录音、
- * 首尾各差几秒的正常抖动留余量 —— 卡 100% 会把几乎全程的录音都误报成"部分录音"。
- *
- * 段数**不**从这里推 —— 后端在同一个归属集合上给了真数 row.recCount(见 api.js 的字段契约)。
- * 之前正是拿这个比值同时兼任"几段"的线索, 才写出"仅覆盖会议末段"这种在多次开关时不成立的话。
- */
-const isPartialAudio = (audioSec, durationMin) => durationMin > 0 && audioSec < durationMin * 60 * 0.9;
-
-/**
- * 录音覆盖率(整数百分比)。来源只有 audioSec / durationMin 这一对, 所以"会议没记到结束时间"
- * (durationMin=0, 见本页 fmtDurMin 的说明)时算不出来 —— 返回 null 让调用方**不写那半句**,
- * 而不是写"覆盖会议 0%": 后者会被读成"根本没录", 而那时我们其实什么都不知道。
- */
-function coverPctOf(audioSec, durationMin) {
-  const totalSec = (Number(durationMin) || 0) * 60;
-  if (totalSec <= 0) return null;
-  return Math.min(100, Math.round(((Number(audioSec) || 0) / totalSec) * 100));
-}
-
-/**
  * 会议时长(分钟) -> 人话。两个刻意的选择:
  *   · 不用 api.js 的 fmtDur —— 那是「录音胶囊」的 m:ss 口径, 90 分钟的会会渲染成
  *     "90:00", 夹在一堆数字列里读起来像秒。这里跟 GroupOverviewPage 的 fmtAvg 同一
@@ -148,7 +124,7 @@ const COLS_ALL = [
 ];
 
 /**
- * 「操作」列现在放两件事: 「问答记录」(进本篇详情页的同名页签, 只给**我与会**的行 ——
+ * 「操作」列现在放两件事: 「提问」(进本篇详情页的提问页签, 只给**我与会**的行 ——
  * 见 isMineOf) 与「删除」(仅该场主持人可见, 纯图标按钮)。两者都只看"我与这场的关系",
  * 与跨纪要检索那个开关无关(它管的是侧栏与 /ai 路由, 见 routes.jsx)。
  * 表头、骨架行与空态的 colSpan 都读同一个 COLS。
@@ -222,52 +198,32 @@ function AttendeeCell({ row }) {
 }
 
 /**
- * 音频资产列 —— 最多「一枚主胶囊 + 一行灰字」, 有主有次。
+ * 音频资产列 —— 只回答两个数: **这场会录了多久**(主行) 与 **转写了多少句**(次行)。
  *
- * 从前这一格堆的是三枚**同款**药丸(转写句数 / 录音时长 / N 段): 边框字号全一样, 谁也不比
- * 谁次要, 在 110px 的列里竖着排满三行 —— 想扫一眼比"哪场会录得全"的人, 得先把三种口径
- * 各自读一遍再自己排序。现在固定成两层:
- *   · 主行只回答"这场会能不能听": 有录音给时长; 没录满给橙色的「录了多久 / 会议多久」;
- *     一路都没起给灰色的"无录音"; 起了但时长还没落定(段数 > 0 而累计 0 秒)时把段数升上来
- *     当主行 —— 那是这一格里唯一站得住的事实, 而此时也绝不能说成"未开启混音录音"。
- *   · 次行只放**关于那条录音的补充口径**: 分几段、转写多少句。没有可补充的就整行不留,
- *     所以单段无转写的行高一行, 多段有转写的行高两行。
- * 段数不再单列一枚: 它既不是另一种资产, 也不决定能不能听, 只是那一路录音的属性。
+ * 曾经这一格还摆第三件事: 拿 audioSec / durationMin 倒推「录音有没有罩住整场会」, 不足九成
+ * 就染成橙色写成「1′ / 9′」。那个比值不是事实而是推测 —— 一场中途才开的会和一场反复开关
+ * 五次的会能算出同一个数, 而列表上没人有能力区分它们; 加上「时长」列本来就给了会议时长,
+ * 两个数并排只会让人以为是同一个量的两种写法。现在覆盖率与分段数一起撤出列表,
+ * 需要看的人去详情页(那边的「音频与转写资产」卡有逐段与覆盖率)。
  *
- * "有没有录音"仍问两个证据里任一个: audioSec 是历来的口径, recCount 是后加的 —— 只认后者
+ * 「有没有录音」问两个证据里任一个: audioSec 是历来的口径, recCount 是后加的 —— 只认后者
  * 会在"前端已上新包、gateway 还是旧版"那段时间里把每一行都说成"无录音"。
  */
 function AudioCell({ row }) {
-  const meta = row.vis === "meta";
+  if (row.vis === "meta") {
+    // meta(未出席, 只有目录)时两样资产都被服务端收敛掉了, 这格只剩一句"受保护"
+    return <span className="pill" style={{ color: "#a8b1c2" }}><Icon name="lock" />受保护</span>;
+  }
   const audioSec = Number(row.audioSec) || 0;
-  // 段数取服务端真数(见 api.js 的 recCount 契约)。旧后端没这一列时是 0/undefined ->
-  // 按"没分段"渲染, 与改动前的观感一致, 不会凭空冒出一枚"0 段"。
+  // 段数取服务端真数(见 api.js 的 recCount 契约), 只作降级用: 录音已起、时长还没落定时
+  // 这一格里唯一站得住的事实就是"有几段", 此时绝不能说成"未开启混音录音"。
   const recCount = Number(row.recCount) || 0;
   const sentences = Number(row.transcriptCount) || 0;
-  const multi = recCount > 1;
-  const partial = !meta && isPartialAudio(audioSec, row.durationMin);
-  const cover = partial ? coverPctOf(audioSec, row.durationMin) : null;
-
-  // meta(未出席, 只有目录)时三样资产全被服务端收敛掉了, 这格只剩一句"受保护"
-  if (meta) return <span className="pill" style={{ color: "#a8b1c2" }}><Icon name="lock" />受保护</span>;
 
   let main;
   if (audioSec) {
-    main = partial ? (
-      <span
-        className="pill"
-        style={{ color: "#b06c0f", borderColor: "#f2d9b3", background: "var(--orange-s)" }}
-        // 只有"一段且没录满"才可能是"中途开启、只录到散会"那个形状; 多段时录音的空档夹在
-        // 中间(首段往往从会议开头就开始), 说"仅覆盖末段"就是假的 —— 那种情况只报能证的:
-        // 几段、覆盖多少、累计多久。覆盖率算不出(会议时长未知)时连那半句一起省掉。
-        title={multi
-          ? `分 ${recCount} 段录制${cover == null ? "" : ` · 覆盖会议 ${cover}%`}，累计 ${fmtDur(audioSec)}`
-          : `录音中途开启，仅覆盖会议末段 ${Math.round(audioSec / 60)} 分钟`}
-      >
-        {Math.round(audioSec / 60)}′ / {row.durationMin}′
-      </span>
-    ) : (
-      <span className="pill" title={multi ? `分 ${recCount} 段录制，累计 ${fmtDur(audioSec)}` : "全程混音录音"}>
+    main = (
+      <span className="pill" title={`混音录音累计 ${fmtDur(audioSec)}`}>
         <Icon name="audio" />{fmtDur(audioSec)}
       </span>
     );
@@ -281,17 +237,10 @@ function AudioCell({ row }) {
     );
   }
 
-  // 次行。主行已经报过段数的那种(时长还没落定)不再重复一遍。
-  // 分段与"录没录全"是两回事 —— 全程录满的会照样能是 3 段(中途开关过一次), 只录一段的
-  // 会也可能只覆盖 20%, 所以它是补充口径, 不参与主行那句"能不能听"。
-  const extra = [];
-  if (audioSec && multi) extra.push(`${recCount} 段`);
-  if (sentences) extra.push(`转写 ${sentences}`);
-
   return (
     <div className="aud-cell">
       {main}
-      {extra.length ? <span className="aud-sub" title="本场录音的分段数与逐路转写句数">{extra.join(" · ")}</span> : null}
+      {sentences ? <span className="aud-sub" title="本场会议的逐路转写句数">{`转写 ${sentences}`}</span> : null}
     </div>
   );
 }
@@ -686,9 +635,9 @@ export default function LibraryPage() {
                       {/* 操作列恒在(两个入口都不随 AI 检索开关走); 两个按钮都没有时画破折号占位 */}
                       <td onClick={(e) => e.stopPropagation()} className="ops-cell">
                         {qaEntry ? (
-                          <Tooltip title="问答记录">
-                            <button type="button" className="ask-btn ico" aria-label={`查看 ${row.code || row.meetingId} 的问答记录`}
-                              onClick={() => navigate(`${PLATFORM_PATHS.minute(row.code ?? row.meetingId)}?tab=qa`)}>
+                          <Tooltip title="提问">
+                            <button type="button" className="ask-btn ico" aria-label={`就 ${row.code || row.meetingId} 提问`}
+                              onClick={() => navigate(`${PLATFORM_PATHS.minute(row.code ?? row.meetingId)}?tab=ask`)}>
                               <Icon name="ai" />
                             </button>
                           </Tooltip>

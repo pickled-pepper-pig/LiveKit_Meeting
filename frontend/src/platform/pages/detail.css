@@ -40,6 +40,50 @@
  * 撑满的动作掐死在各自的轴上。platform.css 给 .grid 写的是 align-content:start,
  * 它把唯一那条 auto 行按内容高钉在容器顶部, 行下方全是自由空间, 卡片 flex 再对也没用。 */
 .plf .detail-page > .grid.g-2-1 { flex: 1 1 auto; min-height: 0; align-content: stretch; }
+/* 行轨还必须收成 minmax(0,1fr) —— 只写 align-content 不够: 唯一那条 auto 行会按**右栏的内容
+ * 自然高**长(1440×860 实测 692px), 而 .grid 自己分到的只有 649px, 多出的 43px 顶穿 .view,
+ * 就是用户看到的"窗口右侧那条页面级滚动条"(嵌进门户时可视高更矮, 顶得更多)。
+ * platform.css 给 .grid.fit 写过同一招, 但本页这行刻意不挂 .fit —— 它要的是"左卡吃剩余高度、
+ * 右栏按内容排", 与 .fit 的"整行吃剩余"不是一回事, 所以那份规则照不到这里, 只能页内补齐。 */
+.plf .detail-page > .grid.g-2-1 { grid-template-rows: minmax(0, 1fr); grid-auto-rows: minmax(0, 1fr); }
+
+/* ---------- 右栏(会议信息 / 音频与转写资产): 行距的取舍 ----------
+ * 诉求两条, 是有冲突的: (a) 别把页面顶出滚动条; (b) 别挤得太紧(2026-10-19 用户看完第一版
+ * 压缩后的原话: "这块太紧凑了")。这里的取值就是这条缝上的中点 —— 相对最初版本仍然矮了近百 px
+ * (1440×860 实测整列 692→597: 会议信息卡 404→347, 音频卡 274→240; 第一版压过头时是 503),
+ * 但每一档都留回可读的余量:
+ *   · 字段一行一个, 不再两列并排(并排时"主持人｜归属"两个标签贴在一起, 是最先被说挤的地方)
+ *   · 内边距/行高只收到"白给的那几 px"(11.5px 的标签本来就不需要 18.6px 的行), 不动字号
+ * 但"收"是有下限的: 第一版收到 7px 后同日就被反馈"行边距有点小", 现回到 10px(比 platform.css
+ * 基线的 9px 还松一档) —— 这一格只有 5 行, 再紧就省不出可读性, 只会顶到用户的耐心上。
+ * 安全网仍在下面的 .stack overflow-y: 门户 iframe 有多高不是我们决定的, 矮下来时右栏滚在
+ * 自己这一列里, 绝不许再顶出页面级滚动条。
+ * ⚠ 一律只在 .detail-page 作用域内收, 不改 platform.css 的 .fld/.card-hd 基线: 归档弹窗、
+ *   集团概览这些也用同一批类, 别处要的是原来那份疏朗。
+ */
+.plf .detail-page > .grid.g-2-1 > .stack { min-height: 0; gap: 10px; overflow-y: auto; }
+.plf .detail-page > .grid.g-2-1 > .stack > .card > .card-hd { padding: 9px 14px; }
+/* 主持人/归属 各占一行: platform.css 的 .flds 默认两列, 右栏只有 ~360px 宽, 并排时两个
+   标签几乎贴在一起(第一版压缩后就是这里被说"太紧凑")。本页只有这一处 .flds, 直接改列数。 */
+.plf .detail-page .flds { grid-template-columns: 1fr; }
+.plf .detail-page .fld { padding: 10px 13px; }
+.plf .detail-page .fld .k { margin-bottom: 3px; line-height: 1.35; }
+.plf .detail-page .fld .v { line-height: 1.5; }
+/* 「出席」那排头像药丸: .pill 自己不设高, 行高就是它的高度; 里面头像 18px, 1.5 留得住气口 */
+.plf .detail-page .fld .pill { line-height: 1.5; }
+/* 四个指标盒: 只让标签与数字之间紧一档, 数字本身(20px)不动 */
+.plf .detail-page .kpi .lb { line-height: 1.35; }
+.plf .detail-page .kpi .vl { margin-top: 4px; line-height: 1.1; }
+.plf .detail-page .kpi .fo { margin-top: 3px; line-height: 1.45; }
+.plf .detail-page > .grid > .stack .snote { line-height: 1.6; }
+/* 窄屏(<1180, 与 platform.css 里 g-2-1 塌成单列同一个断点)不再追求"一屏装下": 两列变一行一列后,
+ * 硬把每块压成半屏高只会变成两个各自滚的小窗。这里退回整页滚(.view 的 overflow-y 一直留着)。 */
+@media (max-width: 1180px) {
+  .plf .detail-page > .grid.g-2-1 { grid-template-rows: auto; grid-auto-rows: auto; }
+  /* min-height 一并退回 auto: 上面那条 min-height:0 是给"栏内滚"用的, 整页滚时留着它,
+     这一列会被行轨压成比内容矮的一小截(实测 98px vs 内容 503), 只能靠溢出绘制兜着。 */
+  .plf .detail-page > .grid.g-2-1 > .stack { min-height: auto; overflow-y: visible; }
+}
 
 /* 卡片拉成 flex 列后, 高度还要穿过 antd Tabs 的四层壳才落到页签卡体上:
  *   .ant-tabs > .ant-tabs-body-holder > .ant-tabs-body > .ant-tabs-content > .card-bd
