@@ -5708,12 +5708,13 @@ async function handlePlatform(req, res, url) {
     };
     // mine=1 只能在本层做: gateway 的可见范围是"我提的 ∨ 我能批的", 而 mine 的语义
     // 是前者。先用一次取回(已含 requester 列)再筛, 不必额外往返。
-    // granted=1 同理: "我发出的授权" = 我批准放行、**当前仍生效**的申请 —— 强制
-    // status=approved 再取(被拒的单子不是授权, 不能混进这个页签), 并让 gateway 只保留
-    // 还有生效 AccessGrant 行的单子: 撤销删的是授权行, 申请单会永远停在 approved,
-    // 不加这道过滤撤销后卡片就阴魂不散。
+    // granted=1 同理: "我发出的授权" = 我批准放行的申请( decidedBy=me ), 强制
+    // status=approved 再取 —— 被拒的单子不是授权, 不能混进这个页签。
+    // 撤销删的是授权行, 申请单永远停在 approved; 删完后 grantedLevel 变 null, 前端把
+    // 这样的卡渲染成灰色「授权已撤销」。所以这里**不能**按"仍有生效授权"过滤 ——
+    // 否则撤销即抹账, 审批人在页签里看不出自己曾经放行过什么。
     const grantedMode = sp.get("granted") === "1";
-    const fetchOver = grantedMode ? { ...over, status: "approved", grantLive: "1" } : over;
+    const fetchOver = grantedMode ? { ...over, status: "approved" } : over;
     const r = await gwPlatform(`/access-requests?${platformQs(actor, sp, fetchOver).toString()}`, { timeout: 10_000 });
     if (!isOk(r.status)) return replyUpstream(send, r);
     let rows = (Array.isArray(r.data?.items) ? r.data.items : []).map((x) => shapeAccessRequestRow(x, actor));

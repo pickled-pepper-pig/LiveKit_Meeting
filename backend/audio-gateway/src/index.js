@@ -1550,9 +1550,6 @@ const httpServer = createServer(async (req, res) => {
     return reply(await transcriptStore.listAccessRequests({
       status: qpStr(url, "status", 16),
       requester: qpStr(url, "requester", 128),
-      // grantLive=1: 只保留仍有生效授权的行(token-service 的「我发出的授权」页签用,
-      // 撤销后申请单虽还是 approved, 但权利行已删, 卡片必须随之消失)
-      liveGrantOnly: qpBool(url, "grantLive"),
       viewer: qpStr(url, "viewer", 128),
       viewerEmployeeId: qpStr(url, "viewerEmployeeId", 64),
       isAdmin: qpBool(url, "isAdmin"),
