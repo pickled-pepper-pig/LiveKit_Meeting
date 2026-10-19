@@ -2210,7 +2210,10 @@ export default function MinuteDetailPage() {
   // 没有按 Actor 过滤(sqlServerStore.minuteDerivedCols), 填进来就变成一个比列表大的数,
   // 而人点进去只会看到自己那几条, 差额看起来像"有几条被藏起来了"。
   const counts = { trans: m.transcriptCount || 0, qa: qaItems.length, chat: chatItems.length };
-  const canEdit = !masked && !denied;
+  // canEditContent 由详情接口下发(token-service 与写侧 PUT 的准入同源算出: 主持人/名单内/
+  // 记录人/建档人/管理员, 或被批了「读写」授权)。只读授权(vis=full 但生效级别=read)的人
+  // 拿到 false —— 行内「修改」整排不渲染, 而不是点了保存才吃 403。
+  const canEdit = !masked && !denied && res.data?.canEditContent !== false;
   // 问答留档的"依据编号": 本平台的 MeetingQa 是按场次存的(一次提问只召回这一场),
   // 所以等价于原型 findRefs 的聚焦态 —— refs 恒等于本篇。未建档时没有档案号, 给会议号。
   const qaRefs = [m.code || `会议 #${m.meetingId}`];

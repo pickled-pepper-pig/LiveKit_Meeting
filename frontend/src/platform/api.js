@@ -169,7 +169,8 @@ export function listMinutes(query = {}) {
   );
 }
 
-/** 单篇纪要详情 @returns {Promise<{minute:object, vis:string, contentMasked:boolean}>} */
+/** 单篇纪要详情 @returns {Promise<{minute:object, vis:string, contentMasked:boolean, canEditContent:boolean}>}
+ *  canEditContent: 行内「修改」入口的开关, 服务端按与 PUT 写侧同源的准入算好下发(只读授权=false)。 */
 export const getMinute = (code) => req(`${BASE}/minutes/${encodeURIComponent(code)}`);
 
 /** 人工修订纪要(标题/正文/类别/集团组织等)。正文改动只留一条修订提示, 不构成审批流。 */

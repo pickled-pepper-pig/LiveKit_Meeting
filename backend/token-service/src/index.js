@@ -5448,10 +5448,16 @@ async function handlePlatform(req, res, url) {
       const masked = d.vis !== "full";
       const minute = { ...d, durationMin: durationMinOf(d.startedAt, d.endedAt), hostName: d.host ?? null };
       if (masked) minute.roomName = null;
+      // 前端挂不挂行内「修改」按钮, 用这面旗子: 与下方 PUT 写侧的准入**同源**算出
+      // (editPermissionOf 那批人, 或被批了「读写」授权)。此前只读授权的人也看到按钮,
+      // 点了保存才吃 403 —— 两层皮的界面比报错更让人糊涂。meta 行恒 false。
+      const perm = editPermissionOf(d, actor);
+      const canEditContent = !masked && (perm.can || accessLevelWord(d.grantAccessLevel) === "write");
       return send(200, {
         minute,
         vis: d.vis ?? "meta",
         contentMasked: masked,
+        canEditContent,
       });
     }
     if (method === "PUT") {
