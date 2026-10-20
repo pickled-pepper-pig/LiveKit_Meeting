@@ -77,7 +77,7 @@ function readEntry(search) {
 export default function NewMeetingPage() {
   const navigate = useNavigate();
   const { search } = useLocation();
-  const { companies, categories, dictLoading, identity, me } = useMinutes();
+  const { companies, categories, dictLoading, identity, me, isAdmin } = useMinutes();
 
   const [entry] = useState(() => readEntry(search));
 
@@ -245,6 +245,37 @@ export default function NewMeetingPage() {
   // 内部怎么分工, 对"该填哪几栏"没有增量信息(口径说明归工作台)。
   // 视觉走的是入会页 .pj-card 那一套(玻璃卡 + 品牌头 + 渐变主按钮), 但底色是亮的,
   // 类名自成一组 nm-*, 定义在 peripherals.css。
+
+  // 超管是治理身份, 不下场开会: 侧栏入口已对管理员隐藏, 走到这一屏的只可能是旧链接/
+  // 手敲地址 —— 这里给拒绝态而不是表单(服务端两道闸同样会拒, 见 token-service)。
+  if (isAdmin) {
+    return (
+      <div className="page nm-page">
+        <div className="nm-card">
+          <div className="nm-head">
+            <img className="nm-logo" src={silanLogo} alt="SiLan" title="SiLan" />
+            <div className="nm-heading">
+              <h1>发起 / 加入会议</h1>
+              <p>当前身份为超级管理员</p>
+            </div>
+          </div>
+          <div className="nm-sep" />
+          <div className="nm-alert">
+            <Icon name="warn" />
+            超级管理员账号不参与会议的发起与加入 —— 该账号用于全库数据洞察与授权审批。
+            如需开会或入会，请使用普通成员账号。
+          </div>
+          <div className="nm-actions">
+            <button type="button" className="nm-submit" onClick={() => navigate(PLATFORM_PATHS.dashboard, { replace: true })}>
+              <Icon name="dash" />
+              返回工作台
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <form
       className="page nm-page"

@@ -84,16 +84,13 @@ function GrantCard({ r, me, can, busy, upgradePending, onDecide, onWithdraw, onR
       <div className="g-main">
         <div className="g-head">
           <span className="g-user"><Initials name={r.applicant} />{r.applicant === me ? "我" : (r.applicant || "—")}</span>
-          <span className="g-ask">申请查阅</span>
-          {/* 申请人的诉求级别要一眼可见 —— 读写比只读多给一组写权, 染橙色让人多看一眼再点。 */}
+          {/* 诉求级别要一眼可见 —— 读写比只读多给一组写权, 染橙色让人多看一眼再点。
+              动词「申请查阅」并进 pill: 头部从四段碎文本收成「人 + 一件事 + 时间」三段。 */}
           <span
-            className="pill"
-            style={r.accessLevel === "write"
-              ? { color: "#b06c0f", borderColor: "#f2d9b3", background: "var(--orange-s)" }
-              : { color: "var(--pri)", borderColor: "var(--pri-b)", background: "var(--pri-s)" }}
+            className={`pill g-ask${r.accessLevel === "write" ? " write" : ""}`}
             title={r.accessLevel === "write" ? "申请人希望获得内容修订权" : "申请人仅希望查阅"}
           >
-            诉求：{LEVEL_LABEL[r.accessLevel] || "只读"}
+            申请查阅 · {LEVEL_LABEL[r.accessLevel] || "只读"}
           </span>
           <span className="sp" />
           <span className="g-time"><Icon name="clock" /> {fmtYMDHM(r.createdAt)}</span>

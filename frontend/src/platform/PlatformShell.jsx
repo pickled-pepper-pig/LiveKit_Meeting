@@ -19,7 +19,7 @@ import { version as APP_VERSION } from "../../version.json";
 import "./platform.css";
 
 /**
- * 按角色收敛侧栏: 隐藏 adminOnly 项, 并且**连带丢掉因此变空的分组标题**。
+ * 按角色收敛侧栏: 隐藏 adminOnly/memberOnly 项, 并且**连带丢掉因此变空的分组标题**。
  * 留一个下面什么都没有的"数据洞察"小标题, 看起来像是页面坏了没渲染出来 ——
  * 而实际原因(你不是管理员)在别处没人会想到去看。
  */
@@ -32,6 +32,9 @@ function visibleNav(isAdmin) {
       continue;
     }
     if (n.adminOnly && !isAdmin) continue;
+    // memberOnly 与 adminOnly 反向: 管理员不该看到的普通功能(如今是"发起/加入会议" ——
+    // 超管不下场开会)。与 off 一样, 对该身份而言整项消失, 空分组连带丢掉。
+    if (n.memberOnly && isAdmin) continue;
     // 功能整体未开放(见 routes.jsx 的 AI_SEARCH_ENABLED): 与 adminOnly 不同, 它不看身份,
     // 对谁都不出这一项。空分组由上面的 pendingGrp 逻辑连带丢掉, 不会留下孤立标题。
     if (n.off) continue;

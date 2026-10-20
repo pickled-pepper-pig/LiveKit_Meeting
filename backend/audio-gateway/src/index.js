@@ -598,7 +598,7 @@ function pathSeg(raw, max = 64) {
 // 内存实现根本没这些方法 —— 漏登记就是一次 TypeError 打崩进程(见路由块注释)。
 // room-access 同理(只有 SQL 实现有 getRoomAccess), 且它是入会签令牌的前置查询:
 // 漏登记的后果不是 503, 而是"本机演示模式下一旦有人入会就把网关带崩"。
-const PLATFORM_PATH_RE = /^\/(minute|minutes|minute-qa|qa-history|access-requests|access-grants|attachments|platform-stats|companies|categories|room-access)(\/|$)/;
+const PLATFORM_PATH_RE = /^\/(minute|minutes|minute-qa|qa-history|access-requests|access-request-stats|access-grants|attachments|platform-stats|companies|categories|room-access)(\/|$)/;
 
 const httpServer = createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
@@ -1202,7 +1202,13 @@ const httpServer = createServer(async (req, res) => {
     // 这里刻意**不**挂正文触发: 删除是"这场会不要了", 紧接着去生成它的正文等于把刚删的
     // 东西再写回台账(而且是一次真金白银的 LLM 调用)。兜底扫描也不会误捞 —— 它按 Meeting
     // JOIN Minute 取数, 场次行已随级联删除消失。
-    const res = await transcriptStore.deleteMeetings(ids, { viewer, employeeId: String(body?.actorEmployeeId ?? "").trim() });
+    const res = await transcriptStore.deleteMeetings(ids, {
+      viewer,
+      employeeId: String(body?.actorEmployeeId ?? "").trim(),
+      // isAdmin 由 token-service(信任边界)从验签身份推导后随内部调用下发, 与 actor 同一性质
+      // —— 浏览器自报的同名字段到不了这里(平台删除走 token-service /api/meetings/delete)。
+      isAdmin: body?.isAdmin === true,
+    });
     if (!res) return json(503, { ok: false, error: "store unavailable" });
     return json(200, res);
   }
@@ -1556,6 +1562,12 @@ const httpServer = createServer(async (req, res) => {
       page: qpInt(url, "page", 1),
       pageSize: qpInt(url, "pageSize", 20, { max: 200 }),
     }));
+  }
+  // GET /access-request-stats -> 200 {pending,approved,rejected,total}
+  // 全库状态计数, 不带 viewer 谓词(集团概览要的是"所有人的数据")。只回数字不回明细,
+  // 单子本身仍要走上面那条向个人收敛的列表。
+  if (url.pathname === "/access-request-stats" && req.method === "GET") {
+    return reply(await transcriptStore.accessRequestStats());
   }
   if (url.pathname === "/access-requests" && req.method === "POST") {
     const body = await readBody();

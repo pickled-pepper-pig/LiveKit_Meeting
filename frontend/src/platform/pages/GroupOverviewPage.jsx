@@ -2,9 +2,8 @@
 //
 // 与工作台的分界(这一页最容易被做错的地方):
 //   工作台上下两段讲的是两件事 —— 上半是"按我"(我主持的/我可见的), 下半才是范围口径;
-//   本页**数字的分母都是「当前范围内全库」**(含你没有正文权限的篇目)。所以页面第一
-//   屏就要把这句话写出来: 概览说 132 篇、工作台说 21 篇, 不解释的话用户读到的是"其中
-//   一个在骗人", 而不是"两个口径"。
+//   本页**数字的分母都是「当前范围内全库」**(含你没有正文权限的篇目)。(口径说明条
+//   2026-10 起按产品要求撤下, 口径本身没变, 疑问先来这里对答案。)
 //
 // 「集团组织横向对比」这张表**始终按全集团取明细**: 它就是原型上"点行即切换查看范围"
 // 的那个开关本身(表上每一行是一家集团组织, 当前所在的那一行标「查看中」)。若让它跟着当前
@@ -13,10 +12,12 @@
 //
 // 时间范围控件为什么只管两块内容: /api/platform/stats 只吃 scope(见 api.js
 // getPlatformStats 的入参白名单), 明细列表才有 from/to —— 上面的 KPI 与集团组织/类别分布
-// **不可能**被日期影响。与其做一个"改了没反应"的下拉框骗人, 不如让它只作用于两处能作用的地方: 趋势图按月份裁剪显示窗口(纯前端切片), 以及按 from/to 重新取回的横向对比明细。
+// **不可能**被日期影响。与其做一个"改了没反应"的下拉框骗人, 不如让它只作用于能作用的地方:
+// 趋势图按月份裁剪显示窗口(纯前端切片), 以及按 from/to 重新取回的明细所支撑的
+// 资产累计、最近入库与横向对比表。
 import React, { useCallback, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { Button, DatePicker, Select, Tooltip } from "antd";
+import { Button, DatePicker, Select } from "antd";
 import dayjs from "dayjs";
 import { useMinutes, SCOPE_ALL } from "../MinutesContext.jsx";
 import { fmtDay, fmtMonth, getPlatformStats, listMinutes } from "../api.js";
@@ -29,7 +30,6 @@ import Icon from "../icons.jsx";
 import ScopeChip from "../components/ScopeChip.jsx";
 import { Failed, Loading } from "../components/PageState.jsx";
 import { PLATFORM_PATHS } from "../routes.jsx";
-import { AdminGate } from "./AiSearchPage.jsx";
 import "./peripherals.css";
 
 /** 原型 RANGE_OPTIONS 原样搬(值即"天数", all/custom 是两种特殊态) */
@@ -74,8 +74,8 @@ function fmtAvg(sec) {
 /** 服务端没给就是没给: 0 与"不知道"是两件事, 后者在页面上写成破折号 */
 const numOrNull = (v) => (Number.isFinite(Number(v)) ? Number(v) : null);
 
-function Kpi({ label, value, foot, color, icon, title }) {
-  const body = (
+function Kpi({ label, value, foot, color, icon }) {
+  return (
     <div className="kpi">
       <span className="acc-line" style={{ background: color }} />
       <span className="ico" style={{ background: `${color}18`, color }}>{icon}</span>
@@ -84,7 +84,6 @@ function Kpi({ label, value, foot, color, icon, title }) {
       <div className="fo">{foot}</div>
     </div>
   );
-  return title ? <Tooltip title={title}>{body}</Tooltip> : body;
 }
 
 /**
@@ -149,6 +148,54 @@ function buildCompanyRows(rows, companies) {
   return out;
 }
 
+/**
+ * 资产累计(转写/录音/问答/时长/出席), 与横向对比表同源: 对按 from/to 取回的明细行**相加**。
+ * 全库口径: 转写句数/问答数在列表接口里本来就是目录级派生计数(涉密行根本不会出现在行集里),
+ * meta 行也带着数 —— 所以不做"只计我可读正文"的裁剪, 集团概览要的是所有人的数据。
+ * 覆盖类指标(第 N 行)都由这里的分母 n 派生。
+ */
+function buildAssetTotals(rows) {
+  const t = { n: 0, tr: 0, trN: 0, qa: 0, qaN: 0, audioSec: 0, audioN: 0, rec: 0, durMin: 0, attSum: 0, attN: 0 };
+  for (const r of rows) {
+    t.n += 1;
+    const tr = Number(r.transcriptCount) || 0;
+    const qa = Number(r.qaCount) || 0;
+    t.tr += tr;
+    t.qa += qa;
+    if (tr > 0) t.trN += 1;
+    if (qa > 0) t.qaN += 1;
+    const a = Number(r.audioSec) || 0;
+    if (a > 0) {
+      t.audioSec += a;
+      t.audioN += 1;
+    }
+    t.rec += Number(r.recCount) || 0;
+    t.durMin += Number(r.durationMin) || 0;
+    const att = Number(r.attendeeCount);
+    if (Number.isFinite(att) && att > 0) {
+      t.attSum += att;
+      t.attN += 1;
+    }
+  }
+  return t;
+}
+
+/** 数字瓦片: 资产卡与授权卡共用的最小数据呈现单元(纯展示, 无交互) */
+function Tile({ value, label, foot, color }) {
+  return (
+    <div
+      style={{
+        textAlign: "center", background: "var(--panel-2)", border: "1px solid var(--line-2)",
+        borderRadius: 9, padding: "12px 6px 11px",
+      }}
+    >
+      <div style={{ fontSize: 21, fontWeight: 700, color, fontVariantNumeric: "tabular-nums", lineHeight: 1.3 }}>{value}</div>
+      <div style={{ fontSize: "11.6px", color: "var(--t2)", fontWeight: 500, marginTop: 2 }}>{label}</div>
+      <div style={{ fontSize: "10.4px", color: "var(--t3)", marginTop: 2 }}>{foot}</div>
+    </div>
+  );
+}
+
 function OverviewBody() {
   const navigate = useNavigate();
   const { scope, setScope, companies, categoryOf } = useMinutes();
@@ -168,20 +215,15 @@ function OverviewBody() {
     () => listMinutes({ scope: SCOPE_ALL, from: bounds.from, to: bounds.to, page: 1, pageSize: 200, sort: "date_desc" }),
     [bounds.from, bounds.to],
   );
-  // 「当前日期范围内命中 N 篇」按**当前范围**数(原型 all.length), 与上面那张全集团明细
-  // 不是一个口径, 所以范围收到某一家时另问一次 total(pageSize=1: 只要个数, 不要行)。
-  const scopedHit = useResource(
-    () => (scope === SCOPE_ALL
-      ? Promise.resolve(null)
-      : listMinutes({ scope, from: bounds.from, to: bounds.to, page: 1, pageSize: 1 })),
-    [scope, bounds.from, bounds.to],
-  );
 
   const s = stats.data;
   const byCompany = useMemo(() => (Array.isArray(s?.byCompany) ? s.byCompany : []), [s]);
   const byCategory = useMemo(() => (Array.isArray(s?.byCategory) ? s.byCategory : []), [s]);
   const trend = useMemo(() => (Array.isArray(s?.trend) ? s.trend : []), [s]);
   const total = useMemo(() => byCompany.reduce((a, c) => a + (c.count || 0), 0), [byCompany]);
+  // 覆盖组织: 有纪要的集团组织家数(排除「未确认」桶 —— 那不是一家组织)。与 KPI 其余三张
+  // 同源(/stats), 只随查看范围走、不随日期走。
+  const coveredOrgs = useMemo(() => byCompany.filter((c) => c.key && (c.count || 0) > 0).length, [byCompany]);
 
   const keepMonths = TREND_MONTHS[range] ?? 6;
   const trendData = useMemo(() => {
@@ -200,12 +242,17 @@ function OverviewBody() {
     : (TREND_LABEL[range] || TREND_LABEL.all);
 
   const rows = detail.data?.rows || [];
-  const totalHit = scope === SCOPE_ALL ? numOrNull(detail.data?.total) : numOrNull(scopedHit.data?.total);
-  // capped 说的是**这张表**的明细有没有被 200 行截断, 而明细恒按全集团取; 顶部那句命中数
-  // 在收到某一家时换成了当前范围口径, 两者不能混用一个变量, 否则提示会在错误的分母上说话。
+  // capped 说的是资产卡与横向对比表的明细有没有被 200 行截断(明细恒按全集团取)。
   const detailTotal = numOrNull(detail.data?.total);
   const capped = detailTotal !== null && detailTotal > rows.length;
   const compRows = useMemo(() => buildCompanyRows(rows, companies), [rows, companies]);
+  // 资产与产出全部由这份明细在客户端汇总: 随日期范围走, 与横向对比表互为参照。
+  const assets = useMemo(() => buildAssetTotals(rows), [rows]);
+  const pct = (x) => (assets.n ? `${Math.round((x / assets.n) * 100)}%` : "—");
+
+  // 授权数据直接取 /stats 里的全库计数(gateway 的 accessRequestStats, 不带个人谓词):
+  // 概览要的是"所有人的数据", 走个人收敛过的 /access-requests 列表是数不出这个数的。
+  const grantStats = s?.grantStats || { pending: 0, approved: 0, rejected: 0, total: 0 };
 
   const onRange = useCallback((v) => {
     setRange(v);
@@ -216,24 +263,26 @@ function OverviewBody() {
 
   return (
     <div className="page page-fit">
-      {/* ---------- 口径说明 + 时间范围 + 数据范围 + 入库按钮(原型这一段就是这个顺序) ---------- */}
-      <div className="row" style={{ marginBottom: 14, alignItems: "flex-start", flexWrap: "wrap" }}>
-        <div className="note" style={{ flex: 1, minWidth: 320, margin: 0 }}>
-          <Icon name="dom" />　本页统计<b>你有权看见的全部纪要</b>（全集团口径），与工作台的「我的」口径互不混算。
-          转写与问答等资产指标只按你可读正文的篇目累计。当前日期范围内命中 <b>{totalHit === null ? "—" : totalHit}</b> 篇。
-        </div>
-        <div className="ovf-tools">
-          <Select
-            value={range}
-            onChange={onRange}
-            popupClassName={POPUP_CLASS}
-            popupMatchSelectWidth={false}
-            style={{ minWidth: 126 }}
-            title="日期范围（作用于趋势图显示月份与下方横向对比表）"
-            options={RANGE_OPTIONS.map(([v, n]) => ({ value: v, label: n }))}
-          />
-          {range === "custom" ? (
-            <span className="row" style={{ gap: 6, alignItems: "center", flex: "0 0 auto" }}>
+      {/* ---------- 公司 + 时间筛选条(白底卡条与 .flt-item 分组, 与纪要管理库的筛选条同一样式) ---------- */}
+      <div className="card" style={{ marginBottom: 14 }}>
+        <div className="card-bd" style={{ padding: "13px 16px" }}>
+          <div className="toolbar" style={{ columnGap: 22 }}>
+          <span className="flt-item">
+            <span className="flt-cap">范围</span>
+            <ScopeChip />
+          </span>
+          <span className="flt-item">
+            <span className="flt-cap">时间</span>
+            <Select
+              value={range}
+              onChange={onRange}
+              popupClassName={POPUP_CLASS}
+              popupMatchSelectWidth={false}
+              style={{ minWidth: 126 }}
+              title="日期范围（作用于趋势图显示月份与下方横向对比表）"
+              options={RANGE_OPTIONS.map(([v, n]) => ({ value: v, label: n }))}
+            />
+            {range === "custom" ? (
               <DatePicker
                 size="small"
                 style={{ width: 128 }}
@@ -244,7 +293,11 @@ function OverviewBody() {
                 value={custom.from ? dayjs(custom.from) : null}
                 onChange={(_, s) => setCustom((c) => ({ ...c, from: typeof s === "string" ? s : "" }))}
               />
-              <span className="muted" style={{ fontSize: "11.8px" }}>至</span>
+            ) : null}
+          </span>
+          {range === "custom" ? (
+            <span className="flt-item">
+              <span className="flt-cap">至</span>
               <DatePicker
                 size="small"
                 style={{ width: 128 }}
@@ -257,62 +310,59 @@ function OverviewBody() {
               />
             </span>
           ) : null}
-          <ScopeChip />
-          <Button size="small" onClick={() => navigate(PLATFORM_PATHS.library)}>
-            进入纪要管理库 <Icon name="arrow" />
-          </Button>
+          </div>
         </div>
       </div>
 
-      {/* ---------- KPI：全库口径(原型这一页没有 KPI 卡, 是接真接口后补的只读数据块; 见交付说明) ---------- */}
-      <div className="grid g4" style={{ marginBottom: 14 }}>
-        {stats.loading && !s ? (
-          <div style={{ gridColumn: "1 / -1" }}><Loading text="统计加载中…" /></div>
-        ) : stats.error ? (
-          <div style={{ gridColumn: "1 / -1" }}><Failed error={stats.error} onRetry={stats.reload} /></div>
-        ) : (
-          <>
-            <Kpi
-              label="纪要总量"
-              value={total}
-              foot={`本周新增 ${s?.weekNew ?? 0} 篇`}
-              color="#1650e6"
-              icon={<Icon name="lib" />}
-              title="范围内的全部场次，含尚未建档的会议，以及只有目录、你读不到正文的篇目"
-            />
-            <Kpi
-              label="本周新增"
-              value={s?.weekNew ?? 0}
-              foot="按会议开始时间，本周一起算"
-              color="#0f9d58"
-              icon={<Icon name="clock" />}
-            />
-            <Kpi
-              label="待归档"
-              value={s?.pendingArchived ?? 0}
-              foot={`其中 ${s?.uncoded ?? 0} 场还没有档案号（会议结束但纪要未落库）`}
-              color="#e07800"
-              icon={<Icon name="imp" />}
-              title="待归档 = 还没建档的会议 + 建了档但正文尚未入库的篇目 + 集团组织或类别还没确认的篇目。后两类在下方「集团组织分布」里计入「未确认集团组织」。"
-            />
-            <Kpi
-              label="平均时长"
-              value={fmtAvg(s?.avgDurationSec)}
-              foot="按会议墙钟时长（含未开录制的会议）"
-              color="#0d8f96"
-              icon={<Icon name="audio" />}
-              title="不用录音时长求平均：没开录制的会有真实时长，按录音算会让这个数随录音开关漂移"
-            />
-          </>
-        )}
-      </div>
-
       {/* fit + fit-body = 剩余高度整块给这一区, 里面几张卡按各自内容高、在其中滚。
-          为什么不是"只让最后那张对比表吃剩余高度": 上面口径行 + KPI + 两张图 + 类别分布
+          为什么不是"只让最后那张对比表吃剩余高度": 上面工具行 + KPI + 两张图 + 类别分布
           的自然高就已经接近一屏(实测 1440×860 约 713px), 再给表格留 260 的保底必然顶破
           视口 —— 那种 .fit 只会让整页继续滚, 用户看到的还是页面级滚动条。
-          口径行与 KPI 留在滚动区外: 那两块的"全库口径"这句话必须一直看得见。 */}
+          KPI 也放进了滚动区(用户明确说不用置顶): 跟着内容一起滚走。 */}
       <div className="fit fit-body ovf-scroll">
+        {/* ---------- KPI：全库口径(原型这一页没有 KPI 卡, 是接真接口后补的只读数据块)。
+            四张都只随查看范围走、不受日期影响(/stats 口径, 见文件头注释)。
+            待归档卡撤掉的原因: 归档已由散会 AI 自动落库, 这项恒为 0, 占着 KPI 位没信息量;
+            换上的「覆盖组织」与下方「集团组织分布」同源(byCompany)。 */}
+        <div className="grid g4" style={{ marginBottom: 14 }}>
+          {stats.loading && !s ? (
+            <div style={{ gridColumn: "1 / -1" }}><Loading text="统计加载中…" /></div>
+          ) : stats.error ? (
+            <div style={{ gridColumn: "1 / -1" }}><Failed error={stats.error} onRetry={stats.reload} /></div>
+          ) : (
+            <>
+              <Kpi
+                label="纪要总量"
+                value={total}
+                foot={`本周新增 ${s?.weekNew ?? 0} 篇`}
+                color="#1650e6"
+                icon={<Icon name="lib" />}
+              />
+              <Kpi
+                label="本周新增"
+                value={s?.weekNew ?? 0}
+                foot="按会议开始时间，本周一起算"
+                color="#0f9d58"
+                icon={<Icon name="clock" />}
+              />
+              <Kpi
+                label="覆盖组织"
+                value={coveredOrgs}
+                foot={companies.length ? `已有纪要的组织 / 共 ${companies.length} 家` : "已产生纪要的集团组织家数"}
+                color="#e07800"
+                icon={<Icon name="dom" />}
+              />
+              <Kpi
+                label="平均时长"
+                value={fmtAvg(s?.avgDurationSec)}
+                foot="按会议墙钟时长（含未开录制的会议）"
+                color="#0d8f96"
+                icon={<Icon name="audio" />}
+              />
+            </>
+          )}
+        </div>
+
         {/* ---------- 趋势 + 集团组织分布(grid g-2-1) ---------- */}
         <div className="grid g-2-1" style={{ alignItems: "stretch", marginBottom: 14 }}>
           <div className="card">
@@ -350,21 +400,92 @@ function OverviewBody() {
           </div>
         </div>
 
-        {/* ---------- 类别分布(原型取排序后的前 6 类) ---------- */}
+        {/* ---------- 类别分布 + 查阅授权数据(两卡并排, 与上一行「趋势 + 分布」同构) ---------- */}
+        <div className="grid g-2-1" style={{ alignItems: "stretch", marginBottom: 14 }}>
+          <div className="card">
+            <div className="card-hd">
+              <h3>会议类别分布</h3><span className="sp" />
+              <span className="sub">全部纪要由散会 AI 自动生成归档，无其他来源</span>
+            </div>
+            <div className="card-bd">
+              <ChartOrGap loading={stats.loading} error={stats.error} retry={stats.reload} has={byCategory.length}>
+                <BarList
+                  items={[...byCategory]
+                    .sort((a, b) => b.count - a.count)
+                    .slice(0, 6)
+                    .map((c) => ({ name: c.name || categoryOf(c.key).name, value: c.count, color: c.color || categoryOf(c.key).color }))}
+                />
+              </ChartOrGap>
+            </div>
+          </div>
+          <div className="card">
+            <div className="card-hd">
+              <h3><Icon name="key" />查阅授权</h3><span className="sp" />
+              <Button size="small" type="text" onClick={() => navigate(PLATFORM_PATHS.grants)}>
+                授权页 <Icon name="arrow" />
+              </Button>
+            </div>
+            <div className="card-bd">
+              {stats.loading && !stats.data ? (
+                <Loading />
+              ) : stats.error ? (
+                <Failed error={stats.error} onRetry={stats.reload} />
+              ) : (
+                <>
+                  <div className="snote" style={{ margin: "0 0 8px" }}>
+                    全库的查阅申请与审批数据（只给计数，不显示单子）。
+                  </div>
+                  <div className="grid" style={{ gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                    <Tile
+                      label="待审批"
+                      value={grantStats.pending}
+                      foot="等待审批人处理"
+                      color={grantStats.pending ? "#d97706" : "var(--t1)"}
+                    />
+                    <Tile label="已通过" value={grantStats.approved} foot="已放行查阅" color="var(--green)" />
+                    <Tile label="未通过 / 撤回" value={grantStats.rejected} foot="被拒或申请人撤回" color="#8d97a8" />
+                    <Tile label="累计申请" value={grantStats.total} foot="全库累计" color="var(--pri)" />
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* ---------- 资产与产出(全部由明细在客户端汇总成数字: 总量一排, 覆盖与密度一排) ---------- */}
         <div className="card" style={{ marginBottom: 14 }}>
           <div className="card-hd">
-            <h3>会议类别分布</h3><span className="sp" />
-            <span className="sub">全部纪要由散会 AI 自动生成归档，无其他来源</span>
+            <h3>资产与产出</h3><span className="sp" />
+            <span className="sub">
+              按当前日期范围的 {detailTotal === null ? "—" : detailTotal} 篇明细累计{capped ? " · 明细封顶前 200 篇" : ""}
+            </span>
           </div>
           <div className="card-bd">
-            <ChartOrGap loading={stats.loading} error={stats.error} retry={stats.reload} has={byCategory.length}>
-              <BarList
-                items={[...byCategory]
-                  .sort((a, b) => b.count - a.count)
-                  .slice(0, 6)
-                  .map((c) => ({ name: c.name || categoryOf(c.key).name, value: c.count, color: c.color || categoryOf(c.key).color }))}
+            <div className="grid g4" style={{ gap: 10 }}>
+              <Tile label="转写句数" value={assets.tr.toLocaleString()} foot="只计你可读正文的篇目" color="#1650e6" />
+              <Tile
+                label="问答条数"
+                value={assets.qa.toLocaleString()}
+                foot={assets.n ? `平均 ${(assets.qa / assets.n).toFixed(1)} 条/场` : "—"}
+                color="#6a3fd1"
               />
-            </ChartOrGap>
+              <Tile
+                label="录音时长"
+                value={fmtAvg(assets.audioSec)}
+                foot={assets.rec ? `共 ${assets.rec} 段录音` : "尚未有录音"}
+                color="#0d8f96"
+              />
+              <Tile label="会议总时长" value={fmtAvg(assets.durMin * 60)} foot="全部场次的墙钟时长合计" color="#e07800" />
+              <Tile label="转写覆盖率" value={pct(assets.trN)} foot="有转写的场次占比" color="#1650e6" />
+              <Tile label="问答覆盖率" value={pct(assets.qaN)} foot="提过问的场次占比" color="#6a3fd1" />
+              <Tile label="录音覆盖率" value={pct(assets.audioN)} foot="开启录音的场次占比" color="#0d8f96" />
+              <Tile
+                label="平均出席"
+                value={assets.attN ? `${(assets.attSum / assets.attN).toFixed(1)} 人` : "—"}
+                foot="按登记了出席名单的场次"
+                color="#e07800"
+              />
+            </div>
           </div>
         </div>
 
@@ -463,8 +584,5 @@ function OverviewBody() {
 }
 
 export default function GroupOverviewPage() {
-  const { isAdmin } = useMinutes();
-  // 侧栏已经把这个入口藏了; 走到这里说明是直访 /overview。给明确页态而不是白屏或静默跳走
-  if (!isAdmin) return <AdminGate />;
   return <OverviewBody />;
 }

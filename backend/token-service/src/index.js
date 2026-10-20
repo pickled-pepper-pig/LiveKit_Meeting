@@ -272,9 +272,10 @@ const portalSessions = new Map(); // sessionToken -> { userName, nickName, deptN
  * 门户约定 roles 是 role_key 列表(超管为 "admin"), 出现别的形状就是契约变了。
  *
  * ⚠ 这份 roles **不参与** isAdmin 判定, 也**不**随 /api/platform/me 下发 —— 本系统的管理员
- *   只认 ADMIN_IDENTITIES 名单。它留在快照里只是为了让"兑票结果"这份外部数据在本服务内
- *   保持完整(便于诊断与日后做一次**显式评审过**的角色映射), 不是授权凭据。
- *   别照这个字段名把"门户 admin 即本系统管理员"的等价加回去 —— 理由写在 platformActor 里。
+ *   只认 ADMIN_IDENTITIES 名单与超级管理员账号(登录号 admin, 见 platformActor)。它留在快照里
+ *   只是为了让"兑票结果"这份外部数据在本服务内保持完整(便于诊断与日后做一次**显式评审过**
+ *   的角色映射), 不是授权凭据。别照这个字段名把"门户 roles 含 admin 即本系统管理员"的等价
+ *   加回去 —— 理由写在 platformActor 里。
  */
 function sanitizeRoles(v) {
   return Array.isArray(v)
@@ -302,7 +303,8 @@ function portalSessionPut(snap) {
     employeeId: String(snap?.employeeId ?? "").trim().slice(0, 64),
     // 角色(兑票结果的一部分, 浏览器经手不了内容): roles 含 "admin" 即门户超级管理员。
     // 只是**存起来备查**, 不参与本系统的 isAdmin 判定, 也不随 /api/platform/me 下发 ——
-    // 门户超管不自动等于会议平台管理员, 理由写在 platformActor 里 isAdmin 那段。
+    // 门户 roles 字段不自动等于会议平台管理员; 超管只认登录号为 'admin' 的账号本身,
+    // 口径见 platformActor isAdmin 那段。
     roles: sanitizeRoles(snap?.roles),
     at: now,
   });
@@ -1031,7 +1033,7 @@ async function recordingOwnerOf(id) {
  * ⚠ vis=full 比 /api/meetings/delete 的"仅该场主持人"**宽**, 这是一条已知的不对称:
  *   同场成员现在能删走本场录音, 却删不掉那场会议。是用户明确拍的口径(2026-10), 不是漏改。
  *   带来的实际后果有两个, 换人时容易被忘掉:
- *     - isAdmin(即写在 ADMIN_IDENTITIES 名单里的人)可以删任意一场的录音;
+ *     - isAdmin(即 ADMIN_IDENTITIES 名单里的人, 或登录号为 admin 的超级管理员账号)可以删任意一场的录音;
  *     - Visibility='open' 的会让**任何有身份的人**都能删。
  *   要收回主持人口径: 把下面那次判定从"看 vis"改成"看同一份 access 里的 isHost"即可
  *   (isHost 与 vis 同源于 personMatch, 见 sqlServerStore.getRoomAccess)。
@@ -2270,20 +2272,21 @@ async function handleRequest(req, res) {
       .filter((n) => Number.isFinite(n) && n > 0);
     if (!ids.length) return send(400, { error: "meetingIds is required" });
     // 「只有该场主持人能删」—— 身份在这里认(join token 或门户会话 Cookie 两条来路),
-    // 但**判定不在这里做**: 把 viewer/employeeId 一起交给 gateway, 由它在删除所在的同一个
-    // 事务里用 personMatch 复判(见 sqlServerStore.deleteMeetings)。在这里比一遍、那里再删
-    // 一遍的写法会留下竞态; 而"完全不在 SQL 里判、只信这里"又会让内部端点变成免检通道。
-    // 管理员不在豁免之列: 这条规则按产品口径就是"只有主持人"。
+    // 但**判定不在这里做**: 把 viewer/employeeId/isAdmin 一起交给 gateway, 由它在删除所在的
+    // 同一个事务里复判(见 sqlServerStore.deleteMeetings)。在这里比一遍、那里再删一遍的写法
+    // 会留下竞态; 而"完全不在 SQL 里判、只信这里"又会让内部端点变成免检通道。
+    // 管理员(ADMIN_IDENTITIES 名单或超管账号)是 2026-10-20 产品口径新增的豁免:
+    // 全库删除权汇聚到总管一处, 归属判定仍由 gateway 在 SQL 里收口。
     const actor = await platformActor(req);
     if (!actor.viewer) {
       return send(401, { error: "请先从门户进入平台（或删除时携带有效入会身份）：只有该场主持人能删除会议" });
     }
     try {
-      // 1) 级联删会议数据(gateway 持久层, 主持人闸门在那边的 SQL 内)
+      // 1) 级联删会议数据(gateway 持久层, 主持人/管理员闸门在那边的 SQL 内)
       const r = await gwFetch(`${GATEWAY_HTTP}/meeting/delete`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ meetingIds: ids, actor: actor.viewer, actorEmployeeId: actor.employeeId ?? "" }),
+        body: JSON.stringify({ meetingIds: ids, actor: actor.viewer, actorEmployeeId: actor.employeeId ?? "", isAdmin: actor.isAdmin === true }),
         signal: AbortSignal.timeout(15000),
       });
       const d = await r.json().catch(() => ({}));
@@ -2296,12 +2299,12 @@ async function handleRequest(req, res) {
           action: "meeting.delete",
           room: null,
           target: `meeting:${forbidden.join(",")}`,
-          detail: `拒绝: 仅该场主持人可删(请求 ${ids.length} 场, 其中 ${forbidden.length} 场非本人主持)`,
+          detail: `拒绝: 仅该场主持人或管理员可删(请求 ${ids.length} 场, 其中 ${forbidden.length} 场无权)`,
           result: "denied",
           actor: actor.viewer,
           actorKnown: true,
         });
-        return send(403, { error: "只有该场主持人可以删除这场会议", forbidden });
+        return send(403, { error: "只有该场主持人（或管理员）可以删除这场会议", forbidden });
       }
       // 2) 删该场次名下的录音(含 MinIO 文件); 无录音则跳过
       let recResult = null;
@@ -3824,21 +3827,20 @@ async function platformActor(req) {
     viewer: viewer || null,
     // 工号与 viewer 同性质(可信、不可自报), 缺席就是空 —— gateway 侧会回落姓名匹配
     employeeId: employeeId || null,
-    // 管理员**只有一条来路**: ADMIN_IDENTITIES 名单(与 viewer 及门户别名逐一比对, 均已归一)。
+    // 管理员有两条来路(并列, 命中其一即可):
+    // 1) ADMIN_IDENTITIES 名单(与 viewer 及门户别名逐一比对, 均已归一)。名单留空 = 这条路
+    //    谁都不是(fail-closed)。换人只改配置重启, 可见、可审计。
+    // 2) 超级管理员账号: 门户登录号(userName)恰为 'admin' 的那一个 —— 公司总管理员,
+    //    免配置即拥有全库可见(vis=full)与全库授权审批权; 各场的主持人照旧保有本场审批权,
+    //    两路审批互不排斥(产品 2026-10-20 拍板的既定口径)。
     //
-    // 这里曾并着第二条"门户 roles 含 admin 即管理员"(portalAdminSnapshot 那套), 撤掉的理由:
-    //   1) 与本服务对外登记的契约冲突 —— .env.example 明写「留空 = 谁都不是管理员
-    //      (fail-closed)」, 理由是"给默认值的后果是多了一个没人知道的管理员"。跨体系自动
-    //      授权让那份配置不再说真话: 名单留空时线上其实仍有管理员, 只是不在任何配置里。
-    //   2) 权限语义不可跨系统平移。门户的 admin 管的是门户的用户/菜单/部门, 不天然等于
-    //      能处置全公司的会议内容 —— 尤其 vis=full 现在同时是**录音删除门槛**, 那条等价
-    //      等于把门户超管直升成"能删掉任意一场录音"的人, 破坏性且无从申诉。
-    //   3) 现实代价为零: 部署里 ADMIN_IDENTITIES 已含门户超管的登录号, 他要的"看全库"
-    //      通过名单一样拿到, 只是这个授予动作变得可见、可审计。
-    // 门户角色并没有被当成授权, 但仍**存**在快照里备查(它也不随 /api/platform/me 下发):
-    // 想给谁管理员, 就往名单里加一行并重启 —— 这正是契约设计的动作, 让它保持唯一入口。
-    // join token 来源没有角色可用, 也只能走这条名单(它本来就不该有别的后门)。
-    isAdmin: names.length > 0 && names.some((n) => ADMIN_IDENTITIES.includes(n)),
+    // 与曾被撤掉的 portalAdminSnapshot("门户 roles 含 admin 即管理员")的区别: 那条按**角色
+    //   字段**等价整平台权限, 语义不可跨系统平移(门户的 admin 管的是门户的用户/菜单/部门);
+    //   这条只认**总管账号的登录号本身**, 与把 'admin' 写进名单是同一语义, 只是免去配置
+    //   漏配的隐患。roles 字段依旧只是备查快照、不参与判定(见 portalSessionPut 注释)。
+    // join token 来源没有门户快照可用, 自然也走不到第 2 条, 只能走名单(它本来就不该有别的后门)。
+    isAdmin: normIdent(snap?.userName) === "admin" ||
+      (names.length > 0 && names.some((n) => ADMIN_IDENTITIES.includes(n))),
     source,
   };
 }
@@ -4313,7 +4315,7 @@ async function buildPlatformStats(actor, sp) {
   const scanSize = PLATFORM_SCAN_PAGE_SIZE;
   const [
     statsR, companiesR, categoriesR, hostTotalR, hostWeekR, attendedWeekR, visibleR,
-    requestsR, attendedTotalR, myRequestsR,
+    requestsR, attendedTotalR, myRequestsR, grantStatsR,
   ] = await Promise.all([
     gwPlatform(`/platform-stats?${base({})}`),
     gwPlatform(`/companies`, { timeout: 6000 }),
@@ -4329,6 +4331,9 @@ async function buildPlatformStats(actor, sp) {
     actor.viewer
       ? gwPlatform(`/access-requests?${base({ requester: actor.viewer, page: 1, pageSize: 1 })}`, { timeout: 8000 })
       : Promise.resolve(null),
+    // 全库授权计数(集团概览的「查阅授权」卡): gateway 侧刻意不带 viewer 谓词, 回的是
+    // 四个聚合数字而非单子明细 —— 明细仍由上面 requestsR 那一路按个人口径收敛。
+    gwPlatform(`/access-request-stats`, { timeout: 8000 }),
   ]);
 
   const zero = {
@@ -4382,6 +4387,7 @@ async function buildPlatformStats(actor, sp) {
 
   const st = isOk(statsR.status) ? statsR.data : null;
   if (!st) degraded.push(`platform-stats(HTTP ${statsR.status})`);
+  if (!isOk(grantStatsR.status)) degraded.push(`grant-stats(HTTP ${grantStatsR.status})`);
 
   return {
     stats: {
@@ -4416,6 +4422,15 @@ async function buildPlatformStats(actor, sp) {
       pendingArchived: Number(st?.pendingArchived ?? 0),
       uncoded: Number(st?.uncoded ?? 0),
       avgDurationSec: Number(st?.avgDurationSec ?? 0),
+      // 全库授权计数: 单路挂了照旧只降级自己这一格(给 0 + degraded), 不拖垮整份 stats
+      grantStats: isOk(grantStatsR.status)
+        ? {
+            pending: Number(grantStatsR.data?.pending ?? 0),
+            approved: Number(grantStatsR.data?.approved ?? 0),
+            rejected: Number(grantStatsR.data?.rejected ?? 0),
+            total: Number(grantStatsR.data?.total ?? 0),
+          }
+        : { pending: 0, approved: 0, rejected: 0, total: 0 },
     },
     degraded,
     zero,
@@ -5210,7 +5225,8 @@ async function handlePlatform(req, res, url) {
   // ⚠ 只回**当前身份自己**的信息: 绝不接受 ?identity= / ?user= 之类的 query 去问别人 ——
   // 一个"只读的角色查询"接口一旦能指定他人, 就是枚举全公司谁有管理员权限的口子,
   // 而且它看起来无害到没人会给它加审计。
-  // ADMIN_IDENTITIES 未配置(名单为空)时 role 恒为 'member': 与本层 isAdmin 的 fail-closed 一致。
+  // ADMIN_IDENTITIES 未配置(名单为空)时, 除超级管理员账号(admin)外 role 恒为 'member':
+  // 与本层 isAdmin 名单那条来路的 fail-closed 一致。
   if (p === "/api/platform/me" && method === "GET") {
     const snap = portalSessionGet(req);
     return send(200, {
@@ -5286,6 +5302,11 @@ async function handlePlatform(req, res, url) {
   // 换不出票时的话术刻意分两种: 涉密(none)与不存在同形(不确认存在), 普通会(meta)才提示去要链接。
   if (p.match(/^\/api\/platform\/minutes\/[^/]+\/join-ticket$/) && method === "POST") {
     if (!needActor()) return;
+    // 与建档同一条口径: 超管是治理身份, 不以参会人身份入场(连换票都不行 —— 换出来就能进房)。
+    if (actor.isAdmin) {
+      audit(req, { action: "join.deny", room: null, target: p.split("/")[4], actor: actor.viewer, detail: "join-ticket isAdmin", result: "denied" });
+      return send(403, { error: "超级管理员账号不参与会议的发起与加入，请使用普通成员账号" });
+    }
     const code = decodeURIComponent(p.split("/")[4]).replace(/[^\w.\-]/g, "").slice(0, 64);
     const d = await gwPlatform(`/minute/${encodeURIComponent(code)}?${platformQs(actor, sp, {}).toString()}`, { timeout: 8000 });
     if (!isOk(d.status)) return replyUpstream(send, d);
@@ -5372,6 +5393,11 @@ async function handlePlatform(req, res, url) {
   // ---- 手工建档 ----
   if (p === "/api/platform/minutes" && method === "POST") {
     if (!needActor()) return;
+    // 超管账号(登录号 admin)是治理身份, 不下场开会: 建档会把"超级管理员"写成某场会的
+    // 主持人、把会议归进某家组织, 污染的全是真人的台账。前端隐藏入口只是体验, 这里才是闸门。
+    if (actor.isAdmin) {
+      return send(403, { error: "超级管理员账号不参与会议的发起与加入，请使用普通成员账号" });
+    }
     const body = await readPlatformBody(req, send);
     if (!body) return;
     // creator 覆盖写: 建档人必须是验签身份, 前端传来的同名字段一并丢弃。

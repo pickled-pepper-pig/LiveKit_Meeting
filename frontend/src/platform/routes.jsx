@@ -75,8 +75,11 @@ export const PLATFORM_PATHS = {
  *      —— 现在与工作台同款式, 高亮/进场都由 NavLink 统一管。
  *   2) 它单独占一组「会议」, 不再挤在「纪要中心」里(理由见该项上方注释)。
  * adminOnly: 该模块的分母是"当前范围的全库", 普通成员看不到 —— 隐藏由服务端算好的
- * isAdmin 决定(见 MinutesContext), 不在这里按名字猜角色。空分组由 PlatformShell 的
- * visibleNav 连带丢掉, 所以这里可以放心按语义分组。
+ * isAdmin 决定(见 MinutesContext), 不在这里按名字猜角色。(集团概览曾用此标记, 2026-10
+ * 起对全员开放, 标记暂无使用者; visibleNav 的分支保留以便再收紧。)
+ * memberOnly: 反向标记 —— 仅普通成员可见, 管理员隐藏。「发起 / 加入会议」用它: 超管是
+ * 治理身份, 不下场开会(服务端在建档/换票两道闸同步拒绝, 见 token-service)。
+ * 空分组由 PlatformShell 的 visibleNav 连带丢掉, 所以这里可以放心按语义分组。
  */
 export const NAV = [
   // 纪要中心在最前: 默认落地页(工作台 `/`)就落在这一组里, 侧栏第一组与进来看到的那一页
@@ -89,13 +92,13 @@ export const NAV = [
   // 人进来是查纪要, 发起会议是少数时刻。
   // 这一项管两个方向(页内圆钮切换: 发起新会议 / 加入会议), 所以标签必须同时说出口 ——
   // 只写「发起会议」时, 受邀来开会的人在侧栏里找不到自己那扇门, 只能等主持人发链接。
-  { key: "newMeeting", label: "发起 / 加入会议", icon: "cam", path: PLATFORM_PATHS.newMeeting },
+  { key: "newMeeting", label: "发起 / 加入会议", icon: "cam", path: PLATFORM_PATHS.newMeeting, memberOnly: true },
   { g: "智能检索" },
   // off = 暂未开放(见文件上方 AI_SEARCH_ENABLED)。留着这一项而不是删掉, 是为了让分组
   // 语义与原型对齐: 恢复时只翻开关, 不用回来补导航定义和上面的组标题。
   { key: "ai", label: "AI 跨纪要检索", icon: "ai", path: PLATFORM_PATHS.ai, off: !AI_SEARCH_ENABLED },
   { g: "数据洞察" },
-  { key: "overview", label: "集团概览", icon: "chart", path: PLATFORM_PATHS.overview, adminOnly: true },
+  { key: "overview", label: "集团概览", icon: "chart", path: PLATFORM_PATHS.overview },
   { g: "权限与协作" },
   { key: "grants", label: "查阅授权", icon: "key", path: PLATFORM_PATHS.grants },
 ];

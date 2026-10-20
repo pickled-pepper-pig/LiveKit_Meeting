@@ -97,15 +97,18 @@ export async function listCategories() {
  *   mine: { hostTotal:number, hostWeek:number, attendedWeek:number, attendedTotal:number,
  *           visibleTotal:number, visibleFull:number },
  *   requests: { minePending:number, mineTotal:number, pendingApproval:number },
+ *   grantStats: { pending:number, approved:number, rejected:number, total:number },
  *   byCompany: Array<{key:string,name:string,color:string,count:number}>,
  *   byCategory: Array<{key:string,name:string,color:string,count:number}>,
  *   trend: Array<{month:string,count:number}>
- * }>}
+ * }>
  *   mine.*  全部按"我"(当前身份)口径; byCompany/byCategory/trend 按当前 scope 的全库口径,
  *   两者刻意不混算 —— 工作台上下两段讲的是两件事。
  *   attendedTotal  参会名单内的篇数(原型 vrow「参会名单内 → 全文」的数)
  *   mineTotal      我发起的查阅申请总数(含已处理)。管理库原先那枚「我申请的 N」chip 用它,
  *                  现已撤掉(申请归 查阅授权 页), 字段留着给以后要数申请的入口用。
+ *   grantStats     查阅申请的**全库**状态计数(集团概览「查阅授权」卡), 不随身份收敛 ——
+ *                  gateway 的 /access-request-stats 不带 viewer 谓词, 只回四个数字。
  */
 export function getPlatformStats(query = {}) {
   return req(`${BASE}/stats${qs({ scope: query.scope })}`);

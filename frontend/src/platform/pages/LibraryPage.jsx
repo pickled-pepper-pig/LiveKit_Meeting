@@ -114,7 +114,7 @@ function ReqPill({ status }) {
 
 /** 表格列宽(骨架行要用同一组宽度，否则加载完那一瞬间整表会横向抖一下) */
 const COLS_ALL = [
-  { k: "code", t: "会议编号", w: 134 },
+  { k: "code", t: "会议编号", w: 158 },
   { k: "title", t: "会议主题", w: 310 },
   { k: "company", t: "集团组织", w: 88 },
   { k: "cat", t: "类别", w: 72 },
@@ -127,9 +127,10 @@ const COLS_ALL = [
 ];
 
 /**
- * 「操作」列现在放两件事: 「提问」(进本篇详情页的提问页签, 只给**我与会**的行 ——
- * 见 isMineOf) 与「删除」(仅该场主持人可见, 纯图标按钮)。两者都只看"我与这场的关系",
- * 与跨纪要检索那个开关无关(它管的是侧栏与 /ai 路由, 见 routes.jsx)。
+ * 「操作」列现在放两件事: 「提问」(进本篇详情页的提问页签, 给**我与会**的行或管理员 ——
+ * 见 isMineOf) 与「删除」(该场主持人或管理员可见, 纯图标按钮)。提问只看"我与这场的关系",
+ * 删除的管理员豁免是 2026-10-20 的产品口径(全库删除汇聚到总管); 两者都与跨纪要检索那个
+ * 开关无关(它管的是侧栏与 /ai 路由, 见 routes.jsx)。
  * 表头、骨架行与空态的 colSpan 都读同一个 COLS。
  */
 const COLS = COLS_ALL;
@@ -274,7 +275,7 @@ function RowBadges({ row }) {
 export default function LibraryPage() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { scope, setScope, companies, categories, companyOf, categoryOf } = useMinutes();
+  const { scope, setScope, companies, categories, companyOf, categoryOf, isAdmin } = useMinutes();
 
   // 筛选状态一律从 URL 读(单一事实源)；只有关键词是本地草稿 —— 它要边打字边显示，
   // 而每敲一个字符就改一次地址栏会把历史记录刷爆，也来不及防抖。
@@ -403,10 +404,10 @@ export default function LibraryPage() {
   const openRow = (row) => navigate(PLATFORM_PATHS.minute(row.code ?? row.meetingId));
 
   /**
-   * 删除会议: 只有该场主持人可删(管理员也不豁免)。
+   * 删除会议: 该场主持人或管理员可删。
    * 归属判定不在这里做 —— 行上的 isHost 是 gateway 在列表 SQL 里用 personMatch(姓名+工号
-   * 双路)算好的，删除时服务端还会在同一个事务里再复判一次；前端若自己拿 hostName 和
-   * 当前用户名比, 就出现第二套口径, 早晚和闸门漂开。
+   * 双路)算好的，删除时服务端还会在同一个事务里再复判一次(管理员豁免也由那次复判收口)；
+   * 前端若自己拿 hostName 和当前用户名比, 就出现第二套口径, 早晚和闸门漂开。
    */
   const [delRow, setDelRow] = useState(null);
   const [deleting, setDeleting] = useState(false);
@@ -421,10 +422,10 @@ export default function LibraryPage() {
       res.reload();
       stats.reload();
     } catch (e) {
-      // 401=门户身份与入会令牌都没认出来; 403=服务端复判判定非本人主持。
+      // 401=门户身份与入会令牌都没认出来; 403=服务端复判判定非本人主持且非管理员。
       // 两种都保留弹窗外的列表原样, 不能假装删成功了。
       toast.error(e?.status === 403
-        ? "只有该场主持人可以删除这场会议"
+        ? "只有该场主持人（或管理员）可以删除这场会议"
         : e?.status === 401
           ? "未识别到你的身份，请从门户重新进入平台后再试"
           : e?.message || "删除失败，请稍后重试");
@@ -596,7 +597,8 @@ export default function LibraryPage() {
                   // 问答入口的实际可见条件, 下面画破折号占位时要复用同一个判断,
                   // 否则"我与会但只有目录"的边角行会既没按钮也没占位, 空出一格。
                   // 最后那半条是防呆: 两个 id 都没有的行无处可跳(详情页只认 档案号/minuteId/meetingId)
-                  const qaEntry = isMineOf(row) && !meta && !!(row.code || row.meetingId);
+                  // 管理员(vis=full)对所有可见行开放提问 —— 详情页问答闸门由 vis 收口, 不会漏。
+                  const qaEntry = (isMineOf(row) || isAdmin) && !meta && !!(row.code || row.meetingId);
                   const reqSt = row.code ? reqStatusByCode.get(row.code) : undefined;
                   return (
                     <tr key={key} className={`clk${meta ? " mrow" : ""}`} onClick={() => openRow(row)}
@@ -661,20 +663,20 @@ export default function LibraryPage() {
                           <Tooltip title="提问">
                             <button type="button" className="ask-btn ico" aria-label={`就 ${row.code || row.meetingId} 提问`}
                               onClick={() => navigate(`${PLATFORM_PATHS.minute(row.code ?? row.meetingId)}?tab=ask`)}>
-                              <Icon name="ai" />
+                              <Icon name="ep-chat" />
                             </button>
                           </Tooltip>
                         ) : null}
-                        {row.isHost && row.meetingId ? (
+                        {(row.isHost || isAdmin) && row.meetingId ? (
                           <Tooltip title="删除">
                             {/* 图标按钮 + 短提示即可: 删什么、能不能恢复, 确认弹窗里会完整说清 */}
                             <button type="button" className="del-btn" aria-label={`删除会议 ${row.code || row.meetingId}`}
                               onClick={() => setDelRow(row)}>
-                              <Icon name="trash" />
+                              <Icon name="ep-delete" />
                             </button>
                           </Tooltip>
                         ) : null}
-                        {!qaEntry && !(row.isHost && row.meetingId) ? (
+                        {!qaEntry && !((row.isHost || isAdmin) && row.meetingId) ? (
                           <span className="muted" style={{ fontSize: "11.6px" }}>—</span>
                         ) : null}
                       </td>

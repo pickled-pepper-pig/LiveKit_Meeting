@@ -50,7 +50,7 @@ setTimeout(() => { console.log("WATCHDOG timeout"); cleanup(); process.exit(2); 
 // mode: ok | ticket(40101) | credential(401) | down(HTTP 500, 无 body.code)
 //       binding / unregistered —— 这两种**按 appKey 判定**(对应门户的 40102「票不是这个入口签的」
 //       与 40103「这个号门户没登记」), 用来验 PORTAL_APP_KEYS 逐个试号的逻辑。acceptKey = 哪号能兑出人
-const portal = { mode: "ok", hits: [], acceptKey: "meeting_summary" };
+const portal = { mode: "ok", hits: [], acceptKey: "meeting_summary", snap: null };
 const portalServer = createServer((req, res) => {
   let raw = "";
   req.on("data", (c) => (raw += c));
@@ -70,15 +70,15 @@ const portalServer = createServer((req, res) => {
     if (portal.mode === "credential") return res.end(JSON.stringify({ code: 401, msg: "应用凭证无效" }));
     if (portal.mode === "binding") {
       return res.end(JSON.stringify(body.appKey === portal.acceptKey
-        ? { code: 200, msg: "操作成功", data: SNAPSHOT }
+        ? { code: 200, msg: "操作成功", data: portal.snap ?? SNAPSHOT }
         : { code: 40102, msg: "appKey 与票据绑定不符" }));
     }
     if (portal.mode === "unregistered") {
       return res.end(JSON.stringify(body.appKey === portal.acceptKey
-        ? { code: 200, msg: "操作成功", data: SNAPSHOT }
+        ? { code: 200, msg: "操作成功", data: portal.snap ?? SNAPSHOT }
         : { code: 40103, msg: "应用未注册或未启用" }));
     }
-    res.end(JSON.stringify({ code: 200, msg: "操作成功", data: SNAPSHOT }));
+    res.end(JSON.stringify({ code: 200, msg: "操作成功", data: portal.snap ?? SNAPSHOT }));
   });
 });
 await new Promise((r) => portalServer.listen(0, "127.0.0.1", r));
@@ -226,46 +226,51 @@ console.log("\n== 4. 门户改回带凭证登记时 ==");
 // ================= 5. 快照认人(Cookie → /api/platform/me) =================
 console.log("\n== 5. 兑换快照延长成短期会话(/me 认人) ==");
 {
-  // 名单留空: fail-closed —— 即使门户给的角色是 admin 也不能自动成为本系统管理员
+  // 名单留空: 超级管理员账号(登录号 admin)**免配置**就是本系统管理员 —— 这是 2026-10-20
+  // 拍板的产品口径(全库可见 + 全库审批汇聚到总管)。除此之外谁都不该自动是管理员。
   const tk = await startTk("me-empty-list");
   const r = await exchange("t-6");
   const sid = (setCookies(r).find((c) => c.startsWith("lm_portal=")) ?? "").split(";")[0];
   const me = await (await fetch(`${TK_HTTP}/api/platform/me`, { headers: { Cookie: sid } })).json();
   ok("有 Cookie → identity 取门户 nickName(门单/主持人名是显示名)", me.identity === SNAPSHOT.nickName, JSON.stringify(me));
   ok("portal 快照回显给前端", me.portal?.userName === "admin" && me.portal?.deptName === "超丰", JSON.stringify(me.portal));
-  ok("ADMIN_IDENTITIES 为空 → 谁都不是管理员(fail-closed)", me.isAdmin === false && me.role === "member");
+  ok("名单为空但登录号是 admin → 超级管理员(isAdmin 免配置生效)", me.isAdmin === true && me.role === "admin", JSON.stringify({ isAdmin: me.isAdmin, role: me.role }));
   const anon = await (await fetch(`${TK_HTTP}/api/platform/me`)).json();
   ok("无 Cookie 无令牌 → 真·匿名", anon.identity === "" && anon.isAdmin === false && anon.portal === null, JSON.stringify(anon));
   kill(tk);
   await sleep(400);
 }
 {
-  // 防的就是"把跨体系自动授权加回来"这一种回退: 假门户给的角色明明是 admin, 名单里写的
-  // 却是别人 —— 此时他必须**不是**管理员。门户的 admin 管的是门户的用户/菜单, 不天然等于
-  // 能管全公司的会议内容(vis=full 现在还是录音删除门槛, 自动等价等于给门户超管开了删任意
-  // 录音的口子)。要授予就往名单里加一行, 让这个动作可见。
-  const tk = await startTk("me-portal-admin-not-listed", { ADMIN_IDENTITIES: "zhangsan" });
+  // 防的是两条回退: (a)把"门户 roles=admin 即管理员"的跨体系等价加回来; (b)名单外的人
+  // 蹭管理员。假门户给的 roles 明明是 ["admin"], 但登录号不是总管账号、也不在名单里 ——
+  // 此时他必须**不是**管理员。角色字段只是快照备查, 授权只走名单或总管账号两条路。
+  portal.snap = { ...SNAPSHOT, userName: "zhangsan", nickName: "张三" };
+  const tk = await startTk("me-portal-admin-not-listed", { ADMIN_IDENTITIES: "wangwu" });
   const r = await exchange("t-6b");
   const sid = (setCookies(r).find((c) => c.startsWith("lm_portal=")) ?? "").split(";")[0];
   const me = await (await fetch(`${TK_HTTP}/api/platform/me`, { headers: { Cookie: sid } })).json();
-  ok("门户 roles=admin 但不在名单里 → 仍不是管理员(名单是唯一权威)",
+  ok("roles=admin 但登录号非 admin 且不在名单 → 仍不是管理员",
     me.isAdmin === false && me.role === "member", JSON.stringify({ isAdmin: me.isAdmin, role: me.role }));
   // 注: /me 的 portal 只回显 userName/nickName/deptName, 刻意不含 roles —— 假门户确实给了
   // roles:["admin"](见第 1 组"档案字段原样透传"), 而这里 isAdmin 仍是 false, 两件事合起来
   // 就说明 roles 只被存下、没被当授权用。
   kill(tk);
   await sleep(400);
+  portal.snap = null;
 }
 {
   // 名单里写的是门户的 userName(登录号), 而 viewer 用的是 nickName —— 别名比对必须命中,
-  // 否则表现是"名单里明明有他, 界面上还是普通成员"。
-  const tk = await startTk("me-admin-list", { ADMIN_IDENTITIES: " admin " });
+  // 否则表现是"名单里明明有他, 界面上还是普通成员"。换成非总管的登录号, 才能钉住"这条路
+  // 走的是名单"而不是沾超管账号的光。
+  portal.snap = { ...SNAPSHOT, userName: "zhangsan", nickName: "张三" };
+  const tk = await startTk("me-admin-list", { ADMIN_IDENTITIES: " zhangsan " });
   const r = await exchange("t-7");
   const sid = (setCookies(r).find((c) => c.startsWith("lm_portal=")) ?? "").split(";")[0];
   const me = await (await fetch(`${TK_HTTP}/api/platform/me`, { headers: { Cookie: sid } })).json();
   ok("名单按 userName 命中(比对前归一大小写/空白) → isAdmin", me.isAdmin === true && me.role === "admin", JSON.stringify(me));
   kill(tk);
   await sleep(400);
+  portal.snap = null;
 }
 
 // ================= 6. 多入口号并存(PORTAL_APP_KEYS) =================

@@ -1845,18 +1845,20 @@ export class SqlServerTranscriptStore {
    *
    * @returns {Promise<{ok:boolean, deleted:number, recordingIds:number[], notFound:number[], forbidden:number[]}|null>}
    *   recordingIds: 这些场次名下的录音 id(供 egress-ctl 删 MinIO 文件);
-   *   notFound: 库里不存在的场次 id; forbidden: 存在但**不是删除人主持**的场次 id(一行没删)。
+   *   notFound: 库里不存在的场次 id; forbidden: 存在但**删除人无权删**的场次 id(一行没删)。
    *   库不可用时返回 null。
    *
-   * **只有该场主持人能删** —— 归属判定复用与 vis / role=host 同一条 personMatch 片段
-   * (工号两边都有就按工号, 任一边缺席回落姓名), 不在这里另写一套"姓名相等就算主持人"。
+   * **该场主持人或管理员能删** —— 主持归属复用与 vis / role=host 同一条 personMatch 片段
+   * (工号两边都有就按工号, 任一边缺席回落姓名), 不在这里另写一套"姓名相等就算主持人";
+   * 管理员(opts.isAdmin, 由 token-service 从验签身份推导)绕开归属直接放行 —— 产品口径
+   * (2026-10-20): 全库删除权汇聚到总管一处。
    * 判定必须写在 SQL 里、并与删除落在**同一个事务**: 先查一遍再删一遍会留出竞态窗口,
    * 而这条语句删的是不可恢复的物理行。删除人由 token-service 从验签身份传来 ——
    * 本服务不自己认身份, 但也绝不因为"没给身份"就退化成全删: 两个参数都缺时 personMatch
    * 整体为 UNKNOWN, CASE 落 ELSE 0, 于是匿名调用删不掉任何东西(fail-closed)。
    *
    * @param {number[]} meetingIds
-   * @param {{viewer?: string, employeeId?: string}} [opts] 可信删除人
+   * @param {{viewer?: string, employeeId?: string, isAdmin?: boolean}} [opts] 可信删除人
    */
   async deleteMeetings(meetingIds, opts = {}) {
     const ids = (Array.isArray(meetingIds) ? meetingIds : [])
@@ -1865,19 +1867,24 @@ export class SqlServerTranscriptStore {
     if (!ids.length) return { ok: true, deleted: 0, recordingIds: [], notFound: [], forbidden: [] };
     const viewer = String(opts.viewer ?? "").trim().slice(0, 128) || null;
     const employeeId = String(opts.employeeId ?? "").trim().slice(0, 64) || null;
+    // 超级管理员(登录号 admin, 由 token-service 验签推导)不依赖主持人归属 —— 产品口径
+    // (2026-10-20): 全库的删除与审批汇聚到总管一处。普通调用方必须继续走 personMatch。
+    const isAdmin = opts.isAdmin === true;
     return this._run(async (pool) => {
       const tx = new sql.Transaction(pool);
       await tx.begin();
       try {
         // 1) 存在性 + 主持人归属。@hv/@hve 两个都缺时 personMatch 整体为 UNKNOWN,
         //    CASE 落到 ELSE 0 —— 也就是"匿名调用删不掉任何东西", 这正是我们要的默认。
+        //    isAdmin=1 时无条件放行(管理员删除是审计里点名的能力, 不是旁路漏洞)。
         const exists = new Set();
         const owned = new Set();
         const er = await new sql.Request(tx)
           .input("hv", sql.NVarChar(128), viewer)
           .input("hve", sql.NVarChar(64), employeeId)
+          .input("isAdmin", sql.Bit, isAdmin ? 1 : 0)
           .query(`
-            SELECT m.Id, CASE WHEN ${personMatch("m.Host", "m.HostEmployeeId", "@hv", "@hve")} THEN 1 ELSE 0 END AS Mine
+            SELECT m.Id, CASE WHEN @isAdmin = 1 OR ${personMatch("m.Host", "m.HostEmployeeId", "@hv", "@hve")} THEN 1 ELSE 0 END AS Mine
               FROM dbo.${this._tbl('Meeting')} m WHERE m.Id IN (${ids.join(",")});`);
         for (const r of er.recordset) {
           exists.add(Number(r.Id));
@@ -3821,6 +3828,32 @@ export class SqlServerTranscriptStore {
       }));
       const added = await this._upsertAttendees(pool, Number(minute.Id), list, { curated: false });
       return { ok: true, code: minute.Code, added, skipped, merged: list.length };
+    }, null);
+  }
+
+  /**
+   * 查阅申请的**全库**状态计数(集团概览的「查阅授权」数据卡用)。
+   * 刻意不带任何 viewer/isAdmin 谓词: 概览要的是"所有人的数据", 而按人收敛后的行集数不出这个数。
+   * 只回四个聚合数字、不回任何单子明细 —— 明细仍要走向个人收敛的 listAccessRequests,
+   * 谁也别想靠反复调这个接口把别人的申请单一条条拼出来。
+   * @returns {Promise<{pending:number,approved:number,rejected:number,total:number}|null>}
+   */
+  async accessRequestStats() {
+    return this._run(async (pool) => {
+      const r = await pool.request().query(`
+        SET NOCOUNT ON;
+        SELECT SUM(CASE WHEN Status = N'pending' THEN 1 ELSE 0 END)                       AS Pending,
+               SUM(CASE WHEN Status = N'approved' THEN 1 ELSE 0 END)                      AS Approved,
+               SUM(CASE WHEN Status IN (N'rejected', N'cancelled') THEN 1 ELSE 0 END)     AS Rejected,
+               COUNT(*)                                                                   AS Total
+          FROM dbo.${this._tbl('AccessRequest')};`);
+      const row = r.recordset?.[0] ?? {};
+      return {
+        pending: Number(row.Pending ?? 0),
+        approved: Number(row.Approved ?? 0),
+        rejected: Number(row.Rejected ?? 0),
+        total: Number(row.Total ?? 0),
+      };
     }, null);
   }
 
