@@ -28,3 +28,25 @@
  *    主区 300px(约一屏两篇会议卡), 次区 150px(还能露出两条问句), 再矮就让整页滚。 */
 .plf .page.dash-page > .grid.g-2-1.fit { flex-grow: 3; min-height: 300px; }
 .plf .page.dash-page > .card.fit { flex-grow: 2; min-height: 150px; }
+
+/* 5) KPI 骨架屏: .skel 与真卡片同构(同类名同 padding), 只把文字位换成会呼吸的灰条。
+ *    灰条高度对齐真实行的行高(.lb 12px 文字/.vl 26px 数字/.fo 11.5px), 骨架换成数据时
+ *    整行高度不变, 不会闪。 */
+.plf .dash-page .kpi.skel .lb,
+.plf .dash-page .kpi.skel .vl,
+.plf .dash-page .kpi.skel .fo,
+.plf .dash-page .kpi.skel .ico {
+  background: linear-gradient(90deg, #edf0f5 25%, #f8fafc 45%, #edf0f5 65%);
+  background-size: 200% 100%;
+  animation: dash-skel 1.2s ease infinite;
+}
+.plf .dash-page .kpi.skel .lb { width: 64px; height: 16px; border-radius: 4px; }
+.plf .dash-page .kpi.skel .vl { width: 52px; height: 28px; border-radius: 5px; margin-top: 5px; }
+.plf .dash-page .kpi.skel .fo { width: 132px; height: 12px; border-radius: 4px; margin-top: 4px; }
+.plf .dash-page .kpi.skel .ico { color: transparent; }
+.plf .dash-page .kpi.skel .acc-line { background: var(--line-2); }
+
+@keyframes dash-skel {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}

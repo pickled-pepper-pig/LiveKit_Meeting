@@ -65,6 +65,20 @@ function Kpi({ label, value, foot, color, icon, onClick, title }) {
   return title ? <Tooltip title={title}>{body}</Tooltip> : body;
 }
 
+/** KPI 骨架卡: 复用 .kpi 的结构与尺寸(同 padding/行高), 文字位换成呼吸灰条,
+ *  加载态与就绪态等高, 数据到达时只填内容、整行不跳。 */
+function KpiSkeleton() {
+  return (
+    <div className="kpi skel">
+      <span className="acc-line" />
+      <span className="ico" />
+      <div className="lb" />
+      <div className="vl" />
+      <div className="fo" />
+    </div>
+  );
+}
+
 /** 已处理动态的勾/叉小图标(原型是内联 10px svg, 描边 2.2 —— 与 Icon 那套 1.6 描边不是一档) */
 function Mark({ ok }) {
   return ok ? (
@@ -206,7 +220,7 @@ export default function DashboardPage() {
       {/* ---------- kpis: 四个数全部是「我」的口径 ---------- */}
       <div className="grid g4" style={{ marginBottom: 14 }}>
         {stats.loading && !s ? (
-          <div style={{ gridColumn: "1 / -1" }}><Loading text="统计加载中…" /></div>
+          <><KpiSkeleton /><KpiSkeleton /><KpiSkeleton /><KpiSkeleton /></>
         ) : stats.error ? (
           <div style={{ gridColumn: "1 / -1" }}><Failed error={stats.error} onRetry={stats.reload} /></div>
         ) : (

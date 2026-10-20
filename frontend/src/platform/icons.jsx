@@ -48,16 +48,28 @@ const PATHS = {
   copy: <><rect x="6.2" y="6.2" width="7.6" height="7.6" rx="1.4" /><path d="M4 10h-.6A1.4 1.4 0 012 8.6V3.4A1.4 1.4 0 013.4 2h5.2A1.4 1.4 0 0110 3.4V4" /></>,
 };
 
+// Element Plus 图标库的原样拷贝 —— 操作列按钮要与兰兰管理系统的 link 钮「一模一样」,
+// 字形本身就得是 EP 的(1024 viewBox 实心 fill), 自绘 16 格描边图标调不出那种粗细。
+// 源: silan-portal/apps/system 的 @element-plus/icons-vue (Delete / ChatLineRound)。
+const EP_PATHS = {
+  "ep-delete": <path d="M160 256H96a32 32 0 0 1 0-64h256V95.936a32 32 0 0 1 32-32h256a32 32 0 0 1 32 32V192h256a32 32 0 1 1 0 64h-64v672a32 32 0 0 1-32 32H192a32 32 0 0 1-32-32zm448-64v-64H416v64zM224 896h576V256H224zm192-128a32 32 0 0 1-32-32V416a32 32 0 0 1 64 0v320a32 32 0 0 1-32 32m192 0a32 32 0 0 1-32-32V416a32 32 0 0 1 64 0v320a32 32 0 0 1-32 32" />,
+  "ep-chat": <>
+    <path d="m174.72 855.68 135.296-45.12 23.68 11.84C388.096 849.536 448.576 864 512 864c211.84 0 384-166.784 384-352S723.84 160 512 160 128 326.784 128 512c0 69.12 24.96 139.264 70.848 199.232l22.08 28.8-46.272 115.584zm-45.248 82.56A32 32 0 0 1 89.6 896l58.368-145.92C94.72 680.32 64 596.864 64 512 64 299.904 256 96 512 96s448 203.904 448 416-192 416-448 416a461.06 461.06 0 0 1-206.912-48.384l-175.616 58.56z" />
+    <path d="M352 576h320q32 0 32 32t-32 32H352q-32 0-32-32t32-32m32-192h256q32 0 32 32t-32 32H384q-32 0-32-32t32-32" />
+  </>,
+};
+
 /** play/pause 是实心图形, 其余都是描边 */
 const FILLED = new Set(["play", "pause"]);
 
 export default function Icon({ name, size, className, style, title }) {
-  const shape = PATHS[name];
+  const ep = !!EP_PATHS[name];
+  const shape = ep ? EP_PATHS[name] : PATHS[name];
   if (!shape) return null;
-  const filled = FILLED.has(name);
+  const filled = ep || FILLED.has(name);
   return (
     <svg
-      viewBox="0 0 16 16"
+      viewBox={ep ? "0 0 1024 1024" : "0 0 16 16"}
       width={size}
       height={size}
       className={className}

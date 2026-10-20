@@ -447,9 +447,9 @@
 /* 申请/授权卡: 左侧内容列 + 右侧决策栏的两栏结构。
    左缘 3px 状态条先声夺人: 蓝=待我处理, 绿=已批, 红=已拒, 橙=待他人处理 —— 扫一眼边缘即知全局 */
 .plf .gcard {
-  position: relative; display: flex; flex-wrap: wrap; gap: 6px 18px; align-items: center;
-  border: 1px solid var(--line); border-radius: 12px; padding: 13px 16px 13px 19px;
-  background: #fff; margin-bottom: 10px;
+  position: relative; display: flex; flex-wrap: wrap; gap: 10px 20px; align-items: center;
+  border: 1px solid var(--line); border-radius: 12px; padding: 13px 16px 13px 20px;
+  background: #fff; margin-bottom: 8px;
   transition: border-color .15s ease, box-shadow .15s ease;
 }
 .plf .gcard::before {
@@ -458,6 +458,8 @@
 }
 .plf .gcard.can { border-color: var(--pri-b); box-shadow: 0 4px 14px rgba(22, 80, 230, .10); }
 .plf .gcard.can::before { background: var(--pri); }
+/* 待我处理的卡给一个可按压的悬停反馈(只加深投影, 不位移 —— 列表里位移会让行高发虚) */
+.plf .gcard.can:hover { box-shadow: 0 6px 20px rgba(22, 80, 230, .16); }
 .plf .gcard.st-approved::before { background: var(--green); }
 .plf .gcard.st-rejected::before { background: #d9363e; }
 .plf .gcard.st-pending::before { background: #f0a13c; }
@@ -465,12 +467,16 @@
 .plf .gcard.revoked::before { background: #98a2b3; }
 .plf .gcard.revoked .gt { color: var(--t2); }
 .plf .g-main { flex: 1 1 320px; min-width: 0; }
-.plf .gcard .gt { font-size: 14.5px; font-weight: 650; margin: 0; letter-spacing: -.2px; }
-/* 理由块: 圆角浅灰条(不模仿终端引用的竖线切片), 与标题保持同一条左缘 */
-.plf .gcard .gw { font-size: 12.4px; color: var(--t2); background: var(--panel-2); padding: 7px 11px; border-radius: 8px; margin: 8px 0 0; }
+.plf .gcard .gt { font-size: 14.5px; font-weight: 650; margin: 2px 0 0; letter-spacing: -.2px; }
+/* 理由: 左缘引文线, 宽度随文字走 —— 通栏灰底块会把四个字的理由撑成一条跑道 */
+.plf .gcard .gw {
+  display: inline-block; max-width: 100%; box-sizing: border-box;
+  font-size: 12.4px; line-height: 1.65; color: var(--t2);
+  padding: 1px 0 1px 9px; margin: 7px 0 0; border-left: 2px solid #d9dfe9;
+}
 /* 决策栏: 与内容列用一根虚线隔开; 按钮竖排等宽, 视线一列扫完 */
 .plf .g-side {
-  flex: 0 0 140px; display: flex; flex-direction: column; gap: 7px;
+  flex: 0 0 132px; display: flex; flex-direction: column; gap: 6px;
   padding-left: 18px; border-left: 1px dashed var(--line);
 }
 .plf .g-side .ant-btn { width: 100%; }
@@ -557,21 +563,22 @@
 .plf .ask-btn:hover { background: var(--pri); color: #fff; border-color: var(--pri); box-shadow: 0 3px 10px rgba(22, 80, 230, .25); }
 .plf .ask-btn svg { width: 12px; height: 12px; }
 /* 问答入口在操作列的图标形态: 那一列只有 80px, 带「提问」二字的胶囊加上删除钮就放不下,
-   所以收成纯图标。风格对齐兰兰管理系统表格操作列(2026-10-20): 透明底、无边框的
-   图标链接钮, hover 时浮一层极淡的圆角底 —— 蓝红只靠色相区分, 不再带底色描边。 */
-.plf .ask-btn.ico { width: 26px; height: 26px; padding: 0; justify-content: center; border-radius: 6px; background: transparent; border-color: transparent; color: rgba(22, 80, 230, .72); box-shadow: none; }
-/* hover 只浮淡蓝底(不像胶囊款那样铺满实心蓝): 26px 的小图标钮整块变
-   #1650e6 视觉太重, 2026-10-15 反馈"选中之后颜色太深"。 */
-.plf .ask-btn.ico:hover { background: var(--pri-s); color: var(--pri); border-color: transparent; box-shadow: none; }
-.plf .ask-btn.ico svg { width: 15px; height: 15px; }
-/* 操作列: 两枚都是纯图标按钮(hover 提示由 Tooltip 承担), 并排时留间距 */
+   所以收成纯图标。与兰兰管理系统的 Element Plus link 钮完全同构(2026-10-20):
+   无固定尺寸盒、无边框、无圆角, 图标即 14px 文字色(EP primary #409eff),
+   hover 只提亮到 light-3(#79bbff), 不浮任何底色。 */
+.plf .ask-btn.ico { width: auto; height: auto; padding: 0; border: none; border-radius: 0; background: transparent; color: #409eff; box-shadow: none; }
+.plf .ask-btn.ico:hover { background: transparent; color: #79bbff; border: none; box-shadow: none; }
+.plf .ask-btn.ico svg { width: 14px; height: 14px; display: block; }
+/* 操作列: 两枚都是纯图标按钮(hover 提示由 Tooltip 承担), 间距取 EP 的 12px。
+   td 不能动 display —— 改成 inline-flex 它就不再是 table-cell, 行分隔线会贴着
+   图标盒画出一根悬空的线。垂直对齐靠两枚按钮取同一个 vertical-align。 */
 .plf .ops-cell { white-space: nowrap; }
-.plf .ops-cell .ask-btn + .del-btn, .plf .ops-cell .del-btn + .ask-btn { margin-left: 10px; }
-/* 删除钮与 .ask-btn.ico 同款式: 透明底无边框纯图标, hover 浮淡红底。
-   红色仍靠色相区分危险操作, 不靠"更弱"区分。 */
-.plf .del-btn { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; color: rgba(217, 54, 62, .65); background: transparent; border: 1px solid transparent; border-radius: 6px; cursor: pointer; transition: .14s; }
-.plf .del-btn:hover { background: var(--red-s); color: var(--red); border-color: transparent; box-shadow: none; }
-.plf .del-btn svg { width: 15px; height: 15px; }
+.plf .ops-cell .ask-btn + .del-btn, .plf .ops-cell .del-btn + .ask-btn { margin-left: 12px; }
+.plf .ops-cell .ask-btn.ico, .plf .ops-cell .del-btn { vertical-align: middle; }
+/* 删除钮同 EP link danger: 素红 #f56c6c, hover 提亮到 #f89898, 同样无盒无底色 */
+.plf .del-btn { display: inline-flex; align-items: center; justify-content: center; width: auto; height: auto; padding: 0; color: #f56c6c; background: transparent; border: none; border-radius: 0; cursor: pointer; transition: color .14s; }
+.plf .del-btn:hover { background: transparent; color: #f89898; border: none; box-shadow: none; }
+.plf .del-btn svg { width: 14px; height: 14px; display: block; }
 /* 编号格的复制钮: 与操作列同一族的透明底图标钮, 但更小更退后 —— 灰色小图标,
    hover 才亮成主题蓝; 点它只复制, 不触发整行的跳转(stopPropagation 在 JSX 里挡)。 */
 .plf .copy-btn { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; padding: 0; margin-left: 3px; vertical-align: -3px; color: #a8b1c2; background: transparent; border: none; border-radius: 4px; cursor: pointer; transition: .14s; }

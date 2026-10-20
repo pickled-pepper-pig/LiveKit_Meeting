@@ -9,13 +9,13 @@
 /* 1) 固定表宽 + 中文长标题必须能折行: table-layout:fixed 下不换行的长房间名会把整列挤爆 */
 .plf .lib-page .tbl td { overflow-wrap: anywhere; }
 
-/* 2) 十列固定列宽之和(见 JSX 的 COLS_ALL: 134+310+88+72+94+78+60+88+110+80 = 1114)在窄
+/* 2) 十列固定列宽之和(见 JSX 的 COLS_ALL: 158+310+88+72+94+78+60+88+110+80 = 1138)在窄
       窗口要有横向滚动的下限, 否则固定列宽会被等比压缩到"纪要编号"那一列竖着排。
       改任一列宽都要同步这里 —— 两边不一致时窄窗口下被压缩的就是音频资产那一格。
       这一列宽在**卡体内**滚(横向)而不是整页滚: 表体那层 .card-bd 现在是 .fit-body
       (骨架见 platform.css「页面不出滚动条」那段), 中间那层 .tw 保持 overflow:visible
       才能让表头 sticky 钉在 .fit-body 上。 */
-.plf .lib-page .tw .tbl { min-width: 1114px; }
+.plf .lib-page .tw .tbl { min-width: 1138px; }
 
 /* 3) 筛选条里的原生 date 控件在 Chrome 下会带着自己的内边距, 与同排的 select 差 2px;
       统一高度让这一行不用靠眼睛去对齐 */
