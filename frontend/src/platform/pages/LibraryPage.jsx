@@ -94,6 +94,9 @@ const REQ_ST = {
   pending: ["等待处理", "#b06c0f", "#f2d9b3"],
   approved: ["已批准", "#0c8a43", "#bfe6cd"],
   rejected: ["已拒绝", "#d9363e", "#d9363e33"],
+  // approved + 无生效级别 = 授权已被撤销(撤销删的是授权行, 申请单停在 approved)。
+  // 再亮绿色「已批准」就是在撒谎 —— 与 GrantsPage 的撤销态同一判定口径。
+  revoked: ["授权已撤销", "#5a6675", "#d7dee8"],
 };
 
 function ReqPill({ status }) {
@@ -374,7 +377,9 @@ export default function LibraryPage() {
   const reqStatusByCode = useMemo(() => {
     const map = new Map();
     for (const r of myReqs.data?.rows ?? []) {
-      if (r.code && !map.has(r.code)) map.set(r.code, r.status);
+      if (!r.code || map.has(r.code)) continue;
+      const revoked = r.status === "approved" && r.grantedLevel == null;
+      map.set(r.code, revoked ? "revoked" : r.status);
     }
     return map;
   }, [myReqs.data]);
