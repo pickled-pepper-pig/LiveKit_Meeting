@@ -3957,11 +3957,11 @@ export class SqlServerTranscriptStore {
    */
   async createAccessRequest({ code, requester, reason, level } = {}) {
     const req = clip(requester, 128);
-    const why = clip(reason, 500);
+    // 理由选填: 空白归一成空串 —— Reason 列 NOT NULL(建表在先, 不为选填做 schema 迁移),
+    // 空串即可满足; 卡片渲染对空理由已有 fallback。
+    const why = clip(reason, 500) || "";
     const lvl = accessLevelOf(level);
     if (!req) return { error: "requester is required", httpStatus: 400 };
-    // Reason 是 NOT NULL: 空申请单审批人无从判断, 也让"为什么不批"这句话没有落点
-    if (!why) return { error: "reason is required", httpStatus: 400 };
     const { keyS, keyN } = minuteKeyParams(code);
     if (!keyS && keyN == null) return { error: "code is required", httpStatus: 400 };
     return this._run(async (pool) => {

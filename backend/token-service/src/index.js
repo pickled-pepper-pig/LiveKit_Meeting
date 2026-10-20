@@ -5739,13 +5739,14 @@ async function handlePlatform(req, res, url) {
     if (!needActor()) return;
     const body = await readPlatformBody(req, send);
     if (!body) return;
-    if (!String(body.reason ?? "").trim()) return send(400, { error: "申请理由必填(审批人要据此判断)" });
+    // 理由选填: 审批人有申请人身份与级别可看, 不强制附文, 空串照常落库。
+    // `String(body.reason ?? "")` 防 undefined 被拼成字面量 "undefined" 落库。
     // level 是**诉求**, 不是权利: 只落到 AccessRequest.AccessLevel 给审批人看,
     // 批成什么级由审批人点哪颗按钮决定(见下面的 decision 分支)。缺省 read。
     const level = accessLevelWord(body.level);
     const r = await gwPlatform("/access-requests", {
       method: "POST",
-      body: { code: String(body.code ?? "").trim().slice(0, 64), requester: actor.viewer, reason: String(body.reason).slice(0, 500), level },
+      body: { code: String(body.code ?? "").trim().slice(0, 64), requester: actor.viewer, reason: String(body.reason ?? "").trim().slice(0, 500), level },
     });
     if (isOk(r.status)) {
       audit(req, {

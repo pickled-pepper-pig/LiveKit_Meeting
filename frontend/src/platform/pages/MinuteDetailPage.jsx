@@ -143,8 +143,8 @@ function meetingSpanSec(m, segments, originMs) {
 }
 
 /**
- * 查阅申请弹层。理由必填 —— 后端也必填(sqlServerStore.createAccessRequest 对空 Reason 回
- * 400), 在前端先挡一次是为了让审批人有得看, 而不是把"申请了个寂寞"推给服务端。
+ * 查阅申请弹层。理由选填 —— 前后端都不拦(空串照常落库), 卡片对空理由有 fallback;
+ * 占位文案给个示例引导, 但不强制: 有级别和申请人身份, 审批人已经有的看。
  *
  * 级别(read/write)是**诉求**不是权利: 审批人可以只批只读。文案刻意写明"读写"只覆盖
  * 稿件内容 —— 密级、集团组织这类档案字段仍归主持人/管理员, 不然申请人会以为自己
@@ -157,11 +157,9 @@ function RequestAccessModal({ open, minute, onCancel, onDone }) {
   useEffect(() => { if (open) { setReason(""); setLevel("read"); } }, [open]);
 
   const submit = async () => {
-    const why = reason.trim();
-    if (!why) { toast.warn("请填写申请理由"); return; }
     setBusy(true);
     try {
-      await createAccessRequest({ code: minute.code ?? minute.meetingId, reason: why, level });
+      await createAccessRequest({ code: minute.code ?? minute.meetingId, reason: reason.trim(), level });
       toast.success("申请已提交，等待管理员或该场参会人处理");
       onDone();
     } catch (e) {
@@ -187,7 +185,7 @@ function RequestAccessModal({ open, minute, onCancel, onDone }) {
           />
         </div>
         <div className="f full">
-          <label>申请理由(审批人据此判断，会随申请一并留档)</label>
+          <label>申请理由(选填，审批人据此判断，会随申请一并留档)</label>
           <Input.TextArea
             value={reason}
             onChange={(e) => setReason(e.target.value)}
