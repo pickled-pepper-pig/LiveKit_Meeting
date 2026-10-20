@@ -598,7 +598,7 @@ function pathSeg(raw, max = 64) {
 // 内存实现根本没这些方法 —— 漏登记就是一次 TypeError 打崩进程(见路由块注释)。
 // room-access 同理(只有 SQL 实现有 getRoomAccess), 且它是入会签令牌的前置查询:
 // 漏登记的后果不是 503, 而是"本机演示模式下一旦有人入会就把网关带崩"。
-const PLATFORM_PATH_RE = /^\/(minute|minutes|minute-qa|qa-history|access-requests|access-request-stats|access-grants|attachments|platform-stats|companies|categories|room-access)(\/|$)/;
+const PLATFORM_PATH_RE = /^\/(minute|minutes|minute-qa|qa-history|access-requests|access-request-stats|access-grants|notifications|attachments|platform-stats|companies|categories|room-access)(\/|$)/;
 
 const httpServer = createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
@@ -1614,6 +1614,30 @@ const httpServer = createServer(async (req, res) => {
       code: qpStr(url, "code", 64),
       grantee: qpStr(url, "grantee", 128),
       operator: qpStr(url, "operator", 128),
+    }));
+  }
+
+  // ---- 8b. 个人通知收件箱(铃铛/消息中心的数据源, 表见 ensureSchema 的 Notification) ----
+  //   GET  /notifications?viewer=&viewerEmployeeId=&limit=
+  //          -> 200 {items[],unseen}   unseen = 返回行里 SeenAt IS NULL 的条数
+  //   POST /notifications/seen  body {viewer, viewerEmployeeId}
+  //          -> 200 {ok,seen}          seen = 本次打上已读的行数
+  // 与 access-requests 的可看范围不同: 通知**只能看自己的**, viewer/employeeId 由
+  // token-service 从验签身份带来, 这里不再有管理员统管全量的分支 —— 收件箱是
+  // 个人的, 管理员也没有翻别人收件箱的诉求。
+  if (url.pathname === "/notifications" && req.method === "GET") {
+    return reply(await transcriptStore.listNotifications({
+      viewer: qpStr(url, "viewer", 128),
+      viewerEmployeeId: qpStr(url, "viewerEmployeeId", 64),
+      limit: qpInt(url, "limit", 20, { max: 50 }),
+    }));
+  }
+  if (url.pathname === "/notifications/seen" && req.method === "POST") {
+    const body = await readBody();
+    if (!body) return;
+    return reply(await transcriptStore.seenNotifications({
+      viewer: qpStr(url, "viewer", 128) || body.viewer,
+      viewerEmployeeId: qpStr(url, "viewerEmployeeId", 64) || body.viewerEmployeeId,
     }));
   }
 

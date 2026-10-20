@@ -483,6 +483,31 @@ export function buildDDL(pfx) {
    END`,
   `IF COL_LENGTH(N'dbo.${pfx}AccessGrant', N'AccessLevel') IS NULL
      ALTER TABLE dbo.${pfx}AccessGrant ADD AccessLevel NVARCHAR(8) NOT NULL CONSTRAINT DF_AG_AccessLevel DEFAULT N'read';`,
+  // Notification (面向个人的事件通知) —— 铃铛/消息中心的数据源。
+  //   起因是「被撤销授权」无处可查: AccessGrant 撤销即删行(上面的取舍), 申请人侧
+  //   再没有任何行能表达"你曾有的授权被收回了"。与其为每种事件各造一张状态列,
+  //   不如立一张通用的收件箱: 业务动作(审批/撤销, 以后还有别的)在**动作成功之后**
+  //   旁路写一行, 失败不影响主流程 —— 通知是锦上添花, 不是业务的一部分。
+  //   Recipient 存名字(与 Requester/Grantee 同口径), RecipientEmployeeId 承接
+  //   "只有工号"的场景; 两列任一命中即视为收件人(与 personMatch 同语义)。
+  //   Title/Code 是发生时刻的快照, 纪要改名/重建不改历史通知的读法。
+  `IF OBJECT_ID(N'dbo.${pfx}Notification', N'U') IS NULL
+   BEGIN
+     CREATE TABLE dbo.${pfx}Notification (
+       Id                  BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_Notification PRIMARY KEY,
+       Recipient           NVARCHAR(128) NOT NULL,
+       RecipientEmployeeId NVARCHAR(64)  NULL,
+       Type                NVARCHAR(32)  NOT NULL,                       -- access_approved / access_revoked(此后新事件追加取值)
+       MinuteId            BIGINT        NULL,
+       Code                NVARCHAR(64)  NULL,                           -- 纪要 code 快照
+       Title               NVARCHAR(256) NULL,                           -- 会议/纪要标题快照
+       Actor               NVARCHAR(128) NULL,                           -- 做出动作的人(审批人/撤销人)
+       Detail              NVARCHAR(500) NULL,
+       CreatedAt           DATETIME2(3)  NOT NULL CONSTRAINT DF_Notif_Created DEFAULT SYSUTCDATETIME(),
+       SeenAt              DATETIME2(3)  NULL                            -- NULL = 未读; 已读回执打在这列
+     );
+     CREATE INDEX IX_Notif_Recipient ON dbo.${pfx}Notification (Recipient, CreatedAt);
+   END`,
   // Attachment (纪要附件元数据) —— 文件本体在 MinIO, 表里只有对象键(口径同 Recording)
   `IF OBJECT_ID(N'dbo.${pfx}Attachment', N'U') IS NULL
    BEGIN
@@ -4093,7 +4118,7 @@ export class SqlServerTranscriptStore {
           .input("approverEmployeeId", sql.NVarChar(64), clip(approverEmployeeId, 64))
           .input("isAdmin", sql.Int, isAdmin ? 1 : 0)
           .query(`
-            SELECT TOP (1) ar.Id, ar.MinuteId, ar.Requester, ar.Status, mn.Code, m.Host,
+            SELECT TOP (1) ar.Id, ar.MinuteId, ar.Requester, ar.Status, mn.Code, m.Host, m.Title,
                    CASE WHEN @isAdmin = 1 OR ${personMatch("m.Host", "m.HostEmployeeId", "@approver", "@approverEmployeeId")}
                              OR EXISTS (SELECT 1 FROM dbo.${this._tbl('MinuteAttendee')} a
                                          WHERE a.MinuteId = mn.Id AND ${personMatch("a.Name", "a.EmployeeId", "@approver", "@approverEmployeeId")})
@@ -4161,6 +4186,26 @@ export class SqlServerTranscriptStore {
           granted = Number(g.recordset?.[0]?.Granted ?? 0) > 0;
         }
         await tx.commit();
+        // 通知是**旁路**(见 ensureSchema 的 Notification 表注释): 业务事务已落定,
+        // 写失败只留日志, 不重试不回滚 —— 主流程的成功不该被通知的抖动拖住。
+        if (approve && who) {
+          try {
+            await new sql.Request(pool)
+              .input("mid", sql.BigInt, Number(row.MinuteId))
+              .input("recipient", sql.NVarChar(128), who)
+              .input("actor", sql.NVarChar(128), by)
+              .input("detail", sql.NVarChar(500), `审批通过，授予${lvl === "write" ? "可修订" : "查阅"}权限`)
+              .query(`
+                INSERT INTO dbo.${this._tbl('Notification')}
+                      (Recipient, Type, MinuteId, Code, Title, Actor, Detail)
+                SELECT @recipient, N'access_approved', @mid, mn.Code, m.Title, @actor, @detail
+                  FROM dbo.${this._tbl('Minute')} mn
+                  JOIN dbo.${this._tbl('Meeting')} m ON m.Id = mn.MeetingId
+                 WHERE mn.Id = @mid;`);
+          } catch (e) {
+            console.warn(`[notification] 授权通过通知写入失败(申请 #${rid}): ${e.message}`);
+          }
+        }
         return {
           ok: true, id: rid, status: approve ? "approved" : "rejected",
           grantee: approve ? who : null, granted,
@@ -4266,11 +4311,86 @@ export class SqlServerTranscriptStore {
             JOIN dbo.${this._tbl('Minute')} mn ON mn.Id = g.MinuteId
            WHERE g.Grantee = @who AND ${minuteKeyWhere("mn.")};`);
       const gone = r.recordset?.[0];
+      // 旁路通知(见 ensureSchema 的 Notification 表注释): 撤销删的是授权行, 删完必须
+      // 立刻按 OUTPUT 的行补一条"被撤销"收件 —— 这是被撤销人能收到通知的唯一数据源。
+      for (const g of r.recordset ?? []) {
+        try {
+          await pool.request()
+            .input("mid", sql.BigInt, Number(g.MinuteId))
+            .input("recipient", sql.NVarChar(128), g.Grantee)
+            .input("actor", sql.NVarChar(128), clip(operator, 128))
+            .query(`
+              INSERT INTO dbo.${this._tbl('Notification')}
+                    (Recipient, Type, MinuteId, Code, Title, Actor)
+              SELECT @recipient, N'access_revoked', @mid, mn.Code, m.Title, @actor
+                FROM dbo.${this._tbl('Minute')} mn
+                JOIN dbo.${this._tbl('Meeting')} m ON m.Id = mn.MeetingId
+               WHERE mn.Id = @mid;`);
+        } catch (e) {
+          console.warn(`[notification] 撤销通知写入失败(grant #${g.Id}): ${e.message}`);
+        }
+      }
       return {
         ok: true,
         deleted: (r.recordset?.length ?? 0) > 0,
         grant: gone ? { id: Number(gone.Id), minuteId: Number(gone.MinuteId), grantee: gone.Grantee } : null,
       };
+    }, null);
+  }
+
+  /**
+   * 收件箱:某人的最近通知(新的在前, 默认 20 条封顶)。
+   * unseen 按返回行现算 —— 徽标要的是"最近可看的未读数", 不是全库精确值。
+   * 收件人判定与 Requester/Grantee 同口径(工号优先、名字兜底, 见 personMatch)。
+   */
+  async listNotifications({ viewer, viewerEmployeeId, limit = 20 } = {}) {
+    const who = clip(viewer, 128);
+    const emp = clip(viewerEmployeeId, 64);
+    if (!who && !emp) return { items: [], unseen: 0 };
+    return this._run(async (pool) => {
+      const r = await pool
+        .request()
+        .input("who", sql.NVarChar(128), who ?? "")
+        .input("emp", sql.NVarChar(64), emp ?? "")
+        .input("limit", sql.Int, Math.min(50, Math.max(1, Number(limit) || 20)))
+        .query(`
+          SELECT TOP (@limit) n.Id, n.Type, n.MinuteId, n.Code, n.Title, n.Actor, n.Detail,
+                 n.CreatedAt, n.SeenAt
+            FROM dbo.${this._tbl('Notification')} n
+           WHERE ${personMatch("n.Recipient", "n.RecipientEmployeeId", "@who", "@emp")}
+           ORDER BY n.Id DESC;`);
+      const items = r.recordset.map((n) => ({
+        id: Number(n.Id),
+        type: n.Type,
+        minuteId: n.MinuteId != null ? Number(n.MinuteId) : null,
+        code: n.Code ?? null,
+        title: n.Title ?? null,
+        actor: n.Actor ?? null,
+        detail: n.Detail ?? null,
+        createdAt: n.CreatedAt ? n.CreatedAt.toISOString() : null,
+        seenAt: n.SeenAt ? n.SeenAt.toISOString() : null,
+      }));
+      return { items, unseen: items.filter((x) => !x.seenAt).length };
+    }, null);
+  }
+
+  /** 已读回执:把某人**全部**未读通知打上时间戳(铃铛面板打开即调, 逐条点太苛) */
+  async seenNotifications({ viewer, viewerEmployeeId } = {}) {
+    const who = clip(viewer, 128);
+    const emp = clip(viewerEmployeeId, 64);
+    if (!who && !emp) return { ok: true, seen: 0 };
+    return this._run(async (pool) => {
+      const r = await pool
+        .request()
+        .input("who", sql.NVarChar(128), who ?? "")
+        .input("emp", sql.NVarChar(64), emp ?? "")
+        .query(`
+          UPDATE dbo.${this._tbl('Notification')}
+             SET SeenAt = SYSUTCDATETIME()
+           OUTPUT inserted.Id
+           WHERE SeenAt IS NULL
+             AND ${personMatch("Recipient", "RecipientEmployeeId", "@who", "@emp")};`);
+      return { ok: true, seen: r.recordset?.length ?? 0 };
     }, null);
   }
 

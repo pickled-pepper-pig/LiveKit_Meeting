@@ -455,6 +455,8 @@ const ENDPOINT_OF = {
   "/api/platform/qa-history": "platform_qa_history",
   "/api/platform/access-requests": "platform_access_requests",
   "/api/platform/access-grants/revoke": "platform_grant_revoke",
+  "/api/platform/notifications": "platform_notifications",
+  "/api/platform/notifications/seen": "platform_notifications_seen",
   "/api/platform/attachments/upload-url": "platform_attach_upload",
 };
 
@@ -5875,6 +5877,35 @@ async function handlePlatform(req, res, url) {
         actorKnown: true,
       });
     }
+    return replyUpstream(send, r);
+  }
+
+  // ---- 个人通知收件箱(门户铃铛的数据源, gateway 端点见其 8b 段注释) ----
+  // GET: 列出我的最近通知。收件人判定在 gateway 侧按 viewer/employeeId 走
+  // personMatch —— 与 access-requests 同源的身份, 前端传什么都不算数。
+  if (p === "/api/platform/notifications" && method === "GET") {
+    const r = await gwPlatform(`/notifications?${platformQs(actor, sp, {}).toString()}`, { timeout: 8000 });
+    if (!isOk(r.status)) return replyUpstream(send, r);
+    const rows = (Array.isArray(r.data?.items) ? r.data.items : []).map((x) => ({
+      id: Number(x.id),
+      type: String(x.type ?? ""),
+      title: x.title ?? null,
+      code: x.code ?? null,
+      actor: x.actor ?? null,
+      detail: x.detail ?? null,
+      createdAt: x.createdAt ?? null,
+      seen: x.seenAt != null,
+    }));
+    return send(200, { rows, unseen: Number(r.data?.unseen ?? 0) });
+  }
+  // POST: 已读回执。**只认验签身份**, 不读 body 里的任何人名 —— 与撤回同一取舍:
+  // 接受前端指定收件人等于开了"帮别人标记已读"的口子。
+  if (p === "/api/platform/notifications/seen" && method === "POST") {
+    if (!needActor()) return;
+    const r = await gwPlatform("/notifications/seen", {
+      method: "POST",
+      body: { viewer: actor.viewer, viewerEmployeeId: actor.employeeId || undefined },
+    });
     return replyUpstream(send, r);
   }
 
