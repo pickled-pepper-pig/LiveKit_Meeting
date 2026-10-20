@@ -601,7 +601,25 @@ export default function LibraryPage() {
                   return (
                     <tr key={key} className={`clk${meta ? " mrow" : ""}`} onClick={() => openRow(row)}
                       title={meta ? "仅目录可见，点开可查看申请入口" : undefined}>
-                      <td className="mono" style={{ whiteSpace: "nowrap" }}>{row.code || <span className="muted">未编号</span>}</td>
+                      <td className="mono" style={{ whiteSpace: "nowrap" }}>
+                        {row.code ? (
+                          <>
+                            {row.code}
+                            {/* 复制编号是"拿走这串字", 不能顺带触发整行的跳转 —— stopPropagation 挡住 */}
+                            <Tooltip title="复制会议编号">
+                              <button type="button" className="copy-btn" aria-label={`复制会议编号 ${row.code}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  navigator.clipboard.writeText(row.code)
+                                    .then(() => toast.success("会议编号已复制"))
+                                    .catch(() => toast.error("复制失败，请手动选取"));
+                                }}>
+                                <Icon name="copy" />
+                              </button>
+                            </Tooltip>
+                          </>
+                        ) : <span className="muted">未编号</span>}
+                      </td>
                       <td>
                         <div style={{ fontWeight: 500, lineHeight: 1.45 }}>
                           {row.title || "（未命名会议）"}{" "}

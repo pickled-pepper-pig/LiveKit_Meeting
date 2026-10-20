@@ -557,22 +557,26 @@
 .plf .ask-btn:hover { background: var(--pri); color: #fff; border-color: var(--pri); box-shadow: 0 3px 10px rgba(22, 80, 230, .25); }
 .plf .ask-btn svg { width: 12px; height: 12px; }
 /* 问答入口在操作列的图标形态: 那一列只有 80px, 带「提问」二字的胶囊加上删除钮就放不下,
-   所以收成与 .del-btn 同规格的 26×26(圆角也取 6, 两枚并排才不像两种控件)。配色沿用
-   .ask-btn 的蓝底描边 —— 它不是危险操作, 不能长得像删除。 */
-.plf .ask-btn.ico { width: 26px; height: 26px; padding: 0; justify-content: center; border-radius: 6px; color: rgba(22, 80, 230, .72); }
-/* hover 只把底色加深一档(不像胶囊款那样铺满实心蓝): 26px 的小图标钮整块变
+   所以收成纯图标。风格对齐兰兰管理系统表格操作列(2026-10-20): 透明底、无边框的
+   图标链接钮, hover 时浮一层极淡的圆角底 —— 蓝红只靠色相区分, 不再带底色描边。 */
+.plf .ask-btn.ico { width: 26px; height: 26px; padding: 0; justify-content: center; border-radius: 6px; background: transparent; border-color: transparent; color: rgba(22, 80, 230, .72); box-shadow: none; }
+/* hover 只浮淡蓝底(不像胶囊款那样铺满实心蓝): 26px 的小图标钮整块变
    #1650e6 视觉太重, 2026-10-15 反馈"选中之后颜色太深"。 */
-.plf .ask-btn.ico:hover { background: #dbe6fb; color: var(--pri-d); border-color: var(--pri-b); box-shadow: none; }
+.plf .ask-btn.ico:hover { background: var(--pri-s); color: var(--pri); border-color: transparent; box-shadow: none; }
 .plf .ask-btn.ico svg { width: 15px; height: 15px; }
 /* 操作列: 两枚都是纯图标按钮(hover 提示由 Tooltip 承担), 并排时留间距 */
 .plf .ops-cell { white-space: nowrap; }
-.plf .ops-cell .ask-btn + .del-btn, .plf .ops-cell .del-btn + .ask-btn { margin-left: 6px; }
-/* 删除钮与 .ask-btn.ico 同款式: 淡底 + 同色系描边, hover 反色实心并带同规格投影。
-   原先删除是"透明底纯图标", 和带蓝底的提问钮并排像两种控件(2026-10-15 统一)。
+.plf .ops-cell .ask-btn + .del-btn, .plf .ops-cell .del-btn + .ask-btn { margin-left: 10px; }
+/* 删除钮与 .ask-btn.ico 同款式: 透明底无边框纯图标, hover 浮淡红底。
    红色仍靠色相区分危险操作, 不靠"更弱"区分。 */
-.plf .del-btn { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; color: rgba(217, 54, 62, .65); background: var(--red-s); border: 1px solid #f6cfd2; border-radius: 6px; cursor: pointer; transition: .14s; }
-.plf .del-btn:hover { background: #fbdcdc; color: var(--red); border-color: #f2c1c5; box-shadow: none; }
+.plf .del-btn { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; color: rgba(217, 54, 62, .65); background: transparent; border: 1px solid transparent; border-radius: 6px; cursor: pointer; transition: .14s; }
+.plf .del-btn:hover { background: var(--red-s); color: var(--red); border-color: transparent; box-shadow: none; }
 .plf .del-btn svg { width: 15px; height: 15px; }
+/* 编号格的复制钮: 与操作列同一族的透明底图标钮, 但更小更退后 —— 灰色小图标,
+   hover 才亮成主题蓝; 点它只复制, 不触发整行的跳转(stopPropagation 在 JSX 里挡)。 */
+.plf .copy-btn { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; padding: 0; margin-left: 3px; vertical-align: -3px; color: #a8b1c2; background: transparent; border: none; border-radius: 4px; cursor: pointer; transition: .14s; }
+.plf .copy-btn:hover { color: var(--pri); background: var(--pri-s); }
+.plf .copy-btn svg { width: 12px; height: 12px; }
 .plf .empty { padding: 34px; text-align: center; color: var(--t3); font-size: 12.5px; }
 .plf .sect-hd { display: flex; align-items: center; gap: 9px; margin: 2px 0 11px; }
 .plf .sect-hd h2 { font-size: 14.5px; font-weight: 600; letter-spacing: -.2px; }
