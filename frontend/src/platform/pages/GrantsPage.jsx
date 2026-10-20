@@ -131,10 +131,17 @@ function GrantCard({ r, me, can, busy, upgradePending, onDecide, onWithdraw, onR
           </>
         ) : (
           <>
+            {/* pill 回答"**这笔申请**批成了什么", 不是"这人现在是什么权": grantedLevel 是
+                按(篇,人)共享的一行, 升级读写后老只读单若跟着它显示就会谎报历史。
+                口径: 只读诉求永远批的是只读; 读写诉求看审批人实际给的级别(可能降级只读)。 */}
             <span className="pill" style={revoked
               ? { color: "#5a6675", borderColor: "#d7dee8", background: "var(--panel-2, #f2f5f9)" }
               : st.style}>
-              {revoked ? "授权已撤销" : r.status === "approved" && r.grantedLevel === "write" ? "已批准 · 可修订" : st.text}
+              {revoked
+                ? "授权已撤销"
+                : r.status === "approved"
+                  ? r.accessLevel === "write" && r.grantedLevel === "write" ? "已批准 · 可修订" : "已批准 · 正文可读"
+                  : st.text}
             </span>
             {/* 审批人与时间 deliberate 两排: 挤一行时日期会被折得七零八落 */}
             <span className="g-by">
