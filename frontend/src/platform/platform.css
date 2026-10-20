@@ -470,12 +470,14 @@
 .plf .gcard .gw { font-size: 12.4px; color: var(--t2); background: var(--panel-2); padding: 7px 11px; border-radius: 8px; margin: 8px 0 0; }
 /* 决策栏: 与内容列用一根虚线隔开; 按钮竖排等宽, 视线一列扫完 */
 .plf .g-side {
-  flex: 0 0 132px; display: flex; flex-direction: column; gap: 7px;
+  flex: 0 0 140px; display: flex; flex-direction: column; gap: 7px;
   padding-left: 18px; border-left: 1px dashed var(--line);
 }
 .plf .g-side .ant-btn { width: 100%; }
 .plf .g-side .pill { justify-content: center; width: 100%; }
-.plf .g-by { font-size: 11.5px; color: var(--t3); text-align: center; }
+/* 审批人/时间刻意两排: 132px 的窄栏里挤一行会把日期折成两截, 反而割裂 */
+.plf .g-by { font-size: 11.5px; color: var(--t3); text-align: center; display: flex; flex-direction: column; gap: 1px; }
+.plf .g-by > span { white-space: nowrap; }
 .plf .vrow { display: flex; align-items: center; gap: 9px; padding: 10px 12px; border-bottom: 1px solid var(--line-2); font-size: 12.4px; }
 .plf .vrow:last-child { border-bottom: none; }
 .plf .who { display: inline-flex; align-items: center; gap: 6px; }

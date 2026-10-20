@@ -18,7 +18,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { Button, Modal, Tabs } from "antd";
 import { useMinutes } from "../MinutesContext.jsx";
 import {
-  decideAccessRequest, fmtDay, fmtYMDHM, listAccessRequests, revokeAccessGrant, withdrawAccessRequest,
+  createAccessRequest, decideAccessRequest, fmtDay, fmtYMDHM, listAccessRequests, revokeAccessGrant, withdrawAccessRequest,
 } from "../api.js";
 import useResource from "../useResource.js";
 import { PLATFORM_PATHS } from "../routes.jsx";
@@ -71,7 +71,7 @@ function Initials({ name }) {
  * (shapeAccessRequestRow 给的字段里没有 visibility/restricted, 而涉密篇目对非参会人
  * 根本不出现在任何列表里) —— 前端不猜, 所以这一枚不渲染。
  */
-function GrantCard({ r, me, can, busy, onDecide, onWithdraw, onRevoke, onOpen }) {
+function GrantCard({ r, me, can, busy, upgradePending, onDecide, onWithdraw, onRevoke, onUpgrade, onOpen }) {
   const st = STATUS[r.status] || STATUS.pending;
   const decided = r.status !== "pending";
   // 已批准但生效级别为空 = 授权已被撤销(撤销删的是 AccessGrant 行, 申请单停在 approved)。
@@ -136,9 +136,32 @@ function GrantCard({ r, me, can, busy, onDecide, onWithdraw, onRevoke, onOpen })
               : st.style}>
               {revoked ? "授权已撤销" : r.status === "approved" && r.grantedLevel === "write" ? "已批准 · 可修订" : st.text}
             </span>
+            {/* 审批人与时间 deliberate 两排: 挤一行时日期会被折得七零八落 */}
             <span className="g-by">
-              {revoked ? <><Icon name="clock" /> 权利已收回，可重新申请</> : <><Icon name="check" /> {r.decidedBy || "—"}{r.decidedAt ? ` · ${fmtDay(r.decidedAt)}` : ""}</>}
+              {revoked ? (
+                <span>权利已收回，可重新申请</span>
+              ) : (
+                <>
+                  <span><Icon name="check" /> {r.decidedBy || "—"}</span>
+                  {r.decidedAt ? <span>{fmtDay(r.decidedAt)}</span> : null}
+                </>
+              )}
             </span>
+            {/* 申请人侧的升级入口: 我这笔 approved 只读还活着, 点了再走一轮 write 诉求的
+                新审批(服务端查重只复用 pending 单, 不会动到已生效的读权)。同一 code 已有
+                待批的写单时置灰防重复提交。撤销按钮只属于审批人视角(onRevoke 只在
+                done 页签传入), 两颗不会同时出现。 */}
+            {onUpgrade && r.grantedLevel === "read" ? (
+              <Button
+                size="small"
+                type="primary"
+                disabled={!!busy || upgradePending}
+                title={upgradePending ? "已有读写申请在审批中" : "在现有只读授权基础上，追加申请内容修订权"}
+                onClick={() => onUpgrade(r)}
+              >
+                {upgradePending ? "读写审批中" : "申请读写"}
+              </Button>
+            ) : null}
             {/* 原型这里没有任何按钮(它的历史授权是只读列表)。撤销放行是接了真接口后才
                 补上的一颗 —— 服务端没有给出"这条能不能被我撤"的旗标, 所以按钮照旧显示,
                 点下去由服务端裁决(无权时返回 403 并把它的理由显示出来)。 */}
@@ -274,6 +297,31 @@ export default function GrantsPage() {
     }
   }, [refresh, revoking]);
 
+  // 只读被授权人的升级申请: 在既有 approved 读单之外**新建**一笔 write 诉求单, 走完整
+  // 的新一轮审批 —— 不动已生效的读权。理由沿用原单(申请人自己写过的话, 审批人还是要看的)。
+  const upgrade = useCallback(async (row) => {
+    if (busyId) return;
+    setBusyId(row.id);
+    try {
+      await createAccessRequest({ code: row.code, reason: row.reason || "", level: "write" });
+      toast.success("读写申请已提交，等待审批");
+      refresh();
+    } catch (e) {
+      toast.error(e.message || "提交失败");
+    } finally {
+      setBusyId("");
+    }
+  }, [busyId, refresh]);
+
+  // 同一篇已有待批的写单时置灰「申请读写」, 防止重复提交(服务端虽会复用 pending 单, 界面不说清就是谜)
+  const minePendingWrite = useMemo(() => {
+    const s = new Set();
+    for (const x of mineRows) {
+      if (x.status === "pending" && x.accessLevel === "write") s.add(x.code);
+    }
+    return s;
+  }, [mineRows]);
+
   return (
     <div className="page page-fit">
       {/* 页签卡: 原型 1741 行是一张 `padding:0 14px` 的薄卡(行内样式照搬), 三个页签都带计数
@@ -318,9 +366,11 @@ export default function GrantsPage() {
                   me={identity}
                   can={tab === "todo"}
                   busy={!!busyId}
+                  upgradePending={minePendingWrite.has(r.code)}
                   onDecide={decide}
                   onWithdraw={withdraw}
                   onRevoke={tab === "done" && r.code ? setRevokeRow : null}
+                  onUpgrade={tab === "mine" ? upgrade : null}
                   onOpen={(row) => navigate(PLATFORM_PATHS.minute(row.code))}
                 />
               ))}
