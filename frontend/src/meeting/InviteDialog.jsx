@@ -1,0 +1,241 @@
+// 「邀请他人」弹窗: 两种邀请姿势并存
+//   1) 站内通知 —— 从门户组织架构里多选同事, 确认后对方铃铛收到带服务端现签链接的通知
+//   2) 复制链接 —— 原有能力: 现签一枚邀请凭证复制到剪贴板(由父组件的 invite 回调完成,
+//      连带把凭证同步进地址栏, 保持"复制地址栏喊人"的习惯不破)
+// 组织架构数据来自门户后端(/portal/auth/directory), 经 token-service 以 app 凭证转发,
+// 前端不持有任何门户凭证; 入会链接由服务端拼装, 弹窗只提交"选了谁"。
+import React, { useEffect, useMemo, useState } from "react";
+import { fetchOrgDirectory, inviteNotify } from "../core/api/joinToken.js";
+
+const MAX_RECIPIENTS = 50; // 与服务端裁剪上限一致
+const RENDER_CAP = 200;    // 门户近 2000 人: 不缩范围时只渲染前 200 行, 提示用搜索/选部门
+
+/** 收集某部门节点及其全部子孙的 id: 选中部门 = 该部门及下级的人都可见 */
+function collectDeptIds(node, acc = new Set()) {
+  if (!node) return acc;
+  acc.add(node.id);
+  (node.children || []).forEach((c) => collectDeptIds(c, acc));
+  return acc;
+}
+
+function findDept(nodes, id) {
+  for (const n of nodes || []) {
+    if (n.id === id) return n;
+    const hit = findDept(n.children, id);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function DeptNode({ node, depth, selDeptId, onSelect }) {
+  const [open, setOpen] = useState(depth === 0);
+  const kids = node.children || [];
+  return (
+    <div>
+      <div className={`inv-dept-row${selDeptId === node.id ? " on" : ""}`} style={{ paddingLeft: 6 + depth * 14 }}>
+        {kids.length > 0 ? (
+          <button type="button" className="inv-caret" onClick={() => setOpen(!open)}>{open ? "▾" : "▸"}</button>
+        ) : (
+          <span className="inv-caret" />
+        )}
+        <button type="button" className="inv-dept-name" onClick={() => onSelect(node)}>{node.label}</button>
+      </div>
+      {open && kids.length > 0 && kids.map((c) => (
+        <DeptNode key={c.id} node={c} depth={depth + 1} selDeptId={selDeptId} onSelect={onSelect} />
+      ))}
+    </div>
+  );
+}
+
+export default function InviteDialog({ room, showState, invite, onClose }) {
+  const [tab, setTab] = useState("notify"); // notify | link
+  const [loading, setLoading] = useState(true);
+  const [loadErr, setLoadErr] = useState("");
+  const [depts, setDepts] = useState([]);
+  const [users, setUsers] = useState([]);
+  const [selDept, setSelDept] = useState(null); // {id,label}
+  const [kw, setKw] = useState("");
+  const [picked, setPicked] = useState([]); // [{key, name, employeeId, deptName}]
+  const [busy, setBusy] = useState(false);
+
+  const load = async () => {
+    setLoading(true);
+    setLoadErr("");
+    try {
+      const d = await fetchOrgDirectory();
+      const ds = Array.isArray(d?.depts) ? d.depts : [];
+      const us = Array.isArray(d?.users) ? d.users : [];
+      setDepts(ds);
+      setUsers(us);
+      // 默认选中第一个顶层部门, 免得右栏 2000 行全量铺开
+      if (ds.length) {
+        setSelDept({ id: ds[0].id, label: ds[0].label });
+      }
+    } catch (e) {
+      setLoadErr(e?.message || "组织架构获取失败");
+    } finally {
+      setLoading(false);
+    }
+  };
+  useEffect(() => { load(); }, []);
+
+  const visibleUsers = useMemo(() => {
+    const k = kw.trim();
+    if (k) {
+      return users.filter((u) =>
+        String(u.nickName ?? "").includes(k) ||
+        String(u.userName ?? "").includes(k) ||
+        String(u.employeeId ?? "").includes(k));
+    }
+    if (selDept) return users.filter((u) => collectDeptIds(findDept(depts, selDept.id)).has(u.deptId));
+    return users;
+  }, [kw, users, depts, selDept]);
+
+  const pickedKeys = useMemo(() => new Set(picked.map((p) => p.key)), [picked]);
+
+  const userKey = (u) => `${u.employeeId || ""}|${u.nickName || u.userName || ""}`;
+  const addUser = (u) => {
+    const key = userKey(u);
+    setPicked((prev) => {
+      if (prev.some((p) => p.key === key)) return prev;
+      if (prev.length >= MAX_RECIPIENTS) {
+        showState?.(`一次最多邀请 ${MAX_RECIPIENTS} 人`, 3000);
+        return prev;
+      }
+      return [...prev, {
+        key,
+        name: u.nickName || u.userName || "",
+        employeeId: u.employeeId || "",
+        deptName: u.deptName || "",
+      }];
+    });
+  };
+  const removeUser = (key) => setPicked((prev) => prev.filter((p) => p.key !== key));
+
+  const allVisiblePicked = visibleUsers.length > 0 && visibleUsers.slice(0, MAX_RECIPIENTS).every((u) => pickedKeys.has(userKey(u)));
+  const toggleAll = () => {
+    if (allVisiblePicked) {
+      const keys = new Set(visibleUsers.map(userKey));
+      setPicked((prev) => prev.filter((p) => !keys.has(p.key)));
+    } else {
+      visibleUsers.slice(0, MAX_RECIPIENTS).forEach(addUser);
+    }
+  };
+
+  const send = async () => {
+    if (!picked.length || busy) return;
+    setBusy(true);
+    try {
+      const { sent } = await inviteNotify(room, picked.map((p) => ({ name: p.name, employeeId: p.employeeId })));
+      showState?.(`已发送会议邀请给 ${sent} 位同事，对方铃铛可见`, 3500);
+      onClose?.();
+    } catch (e) {
+      showState?.(e?.message || "发送失败，请稍后重试", 6000);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Esc 关闭(与 ConfirmDialog 同约定)
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === "Escape" && !busy) onClose?.(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [busy, onClose]);
+
+  const shown = visibleUsers.slice(0, RENDER_CAP);
+
+  return (
+    <div className="modal-mask" onClick={() => !busy && onClose?.()}>
+      <div className="modal inv-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head">
+          <span>邀请他人参会</span>
+          <button type="button" className="inv-close" onClick={onClose} title="关闭">×</button>
+        </div>
+        <div className="inv-tabs">
+          <button type="button" className={tab === "notify" ? "on" : ""} onClick={() => setTab("notify")}>发送站内通知</button>
+          <button type="button" className={tab === "link" ? "on" : ""} onClick={() => setTab("link")}>复制会议链接</button>
+        </div>
+
+        {tab === "notify" && (
+          loading ? (
+            <div className="modal-body inv-tip">加载组织架构中…</div>
+          ) : loadErr ? (
+            <div className="modal-body inv-tip inv-err">
+              {loadErr}
+              <button type="button" onClick={load}>重试</button>
+            </div>
+          ) : (
+            <>
+              <div className="inv-cols">
+                <div className="inv-pane">
+                  <div className="inv-col-title">组织架构</div>
+                  <div className="inv-scroll">
+                    {depts.map((d) => (
+                      <DeptNode key={d.id} node={d} depth={0} selDeptId={selDept?.id}
+                        onSelect={(n) => { setSelDept({ id: n.id, label: n.label }); setKw(""); }} />
+                    ))}
+                  </div>
+                </div>
+                <div className="inv-pane">
+                  <div className="inv-col-title">{kw.trim() ? "搜索结果" : selDept?.label || "人员"}</div>
+                  <input
+                    className="inv-search"
+                    placeholder="搜索姓名 / 工号 / 账号"
+                    value={kw}
+                    onChange={(e) => setKw(e.target.value)}
+                  />
+                  <div className="inv-scroll">
+                    {shown.map((u) => {
+                      const key = userKey(u);
+                      const on = pickedKeys.has(key);
+                      return (
+                        <label key={key} className={`inv-user-row${on ? " on" : ""}`}>
+                          <input type="checkbox" checked={on} onChange={() => (on ? removeUser(key) : addUser(u))} />
+                          <span className="inv-user-name">{u.nickName || u.userName}</span>
+                          {u.employeeId && <span className="inv-user-dept">{u.employeeId}</span>}
+                          <span className="inv-user-dept">{u.deptName}</span>
+                        </label>
+                      );
+                    })}
+                    {!visibleUsers.length && <div className="inv-tip">这里没有在职人员</div>}
+                    {visibleUsers.length > RENDER_CAP && (
+                      <div className="inv-tip">仅显示前 {RENDER_CAP} 条，请用搜索或选部门缩小范围</div>
+                    )}
+                  </div>
+                  {visibleUsers.length > 1 && (
+                    <button type="button" className="inv-all" onClick={toggleAll}>
+                      {allVisiblePicked ? "取消全选" : "全选当前列表"}
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className="inv-picked">
+                {picked.map((p) => (
+                  <span key={p.key} className="inv-chip">
+                    {p.name}
+                    <button type="button" onClick={() => removeUser(p.key)}>×</button>
+                  </span>
+                ))}
+                {!picked.length && <span className="inv-picked-hint">从左侧选择要邀请的同事（最多 {MAX_RECIPIENTS} 人）</span>}
+              </div>
+              <div className="confirm-actions">
+                <button onClick={onClose} disabled={busy}>取消</button>
+                <button className="primary" onClick={send} disabled={busy || !picked.length}>
+                  {busy ? "发送中…" : `发送通知${picked.length ? `(${picked.length})` : ""}`}
+                </button>
+              </div>
+            </>
+          )
+        )}
+
+        {tab === "link" && (
+          <div className="modal-body inv-link">
+            <p>生成一枚带签名与有效期的邀请链接，同事打开即可直接入会，无需门户账号。</p>
+            <button className="primary inv-link-btn" onClick={invite}>生成并复制邀请链接</button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

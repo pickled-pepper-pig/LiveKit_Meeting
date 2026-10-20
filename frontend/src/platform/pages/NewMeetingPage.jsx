@@ -20,8 +20,9 @@
 //     的地址, 让浏览器去纪要库里取, 等于把门票摊给每个看得见目录的人。
 //     服务端换票时的语义与原链路一致且更严: vis=full 才换得出票(名单内/主持人/已授权/公开),
 //     meta 给"请向主持人索取邀请链接", 涉密(none)与"查无此档"逐字同形。
-//   · 输入不以 SL- 开头时按房间号直接用(邀请链接里的那一串), 不浪费一次往返; 能不能进仍由
-//     服务端按 ?invite= 凭证与可见性判定, 本页不替它做决定。
+//   · 邀请链接回填的编号没被改动时, 手里的 ?invite= 凭证原样交给 /meeting(不再走换票,
+//     房间号现在就是 SL- 编号); 手敲的 SL- 编号则先经 join-ticket 换票。能不能进最终都由
+//     服务端判定, 本页不替它做决定。
 //   · 两段都在本页把 ?room=/?invite= 交给 /meeting: 旧入会卡片(能锁定房间、能显示"进行中")
 //     已随之删除, 名字取自服务端验签身份, 那张卡片上再没有需要人确认的东西。
 //
@@ -204,19 +205,23 @@ export default function NewMeetingPage() {
     try {
       // 编号 → 房间 + 入会凭证: 权限判定与兑换都在服务端一次做完(见文件头与 api.js)。
       // 前端不再"查详情读 roomName", 因此也不再有机会把门票转手给别人。
+      // 邀请凭证分支必须先于 SL- 前缀判断: 房间号现在就是会议编号(gateway 建档时生成
+      // SL-…), 邀请链接 ?room=SL-…&invite=… 回填的编号同样以 SL- 开头 —— 若先判前缀,
+      // 手里的凭证会被丢掉而改走"编号换票", 换票只认 vis=full, 受邀人就会被误报
+      // "该会议未对你开放"(凭证在手却没带上的静默失效)。
       let room = code;
       const q = new URLSearchParams();
-      if (CODE_PREFIX.test(code)) {
+      if (code === entry.code && entry.invite) {
+        // 邀请链接原样进入: 编号没被改动, 手里的凭证与它配对, 直接交下去 —— 裸 ?room=
+        // 从入会收紧起服务端不放行, 丢了它等于链接作废。
+        // 只在"没改过输入框"时才带: 改成另一间房后再带上一间的凭证, 服务端会拒,
+        // 而那句"该会议未对你开放"会被读成"主持人的链接是坏的"。
+        q.set("invite", entry.invite);
+      } else if (CODE_PREFIX.test(code)) {
         const t = await fetchJoinTicket(code);
         room = String(t?.room ?? "").trim();
         if (!room) throw Object.assign(new Error("该会议编号还没有对应的会议室，请向主持人索取邀请链接"), { status: 404 });
         if (t.invite) q.set("invite", t.invite);
-      } else if (code === entry.code && entry.invite) {
-        // 邀请链接里那串房间号 + 凭证: 换票是服务端按编号做的, 按房间号直用时要把手里的
-        // 凭证原样交下去 —— 裸 ?room= 从入会收紧起服务端不放行, 丢了它等于链接作废。
-        // 只在"没改过输入框"时才带: 改成另一间房后再带上一间的凭证, 服务端会拒,
-        // 而那句"该会议未对你开放"会被读成"主持人的链接是坏的"。
-        q.set("invite", entry.invite);
       }
       q.set("room", room);
       // 与发起段同一口径: 名字取服务端验签身份(提交前已确保非空), 直接交给会议室。

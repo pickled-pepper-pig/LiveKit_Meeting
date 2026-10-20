@@ -127,3 +127,33 @@ export async function issueRoomInvite(room) {
   return res.json();
 }
 
+/**
+ * 门户组织架构目录(部门树 + 在职用户), 「邀请他人」弹窗的选人数据源。
+ * token-service 转发门户 /portal/auth/directory, 凭证在服务端; 未配置时回 503 带说明文案。
+ */
+export async function fetchOrgDirectory() {
+  const res = await authedFetch("/api/platform/org-directory");
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw Object.assign(new Error(body?.error || `组织架构获取失败(HTTP ${res.status})`), { status: res.status });
+  }
+  return body; // { depts: TreeSelect[], users: [{userId,userName,nickName,employeeId,deptId,deptName}] }
+}
+
+/**
+ * 站内邀请: 给选中的同事发铃铛通知(内含服务端现签的入会链接)。
+ * recipients: [{ name, employeeId }], 上限 50 人(服务端同额裁剪)。
+ */
+export async function inviteNotify(room, recipients) {
+  const res = await authedFetch(`/api/platform/rooms/${encodeURIComponent(room)}/invite-notify`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ recipients }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw Object.assign(new Error(body?.error || `邀请发送失败(HTTP ${res.status})`), { status: res.status });
+  }
+  return body; // { sent, room, invite, expiresIn }
+}
+

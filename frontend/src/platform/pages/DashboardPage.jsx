@@ -13,7 +13,7 @@
 //   3) 本页不出现「数据范围」切换器: 原型只在概览/管理库/AI 检索三页放它, 工作台不讲范围。
 import React, { useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { Button, Tooltip } from "antd";
+import { Button } from "antd";
 import { useMinutes } from "../MinutesContext.jsx";
 import { getPlatformStats, listMinutes, listAccessRequests, listMyQa, fmtDur, fmtMDHM, fmtMD } from "../api.js";
 import { PLATFORM_PATHS, AI_SEARCH_ENABLED } from "../routes.jsx";
@@ -50,8 +50,8 @@ function Failed({ error, onRetry }) {
   );
 }
 
-function Kpi({ label, value, foot, color, icon, onClick, title }) {
-  const body = (
+function Kpi({ label, value, foot, color, icon, onClick }) {
+  return (
     <div className={`kpi${onClick ? " clk" : ""}`} onClick={onClick}>
       <span className="acc-line" style={{ background: color }} />
       <span className="ico" style={{ background: `${color}18`, color }}>{icon}</span>
@@ -61,8 +61,6 @@ function Kpi({ label, value, foot, color, icon, onClick, title }) {
       <div className="fo">{foot}</div>
     </div>
   );
-  // 口径这类"看懂了就不再问"的说明放 Tooltip, 不占版面
-  return title ? <Tooltip title={title}>{body}</Tooltip> : body;
 }
 
 /** KPI 骨架卡: 复用 .kpi 的结构与尺寸(同 padding/行高), 文字位换成呼吸灰条,
@@ -247,7 +245,6 @@ export default function DashboardPage() {
               foot={reqs.pendingApproval ? "查阅申请待我审批" : "暂无待审批申请"}
               color="#b06c0f"
               icon={<Icon name="key" />}
-              title="管理员，以及该场会议的参与人，都可以批准别人对自己参加过的会议内容的查阅申请"
               onClick={() => navigate(PLATFORM_PATHS.grants)}
             />
             <Kpi
@@ -256,7 +253,6 @@ export default function DashboardPage() {
               foot={`其中可读正文 ${mine.visibleFull ?? 0} 篇`}
               color="#0d8f96"
               icon={<Icon name="lib" />}
-              title="「可见范围」含只有目录、正文上锁的篇目；涉密纪要不计入任何数字"
               onClick={() => navigate(PLATFORM_PATHS.library)}
             />
           </>

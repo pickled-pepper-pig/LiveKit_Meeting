@@ -226,6 +226,14 @@ const PORTAL_APP_KEYS = [
 // 改回 `appKey:appSecret`, 填上此值即可, 非空才发头(见兑换处), 空则一个头都不带 —— 免凭证档下
 // "不带头"才是准确的表现。
 const PORTAL_APP_SECRET = (process.env.PORTAL_APP_SECRET ?? "").trim();
+// PORTAL_DIRECTORY_URL 是门户后端组织架构目录端点(/portal/auth/directory)的**完整 URL**。
+// 「邀请他人」弹窗用它拉部门树 + 在职用户清单; 留空 = 邀请通知选人功能关闭(端点回 503 并说明)。
+// 凭证复用同一张入口注册表(PORTAL_APP_KEYS[0] + PORTAL_APP_SECRET), 与身份兑换同源。
+const PORTAL_DIRECTORY_URL = (process.env.PORTAL_DIRECTORY_URL ?? "").trim();
+// MEETING_PUBLIC_URL 是会议前端的**公网来源**(仅 origin, 如 https://dify.silan.com:18443)。
+// 邀请通知的入会链接由本服务用它拼出 —— 刻意不接受前端提交的 URL: 收件箱会显示给别的
+// 用户, 接受任意 URL 等于往同事的铃铛里塞钓鱼链接。留空 = 邀请通知功能关闭(fail-closed)。
+const MEETING_PUBLIC_URL = (process.env.MEETING_PUBLIC_URL ?? "").trim().replace(/\/+$/, "");
 // ---- 兑换端点的来源校验白名单(接入方硬约束, 门户文档 §5) ----
 // 门户 2026-09-28 起把各家入口登记为**免凭证**: 兑换只认 appKey + 票, 多带的
 // X-App-Secret 被忽略。于是本端点唯一还能区分"自家前端 vs 内网任意调用方"的信号,
@@ -3968,6 +3976,42 @@ async function gwPlatform(path, { method = "GET", body, timeout = 12_000 } = {})
   }
 }
 
+/**
+ * 拉门户组织架构目录(部门树 + 在职用户)。返回与 gwPlatform 同形的 {status, data}。
+ * 凭证 = 入口注册表里的第一个 appKey + PORTAL_APP_SECRET: 门户侧 /portal/auth/directory
+ * 的校验口径与 exchange 完全一致, 免凭证档连 secret 都可以不带。
+ * RuoYi AjaxResult 的成功载荷在 data 字段下: {code:200, data:{depts, users}}。
+ */
+async function fetchPortalDirectory() {
+  if (!PORTAL_DIRECTORY_URL) {
+    return { status: 503, data: { error: "组织架构目录未配置(PORTAL_DIRECTORY_URL), 请联系管理员" } };
+  }
+  if (!PORTAL_APP_KEYS.length) {
+    return { status: 503, data: { error: "门户入口未配置(PORTAL_APP_KEY[S]), 无法调用组织架构目录" } };
+  }
+  try {
+    const r = await fetch(PORTAL_DIRECTORY_URL, {
+      headers: {
+        "X-App-Key": PORTAL_APP_KEYS[0],
+        ...(PORTAL_APP_SECRET ? { "X-App-Secret": PORTAL_APP_SECRET } : {}),
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (r.ok && Number(j?.code) === 200) {
+      return {
+        status: 200,
+        data: { depts: Array.isArray(j.data?.depts) ? j.data.depts : [], users: Array.isArray(j.data?.users) ? j.data.users : [] },
+      };
+    }
+    console.warn(`[platform] 门户目录响应异常: HTTP ${r.status} code=${j?.code} msg=${j?.msg ?? ""}`);
+    return { status: 502, data: { error: "组织架构目录暂不可用" } };
+  } catch (e) {
+    console.error(`[platform] 门户目录调用失败: ${e.message}`);
+    return { status: 502, data: { error: `组织架构目录不可达: ${e.message}` } };
+  }
+}
+
 /** 上游非 2xx -> 浏览器响应。状态码尽量原样透传(见 gateway 平台段的统一口径注释) */
 function replyUpstream(send, r) {
   if (isOk(r.status)) return send(200, r.data);
@@ -5300,6 +5344,83 @@ async function handlePlatform(req, res, url) {
     return send(200, { room, invite, expiresIn: INVITE_TTL_SEC });
   }
 
+  // ---- 组织架构目录(「邀请他人」弹窗的数据源) ----
+  //   GET /api/platform/org-directory -> 200 {depts, users}
+  // 身份与其它平台端点同源(platformActor); 目录字段刻意取最小集(账号/昵称/工号/部门),
+  // 与门户 /system/user/simpleList 的匿名口径同级, 不含手机号/邮箱等联系方式。
+  if (p === "/api/platform/org-directory" && method === "GET") {
+    if (!needActor()) return;
+    return replyUpstream(send, await fetchPortalDirectory());
+  }
+
+  // ---- 邀请 -> 站内通知(铃铛) ----
+  //   POST /api/platform/rooms/:room/invite-notify  body {recipients:[{name, employeeId}]}
+  //     -> 200 {sent, room, invite, expiresIn}
+  // 权限与「生成邀请链接」完全同源(vis=full / 全新房)。入会链接由**本服务现签现拼**:
+  // 前端只提交收件人, host 取 MEETING_PUBLIC_URL 而非请求体 —— 通知会显示在收件人的
+  // 铃铛里, 接受前端任意 URL 等于开了"往同事收件箱塞钓鱼链接"的口子。
+  // 写入走 gateway 的 Meet_Notification(与授权动态同一张表), 门户铃铛按 personMatch
+  // (工号优先、姓名兜底)只看得到自己的那几行。
+  if (p.startsWith("/api/platform/rooms/") && p.endsWith("/invite-notify") && method === "POST") {
+    if (!needActor()) return;
+    const room = decodeURIComponent(p.slice("/api/platform/rooms/".length, -"/invite-notify".length))
+      .replace(/[^\w.\-]/g, "")
+      .slice(0, 128);
+    if (!room) return send(400, { error: "room is required" });
+    const body = await readPlatformBody(req, send);
+    if (body === null) return;
+    const seen = new Set();
+    const recipients = (Array.isArray(body?.recipients) ? body.recipients : [])
+      .map((r) => ({
+        name: String(r?.name ?? "").trim().slice(0, 128),
+        employeeId: String(r?.employeeId ?? "").trim().slice(0, 64),
+      }))
+      .filter((r) => r.name && !seen.has(r.employeeId || r.name) && seen.add(r.employeeId || r.name))
+      .slice(0, 50); // 与批次写入上限同量级: 邀请是一次一个人点出来的, 50 已远超正常用法
+    if (!recipients.length) return send(400, { error: "recipients is required" });
+    if (!MEETING_PUBLIC_URL) {
+      return send(503, { error: "会议公网地址未配置(MEETING_PUBLIC_URL), 邀请通知功能不可用" });
+    }
+    const acc = await roomAccessOf(room, actor);
+    if (acc.state !== "ok") {
+      return send(503, { error: "暂时无法校验会议归属, 请稍后重试" });
+    }
+    const a = acc.access ?? {};
+    if (a.found && a.vis !== "full") {
+      return send(403, { error: "仅该会议的参会成员可以发送邀请" });
+    }
+    // 通知标题尽量带会议标题: 房间号是 SL-xxx 的才去台账反查, 手动房名直接用房名。
+    // 查不到(未建档/非平台会)不挡发送 —— 标题只是展示口径。
+    let title = room;
+    if (/^SL-/i.test(room)) {
+      try {
+        const d = await gwPlatform(`/minute/${encodeURIComponent(room)}?${platformQs(actor, sp, {}).toString()}`, { timeout: 6000 });
+        const t = String(d.data?.title ?? "").trim();
+        if (isOk(d.status) && t) title = t.slice(0, 256);
+      } catch { /* 标题拿不到就用房间号, 不影响发送 */ }
+    }
+    const invite = issueInvite(room, actor.viewer);
+    const joinUrl = `${MEETING_PUBLIC_URL}/meeting?${new URLSearchParams({ room, invite })}`;
+    const w = await gwPlatform("/notifications", {
+      method: "POST",
+      body: {
+        rows: recipients.map((rcpt) => ({
+          recipient: rcpt.name,
+          recipientEmployeeId: rcpt.employeeId || null,
+          type: "meeting_invited",
+          code: room,
+          title,
+          actor: actor.viewer,
+          detail: joinUrl,
+        })),
+      },
+      timeout: 8000,
+    });
+    if (!isOk(w.status)) return replyUpstream(send, w);
+    audit(req, { action: "invite.notify", room, actor: actor.viewer, actorKnown: true, detail: `站内邀请 ${recipients.length} 人` });
+    return send(200, { sent: Number(w.data?.inserted ?? 0), room, invite, expiresIn: INVITE_TTL_SEC });
+  }
+
   // 「加入会议」输编号: 服务端把 编号 -> 房间 这一步吃掉, 并且只有本来就能进的人才换得出票。
   // 换不出票时的话术刻意分两种: 涉密(none)与不存在同形(不确认存在), 普通会(meta)才提示去要链接。
   if (p.match(/^\/api\/platform\/minutes\/[^/]+\/join-ticket$/) && method === "POST") {
@@ -5906,6 +6027,18 @@ async function handlePlatform(req, res, url) {
       method: "POST",
       body: { viewer: actor.viewer, viewerEmployeeId: actor.employeeId || undefined },
     });
+    return replyUpstream(send, r);
+  }
+  // DELETE: 删除自己收件箱里的单条通知。收件人判定在 gateway 侧按验签身份走
+  // personMatch, 删别人的 id 只会得到 {deleted:false}; 指标标签并进 other,
+  // 与其它带 :id 的平台路由同一口径(见 ENDPOINT_OF 的注释)。
+  const notifDeleteMatch = p.match(/^\/api\/platform\/notifications\/(\d+)$/);
+  if (notifDeleteMatch && method === "DELETE") {
+    if (!needActor()) return;
+    const r = await gwPlatform(
+      `/notifications/${notifDeleteMatch[1]}?${platformQs(actor, sp, {}).toString()}`,
+      { method: "DELETE", timeout: 8000 }
+    );
     return replyUpstream(send, r);
   }
 

@@ -24,6 +24,7 @@ import DeviceSettings from "./DeviceSettings.jsx";
 import RecordingPanel from "./RecordingPanel.jsx";
 import TourModal from "./TourModal.jsx";
 import ConfirmDialog from "./ConfirmDialog.jsx";
+import InviteDialog from "./InviteDialog.jsx";
 import Markdown from "./Markdown.jsx";
 import { QaComposer, QaWelcome } from "./QaShared.jsx";
 import useRecording from "./useRecording.js";
@@ -129,6 +130,11 @@ const CAP_NO_TEXT_MS = 20000;
 const CAP_LEVEL_SILENT = 0.0035;
 const CAP_LEVEL_QUIET = 0.020;
 const CAP_PCT = (v) => `${Math.round(v * 1000) / 10}%`;
+// 转写开启但麦克风静音时的提示(模块级常量: 文案相同就保持原引用, 2s 一跳的检查不重渲染)
+const CAP_MUTED_NOTICE = {
+  level: "warn",
+  text: "AI 转写已开启，但麦克风处于静音状态 —— 点按左下角「静音」解除静音后，你的发言才会被转写。",
+};
 
 // 稳定的空集合常量: 说话集合的 setter 都以"内容相同返回原引用"为重渲染防线,
 // 空态也必须共用同一引用(相关 effect 每 100ms~300ms 跑一次)
@@ -299,6 +305,12 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
   // 与「离开会议」的区别: 后者只是本端退出, 其余人还要等 15s 宽限才判定会议结束。
   const [endAllOpen, setEndAllOpen] = useState(false);
   const [endingAll, setEndingAll] = useState(false);
+  // 「邀请他人」弹窗: 站内通知(组织架构选人) + 复制链接两页签; 顶栏/⋯菜单/参会者面板共用
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const openInvite = useCallback(() => {
+    setMoreOpen(false);
+    setInviteOpen(true);
+  }, []);
   const confirmEndAll = useCallback(async () => {
     setEndingAll(true);
     try {
@@ -1340,7 +1352,14 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
       ) {
         inputLevelRef.current = { peak: 0, lastAt: 0 };
         lastSelfFinalRef.current = now; // 恢复采集后重新计时, 不拿旧时刻立刻报错
-        setCapNotice((prev) => (prev ? null : prev));
+        // 转写开着但麦克风静音, 是"开了转写却没字幕"里最容易被误读成"系统坏了"的一种。
+        // 静音时不推流是刻意设计(静音者不应产出转写), 但得把原因说出来 —— 不替用户
+        // 解除静音: 静音是隐私状态, 只提示、不越权。
+        if (aiOnRef.current && muted) {
+          setCapNotice((prev) => (prev?.text === CAP_MUTED_NOTICE.text ? prev : CAP_MUTED_NOTICE));
+        } else {
+          setCapNotice((prev) => (prev ? null : prev));
+        }
         return;
       }
       if (now - lastSelfFinalRef.current < CAP_NO_TEXT_MS) return;
@@ -1661,9 +1680,9 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
       historyLenRef.current = segs.length;
       if (data?.meeting?.startedAt) {
         setCurrentMeeting((prev) =>
-          prev?.id === data.meeting.id && prev?.startedAt === data.meeting.startedAt
+          prev?.id === data.meeting.id && prev?.startedAt === data.meeting.startedAt && prev?.title === data.meeting.title
             ? prev
-            : { id: data.meeting.id ?? null, status: data.meeting.status ?? null, startedAt: data.meeting.startedAt }
+            : { id: data.meeting.id ?? null, status: data.meeting.status ?? null, startedAt: data.meeting.startedAt, title: data.meeting.title ?? null }
         );
         // 同步"当前场次 id": roomMeetingId 是入会时 room-state 返回的一次性快照,
         // 可能因换场/重连而过时(指向 0 条的空场次, 症状: 字幕有内容但总结"暂无转写")。
@@ -2134,7 +2153,9 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
         <img className="brand" src={silanLogo} alt="SiLan" title="SiLan" />
         <div className="center">
           <span className="pill">
-            <span className="room-name">{roomName}</span>
+            <span className="room-name" title={currentMeeting?.title ? `房间号: ${roomName}` : undefined}>
+              {currentMeeting?.title || roomName}
+            </span>
             {hostIdentity && (
               <span className="host-badge" title={`主持人: ${hostIdentity}`}>👑 {hostIdentity === identity ? "我" : hostIdentity}</span>
             )}
@@ -2213,7 +2234,7 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
             <span className="rec-pill-dot" />
             {recording.active ? fmtClock(recording.elapsedMs) : "录制"}
           </button>
-          <button className="icon-btn" data-tour="invite" title="邀请他人" onClick={invite}><InviteIcon /></button>
+          <button className="icon-btn" data-tour="invite" title="邀请他人" onClick={openInvite}><InviteIcon /></button>
           <button className="icon-btn tour-btn" data-tour="tour-replay" title="功能引导（首次进入自动播放）" onClick={openTour}>?</button>
         </div>
       </header>
@@ -2315,7 +2336,7 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
           {/* 未读徽标: 与聊天同口径 —— 有新 final 字幕且字幕面板未打开时显示未读数,
               红色; 点开字幕面板即清零。原先显示的是"已确认条数"(总数)且为绿色,
               既不是未读、看过也不消失, 与「看过即清」的语义不符。 */}
-          {captionUnread > 0 && panel !== "caption" && <span className="dot">{captionUnread > 9 ? "9+" : captionUnread}</span>}
+          {captionUnread > 0 && panel !== "caption" && <span className="dot">{captionUnread > 99 ? "99+" : captionUnread}</span>}
         </Tb>
         <Tb title={`切换布局 (L)`} label="布局" onClick={() => setLayout((l) => (l === "speaker" ? "gallery" : "speaker"))}>
           <LayoutIcon />
@@ -2326,7 +2347,7 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
           </Tb>
           {moreOpen && (
             <div className="more-menu">
-              <button className="menu-row" onClick={invite}><InviteIcon size={17} /> 邀请他人</button>
+              <button className="menu-row" onClick={openInvite}><InviteIcon size={17} /> 邀请他人</button>
               {/* 设备设置走麦克风旁的齿轮、视图切换走工具栏「布局」，这里不再重复入口 */}
               <button className="menu-row" onClick={toggleFullscreen}><FullIcon size={17} /> {isFull ? "退出全屏" : "进入全屏"}</button>
               {/* 「结束全员会议」只在真的有其他人时出现: 独自开会时"全员"就是自己,
@@ -2357,6 +2378,17 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
           </Tb>
         </div>
       </nav>
+
+      {/* 「邀请他人」弹窗: 站内通知(选人) + 复制链接两页签; invite 回调即原有
+          "签凭证 -> 同步地址栏 -> 复制剪贴板"的完整链路, 弹窗只换了个入口 */}
+      {inviteOpen && (
+        <InviteDialog
+          room={roomName}
+          showState={showState}
+          invite={invite}
+          onClose={() => setInviteOpen(false)}
+        />
+      )}
 
       {/* 主持人结束全员会议: 二次确认 */}
       {endAllOpen && (
@@ -2428,7 +2460,7 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
           <div className="side-head">
             <div className="tabs">
               <button className={`tab ${panel === "caption" ? "active" : ""}`} onClick={() => togglePanel("caption")}>
-                字幕{captionUnread > 0 && panel !== "caption" ? <span className="tab-badge">{captionUnread > 9 ? "9+" : captionUnread}</span> : null}
+                字幕{captionUnread > 0 && panel !== "caption" ? <span className="tab-badge">{captionUnread > 99 ? "99+" : captionUnread}</span> : null}
               </button>
               <button className={`tab ${panel === "qa" ? "active" : ""}`} data-tour="tab-qa" onClick={() => togglePanel("qa")}>
                 问答{qaUnread > 0 && panel !== "qa" ? <span className="tab-badge">{qaUnread > 9 ? "9+" : qaUnread}</span> : null}

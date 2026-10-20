@@ -187,7 +187,13 @@ input:focus { border-color: var(--accent); }
   display: flex; align-items: center; gap: 7px;
   white-space: nowrap;
 }
-.pill .room-name { font-weight: 700; }
+.pill .room-name {
+  font-weight: 700;
+  /* 顶栏中列是绝对定位, 标题过长会横向溢出 -> 截断省号, 完整名悬停可见 */
+  max-width: 42vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .pill .clock { font-variant-numeric: tabular-nums; color: #d7dade; }
 .pill.state { color: var(--warn); }
 .topbar .right { margin-left: auto; display: flex; align-items: center; gap: 8px; }
@@ -384,6 +390,18 @@ input:focus { border-color: var(--accent); }
   grid-auto-rows: max-content;
   align-content: center;
   flex: 1;
+}
+/* 瓦片按列宽 + 16:9 生长, 人少 + 窗口宽时高度会顶破视口(说话描边环跟着出屏,
+   看起来"框超出屏幕")。用可视区高度反推宽度上限: 100vh - .stage.gallery 上下 padding(64+100),
+   单行画廊于是永远完整可见; 超限的瓦片在格内居中, 不再贴边拉伸。 */
+.stage.gallery .tile {
+  max-width: calc((100vh - 164px) * 16 / 9);
+  justify-self: center;
+}
+/* 多行溢出走滚动时, 纯 center 会把顶部内容推进"滚不到"的区域; safe center 在
+   放得下时仍居中、放不下时退回 start。不认 safe 的旧浏览器丢弃本行, 回退到 center。 */
+.stage.gallery .grid {
+  align-content: safe center;
 }
 
 /* 视频瓦片 */
@@ -1708,6 +1726,79 @@ kbd {
   border-top: 1px solid var(--border);
 }
 .confirm-actions button { padding: 7px 16px; font-size: 13.5px; }
+
+/* 「邀请他人」弹窗: 组织架构选人 + 复制链接双页签 */
+.inv-modal { width: 700px; max-width: calc(100vw - 32px); }
+.inv-modal .modal-head { padding-bottom: 10px; }
+.inv-close {
+  background: none; border: none; color: var(--muted);
+  font-size: 18px; line-height: 1; cursor: pointer; padding: 2px 6px;
+}
+.inv-close:hover { color: var(--fg); }
+.inv-tabs {
+  display: flex; gap: 2px; padding: 0 16px;
+  border-bottom: 1px solid var(--border);
+}
+.inv-tabs button {
+  background: none; border: none; cursor: pointer;
+  color: var(--muted); font-size: 13.5px; padding: 8px 14px;
+  border-bottom: 2px solid transparent;
+}
+.inv-tabs button.on { color: var(--fg); font-weight: 600; border-bottom-color: var(--accent); }
+.inv-cols { display: grid; grid-template-columns: 220px 1fr; gap: 12px; padding: 12px 16px 4px; }
+.inv-pane {
+  display: flex; flex-direction: column; gap: 6px; min-height: 0;
+  max-height: 340px;
+}
+.inv-col-title { font-size: 12px; color: var(--muted); font-weight: 600; flex: none; }
+.inv-scroll { overflow: auto; min-height: 0; flex: 1; border: 1px solid var(--border); border-radius: 8px; padding: 4px; background: var(--panel-2); }
+.inv-dept-row { display: flex; align-items: center; border-radius: 6px; }
+.inv-dept-row.on { background: rgba(0, 164, 224, .14); }
+.inv-dept-row:hover { background: rgba(255, 255, 255, .05); }
+.inv-caret {
+  flex: none; width: 18px; height: 18px;
+  background: none; border: none; color: var(--muted); cursor: pointer;
+  font-size: 10px; line-height: 1;
+}
+.inv-dept-name {
+  flex: 1; text-align: left; background: none; border: none; cursor: pointer;
+  color: var(--fg); font-size: 13px; padding: 4px 6px 4px 2px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.inv-search {
+  flex: none; padding: 6px 10px; font-size: 13px;
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; color: var(--fg);
+}
+.inv-user-row {
+  display: flex; align-items: center; gap: 8px;
+  padding: 5px 8px; border-radius: 6px; cursor: pointer; font-size: 13px;
+}
+.inv-user-row:hover { background: rgba(255, 255, 255, .05); }
+.inv-user-row.on { background: rgba(0, 164, 224, .12); }
+.inv-user-name { flex: none; }
+.inv-user-dept { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.inv-user-row input[type="checkbox"] { accent-color: var(--accent); flex: none; }
+.inv-all {
+  flex: none; background: none; border: 1px solid var(--border); border-radius: 8px;
+  color: var(--fg); font-size: 12.5px; padding: 5px 10px; cursor: pointer;
+}
+.inv-all:hover { border-color: var(--accent); color: var(--accent); }
+.inv-picked {
+  display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+  padding: 8px 16px 4px; min-height: 34px;
+}
+.inv-chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: 999px;
+  font-size: 12.5px; padding: 3px 10px;
+}
+.inv-chip button { background: none; border: none; color: var(--muted); cursor: pointer; font-size: 13px; line-height: 1; padding: 0 1px; }
+.inv-chip button:hover { color: #ff6b6f; }
+.inv-picked-hint { color: var(--muted); font-size: 12.5px; }
+.inv-tip { padding: 16px; font-size: 13px; color: var(--muted); display: flex; gap: 10px; align-items: center; }
+.inv-tip.inv-err { color: #ff8589; }
+.inv-link p { margin: 4px 0 0; font-size: 13.5px; color: #d7dade; line-height: 1.6; }
+.inv-link-btn { margin-top: 12px; }
 
 /* 「更多」菜单里的危险操作(结束全员会议) */
 .menu-row.danger-row { color: #ff6b6f; }

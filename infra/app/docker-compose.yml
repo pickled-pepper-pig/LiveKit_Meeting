@@ -117,6 +117,10 @@ services:
       # 由 infra/livekit/.env 里的值决定客户端实际连哪儿 —— 见 .env.example 注释。
       LIVEKIT_URL: ${LIVEKIT_PUBLIC_URL:-}
       LIVEKIT_INSECURE_URL: ${LIVEKIT_INSECURE_URL:-}
+      # 邀请他人的站内通知: 门户组织架构目录 + 会议公网来源(拼入会链接用)。
+      # 任一留空 = 对应功能 503(fail-closed), 说明见 backend/token-service/.env.example。
+      PORTAL_DIRECTORY_URL: ${PORTAL_DIRECTORY_URL:-}
+      MEETING_PUBLIC_URL: ${MEETING_PUBLIC_URL:-}
     ports:
       # 只绑回环: 浏览器一律经 plain-frontend 同源代理访问，18890 不需要对局域网开放。
       # 留端口映射是给本机的 curl/scripts/status.sh 用。
@@ -228,6 +232,10 @@ services:
       DB_USER: ${DB_USER:-sa}
       DB_PASSWORD: ${DB_PASSWORD:-YourStrong@Passw0rd}
       DB_TABLE_PREFIX: ${DB_TABLE_PREFIX:-}
+      # 对账开关: 多套 egress-ctl 共库(本机 dev 经 db-relay 连真库)时, 本机这侧必须
+      # 置 0 —— 对账只认本实例的 LiveKit, 会把生产机在录的行误判成 failed。见
+      # backend/egress-ctl/.env.example 同名变量的注释。
+      RECONCILE_ENABLED: ${RECONCILE_ENABLED:-1}
       DB_ENCRYPT: ${DB_ENCRYPT:-false}
       DB_TRUST_SERVER_CERTIFICATE: ${DB_TRUST_SERVER_CERTIFICATE:-true}
       S3_ENDPOINT: ${S3_ENDPOINT:-http://host.docker.internal:18900}

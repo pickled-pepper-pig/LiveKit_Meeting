@@ -212,6 +212,11 @@ function AttendeeCell({ row }) {
  *
  * 「有没有录音」问两个证据里任一个: audioSec 是历来的口径, recCount 是后加的 —— 只认后者
  * 会在"前端已上新包、gateway 还是旧版"那段时间里把每一行都说成"无录音"。
+ *
+ * audioSec 的口径(2026-10-20 起)是各录音**时段与会议墙钟求交后的并集净时长**:
+ * 并行录制的多路同一时刻只计一次、散会后才停的录制尾巴不计入, 所以这个数不会超过
+ * 「时长」列的会议墙钟。此前是各段 DurationMs 直加, SL-20261020-73812eec 那场
+ * 47 分钟的会因卡滞 egress 双轨录制, 显示过 86:16。
  */
 function AudioCell({ row }) {
   if (row.vis === "meta") {
@@ -227,7 +232,7 @@ function AudioCell({ row }) {
   let main;
   if (audioSec) {
     main = (
-      <span className="pill" title={`混音录音累计 ${fmtDur(audioSec)}`}>
+      <span className="pill" title={`会内录音覆盖(并行段去重) ${fmtDur(audioSec)}`}>
         <Icon name="audio" />{fmtDur(audioSec)}
       </span>
     );

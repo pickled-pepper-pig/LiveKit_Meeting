@@ -1630,6 +1630,8 @@ const httpServer = createServer(async (req, res) => {
   //          -> 200 {items[],unseen}   unseen = 返回行里 SeenAt IS NULL 的条数
   //   POST /notifications/seen  body {viewer, viewerEmployeeId}
   //          -> 200 {ok,seen}          seen = 本次打上已读的行数
+  //   DELETE /notifications/:id?viewer=&viewerEmployeeId=
+  //          -> 200 {ok,deleted}       deleted=false = 不是自己的/本来就不在(幂等)
   // 与 access-requests 的可看范围不同: 通知**只能看自己的**, viewer/employeeId 由
   // token-service 从验签身份带来, 这里不再有管理员统管全量的分支 —— 收件箱是
   // 个人的, 管理员也没有翻别人收件箱的诉求。
@@ -1640,6 +1642,14 @@ const httpServer = createServer(async (req, res) => {
       limit: qpInt(url, "limit", 20, { max: 50 }),
     }));
   }
+  const notifDelMatch = url.pathname.match(/^\/notifications\/(\d+)$/);
+  if (notifDelMatch && req.method === "DELETE") {
+    return reply(await transcriptStore.deleteNotification({
+      id: Number(notifDelMatch[1]),
+      viewer: qpStr(url, "viewer", 128),
+      viewerEmployeeId: qpStr(url, "viewerEmployeeId", 64),
+    }));
+  }
   if (url.pathname === "/notifications/seen" && req.method === "POST") {
     const body = await readBody();
     if (!body) return;
@@ -1647,6 +1657,13 @@ const httpServer = createServer(async (req, res) => {
       viewer: qpStr(url, "viewer", 128) || body.viewer,
       viewerEmployeeId: qpStr(url, "viewerEmployeeId", 64) || body.viewerEmployeeId,
     }));
+  }
+  // 写入口(会议邀请等业务事件): 调用方只有 token-service(内网直连, 无独立鉴权, 与
+  // gwPlatform 同一信任模型)。rows 的字段口径与列宽见 sqlServerStore.createNotifications。
+  if (url.pathname === "/notifications" && req.method === "POST") {
+    const body = await readBody();
+    if (!body) return;
+    return reply(await transcriptStore.createNotifications(Array.isArray(body.rows) ? body.rows : []));
   }
 
   // ---- 9. 附件(只存元数据, 文件本体在 MinIO) ----

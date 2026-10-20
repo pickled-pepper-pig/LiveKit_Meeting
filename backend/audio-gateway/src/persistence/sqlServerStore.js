@@ -672,10 +672,10 @@ INSERT INTO @rows
             AND (@q    IS NULL OR r.RoomName LIKE @q)
           GROUP BY r.RoomName) o;
 
--- 1) 筛选后的总行数(分页器用)
+      -- 1) 筛选后的总行数(分页器用)
 SELECT COUNT(*) AS Total FROM @rows;
 
--- 2) 当页行 + 派生计数
+      -- 2) 当页行 + 派生计数
 SELECT r.Kind, r.MeetingId, r.RoomName, r.Title, r.Host, r.Status, r.StartedAt, r.EndedAt, r.RowKey,
        -- 「这一行是不是我主持的」: 历史页据此决定要不要画多选删除框。它是**权限提示**而非
        -- 闸门(闸门在 deleteMeetings 的 SQL 里), 但必须与网关里那几条同源: 前端自己拿
@@ -919,7 +919,7 @@ INSERT INTO @rows
 // 名单列(midExpr)单独给: 列表上"未建档的行"没有 MinuteId, 名单人数必须按 r.MinuteId
 // (NULL -> 0)算, 详情则按 mn.Id 算。两边写成一份表达式, 才不会各错一半。
 //
-// 一场纪要"名下的录音"—— audioSec(累计秒)与 recCount(段数)共用的**唯一一份**归属谓词。
+// 一场纪要"名下的录音"—— audioSec(净秒数)与 recCount(段数)共用的**唯一一份**归属谓词。
 // 做成片段而不是两处各抄一遍子查询, 是因为这两个数会在同一个单元格里并存
 // (「分 3 段录制 · 覆盖会议 62%」): 口径一旦漂开, 症状就是"时长 0 却有 3 段"或
 // "3 段但累计 90 分钟"这种前端无法自证的矛盾行 —— 它只能挑一个信, 而挑哪个都错。
@@ -946,7 +946,36 @@ const minuteDerivedCols = (pfx, a, midExpr, mtgExpr = `${a}.Id`) => {
          WHERE s.MeetingId = ${mtgExpr})                                    AS SpeakerCount,
        (SELECT COUNT(*) FROM dbo.${pfx}MeetingQa q
          WHERE q.MeetingId = ${mtgExpr})                                    AS QaCount,
-       (SELECT ISNULL(SUM(x.DurationMs), 0) / 1000${rec})                   AS AudioSec,
+       -- AudioSec = 名下 completed 录音与会议墙钟相交部分的**并集净时长**(秒):
+      -- 1) 并行去重 —— 同一时刻多路录制只计一次。过去是 SUM(DurationMs) 直加,
+--    2026-10-20 SL-20261020-73812eec 那场 47 分钟的会因卡滞 egress 未被叫停
+--    双轨录了 39 分钟, 列表显示 86:16(> 墙钟), 才改成本口径。
+      -- 2) 墙钟截断 —— 段区间先与 [StartedAt, EndedAt(进行中 +24h 兜底)] 求交再取
+--    并集, 散会后又拖了一段才停的录制尾巴不计入, 保证本列 <= 「时长」列。
+--    (RecCount 不截断: 段数是资产件数, 详情页逐段清单要与它对得上。)
+      -- 区间终点取 StartedAt+DurationMs(资产口径)而非 EndedAt: 后者会把 egress 启停
+      -- 开销也计进去。毫秒求和、最后再 /1000, 避免逐段截断的累计误差。
+      -- 扫描线法: 各段按 (StartedAt,Id) 排序, 第 i 段的净贡献 = e - max(s, 前序段最大
+-- 结束点)。MAX(... 1 PRECEDING) 窗口给出前序段最大结束点(首行窗口为空 -> NULL,
+      -- 落回自身 s, 即整段计入); 完全被前序段覆盖的段贡献 0。
+      (SELECT ISNULL(SUM(DATEDIFF(millisecond, u.cs, u.e)) / 1000, 0)
+         FROM (SELECT CASE WHEN t.s > t.pe THEN t.s ELSE t.pe END AS cs, t.e
+                 FROM (SELECT w.s, w.e,
+                              ISNULL(MAX(w.e) OVER (ORDER BY w.s, w.id
+                                       ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),
+                                     w.s) AS pe
+                         FROM (SELECT CASE WHEN v.e0 > ISNULL(${a}.EndedAt, DATEADD(hour, 24, ${a}.StartedAt))
+                                           THEN ISNULL(${a}.EndedAt, DATEADD(hour, 24, ${a}.StartedAt))
+                                           ELSE v.e0 END AS e,
+                                      v.id,
+                                      CASE WHEN v.s0 < ${a}.StartedAt
+                                           THEN ${a}.StartedAt ELSE v.s0 END AS s
+                                FROM (SELECT x.StartedAt AS s0, x.Id AS id,
+                                             ISNULL(DATEADD(second, x.DurationMs / 1000,
+                                                   DATEADD(millisecond, x.DurationMs % 1000, x.StartedAt)),
+                                                   ISNULL(x.EndedAt, x.StartedAt)) AS e0
+                                       ${rec}) v) w) t) u
+        WHERE u.e > u.cs)                                                   AS AudioSec,
        (SELECT COUNT(*)${rec})                                              AS RecCount,
        (SELECT COUNT(*) FROM dbo.${pfx}MinuteAttendee ta
          WHERE ta.MinuteId = ${midExpr})                                    AS AttendeeCount`;
@@ -4436,6 +4465,37 @@ export class SqlServerTranscriptStore {
     }, null);
   }
 
+  /**
+   * 批量写入个人通知（会议邀请等新事件的统一入口；授权通过/撤销两处是就地 INSERT..SELECT
+   * 的历史实现，语义相同：动作成功后的旁路写，失败由调用方 warn 掉不影响主流程）。
+   * rows: [{recipient, recipientEmployeeId, type, code, title, actor, detail}]
+   */
+  async createNotifications(rows) {
+    const list = (Array.isArray(rows) ? rows : []).filter(Boolean).slice(0, 100);
+    if (!list.length) return { ok: true, inserted: 0 };
+    return this._run(async (pool) => {
+      const req = pool.request();
+      const values = list
+        .map((row, i) => {
+          // 列宽与 ensureSchema 的 Notification DDL 一致, 超长截断而不是让整批失败
+          req.input(`r${i}`, sql.NVarChar(128), clip(row.recipient, 128) || "");
+          req.input(`e${i}`, sql.NVarChar(64), clip(row.recipientEmployeeId, 64) || null);
+          req.input(`t${i}`, sql.NVarChar(32), clip(row.type, 32) || "");
+          req.input(`c${i}`, sql.NVarChar(64), clip(row.code, 64) || null);
+          req.input(`ti${i}`, sql.NVarChar(256), clip(row.title, 256) || null);
+          req.input(`a${i}`, sql.NVarChar(128), clip(row.actor, 128) || null);
+          req.input(`d${i}`, sql.NVarChar(500), clip(row.detail, 500) || null);
+          return `(@r${i}, @e${i}, @t${i}, @c${i}, @ti${i}, @a${i}, @d${i})`;
+        })
+        .join(", ");
+      const r = await req.query(`
+        INSERT INTO dbo.${this._tbl('Notification')}
+              (Recipient, RecipientEmployeeId, Type, Code, Title, Actor, Detail)
+         VALUES ${values};`);
+      return { ok: true, inserted: r.rowsAffected?.[0] ?? 0 };
+    }, null);
+  }
+
   /** 已读回执:把某人**全部**未读通知打上时间戳(铃铛面板打开即调, 逐条点太苛) */
   async seenNotifications({ viewer, viewerEmployeeId } = {}) {
     const who = clip(viewer, 128);
@@ -4453,6 +4513,32 @@ export class SqlServerTranscriptStore {
            WHERE SeenAt IS NULL
              AND ${personMatch("Recipient", "RecipientEmployeeId", "@who", "@emp")};`);
       return { ok: true, seen: r.recordset?.length ?? 0 };
+    }, null);
+  }
+
+  /**
+   * 删除收件箱里的单条通知(消息中心的删除钮)。与 list/seen 同一口径: 只认收件人本人,
+   * id 是别人的或本来就不存在都算 deleted=false —— 收件箱是个人地盘, 删别人的不行,
+   * 幂等重放(连点两次删除)也不该报错。
+   */
+  async deleteNotification({ id, viewer, viewerEmployeeId } = {}) {
+    const nid = Number(id);
+    if (!Number.isInteger(nid) || nid <= 0) return { ok: true, deleted: false };
+    const who = clip(viewer, 128);
+    const emp = clip(viewerEmployeeId, 64);
+    if (!who && !emp) return { ok: true, deleted: false };
+    return this._run(async (pool) => {
+      const r = await pool
+        .request()
+        .input("id", sql.BigInt, nid)
+        .input("who", sql.NVarChar(128), who ?? "")
+        .input("emp", sql.NVarChar(64), emp ?? "")
+        .query(`
+          DELETE FROM dbo.${this._tbl('Notification')}
+           OUTPUT deleted.Id
+           WHERE Id = @id
+             AND ${personMatch("Recipient", "RecipientEmployeeId", "@who", "@emp")};`);
+      return { ok: true, deleted: (r.recordset?.length ?? 0) > 0 };
     }, null);
   }
 
