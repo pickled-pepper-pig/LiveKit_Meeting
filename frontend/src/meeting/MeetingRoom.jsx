@@ -376,9 +376,22 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
       setAiTranscribe(next);
       const linkA = linkARef.current;
       const pub = audioPubRef.current;
+      if (next) {
+        // 开启转写 = 一次自愈时机: 重置静默自愈预算, 让看门狗重新有弹药
+        // (此前预算耗尽后轨道再死就永久静默, 用户唯一的自救手段就是关开一次开关)
+        silentSelfHealRef.current.attempts = 0;
+        silentSelfHealRef.current.lastAt = 0;
+      }
       if (linkA) {
         if (next) {
-          if (!pub?.track?.isMuted) await linkA.start().catch((e) => console.error("[linkA] start failed", e));
+          if (!pub?.track?.isMuted) {
+            await linkA.start().catch((e) => {
+              console.error("[linkA] start failed", e);
+              // 失败必须可见: 此前只进 console, UI 仍显示"已开启", 用户对着没字幕的
+              // 开关干等。提示里给出动作 —— 再关开一次会触发链路A 的自愈重建。
+              showState("语音转写开启失败，请重试一次或刷新页面", 4000);
+            });
+          }
         } else {
           // 关闭转写只停 WS 推流, 采集图保留 —— 本端"正在说话"的描边还要靠它取电平
           linkA.stopTranscribe();

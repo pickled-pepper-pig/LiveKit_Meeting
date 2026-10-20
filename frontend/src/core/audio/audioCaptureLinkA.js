@@ -85,6 +85,11 @@ export class AudioCaptureLinkA {
     this._starting = null;
     // 进行中的 WS 推流建立 promise: 并发重入时复用(见 start())
     this._startingWs = null;
+    // 采图层坏死自愈: start() 后 1.5s 内没收到任何电平回调 => AudioContext/worklet 已死
+    // (典型: 蓝牙切换/系统休眠把 context 打成 suspended, resume 失败), 整图重建最多 2 次,
+    // 仍无电平则上报 "down" 让 UI 可见。收到任何电平回调即归零。
+    this._noAudioTimer = null;
+    this._rebuildTries = 0;
     // 上一次采集设置快照: 内容未变则不重复日志/上报(频繁静音切换会刷屏)
     this._lastSettingsSig = null;
     this._seq = 0;
@@ -160,7 +165,9 @@ export class AudioCaptureLinkA {
    * 结果第一条的 Promise 永久挂起、_transcribing 却已被置位。
    */
   async start() {
-    await this.startCapture();
+    // 开转写 = 一次自愈时机: 采图层若已被系统挂起/弄死(偶现失效的头号来头),
+    // 这里原地 resume 或整套重建, 而不是让 _running 短路后推一路永远没数据的 WS
+    await this._ensureCaptureLive();
     if (this._transcribing) return;
     if (this._startingWs) return this._startingWs;
     const wsGen = this._wsGen;
@@ -179,6 +186,56 @@ export class AudioCaptureLinkA {
       // 只清自己: 期间可能发生 stopTranscribe()+start(), 不能抹掉新一轮的 Promise
       if (this._startingWs === starting) this._startingWs = null;
     }
+    // 推流就位后布防: 若采图层实际已死(状态位却都对), 1.5s 内必无电平回调
+    this._armNoAudioGuard();
+  }
+
+  /**
+   * 确保采集图真的在跑。_running 只是状态位: AudioContext 被系统挂起(蓝牙切换/休眠唤醒/
+   * 切后台回收)后它仍是 true, 而 worklet 的 process() 已经不执行 —— 电平和 PCM 双双消失,
+   * 且全零看门狗也靠电平回调驱动, 同样失灵。这里按伤势分级处理:
+   *   running                 -> 直接返回(绝大多数调用的快路径)
+   *   suspended               -> 原地 resume, 成了就不折腾
+   *   其他(死透/未建/救不活)  -> 整套拆掉重建
+   */
+  async _ensureCaptureLive() {
+    if (this._starting) await this._starting.catch(() => {}); // 与 replaceTrack 同法的并发防御
+    if (this._running && this._ctx?.state === "running") return;
+    if (this._running && this._ctx?.state === "suspended") {
+      await this._ctx.resume().catch(() => {});
+      if (this._ctx?.state === "running") {
+        console.log("[linkA] AudioContext resumed from suspended");
+        return;
+      }
+    }
+    console.warn(`[linkA] capture graph dead (ctx=${this._ctx?.state ?? "none"}, running=${this._running}), rebuilding`);
+    this.stop();
+    await this.startCapture();
+  }
+
+  /** 推流建立后布防"无电平"哨兵: 采图层死透时电平回调会整段消失, 而状态位一切如常 */
+  _armNoAudioGuard() {
+    clearTimeout(this._noAudioTimer);
+    // 已重建 2 次仍无任何电平: 采图层深度坏死, 不再循环重建, 上报 down 让 UI 可见
+    if (this._rebuildTries >= 2) {
+      this.onStatus("down");
+      return;
+    }
+    this._noAudioTimer = setTimeout(() => {
+      this._noAudioTimer = null;
+      if (!this._transcribing) return;
+      this._rebuildTries++;
+      console.warn(`[linkA] no level callback after start, rebuilding capture graph (try ${this._rebuildTries}/2)`);
+      this._rebuildAndRestart().catch((e) => console.warn("[linkA] rebuild failed", e?.message ?? e));
+    }, 1500);
+  }
+
+  /** 整套重建采集图并按原状态恢复推流(stop 会清掉 _transcribing, 需记下再恢复) */
+  async _rebuildAndRestart() {
+    const wasTranscribing = this._transcribing;
+    this.stop();
+    await this.startCapture();
+    if (wasTranscribing) await this.start();
   }
 
   /**
@@ -192,6 +249,8 @@ export class AudioCaptureLinkA {
       clearTimeout(this._reconnectTimer);
       this._reconnectTimer = null;
     }
+    clearTimeout(this._noAudioTimer);
+    this._noAudioTimer = null;
     this._reconnectAttempt = 0;
     this._node?.port.postMessage({ type: "mode", levelOnly: true });
     if (this._ws) {
@@ -406,12 +465,21 @@ export class AudioCaptureLinkA {
     });
     src.connect(this._node);
 
+    // 麦克风轨道被系统回收/设备拔出时会触发 ended —— 此刻采集图照常在跑, 只是采样对象
+    // 没了, 全零看门狗要 3s 后才间接猜到。显式监听走同一上报通道(onSilentTrack),
+    // 让上层立即重取轨道重绑。箭头函数保引用稳定: 同一轨道重复 addEventListener 会去重。
+    this.track.addEventListener("ended", this._handleTrackEnded);
+
     this._node.port.onmessage = (evt) => {
       const d = evt.data;
       if (!d) return;
       if (d.type === "pcm") {
         this._sendFrame(new Int16Array(d.data), d.sampleRate);
       } else if (d.type === "level") {
+        // 收到任何电平回调都证明采图层活着: 清掉无电平哨兵、归零重建计数
+        clearTimeout(this._noAudioTimer);
+        this._noAudioTimer = null;
+        this._rebuildTries = 0;
         // 直接透传(约 10Hz): 是否节流、如何展示由上层决定
         this.onInputLevel(d.rms);
         // 轨道"数字静默"看门狗: 采集图活着(否则收不到本回调)但输入连续多窗全为 0。
@@ -426,6 +494,12 @@ export class AudioCaptureLinkA {
     };
     this._logTrackSettings();
   }
+
+  /** track ended 事件(见 _startWorklet 里的挂载): 立即上报, 不等 3s 全零看门狗猜 */
+  _handleTrackEnded = () => {
+    console.warn("[linkA] mic track ended (device unplugged or reclaimed)");
+    this.onSilentTrack({ ...this.trackFacts(), ended: true });
+  };
 
   /**
    * 当前轨道与采集图的客观事实, 供排障与自救决策。
@@ -515,6 +589,8 @@ export class AudioCaptureLinkA {
       clearTimeout(this._reconnectTimer);
       this._reconnectTimer = null;
     }
+    clearTimeout(this._noAudioTimer);
+    this._noAudioTimer = null;
     this._reconnectAttempt = 0;
     if (this._node) {
       try {
