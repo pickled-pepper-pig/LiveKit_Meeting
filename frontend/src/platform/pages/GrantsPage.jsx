@@ -106,17 +106,17 @@ function GrantCard({ r, me, can, busy, upgradePending, onDecide, onWithdraw, onR
       <div className="g-side">
         {can ? (
           <>
-            <Button type="primary" size="small" disabled={!!busy} onClick={() => onDecide(r, "approved", "read")}>
-              <Icon name="check" />批为只读
-            </Button>
-            <Button
-              size="small"
-              disabled={!!busy}
-              title="除查阅外，还可修订正文、摘要与关键词（不含密级等档案设置）"
-              onClick={() => onDecide(r, "approved", "write")}
-            >
-              批为读写
-            </Button>
+            {/* 批准钮跟诉求走: 申请人要什么就批什么(蓝=主操作), 不再两颗并排让审批人猜。
+                真想改级别, 走撤销/重批的既有流程。 */}
+            {r.accessLevel === "write" ? (
+              <Button type="primary" size="small" disabled={!!busy} onClick={() => onDecide(r, "approved", "write")}>
+                <Icon name="check" />批为读写
+              </Button>
+            ) : (
+              <Button type="primary" size="small" disabled={!!busy} onClick={() => onDecide(r, "approved", "read")}>
+                <Icon name="check" />批为只读
+              </Button>
+            )}
             <Button size="small" danger disabled={!!busy} onClick={() => onDecide(r, "rejected")}>
               拒绝
             </Button>
