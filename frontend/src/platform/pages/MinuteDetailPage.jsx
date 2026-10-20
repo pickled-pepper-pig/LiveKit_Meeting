@@ -150,11 +150,11 @@ function meetingSpanSec(m, segments, originMs) {
  * 稿件内容 —— 密级、集团组织这类档案字段仍归主持人/管理员, 不然申请人会以为自己
  * 拿到了整篇档案的处置权。
  */
-function RequestAccessModal({ open, minute, onCancel, onDone }) {
+function RequestAccessModal({ open, minute, defaultLevel = "read", onCancel, onDone }) {
   const [reason, setReason] = useState("");
-  const [level, setLevel] = useState("read");
+  const [level, setLevel] = useState(defaultLevel);
   const [busy, setBusy] = useState(false);
-  useEffect(() => { if (open) { setReason(""); setLevel("read"); } }, [open]);
+  useEffect(() => { if (open) { setReason(""); setLevel(defaultLevel); } }, [open, defaultLevel]);
 
   const submit = async () => {
     setBusy(true);
@@ -170,7 +170,7 @@ function RequestAccessModal({ open, minute, onCancel, onDone }) {
   };
 
   return (
-    <Modal className="plf" open={open} title="申请查阅" width={520} onCancel={onCancel} footer={null}>
+    <Modal className="plf" open={open} title={defaultLevel === "write" ? "申请升级为读写" : "申请查阅"} width={520} onCancel={onCancel} footer={null}>
       <div className="fm" style={{ gridTemplateColumns: "1fr" }}>
         <div className="f full">
           <label>所需权限</label>
@@ -1853,6 +1853,7 @@ export default function MinuteDetailPage() {
   const [busy, setBusy] = useState(false);
   const [conflict, setConflict] = useState("");
   const [visBusy, setVisBusy] = useState(false);
+  const [upgradeAsk, setUpgradeAsk] = useState(false); // 只读被授权人的「申请读写」弹层
   const [regenAsk, setRegenAsk] = useState(false);
   const [regen, setRegen] = useState({ busy: false, tries: 0, exhausted: false });
   const [playT, setPlayT] = useState(null);  // 播放器当前秒(只在转写页签可见时上报)
@@ -2212,6 +2213,11 @@ export default function MinuteDetailPage() {
   // 记录人/建档人/管理员, 或被批了「读写」授权)。只读授权(vis=full 但生效级别=read)的人
   // 拿到 false —— 行内「修改」整排不渲染, 而不是点了保存才吃 403。
   const canEdit = !masked && !denied && res.data?.canEditContent !== false;
+  // 只读被授权人(不在名单内、被批过 read): 给「申请读写」入口走新一轮审批。
+  // 服务端 createAccessRequest 只复用 pending 单 —— approved 读 + 新建写是两条独立申请;
+  // 写单被批后 AccessGrant upsert 成 write, canEditContent 随之翻 true, 入口自动消失。
+  const readOnlyGrantee = !masked && !denied && !canEdit && m.grantAccessLevel === "read";
+  const upgradePending = readOnlyGrantee && m.myRequest?.status === "pending";
   // 问答留档的"依据编号": 本平台的 MeetingQa 是按场次存的(一次提问只召回这一场),
   // 所以等价于原型 findRefs 的聚焦态 —— refs 恒等于本篇。未建档时没有档案号, 给会议号。
   const qaRefs = [m.code || `会议 #${m.meetingId}`];
@@ -2341,7 +2347,28 @@ export default function MinuteDetailPage() {
             </Button>
           ) : null
         )}
+        {readOnlyGrantee ? (
+          <Button
+            size="small"
+            type="primary"
+            disabled={upgradePending}
+            onClick={() => setUpgradeAsk(true)}
+            title={upgradePending ? "已有读写申请在审批中" : "你当前是只读授权，提交读写申请走新一轮审批"}
+          >
+            <Icon name="key" />{upgradePending ? "读写审批中" : "申请读写"}
+          </Button>
+        ) : null}
       </HeadCard>
+
+      {readOnlyGrantee ? (
+        <RequestAccessModal
+          open={upgradeAsk}
+          minute={m}
+          defaultLevel="write"
+          onCancel={() => setUpgradeAsk(false)}
+          onDone={() => { setUpgradeAsk(false); res.reload(); }}
+        />
+      ) : null}
 
       {denied ? (
         <div className="card" style={{ marginBottom: 14 }}><div className="card-bd">
