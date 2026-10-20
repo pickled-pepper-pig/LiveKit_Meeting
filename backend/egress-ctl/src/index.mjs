@@ -105,6 +105,13 @@ const S3 = {
 
 // 状态机对账: webhook 是 fire-and-forget, 丢一条 egress_ended 就会让录制永久卡在
 // 非终态(该房间开不了新录也删不掉)。周期对账 + 启动补扫是唯一的自愈路径。
+//
+// RECONCILE_ENABLED=0 用于"多套 egress-ctl 共库"的部署形态(本机 dev 栈经 db-relay
+// 连真库排障): 对账的判据是"listEgress 查不到", 而它只查**本实例**的 LiveKit ——
+// 共库的另一实例(生产机)发起的录制在本机必然"查不到", 5 分钟宽限后就会被本机
+// 对账误判成 failed, 且 forceTerminate 的终态幂等让 webhook 事后也改不回来。
+// 关掉的是启动补扫与周期对账; 手动 POST /api/recording/reconcile 不受影响。
+const RECONCILE_ENABLED = process.env.RECONCILE_ENABLED !== "0";
 const RECONCILE_INTERVAL_MS = Number(process.env.RECONCILE_INTERVAL_MS ?? 60_000);
 const RECONCILE_GRACE_MS = Number(process.env.RECONCILE_GRACE_MS ?? 300_000);
 
@@ -561,11 +568,15 @@ server.listen(PORT, async () => {
   // 启动自愈: 补扫 webhook 丢失遗留的非终态录制 + 恢复内存态 track egress 映射。
   // 延后几秒: 等 livekit-server 侧 egress 状态先稳定, 避免把刚结束的误判成消失。
   setTimeout(async () => {
-    await runReconcile("startup");
+    if (RECONCILE_ENABLED) await runReconcile("startup");
     await recoverActiveTrackEgress();
   }, 5_000).unref();
-  // 周期对账(兜底运行期丢 webhook)
-  setInterval(() => runReconcile("interval"), RECONCILE_INTERVAL_MS).unref();
+  // 周期对账(兜底运行期丢 webhook); RECONCILE_ENABLED=0 时整体关闭(见其注释)
+  if (RECONCILE_ENABLED) {
+    setInterval(() => runReconcile("interval"), RECONCILE_INTERVAL_MS).unref();
+  } else {
+    console.log("[reconcile] 已通过 RECONCILE_ENABLED=0 关闭(共库多实例部署用)");
+  }
   // 保留策略调度(未启用不注册定时器)。启动首扫延后 20s: 不与启动对账抢
   // DB/S3, 且刚重启就大批删除不是好时机 —— 首轮安排在依赖都稳定之后。
   if (RECORDING_RETENTION_DAYS > 0) {
