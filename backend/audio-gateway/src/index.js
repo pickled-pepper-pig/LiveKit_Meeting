@@ -162,6 +162,12 @@ const gateObserver = new GateObserver({ log: console.log });
 // DB_ENABLED=true 时落 SQL Server / Azure SQL Edge(连接参数见 .env 的 DB_*);
 // 未配置时回退到内存实现(不持久化, 用于无 DB 的演示环境)。
 const DB_ENABLED = (process.env.DB_ENABLED ?? "false") === "true";
+// ---- 部署标识(可选) ----
+// 多部署共用同一个库时用于纪要正文生成的归属判定: 本部署建场/收到链路A注册的场盖上它,
+// 触发与兜底扫描只认"无主或归属本部署"的场, 避免异部署抢跑白烧 GenAttempts。
+// 共库的每个部署必须配一个稳定且互不相同的值(如 local-docker / portal);
+// 留空 = 不盖戳也不过滤(单部署原行为)。人工「重新生成」不受归属判定影响。
+const GATEWAY_ID = (process.env.GATEWAY_ID ?? "").trim().slice(0, 64);
 const transcriptStore = DB_ENABLED
   ? new SqlServerTranscriptStore({
       host: process.env.DB_HOST ?? "localhost",
@@ -174,6 +180,7 @@ const transcriptStore = DB_ENABLED
       tablePrefix: process.env.DB_TABLE_PREFIX ?? "",
       encrypt: (process.env.DB_ENCRYPT ?? "false") === "true",
       trustServerCertificate: (process.env.DB_TRUST_SERVER_CERTIFICATE ?? "true") === "true",
+      servedBy: GATEWAY_ID,
     })
   : new MemoryTranscriptStore();
 
@@ -251,6 +258,7 @@ const minuteGenerate = createMinuteGenerate({
   store: transcriptStore,
   tokenServiceHttp: TOKEN_SERVICE_HTTP,
   internalToken: INTERNAL_TOKEN,
+  ownerId: GATEWAY_ID,
   timeoutMs: MINUTE_GEN_TIMEOUT_MS,
   scanLimit: MINUTE_GEN_SCAN_LIMIT,
   scanOlderThanSec: MINUTE_GEN_SCAN_OLDER_THAN_SEC,
@@ -2121,7 +2129,8 @@ httpServer.listen(PORT, () => {
       ? `[minute-gen] 正文生成触发器: 开 (投递超时 ${minuteGenerate.timeoutMs}ms; 兜底每 ` +
           `${Math.round(MINUTE_GEN_SCAN_INTERVAL_MS / 1000)}s 一轮, 每轮最多 ${minuteGenerate.scanLimit} 篇、` +
           `并发 ${minuteGenerate.concurrency}、散会 ${minuteGenerate.scanOlderThanSec}s 内让给即时触发; ` +
-          `熔断 GenAttempts>=${minuteGenerate.maxAttempts})`
+          `熔断 GenAttempts>=${minuteGenerate.maxAttempts}; ` +
+          `归属判定 ${minuteGenerate.ownerId ? `开(本部署=${minuteGenerate.ownerId})` : "关(未配 GATEWAY_ID, 不过滤)"})`
       : "[minute-gen] ⚠ 正文生成触发器: 关 (需同时配 TOKEN_SERVICE_HTTP 与 DB_ENABLED=true; " +
           "关着则散会后不会自动生成正文, 只能靠平台上的「重新生成」按钮)"
   );

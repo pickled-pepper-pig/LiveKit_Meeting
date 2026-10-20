@@ -84,6 +84,15 @@ export function buildDDL(pfx) {
   // 姓名反查门户 sys_user 回填; 回填不到的(离职查无/重名歧义)继续按姓名匹配(见 personMatch)。
   `IF COL_LENGTH(N'dbo.${pfx}Meeting', N'HostEmployeeId') IS NULL
      ALTER TABLE dbo.${pfx}Meeting ADD HostEmployeeId NVARCHAR(64) NULL;`,
+  // ServedBy —— 这场会的实时音频(链路A)归哪个部署的 gateway 服务。建场与首个链路A注册时
+  // 盖上本部署标识(GATEWAY_ID), 纪要正文生成的触发/扫描只认"自己的场":
+  // 多部署共用同一库时, 谁都能扫到"已散会待生成"的行, 但手里没有该场实时链路的部署
+  // 抢先认领, 只会在转写尚未落库的空窗里白烧 GenAttempts(烧穿熔断后正文永远出不来,
+  // 实例: 2026-10-20 SL-20261020-73812eec, 本机扫描把服务端在建的场抢生成 3 次全烧成 failed)。
+  // NULL = 旧行或未配置标识的部署建的场, 任何部署都可认领(保持原行为); 只在 NULL 时补写,
+  // 不覆盖 —— 后到的注册(如同场异部署的列席者)不许抢走归属。
+  `IF COL_LENGTH(N'dbo.${pfx}Meeting', N'ServedBy') IS NULL
+     ALTER TABLE dbo.${pfx}Meeting ADD ServedBy NVARCHAR(64) NULL;`,
   // MeetingParticipant
   `IF OBJECT_ID(N'dbo.${pfx}MeetingParticipant', N'U') IS NULL
    BEGIN
@@ -1059,6 +1068,8 @@ export class SqlServerTranscriptStore {
    * @param {string} [config.tablePrefix] 表名前缀(默认空; 服务器为 Meet_)
    * @param {boolean} [config.encrypt] 是否强制 TLS 加密(默认 false, 内网一般不加密)
    * @param {boolean} [config.trustServerCertificate] 是否信任服务器证书(默认 true)
+   * @param {string} [config.servedBy] 本部署标识(GATEWAY_ID): 建场/首个链路A注册时盖进
+   *   Meeting.ServedBy, 供纪要正文生成的归属判定。留空 = 不盖戳(单部署, 原行为)。
    */
   constructor(config = {}) {
     this.cfg = {
@@ -1070,6 +1081,7 @@ export class SqlServerTranscriptStore {
       encrypt: !!config.encrypt,
       trustServerCertificate: config.trustServerCertificate !== false,
     };
+    this.servedBy = (config.servedBy ?? "").trim() || null;
     this.pfx = config.tablePrefix ?? ""; // 表名前缀: 服务器 "Meet_", 本地 ""(表名 = dbo.<前缀>base)
     this.pool = null;
     this._ready = null; // 初始化 promise(单飞)
@@ -1354,7 +1366,8 @@ export class SqlServerTranscriptStore {
     const ins = await pool
       .request()
       .input("room", sql.NVarChar, room)
-      .query(`INSERT INTO dbo.${this._tbl('Meeting')} (RoomName, Status) OUTPUT inserted.Id VALUES (@room, N'active');`);
+      .input("servedBy", sql.NVarChar(64), this.servedBy)
+      .query(`INSERT INTO dbo.${this._tbl('Meeting')} (RoomName, Status, ServedBy) OUTPUT inserted.Id VALUES (@room, N'active', @servedBy);`);
     const id = Number(ins.recordset[0].Id);
     // #dbg 空壳排查: 任何新建场次都留一条, 与 _meetingForJoin 的 decision 日志配对定位来源
     console.log(`[dbg-meeting] INSERT meeting id=${id} room=${room} at=${new Date().toISOString()}`);
@@ -1513,6 +1526,16 @@ export class SqlServerTranscriptStore {
       });
       if (meetingId == null) return null;
       await this._ensureParticipant(pool, meetingId, participant, displayName ?? null);
+      // 部署归属戳(仅 NULL 时补写): REGISTER 走的正是承载该场音频的这条 WS 连接,
+      // 收到它的部署就是音频归属方。收编的空壳/建档先建的行在这里补上归属;
+      // 已有归属的不覆盖(后到的注册不许抢走)。
+      if (this.servedBy) {
+        await pool
+          .request()
+          .input("id", sql.BigInt, meetingId)
+          .input("servedBy", sql.NVarChar(64), this.servedBy)
+          .query(`UPDATE dbo.${this._tbl('Meeting')} SET ServedBy = @servedBy WHERE Id = @id AND ServedBy IS NULL;`);
+      }
       return meetingId;
     }, null);
   }
@@ -3750,8 +3773,10 @@ export class SqlServerTranscriptStore {
         .request()
         .input("mid", sql.BigInt, mid)
         .query(`
-          SELECT TOP (1) Code, GenStatus, Archived, GenAttempts
-            FROM dbo.${this._tbl('Minute')} WHERE MeetingId = @mid;`);
+          SELECT TOP (1) mn.Code, mn.GenStatus, mn.Archived, mn.GenAttempts, m.ServedBy
+            FROM dbo.${this._tbl('Minute')} mn
+            JOIN dbo.${this._tbl('Meeting')} m ON m.Id = mn.MeetingId
+            WHERE mn.MeetingId = @mid;`);
       const row = r.recordset[0];
       if (!row) return { exists: false };
       return {
@@ -3760,7 +3785,32 @@ export class SqlServerTranscriptStore {
         genStatus: row.GenStatus,
         archived: !!row.Archived,
         attempts: Number(row.GenAttempts ?? 0),
+        servedBy: row.ServedBy ?? null,
       };
+    }, null);
+  }
+
+  /**
+   * 该场是否已有**链路A**的转写落库(EXISTS 探测, 不取内容)。
+   *
+   * 这是"无转写不投递"护栏的探针: 正文生成的第一道取材就是链路A转写(token-service 的
+   * fetchTranscriptForGen 拉 /transcript 后按 link==='A' 过滤, 一段都没有就直接判失败),
+   * 而转写 final 的落库天然滞后于说话 —— 在散会瞬间/转写空窗里抢跑, 下游 claim 已原子地
+   * 烧掉一次 GenAttempts, 三次烧穿后这篇正文在自动路径上就永远出不来了
+   * (实例: 2026-10-20 SL-20261020-73812eec, 三次尝试全烧在第一条转写落库之前)。
+   *
+   * @returns {Promise<boolean|null>} true=有; false=一段都没有(该拦); null=库不可用(别拦, 放行)
+   */
+  async hasLinkATranscript(meetingId) {
+    return this._run(async (pool) => {
+      const r = await pool
+        .request()
+        .input("mid", sql.BigInt, meetingId)
+        .query(`
+          SELECT TOP (1) 1 AS x
+            FROM dbo.${this._tbl('TranscriptSegment')}
+            WHERE MeetingId = @mid AND Link = N'A';`);
+      return r.recordset.length > 0;
     }, null);
   }
 
@@ -3770,14 +3820,23 @@ export class SqlServerTranscriptStore {
    * olderThanSec 是"刚散会的交给即时触发, 别抢": 散会瞬间 endMeeting 与即时生成任务
    * 本来就会跑, 兜底若同秒去抢会把同一篇排队两次(两次 LLM 调用、两份钱、互相覆盖)。
    *
+   * owner 是本部署标识(GATEWAY_ID): 多部署共用一个库时, 只捞"无主(旧数据)或归属本部署"
+   * 的场 —— 归属别家的场手里没有它的实时链路, 抢来只会在转写空窗里白烧 GenAttempts。
+   * owner 为空(未配置) = 不过滤, 保持原行为。
+   *
+   * 无转写不捞(整条 EXISTS): 链路A一段都没有的场, 投下去下游取材必失败但 claim 已烧掉
+   * 一次 GenAttempts —— 正是"无转写不投递"护栏在扫描侧的落点。转写 final 落库天然滞后
+   * (迟到的 final 在散会后还会陆续进来), 留在库外等下轮, 转写一落地自然被捞起。
+   *
    * @returns {Promise<Array<{code,meetingId,room,attempts}>|null>}
    */
-  async listMinutesPendingGen({ limit = 20, olderThanSec = 60 } = {}) {
+  async listMinutesPendingGen({ limit = 20, olderThanSec = 60, owner = null } = {}) {
     return this._run(async (pool) => {
       const r = await pool
         .request()
         .input("limit", sql.Int, Math.min(200, Math.max(1, Math.trunc(Number(limit) || 20))))
         .input("olderSec", sql.Int, Math.max(0, Math.trunc(Number(olderThanSec) || 0)))
+        .input("owner", sql.NVarChar(64), owner || null)
         .query(`
           SELECT TOP (@limit) mn.Code, mn.MeetingId, m.RoomName, mn.GenAttempts
             FROM dbo.${this._tbl('Minute')} mn
@@ -3786,6 +3845,9 @@ export class SqlServerTranscriptStore {
               AND mn.GenStatus IN (N'pending', N'failed')
               AND mn.Archived = 0
               AND m.EndedAt < DATEADD(second, -@olderSec, SYSUTCDATETIME())
+              AND EXISTS (SELECT 1 FROM dbo.${this._tbl('TranscriptSegment')} ts
+                           WHERE ts.MeetingId = m.Id AND ts.Link = N'A')
+              AND (@owner IS NULL OR m.ServedBy IS NULL OR m.ServedBy = @owner)
             ORDER BY m.EndedAt ASC;`);
       return r.recordset.map((x) => ({
         code: x.Code,

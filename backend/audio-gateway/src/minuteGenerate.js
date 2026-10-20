@@ -17,7 +17,7 @@
 
 /**
  * @param {object} opts
- * @param {{getMinuteGenStateByMeeting:Function,listMinutesPendingGen:Function,getMeeting?:Function}} opts.store
+ * @param {{getMinuteGenStateByMeeting:Function,listMinutesPendingGen:Function,hasLinkATranscript?:Function,getMeeting?:Function}} opts.store
  * @param {string} opts.tokenServiceHttp token-service 基址; 留空 = 整个功能关闭
  * @param {string} [opts.internalToken]
  * @param {number} [opts.timeoutMs] 单次投递超时(下游是"抢完就开始跑 LLM"的长调用)
@@ -25,6 +25,10 @@
  * @param {number} [opts.scanOlderThanSec] 只捞散会超过这么多秒的篇目(把刚散的让给即时触发)
  * @param {number} [opts.maxAttempts] GenAttempts 达到此值即熔断, 不再自动重试
  * @param {number} [opts.concurrency] 每轮扫描最多同时挂多少个在途投递
+ * @param {string} [opts.ownerId] 本部署标识(GATEWAY_ID): 多部署共用一个库时的归属判定。
+ *   触发与扫描只认"无主或归属本部署"的场 —— 异部署的场手里没有它的实时链路, 抢来只会在
+ *   转写空窗里白烧 GenAttempts。留空 = 不判定(单部署原行为)。人工「重新生成」不经这里,
+ *   不受影响。
  */
 export function createMinuteGenerate({
   store,
@@ -35,6 +39,7 @@ export function createMinuteGenerate({
   scanOlderThanSec = 60,
   maxAttempts = 3,
   concurrency = 2,
+  ownerId = "",
 }) {
   // 内存模式(DB_ENABLED=false)下 store 根本没有 Minute 那套方法: 那本就没有纪要台账
   // 可生成, 直接整档关闭, 而不是让每次散会都撞一次 "store.xxx is not a function"。
@@ -158,6 +163,11 @@ export function createMinuteGenerate({
       // 而真正的症状是日志里全是假失败, 没人看得出哪些是本来就没事的。
       if (!st.exists) return skip(`#${meetingId} room=${room} 未建档(无 Minute 行)`, reason);
       if (st.archived) return skip(`#${meetingId} code=${st.code} Archived=1 已归档`, reason);
+      // 归属判定先于熔断: 异部署的场连"喊一声已熔断"都不必, 那不是本部署的噪音。
+      // servedBy 为 NULL(旧行/未盖戳)时放行 —— 与兜底扫描的取数口径一致。
+      if (ownerId && st.servedBy && st.servedBy !== ownerId) {
+        return skip(`#${meetingId} code=${st.code} 非本部署的场(ServedBy=${st.servedBy}), 不投递`, reason);
+      }
       if (st.genStatus === "running") return skip(`#${meetingId} code=${st.code} GenStatus=running 已有任务在生成`, reason);
       if (st.genStatus === "ready") return skip(`#${meetingId} code=${st.code} GenStatus=ready 已有正文`, reason);
       // 熔断对即时触发同样生效: 一场会会被反复"结束"(显式关场 + 链路A 归零 + 开新轮 + 对账),
@@ -165,6 +175,15 @@ export function createMinuteGenerate({
       if (st.attempts >= maxAttempts) {
         warnCapped([st.code], reason);
         return false;
+      }
+      // "无转写不投递"护栏: 链路A一段都没有时, 下游取材必失败但 claim 已烧掉一次
+      // GenAttempts —— 而转写 final 的落库天然滞后于说话, 晚几十秒再投毫无损失。跳过后
+      // 交给兜底扫描: 它的取数 SQL 里有同一个 EXISTS, 转写一落地就会被捞起。
+      // 探针返回 null(库不可用)或方法不存在(内存 store)时不拦 —— 本模块不承担正确性,
+      // 拦错一篇比多烧一次尝试更糟。
+      const hasT = await store.hasLinkATranscript?.(meetingId);
+      if (hasT === false) {
+        return skip(`#${meetingId} code=${st.code} 链路A转写为空(等落库, 交给兜底扫描), 不投递`, reason);
       }
       return await fireGenerate({ code: st.code, meetingId, room, reason });
     } catch (e) {
@@ -222,7 +241,7 @@ export function createMinuteGenerate({
     stats.lastScanAt = Date.now();
     const reason = `scan:${trigger}`;
     try {
-      const rows = await store.listMinutesPendingGen({ limit: scanLimit, olderThanSec: scanOlderThanSec });
+      const rows = await store.listMinutesPendingGen({ limit: scanLimit, olderThanSec: scanOlderThanSec, owner: ownerId || null });
       if (!rows) {
         console.error(`${reasonTag(reason)} 扫描失败: 数据库不可用, 下轮重试`);
         return;
@@ -282,6 +301,7 @@ export function createMinuteGenerate({
 
   return {
     enabled,
+    ownerId,
     fireGenerate,
     triggerForMeeting,
     onMeetingEnded,

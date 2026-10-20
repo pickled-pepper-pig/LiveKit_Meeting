@@ -178,6 +178,10 @@ services:
       # 同一场连败几轮就暂停补偿(退避 5m→10m→20m, 一天后自动再试)。摘要没有人工入口,
       # 熔断不是"到此为止"而是"缓一缓"—— 见 /metrics 的 livekit_rolling_summary_capped_meetings。
       ROLLING_SUMMARY_MAX_ATTEMPTS: ${ROLLING_SUMMARY_MAX_ATTEMPTS:-3}
+      # 部署标识(纪要正文生成的归属判定): 共库的每个部署必须配一个稳定且互不相同的值,
+      # 否则归属判定形同虚设 —— 两边都叫同一个名字等于没判。本机默认 local-docker,
+      # 服务器部署在它的 .env 里设 GATEWAY_ID=portal 之类的值。留空 = 不盖戳不过滤(单部署)。
+      GATEWAY_ID: ${GATEWAY_ID:-local-docker}
     ports:
       - "127.0.0.1:${GATEWAY_PUBLISH_PORT:-18882}:18882"
     # ASR 不参与 depends_on: 模型冷启动要几十秒(首次还要下权重)，把整条链路押在它身上
