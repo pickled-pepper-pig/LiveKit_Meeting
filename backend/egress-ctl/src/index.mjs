@@ -50,6 +50,13 @@ const API_SECRET = process.env.LIVEKIT_API_SECRET ?? "devsecret_please_change_in
 const GATEWAY_WS = process.env.EGRESS_GATEWAY_WS ?? "ws://host.docker.internal:18882/ws/egress";
 const PORT = Number(process.env.EGRESS_CTL_PORT ?? 18889);
 
+// ---- 主持人离会即散会: participant_left 转发 ----
+// LiveKit 的 participant_left 先落到本服务(/webhook), 再转发给 token-service 裁决 ——
+// host 的仲裁(房间元数据 meta.host)与强散逻辑(forceEndMeeting)都在那边, 本服务不持
+// 房间状态、不该懂散会语义。留空 = 功能关闭, 散会退回既有收尾路径(empty_timeout/
+// 运行期对账), 与"webhook 未配置"的部署形态同等对待。
+const TOKEN_SERVICE_HTTP = (process.env.TOKEN_SERVICE_HTTP ?? "").replace(/\/$/, "");
+
 // ---- Phase 5-A: 内部共享密钥鉴权 ----
 // 本服务的 /api/recording/* 是危险口子(强杀录制/删录音/触发对账), 历史上零鉴权,
 // 全靠"网络约定"认为 18889 不对客户端可达。现改为: 除 /webhook(由 LiveKit JWT 验签)
@@ -268,6 +275,20 @@ async function recoverActiveTrackEgress() {
   }
 }
 
+/** 转发离会事件给 token-service(是否主持人、要不要散会由它裁决)。fire-and-forget:
+ *  转发失败只退化成"会议等 empty_timeout/对账自然收尾", 不影响录制状态机。 */
+function notifyParticipantLeft(room, identity) {
+  if (!TOKEN_SERVICE_HTTP) return;
+  fetch(`${TOKEN_SERVICE_HTTP}/api/internal/participant-left`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", [AUTH_HEADER]: INTERNAL_TOKEN },
+    body: JSON.stringify({ room, participant: identity }),
+    signal: AbortSignal.timeout(5000),
+  }).catch((err) =>
+    console.warn(`[egress-ctl] participant-left 转发失败(忽略) room=${room}: ${err.message}`)
+  );
+}
+
 async function handleEvent(event) {
   const { event: name, participant, track, room } = event || {};
 
@@ -298,6 +319,9 @@ async function handleEvent(event) {
     case "participant_left":
       // 释放该参与者名下所有 track 的 egress
       // (简化: Phase 0 依赖 track_unpublished；此处兜底清空所有已停止的)
+      // 主持人离会即散会: 转发给 token-service 裁决(它对比房间元数据 meta.host),
+      // 非主持人离会在那边直接 no-op, 不产生任何副作用。
+      if (participant?.identity) notifyParticipantLeft(room.name, participant.identity);
       break;
     default:
       break;

@@ -238,6 +238,10 @@ services:
       RECONCILE_ENABLED: ${RECONCILE_ENABLED:-1}
       DB_ENCRYPT: ${DB_ENCRYPT:-false}
       DB_TRUST_SERVER_CERTIFICATE: ${DB_TRUST_SERVER_CERTIFICATE:-true}
+      # 主持人离会即散会: /webhook 收到 participant_left 后转发给 token-service 裁决
+      # (host 仲裁与 forceEndMeeting 都在那边)。它持有 INTERNAL_TOKEN(根 .env 共享)。
+      # 留空/缺省 = 功能关闭, 散会退回 empty_timeout/对账的既有收尾路径。
+      TOKEN_SERVICE_HTTP: http://token-service:18890
       S3_ENDPOINT: ${S3_ENDPOINT:-http://host.docker.internal:18900}
       # presigned 下载/试听 URL 的签名地址 —— 与上面那个**必须不同默认值**，别顺手合并:
       # S3_ENDPOINT 是**本容器**去连 MinIO(host.docker.internal 只有容器里有 DNS)，

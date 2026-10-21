@@ -874,13 +874,51 @@ function internalBearerOk(req) {
 }
 
 /**
+ * 散会锁: 这间房的会已经结束 => 拒绝再入, 凭证未过期也不行。
+ *
+ * 邀请凭证/名单资格/join token 只证明"曾被允许进这场会", 不证明"这场会还开着" ——
+ * 散会后凭证常仍在有效期内, 放它进去就是 LiveKit 重建房间 + gateway 开新场次
+ * (未命名会议脏数据, 2026-10-21 实发两例)。
+ *
+ * 两级证据, 顺序即成本顺序(台账便宜, LiveKit 查询只在台账说"已结束"后才付):
+ *   1) 台账最新一场在开(active=true)      => 速通放行;
+ *   2) 台账最新一场已结束(active=false)   => 再看房间本体分辨两种"ended":
+ *        - 房间还在且元数据没写 ended: 全员音频链路瞬断触发的 endMeeting 也会把行标成
+ *          ended, 但 10s 宽限内的重连是「续场」而非散会(见 gateway roomLastEmptyAt /
+ *          store._meetingForJoin, 重连会把行翻回 active) —— 放行, 由后续开轮裁决;
+ *        - 房间还在且 ended=true(主持人点结束/主持人离会强散, 见 forceEndMeeting):
+ *          落锁 —— 房间销毁延迟窗口(ROOM_DELETE_DELAY_MS)内就靠它拦;
+ *        - 房间已不在(empty_timeout 回收/延迟销毁): 落锁 —— 防 LiveKit 按同名重建。
+ * 台账不可用(acc.state != "ok")时保持既有的降级放行方向, 不在此加码。
+ *
+ * @param {Awaited<ReturnType<roomAccessOf>>} acc 调用方已取好的台账查询结果(免重查)
+ */
+async function endedGateOf(room, acc) {
+  if (acc.state !== "ok") return null;
+  const a = acc.access ?? {};
+  if (!a.found || a.active !== false) return null;
+  const meta = await readRoomMeta(
+    new RoomServiceClient(LIVEKIT_API_URL, API_KEY, API_SECRET),
+    room
+  ).catch(() => null);
+  if (meta && meta.ended !== true) return null;
+  return {
+    ok: false,
+    status: 403,
+    error: "该会议已结束(主持人已离会), 不能再加入; 请到纪要库回看, 或重新发起一场会议",
+  };
+}
+
+/**
  * 「这个请求能不能进这间房」的唯一裁决。返回 { ok, via, identity } 或 { ok:false, status, error }。
  *
- * 顺序即优先级, 前三条都不需要查台账(省一次内网往返, 且台账故障时这三类人不受影响):
- *   internal  内网脚本/发布探针/回归用例(须显式带 INTERNAL_TOKEN)
+ * 顺序即优先级, internal 之外的所有来路先过散会锁(endedGateOf, 台账故障时它放行,
+ * 故障不影响这三类人的既有来路):
+ *   internal  内网脚本/发布探针/回归用例(须显式带 INTERNAL_TOKEN) —— 唯一免检的来路
  *   renew     已经在会中(手里握着本房间的合法 join token) —— 刷新、断线重连、令牌到期续签
  *   invite    主持人邀请凭证有效
- * 之后才问台账:
+ * 之后才问台账(vis 判定; 散会锁已经问过一次, 这里是重复查询的由来 —— 换取锁与
+ * vis 解耦):
  *   member    该场对本人的 vis=full(主持人 / 名单内 / 已授权 / 公开 / 管理员)
  *   new       那间房**从来没有过场次**(台账里查无此房) => 放行, 但**要求可信身份**
  *   degraded  台账不可用 => 降级为"要求可信身份"(理由见 roomAccessOf)
@@ -900,6 +938,13 @@ async function admissionOfJoin(req, { room, bodyIdentity, invite, actor }) {
     return { ok: true, via: "internal", identity: bodyIdentity || "internal-probe" };
   }
 
+  // 散会锁对 internal 之外的所有来路(renew/invite/member)一并生效:
+  // 手里的 join token/邀请凭证只证明"曾被允许进这场会", 不证明"这场会还开着"。
+  // 台账查询只做这一次, 结果同时喂给散会锁与后面的 vis 判定。
+  const acc = await roomAccessOf(room, actor);
+  const gate = await endedGateOf(room, acc);
+  if (gate) return gate;
+
   const renewed = await verifyJoinToken(req, room);
   if (renewed?.identity) return { ok: true, via: "renew", identity: renewed.identity };
 
@@ -918,9 +963,10 @@ async function admissionOfJoin(req, { room, bodyIdentity, invite, actor }) {
     };
   }
 
-  const acc = await roomAccessOf(room, actor);
   if (acc.state === "ok") {
     const a = acc.access ?? {};
+    // (散会锁已统一判定 —— 台账行是 ended 但房间还在宽限续场窗口的情形, 只有配合
+    //  房间元数据才能分辨, 见 endedGateOf 的两级证据。)
     if (a.found && a.vis === "full") return { ok: true, via: "member", identity: actor.viewer };
     if (a.found) {
       // 台账里**有**这个房间 = 那是块有主的场地, 一律要求 vis=full 或邀请凭证。四种情形:
@@ -1237,6 +1283,95 @@ async function stopRecordingBeforeDeleteRoom(room) {
     await new Promise((r) => setTimeout(r, 1000));
   }
   return { hadRecording: true, settled: false };
+}
+
+/**
+ * 强制散会: 元数据 ended=true 广播全员 -> 审计 -> gateway 关场(台账落 ended + 触发
+ * 正文生成) -> 延迟(ROOM_DELETE_DELAY_MS)先停录制收尾再销毁房间。
+ *
+ * 两个入口共用:
+ *   1. /api/moderate end:true —— 主持人主动点「结束会议」(reason: host-end);
+ *   2. /api/internal/participant-left 的确认分支 —— 主持人离会确认成立后的自动散会
+ *      (reason: host-left)。
+ *
+ * 房间此刻已不存在(readRoomMeta 为 null)时静默返回 false: 离会确认与 empty_timeout
+ * 回收、显式结束之间存在天然竞争, 后到者视作「已散会」, 不算错误 —— 内部端点不会
+ * 为一个已消失的房间 500, gateway 侧也不会打出误导性的错误日志。
+ *
+ * @returns {Promise<boolean>} 是否实际执行了广播 + 销毁排程(false=房间本就不在)
+ */
+async function forceEndMeeting(room, actor, req, { reason = "host-end" } = {}) {
+  const rsc = new RoomServiceClient(LIVEKIT_API_URL, API_KEY, API_SECRET);
+  const meta = await readRoomMeta(rsc, room);
+  if (meta === null) return false;
+  meta.ended = true;
+  await rsc.updateRoomMetadata(room, JSON.stringify(meta));
+  // 记在广播之后: 元数据写失败(抛异常)时不该留下一条"某人结束了会议"的假记录
+  audit(req, {
+    action: "meeting.end",
+    room,
+    actor,
+    actorKnown: true,
+    detail: reason === "host-left" ? "主持人离会, 会议自动结束" : undefined,
+  });
+  // 显式关掉持久层里进行中的场次行(fire-and-forget): 探询建的会议行没有链路A
+  // (入会从未开转写), 不显式关就要等网关的运行期对账兜底(空闲 600s + 5min 轮询),
+  // 用户点了结束、历史页仍会显示"未结束"一刻钟。失败不重试不阻塞 —— 兜底照常。
+  // 必须走 gwFetch 而不是手搓 fetch: 这个常量此前写成不存在的 AUDIO_GATEWAY_HTTP,
+  // ReferenceError 落在下面的 try 里 -> 被外层 catch 成 409「操作失败」, 于是
+  // 紧随其后的 setTimeout 根本没排定 —— 停录制与销毁房间这两步从未执行过。
+  gwFetch(`${GATEWAY_HTTP}/meeting/end`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ room }),
+    signal: AbortSignal.timeout(5000),
+  }).catch((e) => console.error(`[moderate] 结束会议关场投递失败 room=${room}: ${e.message}`));
+  setTimeout(async () => {
+    // 先停掉进行中的录制并等它落盘收尾, 再销毁房间 —— 录制是 RoomCompositeEgress,
+    // 绑在房间上, 不先停就销毁会把还没落盘的文件掐断, 这段录音就永久丢了。
+    // (内部全容错: 无录制/egress-ctl 不可用都不阻塞结束会议)
+    try {
+      const r = await stopRecordingBeforeDeleteRoom(room);
+      console.log(`[moderate] 结束会议录制收尾: room=${room} hadRecording=${r.hadRecording} settled=${r.settled}`);
+    } catch (e) {
+      console.warn(`[moderate] 结束会议录制收尾异常(忽略) room=${room}: ${e.message}`);
+    }
+    try {
+      await rsc.deleteRoom(room);
+      console.log(`[moderate] ${reason === "host-left" ? "主持人离会自动散会" : actor + " 结束会议"}, 已销毁房间 ${room}`);
+    } catch (e) {
+      // 房间已被 empty_timeout 回收等场景, 无正确性影响
+      console.warn(`[moderate] 销毁房间失败(将由 empty_timeout 回收): ${e.message}`);
+    }
+  }, ROOM_DELETE_DELAY_MS);
+  return true;
+}
+
+// 主持人离会确认的防抖表: room -> timer。同一房间接连的 participant_left 只排一次;
+// 确认跑完(或确认主持人已回流)即清, 之后的离会事件可再排。
+const hostLeftChecks = new Map();
+// 触发后先等这么久再核实, 就是为了给"刷新"让路: 页面重载先断线再重进, 内网通常
+// 数秒内完成。取 8s(略小于 gateway 的 10s 续场宽限), 兼顾"刷新不被误杀"与"离会尽快散"。
+const HOST_LEFT_CONFIRM_MS = Number(process.env.HOST_LEFT_CONFIRM_MS ?? 8000);
+
+/** 确认主持人真的不在会中(而非刷新中的短暂掉线) => forceEndMeeting。见内部端点注释。 */
+async function confirmHostGone(room, host, req) {
+  hostLeftChecks.delete(room);
+  const rsc = new RoomServiceClient(LIVEKIT_API_URL, API_KEY, API_SECRET);
+  const meta = await readRoomMeta(rsc, room).catch(() => null);
+  if (meta === null || meta.host !== host || meta.ended === true) return;
+  let present = false;
+  try {
+    const parts = await rsc.listParticipants(room);
+    present = parts.some((p) => p.identity === host);
+  } catch {
+    // 查不到就按"不在"处理? 不 —— 查询失败说明 LiveKit 侧异常, 宁可漏杀(走既有
+    // empty_timeout/对账兜底)也不误杀正在开的会。
+    return;
+  }
+  if (present) return;
+  console.log(`[host-left] 确认主持人离会 room=${room} host=${host}, 自动散会`);
+  await forceEndMeeting(room, host, req, { reason: "host-left" });
 }
 
 /**
@@ -1765,6 +1900,59 @@ async function handleRequest(req, res) {
     }
   }
 
+  // ---- 主持人离会即散会(LiveKit webhook participant_left 经 egress-ctl 转发) ----
+  // 为什么由 egress-ctl 转发而不是靠 gateway 的音频 WS close 判定: 链路A 只在开转写的
+  // 会议里存在, 不开转写的会主持人关页后端收不到任何信号; 而 LiveKit 的
+  // participant_left 对每名参与者必然送达(egress-ctl 本就靠它停 track egress)。
+  //
+  // 为什么不立刻散会: participant_left 在**刷新**时同样触发 —— 页面重载先断线再重进,
+  // 立刻散会把"刷新一下"变成"会议当场解散", 宽限续场就此失效。因此只做防抖登记,
+  // HOST_LEFT_CONFIRM_MS 后核实: 期间主持人经 LiveKit 重连回来就取消; 确认不在了
+  // 才 forceEndMeeting(广播 ended -> 关场落库 -> 停录制 -> 销毁房间)。
+  //   POST body: { room, participant }  (participant = 离会者 identity)
+  //   -> { ok, hostLeft }  hostLeft=true 表示已触发自动散会
+  if (url.pathname === "/api/internal/participant-left" && req.method === "POST") {
+    if (!internalBearerOk(req)) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "internal token required" }));
+      return;
+    }
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    let payload = {};
+    try { payload = JSON.parse(body || "{}"); } catch { payload = {}; }
+    const room = String(payload.room ?? "").trim();
+    const participant = String(payload.participant ?? "").trim();
+    if (!room || !participant) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "room and participant are required" }));
+      return;
+    }
+    const done = (obj, code = 200) => {
+      res.writeHead(code, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(obj));
+    };
+    try {
+      const rsc = new RoomServiceClient(LIVEKIT_API_URL, API_KEY, API_SECRET);
+      const meta = await readRoomMeta(rsc, room).catch(() => null);
+      if (meta === null || meta.host !== participant || meta.ended === true) {
+        // 离会的不是主持人 / 房间已不在 / 已散会: 无事可做(对非主持人一律不回错误,
+        // 否则每名普通参会者离会都会在 egress-ctl 日志里堆一条失败)
+        return done({ ok: true, hostLeft: false });
+      }
+      if (hostLeftChecks.has(room)) return done({ ok: true, pending: true });
+      const timer = setTimeout(() => {
+        confirmHostGone(room, participant, req).catch((e) =>
+          console.error(`[host-left] 确认散会失败 room=${room}: ${e?.stack ?? e}`)
+        );
+      }, HOST_LEFT_CONFIRM_MS);
+      hostLeftChecks.set(room, timer);
+      return done({ ok: true, confirmInMs: HOST_LEFT_CONFIRM_MS });
+    } catch (e) {
+      return done({ error: e.message }, 500);
+    }
+  }
+
   // ---- 主持人管控(验签 join token; 主持人 = grant 带 roomAdmin ∧ identity === meta.host) ----
   // body: { room, target, muteAudio?: bool, muteVideo?: bool, end?: bool }
   //   (旧字段 caller 已废弃: 操作者身份一律取自 Authorization 里 join token 的 identity,
@@ -1804,40 +1992,11 @@ async function handleRequest(req, res) {
       // 延迟必须 > 前端退出提示展示时长(见 ROOM_DELETE_DELAY_MS), 且不能 await:
       // 房间销毁会掐断所有人的连接, 早于广播送达就会有人错过提示直接被踢。
       if (payload.end === true) {
-        meta.ended = true;
-        await rsc.updateRoomMetadata(room, JSON.stringify(meta));
-        // 记在广播之后: 元数据写失败(抛异常)时不该留下一条"某人结束了会议"的假记录
-        audit(req, { action: "meeting.end", room, actor: caller, actorKnown: true });
-        // 显式关掉持久层里进行中的场次行(fire-and-forget): 探询建的会议行没有链路A
-        // (入会从未开转写), 不显式关就要等网关的运行期对账兜底(空闲 600s + 5min 轮询),
-        // 用户点了结束、历史页仍会显示"未结束"一刻钟。失败不重试不阻塞 —— 兜底照常。
-        // 必须走 gwFetch 而不是手搓 fetch: 这个常量此前写成不存在的 AUDIO_GATEWAY_HTTP,
-        // ReferenceError 落在下面的 try 里 -> 被外层 catch 成 409「操作失败」, 于是
-        // 紧随其后的 setTimeout 根本没排定 —— 停录制与销毁房间这两步从未执行过。
-        gwFetch(`${GATEWAY_HTTP}/meeting/end`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ room }),
-          signal: AbortSignal.timeout(5000),
-        }).catch((e) => console.error(`[moderate] 结束会议关场投递失败 room=${room}: ${e.message}`));
-        setTimeout(async () => {
-          // 先停掉进行中的录制并等它落盘收尾, 再销毁房间 —— 录制是 RoomCompositeEgress,
-          // 绑在房间上, 不先停就销毁会把还没落盘的文件掐断, 这段录音就永久丢了。
-          // (内部全容错: 无录制/egress-ctl 不可用都不阻塞结束会议)
-          try {
-            const r = await stopRecordingBeforeDeleteRoom(room);
-            console.log(`[moderate] 结束会议录制收尾: room=${room} hadRecording=${r.hadRecording} settled=${r.settled}`);
-          } catch (e) {
-            console.warn(`[moderate] 结束会议录制收尾异常(忽略) room=${room}: ${e.message}`);
-          }
-          try {
-            await rsc.deleteRoom(room);
-            console.log(`[moderate] ${caller} 结束会议, 已销毁房间 ${room}`);
-          } catch (e) {
-            // 房间已被 empty_timeout 回收等场景, 无正确性影响
-            console.warn(`[moderate] 销毁房间失败(将由 empty_timeout 回收): ${e.message}`);
-          }
-        }, ROOM_DELETE_DELAY_MS);
+        try {
+          await forceEndMeeting(room, caller, req);
+        } catch (e) {
+          return send(409, { error: `操作失败: ${e.message}` });
+        }
         return send(200, { ok: true, ended: true });
       }
 
