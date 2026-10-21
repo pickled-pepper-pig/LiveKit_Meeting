@@ -3,8 +3,8 @@
 //   - 视频即主角: 全屏舞台; 演讲者模式(大画面模糊铺满 + 顶部横排缩略条) / 画廊模式
 //   - 顶栏与底部工具栏悬停浮现、空闲 3.5s 自动隐藏(连鼠标指针一起藏)
 //   - 瓦片悬停出现 pin 钉选; 钉选者优先作为大画面; 新共享自动接管焦点
-//   - 工具栏: 静音/摄像头/共享/聊天/举手/参会者/字幕/布局/⋯菜单/挂断
-//   - ⋯ 菜单: 邀请 / 布局 / 全屏 / 快捷键; 快捷键: M V Shift+H L F Esc
+//   - 工具栏: 静音/摄像头/共享/聊天/举手/参会者/字幕/⋯菜单/挂断(「布局」暂不露出, 见 SHOW_LAYOUT_TOGGLE)
+//   - ⋯ 菜单: 邀请 / 全屏 / 快捷键; 快捷键: M V Shift+H F Esc
 // 数据链路(不动): livekit-client 进会发布订阅 + 链路A PCM 直推 gateway + 字幕面板
 import React, { useEffect, useRef, useState, useCallback, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
@@ -36,6 +36,14 @@ import { setJoinToken, configureTokenRefresh, authedFetch, getJoinToken, issueRo
 import { PLATFORM_PATHS } from "../platform/routes.jsx";
 // 头像色板/首字母: 与历史页共用同一实现(同一人在会内/回看处颜色一致)
 import { avColor, avInitial } from "./avatarColor.js";
+
+/**
+ * 「布局」切换(演讲者/画廊)这个功能先不露出: 舞台恒为默认的演讲者模式。
+ * 画廊的渲染分支、layout state 与 setLayout 都原样留着 —— 翻回 true 整套即回来。
+ * 但三个入口必须共用这一个开关: 只藏按钮会留下"按 L 还能切"和"快捷键说明里还写着 L"
+ * 这两种比少一个按钮更糟的不一致。
+ */
+const SHOW_LAYOUT_TOGGLE = false;
 
 async function fetchToken(room, identity, invite) {
   const held = getJoinToken();
@@ -1972,7 +1980,8 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
     return () => document.removeEventListener("fullscreenchange", onFs);
   }, []);
 
-  // ---- 快捷键 (Jitsi 风格): M 静音 / V 摄像头 / Shift+H 举手 / L 布局 / F 全屏 / Esc 关闭 ----
+  // ---- 快捷键 (Jitsi 风格): M 静音 / V 摄像头 / Shift+H 举手 / F 全屏 / Esc 关闭 ----
+  // L(切换布局)随「布局」入口一起收起, 见 SHOW_LAYOUT_TOGGLE
   useEffect(() => {
     const onKey = (e) => {
       const t = e.target;
@@ -1994,7 +2003,7 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
       if (k === "m") toggleMute();
       else if (k === "v") toggleCam();
       else if (e.shiftKey && k === "h") toggleHand();
-      else if (k === "l") setLayout((l) => (l === "speaker" ? "gallery" : "speaker"));
+      else if (SHOW_LAYOUT_TOGGLE && k === "l") setLayout((l) => (l === "speaker" ? "gallery" : "speaker"));
       else if (k === "f") toggleFullscreen();
       else return;
       e.preventDefault();
@@ -2338,9 +2347,12 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
               既不是未读、看过也不消失, 与「看过即清」的语义不符。 */}
           {captionUnread > 0 && panel !== "caption" && <span className="dot">{captionUnread > 99 ? "99+" : captionUnread}</span>}
         </Tb>
-        <Tb title={`切换布局 (L)`} label="布局" onClick={() => setLayout((l) => (l === "speaker" ? "gallery" : "speaker"))}>
-          <LayoutIcon />
-        </Tb>
+        {/* 「布局」入口先收起, 见文件头 SHOW_LAYOUT_TOGGLE */}
+        {SHOW_LAYOUT_TOGGLE && (
+          <Tb title={`切换布局 (L)`} label="布局" onClick={() => setLayout((l) => (l === "speaker" ? "gallery" : "speaker"))}>
+            <LayoutIcon />
+          </Tb>
+        )}
         <div className="more-wrap">
           <Tb title="更多" label="更多" onClick={() => setMoreOpen((v) => !v)} on={moreOpen}>
             <MoreIcon />
@@ -2348,7 +2360,7 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
           {moreOpen && (
             <div className="more-menu">
               <button className="menu-row" onClick={openInvite}><InviteIcon size={17} /> 邀请他人</button>
-              {/* 设备设置走麦克风旁的齿轮、视图切换走工具栏「布局」，这里不再重复入口 */}
+              {/* 设备设置走麦克风旁的齿轮; 视图切换(布局)入口目前整体收起, 见 SHOW_LAYOUT_TOGGLE */}
               <button className="menu-row" onClick={toggleFullscreen}><FullIcon size={17} /> {isFull ? "退出全屏" : "进入全屏"}</button>
               {/* 「结束全员会议」只在真的有其他人时出现: 独自开会时"全员"就是自己,
                   点「结束会议」离会后房间随即因 empty_timeout 销毁, 效果完全相同 ——
@@ -2437,7 +2449,7 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
               <div className="kbd-row"><span>静音 / 取消静音</span><kbd>M</kbd></div>
               <div className="kbd-row"><span>开启 / 关闭摄像头</span><kbd>V</kbd></div>
               <div className="kbd-row"><span>举手 / 放下手</span><kbd>Shift + H</kbd></div>
-              <div className="kbd-row"><span>切换布局(演讲者/画廊)</span><kbd>L</kbd></div>
+              {SHOW_LAYOUT_TOGGLE && <div className="kbd-row"><span>切换布局(演讲者/画廊)</span><kbd>L</kbd></div>}
               <div className="kbd-row"><span>进入 / 退出全屏</span><kbd>F</kbd></div>
               <div className="kbd-row"><span>关闭弹窗 / 面板</span><kbd>Esc</kbd></div>
             </div>
