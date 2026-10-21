@@ -27,8 +27,9 @@ function findDept(nodes, id) {
   return null;
 }
 
-function DeptNode({ node, depth, selDeptId, onSelect }) {
-  const [open, setOpen] = useState(depth === 0);
+function DeptNode({ node, depth, selDeptId, onSelect, autoExpand }) {
+  // 搜索时默认展开(见调用处的 autoExpand): 命中的部门常埋在三四级里, 不展开等于没搜到
+  const [open, setOpen] = useState(!!autoExpand || depth === 0);
   const kids = node.children || [];
   return (
     <div>
@@ -41,7 +42,7 @@ function DeptNode({ node, depth, selDeptId, onSelect }) {
         <button type="button" className="inv-dept-name" onClick={() => onSelect(node)}>{node.label}</button>
       </div>
       {open && kids.length > 0 && kids.map((c) => (
-        <DeptNode key={c.id} node={c} depth={depth + 1} selDeptId={selDeptId} onSelect={onSelect} />
+        <DeptNode key={c.id} node={c} depth={depth + 1} selDeptId={selDeptId} onSelect={onSelect} autoExpand={autoExpand} />
       ))}
     </div>
   );
@@ -61,6 +62,7 @@ export default function InviteDialog({ room, showState, invite, onClose }) {
     return first ? { id: first.id, label: first.label } : null; // 与 load() 同口径: 默认选中首个顶层部门
   });
   const [kw, setKw] = useState("");
+  const [deptKw, setDeptKw] = useState(""); // 组织架构自己的过滤词(与右栏的人员搜索互不干扰)
   const [picked, setPicked] = useState([]); // [{key, name, employeeId, deptName}]
   const [busy, setBusy] = useState(false);
 
@@ -100,6 +102,19 @@ export default function InviteDialog({ room, showState, invite, onClose }) {
   }, [kw, users, depts, selDept]);
 
   const pickedKeys = useMemo(() => new Set(picked.map((p) => p.key)), [picked]);
+
+  /**
+   * 组织架构按关键词过滤。规则: 命中的节点**只保留自己**(要看它的人去右栏点它), 没命中但
+   * 底下有命中的节点保留作路径 —— 否则搜到「器件芯片事业部」却看不出它挂在哪个公司下面。
+   */
+  const deptTree = useMemo(() => {
+    const k = deptKw.trim();
+    if (!k) return depts;
+    const walk = (nodes) => nodes
+      .map((n) => ({ ...n, children: walk(n.children || []) }))
+      .filter((n) => String(n.label || "").includes(k) || n.children.length > 0);
+    return walk(depts);
+  }, [depts, deptKw]);
 
   const userKey = (u) => `${u.employeeId || ""}|${u.nickName || u.userName || ""}`;
   const addUser = (u) => {
@@ -178,11 +193,20 @@ export default function InviteDialog({ room, showState, invite, onClose }) {
               <div className="inv-cols">
                 <div className="inv-pane">
                   <div className="inv-col-title">组织架构</div>
-                  <div className="inv-scroll">
-                    {depts.map((d) => (
-                      <DeptNode key={d.id} node={d} depth={0} selDeptId={selDept?.id}
+                  <input
+                    className="inv-search"
+                    placeholder="搜索部门"
+                    value={deptKw}
+                    onChange={(e) => setDeptKw(e.target.value)}
+                  />
+                  {/* key 随过滤词变化 = 换一次搜索就把结果整棵展开: 命中项多在三四层, 沿用上一次
+                      的收起状态会让它们"搜到了却看不见" */}
+                  <div className="inv-scroll" key={`dept-${deptKw.trim()}`}>
+                    {deptTree.map((d) => (
+                      <DeptNode key={d.id} node={d} depth={0} selDeptId={selDept?.id} autoExpand={!!deptKw.trim()}
                         onSelect={(n) => { setSelDept({ id: n.id, label: n.label }); setKw(""); }} />
                     ))}
+                    {!deptTree.length && <div className="inv-tip">没有匹配的部门</div>}
                   </div>
                 </div>
                 <div className="inv-pane">
