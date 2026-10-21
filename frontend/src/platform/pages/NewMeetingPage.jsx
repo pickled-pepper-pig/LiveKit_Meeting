@@ -240,7 +240,13 @@ export default function NewMeetingPage() {
       setSubmitting(false);
       // 文案一律用服务端给的: 涉密(none)与查无此档同形、未授权提示去要链接, 这些区分只有
       // 判权限的那一层说得准, 前端重抄一遍必然漂移。
-      setFatal(e?.message || "加入失败，请稍后重试");
+      //
+      // 展示位置分两类: 403/404 是服务端对**这一栏填的值**的判决(编号不存在/没建档/未对你开放),
+      // 就该和"请填写会议编号"长在同一个位置 —— 栏下红字 + 输入框标红, 视线落在要改的那一栏;
+      // 其余(超时、网关 5xx)不是改编号能解决的, 仍走卡内的通栏提示。
+      const msg = e?.message || "加入失败，请稍后重试";
+      if (e?.status === 403 || e?.status === 404) setJoinErrors({ code: msg });
+      else setFatal(msg);
     }
   }, [entry, join, navigate, submitting, suggestedName]);
 
@@ -440,7 +446,12 @@ export default function NewMeetingPage() {
               <Input
                 status={joinErrors.code ? "error" : undefined}
                 value={join.code}
-                onChange={(e) => { setJoin((j) => ({ ...j, code: e.target.value })); setEnded(null); }}
+                onChange={(e) => {
+                  setJoin((j) => ({ ...j, code: e.target.value }));
+                  setEnded(null);
+                  // 改了编号 = 服务端上一条判定已作废: 留着会让下一句被读成"这个号也被拒过"
+                  setJoinErrors((x) => (x.code ? { ...x, code: undefined } : x));
+                }}
                 placeholder="SL-20260924-874d95e1"
               />
               {joinErrors.code ? <span className="field-err">{joinErrors.code}</span> : null}

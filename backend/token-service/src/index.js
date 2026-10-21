@@ -5434,14 +5434,30 @@ async function handlePlatform(req, res, url) {
       return send(403, { error: "超级管理员账号不参与会议的发起与加入，请使用普通成员账号" });
     }
     const code = decodeURIComponent(p.split("/")[4]).replace(/[^\w.\-]/g, "").slice(0, 64);
+    /**
+     * 「查无此档」与「涉密(none)」必须逐字同形 —— 不能向无权的人确认这篇存在(见下方 vis 分支
+     * 与 gateway 的 minuteVisExpr)。两处共用这一句话，而不是各写一份近似的。
+     *
+     * 为什么要在这里改写而不是把上游原文抛给浏览器：gateway 找不到档案时给的是
+     * `minute SL-xxx not found`(见 sqlServerStore.getMinuteDetail)，那是给排查日志用的
+     * 英文，落在入会表单上用户只能看到一串自己看不懂的标识 —— 他需要的是"为什么进不去、
+     * 下一步该做什么"。列的原因必须是**穷举且不分主次**的，任何一个说中就等于泄露了档案状态。
+     */
+    const denyMsg = `未找到会议编号 ${code}：请核对是否输错(建议直接走主持人发的邀请链接)，也可能是该会议尚未建档或未对你开放`;
     const d = await gwPlatform(`/minute/${encodeURIComponent(code)}?${platformQs(actor, sp, {}).toString()}`, { timeout: 8000 });
+    // 上游 404 = 这个编号在库里根本没有档案行(未建档/输错)，换成上面那句中文；
+    // 其余非 2xx(5xx/网关不可达)原样透传 —— 那不是用户改一栏能解决的事。
+    if (d.status === 404) {
+      audit(req, { action: "join.deny", room: null, target: code, actor: actor.viewer, detail: "join-ticket no minute row", result: "denied" });
+      return send(404, { error: denyMsg });
+    }
     if (!isOk(d.status)) return replyUpstream(send, d);
     if (d.data?.vis !== "full") {
       audit(req, { action: "join.deny", room: null, target: code, actor: actor.viewer, detail: "join-ticket vis!=full", result: "denied" });
       return send(403, {
         error:
           d.data?.vis === "none"
-            ? `未找到会议编号 ${code}`
+            ? denyMsg
             : "该会议未对你开放，请向主持人索取邀请链接",
       });
     }
