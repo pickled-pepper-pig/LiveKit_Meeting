@@ -130,14 +130,43 @@ export async function issueRoomInvite(room) {
 /**
  * 门户组织架构目录(部门树 + 在职用户), 「邀请他人」弹窗的选人数据源。
  * token-service 转发门户 /portal/auth/directory, 凭证在服务端; 未配置时回 503 带说明文案。
+ *
+ * 结果缓存在模块内(约 280KB / 近 2000 人, 一天内基本不变): 会议室一连上就预热
+ * (见 MeetingRoom 的 prefetchOrgDirectory), 打开弹窗时直接命中, 不必再让
+ * "加载组织架构中…"挡在选人前面。进行中与成功的结果各存一份 —— 预取还没回来时弹窗
+ * 已打开, 两边等同一个请求, 不会打两次。失败**不**缓存: 弹窗里的「重试」必须能真的重发。
  */
+let dirCache = null;
+let dirPending = null;
+
+/** 同步看一眼缓存(可能为 null): 弹窗据此决定要不要先渲染一帧加载态 */
+export function peekOrgDirectory() {
+  return dirCache;
+}
+
 export async function fetchOrgDirectory() {
-  const res = await authedFetch("/api/platform/org-directory");
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw Object.assign(new Error(body?.error || `组织架构获取失败(HTTP ${res.status})`), { status: res.status });
+  if (dirCache) return dirCache;
+  if (dirPending) return dirPending;
+  const p = (async () => {
+    const res = await authedFetch("/api/platform/org-directory");
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw Object.assign(new Error(body?.error || `组织架构获取失败(HTTP ${res.status})`), { status: res.status });
+    }
+    dirCache = body; // { depts: TreeSelect[], users: [{userId,userName,nickName,employeeId,deptId,deptName}] }
+    return body;
+  })();
+  dirPending = p;
+  try {
+    return await p;
+  } finally {
+    if (dirPending === p) dirPending = null;
   }
-  return body; // { depts: TreeSelect[], users: [{userId,userName,nickName,employeeId,deptId,deptName}] }
+}
+
+/** 预热目录缓存(进会议室时调用); 失败静默 —— 真打开弹窗时会再试一次并显示原因 */
+export function prefetchOrgDirectory() {
+  fetchOrgDirectory().catch(() => {});
 }
 
 /**

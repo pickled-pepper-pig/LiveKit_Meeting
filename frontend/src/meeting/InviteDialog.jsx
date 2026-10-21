@@ -5,7 +5,7 @@
 // 组织架构数据来自门户后端(/portal/auth/directory), 经 token-service 以 app 凭证转发,
 // 前端不持有任何门户凭证; 入会链接由服务端拼装, 弹窗只提交"选了谁"。
 import React, { useEffect, useMemo, useState } from "react";
-import { fetchOrgDirectory, inviteNotify } from "../core/api/joinToken.js";
+import { fetchOrgDirectory, peekOrgDirectory, inviteNotify } from "../core/api/joinToken.js";
 
 const MAX_RECIPIENTS = 50; // 与服务端裁剪上限一致
 const RENDER_CAP = 200;    // 门户近 2000 人: 不缩范围时只渲染前 200 行, 提示用搜索/选部门
@@ -48,12 +48,18 @@ function DeptNode({ node, depth, selDeptId, onSelect }) {
 }
 
 export default function InviteDialog({ room, showState, invite, onClose }) {
+  // 目录在进会议室时就预取过了(见 MeetingRoom 的 prefetchOrgDirectory), 命中缓存则直接出
+  // 名单、连一帧加载态都不必画; 没命中(直开本页/预取失败/预取还在路上)才走下面的 load。
+  const cached = peekOrgDirectory();
   const [tab, setTab] = useState("notify"); // notify | link
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!cached);
   const [loadErr, setLoadErr] = useState("");
-  const [depts, setDepts] = useState([]);
-  const [users, setUsers] = useState([]);
-  const [selDept, setSelDept] = useState(null); // {id,label}
+  const [depts, setDepts] = useState(cached?.depts || []);
+  const [users, setUsers] = useState(cached?.users || []);
+  const [selDept, setSelDept] = useState(() => {
+    const first = cached?.depts?.[0];
+    return first ? { id: first.id, label: first.label } : null; // 与 load() 同口径: 默认选中首个顶层部门
+  });
   const [kw, setKw] = useState("");
   const [picked, setPicked] = useState([]); // [{key, name, employeeId, deptName}]
   const [busy, setBusy] = useState(false);
@@ -77,7 +83,9 @@ export default function InviteDialog({ room, showState, invite, onClose }) {
       setLoading(false);
     }
   };
-  useEffect(() => { load(); }, []);
+  // 预取仍在路上时 cached 也是 null, 这里照样调 load(): fetchOrgDirectory 内部会并到
+  // 同一枚进行中的请求上, 不会重复打门户。
+  useEffect(() => { if (!cached) load(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const visibleUsers = useMemo(() => {
     const k = kw.trim();

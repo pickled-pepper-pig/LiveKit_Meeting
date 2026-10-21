@@ -30,7 +30,7 @@ import { QaComposer, QaWelcome } from "./QaShared.jsx";
 import useRecording from "./useRecording.js";
 import { fmtClock, reportChat, getMeetingAi, updateMeetingAiItem, getMeetingChat } from "../core/api/recording.js";
 import { askQaStream } from "../core/api/qa.js";
-import { setJoinToken, configureTokenRefresh, authedFetch, getJoinToken, issueRoomInvite } from "../core/api/joinToken.js";
+import { setJoinToken, configureTokenRefresh, authedFetch, getJoinToken, issueRoomInvite, prefetchOrgDirectory } from "../core/api/joinToken.js";
 // 旧「历史会议」抽屉已退役, 会内所有"会后去哪回看"的指引统一指向平台纪要库;
 // 路径从 platform/routes.jsx 取, 不在这里手写字面量(改路径时只有一处真源)。
 import { PLATFORM_PATHS } from "../platform/routes.jsx";
@@ -956,6 +956,10 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
 
         showState("连接 LiveKit…", 0);
         await room.connect(serverUrl, token);
+        // 进了房间就把「邀请他人」要用的门户组织架构预取下来(近 2000 人 / 约 280KB, 走我们
+        // 自己的服务端, 与下面的 room-state 并行)。不预取的话, 主持人点开弹窗才开始转圈,
+        // 而那往往正是会议刚开始急着喊人的时候。失败静默: 弹窗里会显示原因并可重试。
+        prefetchOrgDirectory();
 
         // 会议级共享状态同步: 房间元数据存在则以其为准(全员一致);
         // 同时声明主持人(服务端先到先得, 房间已有 host 则不覆盖 -> 第一个入会的人是主持人)。
