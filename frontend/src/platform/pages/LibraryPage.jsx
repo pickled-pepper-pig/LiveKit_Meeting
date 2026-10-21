@@ -127,27 +127,15 @@ const COLS_ALL = [
 ];
 
 /**
- * 「操作」列现在放两件事: 「提问」(进本篇详情页的提问页签, 给**我与会**的行或管理员 ——
- * 见 isMineOf) 与「删除」(该场主持人或管理员可见, 纯图标按钮)。提问只看"我与这场的关系",
+ * 「操作」列现在放两件事: 「提问」(进本篇详情页的提问页签) 与「删除」(该场主持人或管理员
+ * 可见, 纯图标按钮)。提问的判据是服务端的 `vis === "full"` —— 即"你能读这篇正文"的人都能问:
+ * 主持/列席、管理员、公开(open)的会，以及**被批准只读或读写**的申请人（AccessGrant 未过期）。
+ * 后者以前只有目录级判据(isMineOf)，被批了授权的人点开详情能看正文却在库里找不到提问入口。
  * 删除的管理员豁免是 2026-10-20 的产品口径(全库删除汇聚到总管); 两者都与跨纪要检索那个
  * 开关无关(它管的是侧栏与 /ai 路由, 见 routes.jsx)。
  * 表头、骨架行与空态的 colSpan 都读同一个 COLS。
  */
 const COLS = COLS_ALL;
-
-/**
- * 我与这场的参与关系 —— 问答入口只给"我主持或我列席"的行: 没参加过的人对着一份别人的
- * 会议记录提问, 问出来的东西既不该是他看的, 也答不准(没有出席上下文)。
- *
- * 两个字段都来自服务端, 但**不同源**, 所以取并集:
- *   isHost   gateway 列表 SQL 用 personMatch(两边都有工号按工号, 任一侧缺号回落姓名)算的,
- *            删除按钮一直信它;
- *   myRole   token-service 在 shapeMinuteRow 里派生(姓名等值 + 一次 role=mine 复查),
- *            'host' | 'attendee' | ''。那一次复查失败会静默退化成 ''。
- * 只信 myRole 的话, 重名/工号缺失时真正的主持人会被挡在门外; 只信 isHost 的话列席的人
- * 一个都进不来。前端不自己拿 attendees 重算 —— 那是第二套口径(见本页 openRow 的注释)。
- */
-const isMineOf = (row) => !!row.isHost || row.myRole === "host" || row.myRole === "attendee";
 
 /** 出席人员列：前 3 个头像 + 悬停全名单(原型第 1372-1376 行那一坨的 React 版) */
 function AttendeeCell({ row }) {
@@ -614,10 +602,11 @@ export default function LibraryPage() {
                   const meta = row.vis === "meta";
                   const key = row.code ?? `m-${row.meetingId}`;
                   // 问答入口的实际可见条件, 下面画破折号占位时要复用同一个判断,
-                  // 否则"我与会但只有目录"的边角行会既没按钮也没占位, 空出一格。
+                  // 否则"能看到正文但没有入口"的行会既没按钮也没占位, 空出一格。
                   // 最后那半条是防呆: 两个 id 都没有的行无处可跳(详情页只认 档案号/minuteId/meetingId)
-                  // 管理员(vis=full)对所有可见行开放提问 —— 详情页问答闸门由 vis 收口, 不会漏。
-                  const qaEntry = (isMineOf(row) || isAdmin) && !meta && !!(row.code || row.meetingId);
+                  // 判据只看服务端算好的 vis='full'(主持/列席/管理员/公开/被批只读或读写),
+                  // 详情页问答闸门与之一致(那页 masked=非 full 时把 ?tab=ask 回落成正文)。
+                  const qaEntry = row.vis === "full" && !!(row.code || row.meetingId);
                   const reqSt = row.code ? reqStatusByCode.get(row.code) : undefined;
                   return (
                     <tr key={key} className={`clk${meta ? " mrow" : ""}`} onClick={() => openRow(row)}
