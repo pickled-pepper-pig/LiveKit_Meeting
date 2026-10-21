@@ -110,8 +110,9 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 | v2.20.0 | MINOR | 误触门户刷新后可从开会页「回到会议」；组织架构树支持部门搜索 + 进房预取缓存；目录剔除内置管理员/测试账号；录音默认降到 64kbps | ✓ |
 | v2.20.1 | PATCH | 入会后自动检测麦克风是否真的在采集并逐级自救；播放轴零点恒取会议开始（两态不再换尺） | ✓ |
 | v2.21.0 | MINOR | 主持人离会即自动散会 + 散会后一律拒绝再入（散会锁，新增 `/api/internal/participant-left` 与 `TOKEN_SERVICE_HTTP`）；「回到会议」横幅挂出前先探会况 | ✓ |
+| v2.21.1 | PATCH | 主持人结束会议回到创建页后「回到会议」横幅不再残留（`/api/room-status` 与 `aloneInRoom` 只数人，剔掉 kind=EGRESS 的录制合成器；横幅的记忆改在 effect 里读，不再抢在旧页 cleanup 之前）；纪要管理库「出席人员」hover 名单样式全部失效（portal 弹层的选择器写成了后代式）；站内通知文案统一改说「消息中心」 | ✓ |
 
-> **最新已发布 = v2.21.0（2026-10-21）**，下次从它往后推。
+> **最新已发布 = v2.21.1（2026-10-21）**，下次从它往后推。
 >
 > v2.12~v2.21 这一段是 2026-10-21 用 `git log <前一 tag>..<tag>` 逐段**反推补录**的 —— 这张表当时
 > 停在 v2.11.0，于是照着表推的人会把基线当成 v2.18.0，而实际最新 tag 已经是 v2.19.0（那一版是
@@ -203,6 +204,19 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
    >    再补别名 tag —— 但这没有"永久修好"可言，**每次发版仍要 `grep "image:" docker-compose.yml`
    >    认一眼**再决定；本次若改了 compose（加环境变量等），必须记得 rsync 它，否则代码发了、
    >    配置没发，功能会静默关闭。
+   >
+   >    ⚠ **`asr-service` 是这条的活体例外（2026-10-21 实测）**：服务器上 compose 写的是
+   >    `livekit-meeting/asr-service:local`（新拼写），但 `.86` 上**根本没有这个 tag**，
+   >    只有 `livikit-meeting/asr-service:local`（旧拼写，12 天前构建）—— 在跑的容器用的正是旧的
+   >    那份，所以一直"正常"。后果：一旦对 asr-service 执行 `--force-recreate`（或任何让它重建的
+   >    `up -d`），compose 会去要新拼写的镜像 → 无外网 → 拉取失败/ASR 直接起不来。
+   >    要发 asr-service 时**先** `docker tag livikit-meeting/asr-service:local livekit-meeting/asr-service:local`
+   >    补上别名再动，且别顺手 `docker compose up -d`（不带服务名）把六个服务一起 reconcile。
+   >    同日逐个核对：`token-service`/`plain-frontend`/`egress-ctl`/`audio-gateway` 四个**新拼写
+   >    镜像都在**，不受影响；`wss-proxy` 两种拼写都没有镜像，但它挂在 `profiles: ["wss"]` 下
+   >    默认不启动（证书是 gitignore 的本机产物），**属正常，别当成上面这类漂移去"修"**。
+   >    核对命令：`for s in …; do docker images livekit-meeting/$s:local; docker images livikit-meeting/$s:local; done`
+   >    —— 只看 compose 的 `image:` 是看不出错来的，得看镜像到底在不在。
    >
    > 因此**验证不许看容器 `healthy`**（旧镜像也 healthy）。硬核对二选一：
    > ```bash
