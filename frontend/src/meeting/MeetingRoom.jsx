@@ -34,8 +34,36 @@ import { setJoinToken, configureTokenRefresh, authedFetch, getJoinToken, issueRo
 // 旧「历史会议」抽屉已退役, 会内所有"会后去哪回看"的指引统一指向平台纪要库;
 // 路径从 platform/routes.jsx 取, 不在这里手写字面量(改路径时只有一处真源)。
 import { PLATFORM_PATHS } from "../platform/routes.jsx";
+// 嵌入门户判定: 复制邀请链接时据此改用门户壳地址(见下方 portalInviteBase 的说明)
+import IS_EMBEDDED from "../core/embedMode.js";
 // 头像色板/首字母: 与历史页共用同一实现(同一人在会内/回看处颜色一致)
 import { avColor, avInitial } from "./avatarColor.js";
+
+/**
+ * 嵌入门户时的邀请链接基底: 门户壳的「发起 / 加入会议」frame 路由。
+ *
+ * 门户把本应用整页嵌进 iframe(门户 https 9443 → 本应用反代 9444, 跨源), 同事点开
+ * 复制出来的链接应当走门户壳(带门户导航、与站内通知一致), 而不是 iframe 自己的
+ * 9444 裸地址 —— 那是绕过门户的入口, 版本/证书/可达性都没有承诺。
+ *
+ * 跨源 iframe 读不到顶层地址(window.top.location 抛 SecurityError), 能拿到的只有
+ * document.referrer —— 跨源下按默认策略(strict-origin-when-cross-origin)恰好回
+ * 「仅源不含路径」, 路径部分用这里的固定落点。该路径 = 门户菜单「会议-发起/加入会议」
+ * 的 frame 路由(入口号 meeting_summary_v1), 是门户库里的配置; 若门户侧改了菜单名
+ * 或入口号, 这里要跟着改 —— 与会议应用相邻的 invite() 注释是同一件事的另一面。
+ */
+const PORTAL_JOIN_FRAME_PATH = "/frame/meeting_summary_v1/会议-发起/加入会议";
+
+function portalInviteBase() {
+  if (!IS_EMBEDDED) return "";
+  try {
+    const ref = new URL(document.referrer, window.location.origin);
+    if (ref.protocol !== "https:" && ref.protocol !== "http:") return "";
+    return `${ref.origin}${PORTAL_JOIN_FRAME_PATH}`;
+  } catch {
+    return "";
+  }
+}
 
 /**
  * 「布局」切换(演讲者/画廊)这个功能先不露出: 舞台恒为默认的演讲者模式。
@@ -1903,7 +1931,12 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
       const { room, invite: ticket } = await issueRoomInvite(roomName);
       const q = new URLSearchParams({ room: room || roomName });
       if (ticket) q.set("invite", ticket);
-      url = `${location.origin}${location.pathname}?${q}`;
+      // 嵌入门户时落在门户壳的 frame 路由上(见 portalInviteBase 的说明), 门户侧会把
+      // ?room=&invite= 透传进 iframe; 拿不到门户源(referrer 缺失)则退回自身地址,
+      // 链接照样能用 —— 只是绕开门户, 不该为此拒绝复制。
+      const portalBase = portalInviteBase();
+      const base = portalBase || `${location.origin}${location.pathname}`;
+      url = `${base}?${q}`;
       // 顺手把这枚凭证补进地址栏: "复制地址栏喊人"是这里已有的肌肉记忆(会中一直在往
       // URL 里同步房间号), 地址栏里缺凭证会让那条习惯静默失灵 —— 而症状出现在别人身上
       // ("你给的链接打不开"), 排查方向很容易被带到网络或对端浏览器上去。

@@ -231,7 +231,7 @@ export default function InviteDialog({ room, showState, invite, onClose }) {
 
         {tab === "link" && (
           <div className="modal-body inv-link">
-            <p>生成一枚带签名与有效期的邀请链接，同事打开即可直接入会，无需门户账号。</p>
+            <p>生成一枚带签名与有效期的邀请链接。链接走门户，同事打开门户的「加入会议」页即可入会（需门户登录态）。</p>
             <button className="primary inv-link-btn" onClick={invite}>生成并复制邀请链接</button>
           </div>
         )}
