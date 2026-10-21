@@ -3999,9 +3999,20 @@ async function fetchPortalDirectory() {
     });
     const j = await r.json().catch(() => ({}));
     if (r.ok && Number(j?.code) === 200) {
+      // 剔掉门户里的**非真人账号**(内置管理员 userId=1/admin 昵称"超级管理员"、testNN 测试号)。
+      // 它们都没有工号, 而邀请通知按"工号优先、姓名兜底"匹配收件人(见 invite-notify) —— 选中了
+      // 也发不到任何人手里, 只是白占名单前排。口径刻意保守: 只认登录名的 admin/test 形态与
+      // "测试账号"字样, 不用"无工号"一刀切, 免得把工号还没同步进来的新同事一起剔掉。
+      // 在这一处剔, 弹窗与以后任何目录消费方同口径。
+      const isNonPerson = (u) => {
+        if (Number(u?.userId) === 1) return true;
+        const login = String(u?.userName || "").toLowerCase();
+        return login === "admin" || /^test\d*$/.test(login) || String(u?.nickName || "").includes("测试账号");
+      };
+      const users = (Array.isArray(j.data?.users) ? j.data.users : []).filter((u) => !isNonPerson(u));
       return {
         status: 200,
-        data: { depts: Array.isArray(j.data?.depts) ? j.data.depts : [], users: Array.isArray(j.data?.users) ? j.data.users : [] },
+        data: { depts: Array.isArray(j.data?.depts) ? j.data.depts : [], users },
       };
     }
     console.warn(`[platform] 门户目录响应异常: HTTP ${r.status} code=${j?.code} msg=${j?.msg ?? ""}`);
