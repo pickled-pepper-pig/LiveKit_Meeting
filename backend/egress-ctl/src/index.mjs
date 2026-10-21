@@ -158,6 +158,11 @@ const api = new LiveKitAPI({
   secret: API_SECRET,
 });
 
+// 录音 MP3 码率(kbps)。egress 不传就是 128(它那个档是为视频场景留的), 会议语音用 64 足够,
+// 体积直接减半; 觉得听感不对时改这里/环境变量即可, 只影响之后新发起的录制。
+// 转写与声纹不吃这个文件(它们是另一路 TrackEgress 推给 gateway 的 PCM), 降码率不动 ASR 精度。
+const RECORDING_AUDIO_BITRATE = Number(process.env.RECORDING_AUDIO_BITRATE ?? 64);
+
 const recording = new RecordingService({
   egress: api.egress,
   store: new RecordingStore(DB),
@@ -165,7 +170,9 @@ const recording = new RecordingService({
   log: console.log,
   reconcileGraceMs: RECONCILE_GRACE_MS,
   tablePrefix: process.env.DB_TABLE_PREFIX ?? "",
+  audioBitrate: RECORDING_AUDIO_BITRATE,
 });
+console.log(`[recording] 录音码率 = ${recording.audioBitrate}kbps (RECORDING_AUDIO_BITRATE)`);
 
 async function runReconcile(tag) {
   try {

@@ -6,9 +6,10 @@
 //   Recording.Operator 因此退化为审计字段: "是谁的开关触发了这一路", 不再参与可见性/权限判定。
 //
 // 机制:
-//   - POST /api/recording/start  -> RoomCompositeEgress(audioOnly, MP3) 落 MinIO,
+//   - POST /api/recording/start  -> RoomCompositeEgress(audioOnly, MP3 @ 64kbps) 落 MinIO,
 //     同时在 SQL Server Recording 表登记(recording); body.reuseActive=1 时同房间已在跑的
 //     那一路直接复用返回(自动启停要幂等), 缺省仍报 409
+//     (码率见构造函数: egress 不给就是 128kbps, 纯人声用不到那么高, 64 让体积减半)
 //   - POST /api/recording/stop   -> stopEgress; 真正的收尾等 egress_ended webhook
 //   - egress_ended webhook       -> 写终态(completed/failed/aborted) + 文件路径/大小/时长
 //   - reconcile()                -> 状态机对账: webhook 丢了也能自愈(见方法注释)
@@ -48,8 +49,9 @@ export class RecordingService {
    * @param {object} deps.s3 - {endpoint, accessKey, secretKey, bucket, region, forcePathStyle, signEndpoint}
    * @param {(msg:string)=>void} deps.log
    * @param {string} [deps.tablePrefix] 表名前缀(默认空; 服务器为 Meet_, 与 store 一致)
+   * @param {number} [deps.audioBitrate] 录音 MP3 码率 kbps(默认 64)
    */
-  constructor({ egress, store, s3, log = console.log, reconcileGraceMs = 5 * 60_000, tablePrefix }) {
+  constructor({ egress, store, s3, log = console.log, reconcileGraceMs = 5 * 60_000, tablePrefix, audioBitrate }) {
     this.egress = egress;
     this.store = store;
     this.log = log;
@@ -57,6 +59,13 @@ export class RecordingService {
     this.pfx = tablePrefix ?? "";
     // 卡死判定阈值: 非终态记录持续超过该时长仍未收尾, 对账时自动判定失败(解开死锁)
     this.reconcileGraceMs = Number(reconcileGraceMs) || 5 * 60_000;
+    // 录音音频码率: 不传 encodingOptions 时 egress 吃的是它自己的默认 128kbps —— 那是给
+    // "视频+音频通用"留的档, 对纯人声明显富余。64kbps 在会议试听/复盘场景听不出差别,
+    // 体积正好减半(0.96 -> 0.48 MB/分钟)。只影响**新发起**的录制; 转写与声纹走的是另一路
+    // TrackEgress 推给 gateway 的 PCM(见 index.mjs 头注释), 与此无关, 降它不动 ASR 精度。
+    // 留出环境变量是为了现场觉得听感不对时能直接回调, 不必改代码重出镜像。
+    // 上下限取自 LAME 对 MP3 的支持区间, 越界按边界收(配错也胜过静默回落到 128)。
+    this.audioBitrate = Math.min(320, Math.max(32, Number(audioBitrate) || 64));
     this.s3cfg = {
       endpoint: s3.endpoint ?? "http://localhost:18900",
       signEndpoint: s3.signEndpoint ?? s3.endpoint ?? "http://localhost:18900",
@@ -251,16 +260,18 @@ export class RecordingService {
     // 仅靠时间戳会撞同一个 key(后启动的 egress 覆盖前一个的文件)。
     const owner = safeRoomName(operator ?? "auto");
     const key = `recordings/${safeRoomName(room)}/${new Date().toISOString().slice(0, 10)}-${Date.now()}-${owner}.mp3`;
-    // RoomCompositeEgress: audioOnly + MP3 文件输出, 落盘走 egress 配置的默认 storage(MinIO)
+    // RoomCompositeEgress: audioOnly + MP3 文件输出, 落盘走 egress 配置的默认 storage(MinIO)。
+    // encodingOptions 只给 audioBitrate: 采样率等留默认(44.1k), egress 的 EncodingOptions 里
+    // 根本没有声道数字段, "转单声道再省一半"这条路在这套 SDK 上不存在。
     const info = await this.egress.startRoomCompositeEgress(
       room,
       { fileType: 3 /* MP3 */, filepath: key },
-      { audioOnly: true }
+      { audioOnly: true, encodingOptions: { audioBitrate: this.audioBitrate } }
     );
     this._expectedKey.set(info.egressId, key);
     const meetingId = await this._currentMeetingId(room);
     const id = await this.store.create({ room, meetingId, egressId: info.egressId, filePath: key, title, operator });
-    this.log(`[recording] START #${id} room=${room} meeting=${meetingId ?? "-"} egress=${info.egressId} by=${operator ?? "-"} -> s3://${this.s3cfg.bucket}/${key}`);
+    this.log(`[recording] START #${id} room=${room} meeting=${meetingId ?? "-"} egress=${info.egressId} by=${operator ?? "-"} audio=${this.audioBitrate}kbps -> s3://${this.s3cfg.bucket}/${key}`);
     return { id, room, meetingId, egressId: info.egressId, filePath: key, status: "recording" };
   }
 
