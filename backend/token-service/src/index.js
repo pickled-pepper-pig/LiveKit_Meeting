@@ -232,7 +232,7 @@ const PORTAL_APP_SECRET = (process.env.PORTAL_APP_SECRET ?? "").trim();
 const PORTAL_DIRECTORY_URL = (process.env.PORTAL_DIRECTORY_URL ?? "").trim();
 // MEETING_PUBLIC_URL 是会议前端的**公网来源**(仅 origin, 如 https://dify.silan.com:18443)。
 // 邀请通知的入会链接由本服务用它拼出 —— 刻意不接受前端提交的 URL: 收件箱会显示给别的
-// 用户, 接受任意 URL 等于往同事的铃铛里塞钓鱼链接。留空 = 邀请通知功能关闭(fail-closed)。
+// 用户, 接受任意 URL 等于往同事的消息中心里塞钓鱼链接。留空 = 邀请通知功能关闭(fail-closed)。
 const MEETING_PUBLIC_URL = (process.env.MEETING_PUBLIC_URL ?? "").trim().replace(/\/+$/, "");
 // ---- 兑换端点的来源校验白名单(接入方硬约束, 门户文档 §5) ----
 // 门户 2026-09-28 起把各家入口登记为**免凭证**: 兑换只认 appKey + 票, 多带的
@@ -5526,13 +5526,13 @@ async function handlePlatform(req, res, url) {
     return replyUpstream(send, await fetchPortalDirectory());
   }
 
-  // ---- 邀请 -> 站内通知(铃铛) ----
+  // ---- 邀请 -> 站内通知(收件人的「消息中心」) ----
   //   POST /api/platform/rooms/:room/invite-notify  body {recipients:[{name, employeeId}]}
   //     -> 200 {sent, room, invite, expiresIn}
   // 权限与「生成邀请链接」完全同源(vis=full / 全新房)。入会链接由**本服务现签现拼**:
   // 前端只提交收件人, host 取 MEETING_PUBLIC_URL 而非请求体 —— 通知会显示在收件人的
-  // 铃铛里, 接受前端任意 URL 等于开了"往同事收件箱塞钓鱼链接"的口子。
-  // 写入走 gateway 的 Meet_Notification(与授权动态同一张表), 门户铃铛按 personMatch
+  // 消息中心里, 接受前端任意 URL 等于开了"往同事收件箱塞钓鱼链接"的口子。
+  // 写入走 gateway 的 Meet_Notification(与授权动态同一张表), 门户消息中心按 personMatch
   // (工号优先、姓名兜底)只看得到自己的那几行。
   if (p.startsWith("/api/platform/rooms/") && p.endsWith("/invite-notify") && method === "POST") {
     if (!needActor()) return;
@@ -6190,7 +6190,7 @@ async function handlePlatform(req, res, url) {
     return replyUpstream(send, r);
   }
 
-  // ---- 个人通知收件箱(门户铃铛的数据源, gateway 端点见其 8b 段注释) ----
+  // ---- 个人通知收件箱(门户消息中心的数据源, gateway 端点见其 8b 段注释) ----
   // GET: 列出我的最近通知。收件人判定在 gateway 侧按 viewer/employeeId 走
   // personMatch —— 与 access-requests 同源的身份, 前端传什么都不算数。
   if (p === "/api/platform/notifications" && method === "GET") {

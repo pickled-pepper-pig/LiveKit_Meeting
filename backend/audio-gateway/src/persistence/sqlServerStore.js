@@ -492,7 +492,7 @@ export function buildDDL(pfx) {
    END`,
   `IF COL_LENGTH(N'dbo.${pfx}AccessGrant', N'AccessLevel') IS NULL
      ALTER TABLE dbo.${pfx}AccessGrant ADD AccessLevel NVARCHAR(8) NOT NULL CONSTRAINT DF_AG_AccessLevel DEFAULT N'read';`,
-  // Notification (面向个人的事件通知) —— 铃铛/消息中心的数据源。
+  // Notification (面向个人的事件通知) —— 门户「消息中心」的数据源。
   //   起因是「被撤销授权」无处可查: AccessGrant 撤销即删行(上面的取舍), 申请人侧
   //   再没有任何行能表达"你曾有的授权被收回了"。与其为每种事件各造一张状态列,
   //   不如立一张通用的收件箱: 业务动作(审批/撤销, 以后还有别的)在**动作成功之后**
@@ -4504,7 +4504,7 @@ export class SqlServerTranscriptStore {
     }, null);
   }
 
-  /** 已读回执:把某人**全部**未读通知打上时间戳(铃铛面板打开即调, 逐条点太苛) */
+  /** 已读回执:把某人**全部**未读通知打上时间戳(消息中心面板打开即调, 逐条点太苛) */
   async seenNotifications({ viewer, viewerEmployeeId } = {}) {
     const who = clip(viewer, 128);
     const emp = clip(viewerEmployeeId, 64);

@@ -1625,7 +1625,7 @@ const httpServer = createServer(async (req, res) => {
     }));
   }
 
-  // ---- 8b. 个人通知收件箱(铃铛/消息中心的数据源, 表见 ensureSchema 的 Notification) ----
+  // ---- 8b. 个人通知收件箱(门户「消息中心」的数据源, 表见 ensureSchema 的 Notification) ----
   //   GET  /notifications?viewer=&viewerEmployeeId=&limit=
   //          -> 200 {items[],unseen}   unseen = 返回行里 SeenAt IS NULL 的条数
   //   POST /notifications/seen  body {viewer, viewerEmployeeId}
