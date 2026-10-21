@@ -170,7 +170,7 @@ export function prefetchOrgDirectory() {
 }
 
 /**
- * 站内邀请: 给选中的同事发铃铛通知(内含服务端现签的入会链接)。
+ * 站内邀请: 给选中的同事发「消息中心」通知(内含服务端现签的入会链接)。
  * recipients: [{ name, employeeId }], 上限 50 人(服务端同额裁剪)。
  */
 export async function inviteNotify(room, recipients) {

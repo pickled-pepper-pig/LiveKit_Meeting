@@ -1,5 +1,6 @@
 // 「邀请他人」弹窗: 两种邀请姿势并存
-//   1) 站内通知 —— 从门户组织架构里多选同事, 确认后对方铃铛收到带服务端现签链接的通知
+//   1) 站内通知 —— 从门户组织架构里多选同事, 确认后对方「消息中心」收到带服务端现签链接的通知
+//      (对外文案一律说「消息中心」, 别说"铃铛": 那是门户那个图标, 不是这个功能的名字)
 //   2) 复制链接 —— 原有能力: 现签一枚邀请凭证复制到剪贴板(由父组件的 invite 回调完成,
 //      连带把凭证同步进地址栏, 保持"复制地址栏喊人"的习惯不破)
 // 组织架构数据来自门户后端(/portal/auth/directory), 经 token-service 以 app 凭证转发,
@@ -150,7 +151,7 @@ export default function InviteDialog({ room, showState, invite, onClose }) {
     setBusy(true);
     try {
       const { sent } = await inviteNotify(room, picked.map((p) => ({ name: p.name, employeeId: p.employeeId })));
-      showState?.(`已发送会议邀请给 ${sent} 位同事，对方铃铛可见`, 3500);
+      showState?.(`已发送会议邀请给 ${sent} 位同事，对方可在「消息中心」查看`, 3500);
       onClose?.();
     } catch (e) {
       showState?.(e?.message || "发送失败，请稍后重试", 6000);
