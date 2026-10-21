@@ -540,10 +540,31 @@
    改成"表体卡内滚"之后, 绝对定位的浮层会被那个滚动容器裁掉 —— portal 到 body 才不受裁切。
    外壳(白底/描边/圆角/阴影/内距)交给 antd 的 .ant-popover-inner, 这里只管宽度与内容排版。 */
 .plf .att-hold { display: inline-block; }
-.plf-pop.att-pop { width: 210px; max-width: calc(100vw - 32px); }
-.plf .att-pop .ap-hd { display: block; font-size: 10.6px; color: var(--t3); margin-bottom: 4px; }
-.plf .att-pop .ap-i { display: flex; align-items: center; gap: 7px; font-size: 11.6px; padding: 2.5px 0; white-space: nowrap; }
-.plf .att-pop .ap-i .role { color: var(--t3); font-size: 10.6px; margin-left: auto; padding-left: 10px; }
+/* 选择器必须写成 `.plf-pop.att-pop …`(两个类挂在同一个根节点上, 见 LibraryPage 的
+   classNames.root), 不能写 `.plf .att-pop` —— 后者要求 .att-pop 另有 .plf **祖先**,
+   而 portal 出去的弹层根节点自己就是 .plf, 于是整组规则一条都不命中: 弹层里
+   .ap-hd/.ap-i 退回默认的 inline <span>, 表头与第一个人名挤在同一行、"主持人"贴着
+   名字连成"魏楚洁主持人"(2026-10-21 用户反馈"一点都不好看"的那一屏即此)。
+   同理 .plf .pill/.tag 这类"靠 .plf 祖先命中"的规则在弹层内也不生效, 角色标签自成一格。 */
+.plf-pop.att-pop { width: 224px; max-width: calc(100vw - 32px); }
+/* 名单可能很长(列里只显示前 3 个头像 + "+N"), 不封顶会把浮层一路撑出视口下沿 */
+.plf-pop.att-pop .ap-list { display: block; max-height: 264px; overflow-y: auto; }
+.plf-pop.att-pop .ap-hd {
+  display: block; font-size: 10.6px; color: var(--t3); letter-spacing: .02em;
+  padding-bottom: 5px; margin-bottom: 3px; border-bottom: 1px dashed var(--line-2);
+  /* 名单超长时表头跟着滚走, 浮层就只剩一串名字不知道是什么了 —— 钉在滚动区顶 */
+  position: sticky; top: 0; z-index: 1; background: var(--panel);
+}
+.plf-pop.att-pop .ap-i {
+  display: flex; align-items: center; gap: 7px;
+  font-size: 11.6px; color: var(--t1); line-height: 1.5; padding: 4px 0;
+}
+.plf-pop.att-pop .ap-i .nm { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plf-pop.att-pop .ap-i .role {
+  flex: 0 0 auto; display: inline-flex; align-items: center; height: 16px; padding: 0 5px;
+  font-size: 10px; font-weight: 500; color: var(--t2);
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 4px;
+}
 /* 问答浮层: 由 antd Popover 承载(见 MinuteDetailPage 的 QaTab), 弹层根节点带
    plf + plf-pop + qa-pop, portal 到 body 下 —— 早先它是 .qa-i 里 position:absolute
    往下弹的一块, 被套进"定高 + 卡内滚"的页签卡体后会被裁在容器下沿(见 detail.css 那段

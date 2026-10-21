@@ -161,16 +161,16 @@ function AttendeeCell({ row }) {
       mouseLeaveDelay={0.12}
       classNames={{ root: `plf ${POPUP_CLASS} att-pop` }}
       content={(
-        <>
+        <div className="ap-list">
           <span className="ap-hd">出席人员 · {atts.length} 人</span>
           {atts.map((a, i) => (
             <span className="ap-i" key={`pop-${a.name}-${i}`}>
               <Avatar name={a.name} size={16} />
-              {a.name}
+              <span className="nm">{a.name}</span>
               {a.role === "host" ? <span className="role">主持人</span> : null}
             </span>
           ))}
-        </>
+        </div>
       )}
     >
       <span className="att-hold">
