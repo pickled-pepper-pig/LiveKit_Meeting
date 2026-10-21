@@ -43,7 +43,7 @@ export function recWindowMs(rec, audioDurationSec) {
   return { startMs, endMs: Number.isFinite(durMs) && durMs > 0 ? startMs + durMs : null };
 }
 
-/** 墙上时间戳 -> 相对轴零点的秒数（钳负为零：录音早于首句转写时轴上没有负刻度） */
+/** 墙上时间戳 -> 相对轴零点的秒数（钳负为零：早于会议开始的时刻轴上没有负刻度） */
 export function wallOffsetSec(ms, originMs) {
   const a = toMs(ms), o = toMs(originMs);
   if (!Number.isFinite(a) || !Number.isFinite(o)) return NaN;

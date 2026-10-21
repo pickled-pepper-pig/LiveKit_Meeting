@@ -597,32 +597,32 @@ function PlayerCard({ spans, tot, coveredSec, gapSec, seek, onProgress, onMeasur
             options={[1, 1.5, 2].map((r) => ({ value: r, label: `${r.toFixed(1)}×` }))}
           />
         </div>
-        {/* 轴下面只留这一行: 左边点段跳转, 右边用轴上那两种颜色的色块标出各自的量。
-            此前"几段 / 有多长空档 / 与转写同一把尺"这三件事在图例行、段条行和长说明段落里
-            各说了一遍(末句几乎逐字重复), 现在各自只出现一次; 段数由段条自己数得, 不必再写。
-            单段且几乎没空档时这一行没有信息可加, 整行不渲染。 */}
-        {spans.length > 1 || gapSec > 30 ? (
-          <div className="p-meta">
-            {spans.map((s, i) => (
-              <span
-                key={s.rec.id}
-                className={`chip${i === ui.idx ? " on" : ""}`}
-                onClick={() => playAt(i, s.localFromSec)}
-                title={`播这一段：会议第 ${fmtDur(s.fromSec)} 起${s.gapBeforeSec > 20 ? `（前面 ${fmtDur(s.gapBeforeSec)} 未录音）` : ""}`}
-              >
-                第 {i + 1} 段 {fmtDur(s.fromSec)}–{fmtDur(s.toSec)}
-              </span>
-            ))}
-            <span className="p-sum" title="整条轴是会议的时间，实心块才是录下来的声音">
-              <i className="lg seg" />已录 {fmtDur(coveredSec)}
-              {gapSec > 30 ? (
-                <>
-                  <i className="lg hole" />未录 {fmtDur(gapSec)}
-                </>
-              ) : null}
+        {/* 轴下面这一行: 左边点段跳转, 右边用轴上那两种颜色的色块标出各自的量。
+            整行**恒渲染**(以前单段且空档不足 30 秒时整行不出现): 这三个数是这条轴的全部
+            事实 —— 会议多长、其中录下了多少、没录的是几分钟。缺了它, 用户只能从一条看不出
+            差别的蓝条上猜"这段录音是不是覆盖了整场会"。
+            「未录」按四舍五入后非零才显示, 否则只说已录, 不编出一个 0:00 的空洞。 */}
+        <div className="p-meta">
+          {spans.length > 1 ? spans.map((s, i) => (
+            <span
+              key={s.rec.id}
+              className={`chip${i === ui.idx ? " on" : ""}`}
+              onClick={() => playAt(i, s.localFromSec)}
+              title={`播这一段：会议第 ${fmtDur(s.fromSec)} 起${s.gapBeforeSec > 20 ? `（前面 ${fmtDur(s.gapBeforeSec)} 未录音）` : ""}`}
+            >
+              第 {i + 1} 段 {fmtDur(s.fromSec)}–{fmtDur(s.toSec)}
             </span>
-          </div>
-        ) : null}
+          )) : null}
+          <span className="p-sum" title="整条轴是会议的时间，实心块才是录下来的声音">
+            <i className="lg seg" />已录 {fmtDur(coveredSec)}
+            {Math.round(gapSec) > 0 ? (
+              <>
+                <i className="lg hole" />未录 {fmtDur(gapSec)}
+              </>
+            ) : null}
+            {`／会议 ${fmtDur(tot)}`}
+          </span>
+        </div>
         {spans.map((s, i) => (
           <audio
             key={s.rec.id}
@@ -913,8 +913,10 @@ function SideCards({ m, companyOf, speakerN, qaMine, audio, audioSec }) {
 }
 
 /**
- * 转写页签。时间列与原型一致，显示"相对本场第一条转写"的偏移(m:ss)而不是墙上时刻：
+ * 转写页签。时间列与原型一致，显示相对零点的偏移(m:ss)而不是墙上时刻：
  * 一屏十几行时 HH:MM:SS 那六个字符会挤掉真正要看的说话人，而翻页时相对位置反而更有用。
+ * 零点用的是**播放轴的同一个 `axisOriginMs`(= 会议开始)**，所以第一条往往不是 0:00 而是
+ * "会议开了这么久才有人开口" —— 这个数字本身就是事实，不必为了好看把它抹成零。
  * 需要墙上时刻的地方另有两处：行内 title 与导出 txt 的「时间零点」行
  * (startMs 本身就是墙上时间戳，见 core/transcript/playback.js 文件头的实测说明，
  * 所以点一句跳到录音的位置是按墙上时间换算的，不受这里显示成相对值的影响)。
@@ -1889,18 +1891,22 @@ export default function MinuteDetailPage() {
   /**
    * 播放轴 = 「会议真实时间」，与「转写原文」那一列同一把尺(见 PlayerCard 文件头)。
    *
-   * 零点取**首句转写的墙上时刻**：时间列显示的就是"相对首句"的偏移，两者必须同一个零点，
-   * 否则"点一句 1:24 的话、播放器显示 0:58"这个 bug 只是换了个地方。转写还没加载(默认停在
-   * 纪要正文页签)时退回会议开始时间 —— 实测首句与会议开始只相差几十毫秒(见 playback.js 头)。
+   * 零点**恒取会议开始时刻**，绝不随转写是否加载而改口。这里曾有过的错法是"优先取首句转写":
+   * 首句往往比会议开始晚得多(发言人要入会、要开口才有第一句 —— 实测过晚 74 秒的那一场)，
+   * 于是"转写还没加载"和"转写加载完"两种时刻会算出两个零点，同一条轴在页面上悄悄换尺:
+   *   - 录音开头那几十秒被挪到零点左侧 -> 轴上不存在、也点不到;
+   *   - 轴总长跟着从 7:06 变成 7:00;
+   *   - 空洞从 5 秒"长成"68 秒，界面上凭空多出一行「未录」。
+   * 时间列与播放器要同一把尺是对的，但那把尺的零点是**会议开始**，两边都用它即可 ——
+   * 首句显示 1:14 而不是 0:00 正是事实，不是偏差。
+   * 会议时刻缺失时才退回首段录音起点(轴至少还能自洽地讲录音)。
    */
   const axisOriginMs = useMemo(() => {
-    const first = Number(tr.segments?.[0]?.startMs);
-    if (Number.isFinite(first) && first > 0) return first;
     const meet = toMs(m?.startedAt);
     if (Number.isFinite(meet)) return meet;
     const firstRec = recordings.find((r) => Number.isFinite(toMs(r?.startedAt)));
     return firstRec ? toMs(firstRec.startedAt) : NaN;
-  }, [tr.segments, m?.startedAt, recordings]);
+  }, [m?.startedAt, recordings]);
 
   /**
    * 可播段先过滤再交给轴(上锁 meta 态与未落定段都没有文件, 自然被滤掉)。
