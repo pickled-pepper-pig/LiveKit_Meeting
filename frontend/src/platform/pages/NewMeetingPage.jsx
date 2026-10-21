@@ -41,6 +41,8 @@ import Icon from "../icons.jsx";
 import silanLogo from "../../assets/silan.png";
 // 上一场会还开着时的"回到会议"记忆(误触门户刷新的救援), 见 core/liveMeeting.js
 import { readLiveMeeting, forgetLiveMeeting } from "../../core/liveMeeting.js";
+// 回会横幅挂出前先探会况(/api/room-status 无需令牌, authedFetch 只是复用同源通道)
+import { authedFetch } from "../../core/api/joinToken.js";
 // .fm/.field-err 等表单类与本页的 nm-* 卡同类, 都在 peripherals.css
 import "./peripherals.css";
 
@@ -87,7 +89,28 @@ export default function NewMeetingPage() {
   // 上一场会还开着(sessionStorage 有记忆)就给一张"回去"的牌: 误触门户刷新会把人
   // 打回这张表单, 会中的房间号与入会凭证(core/liveMeeting.js 存的)原样带回。
   // 带着邀请意图(?room=&invite=)进来的人不需要它 —— 那本身就是一场要新进的会。
-  const [live] = useState(() => (entry.code ? null : readLiveMeeting()));
+  const [live, setLive] = useState(() => (entry.code ? null : readLiveMeeting()));
+
+  // 横幅挂出来前先探一次会况: 记忆只是"离开页面那一刻"的快照, 会议可能在记忆之后
+  // 已经散了(主持人离会即散会)。探到没在开就清掉记忆 —— 否则横幅把人引过去、
+  // 准入闸再 403, 等于拿一块坏路牌把人往沟里带。探测失败按"还有会"处理(不拦人),
+  // 最终裁决交给入会准入闸。
+  useEffect(() => {
+    if (!live?.room) return;
+    let cancelled = false;
+    authedFetch(`/api/room-status?room=${encodeURIComponent(live.room)}`)
+      .then((r) => r.json())
+      .then((j) => {
+        if (!cancelled && j && j.active === false) {
+          forgetLiveMeeting();
+          setLive(null);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [live?.room]);
 
   /** 回到进行中的会议: 先清记忆再跳 —— 进房成功后会议室会重新写; 回不去(已散场/
    * 凭证失效)就让它消失, 横幅不该一直挂在表单上勾人。 */
