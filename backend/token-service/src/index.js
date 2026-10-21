@@ -1192,6 +1192,25 @@ async function readRoomMeta(rsc, room) {
   try { return JSON.parse(rooms[0].metadata || "{}"); } catch { return {}; }
 }
 
+// 房内参与者里混着"机器": 录一场会时 LiveKit 会以 kind=EGRESS 的身份(实测
+// identity=EG_xxx, grant 带 Hidden+Recorder)把 RoomCompositeEgress 合成器拉进房,
+// 且在**全员离开后它还留着收尾** —— 实测 SL-20261021-6f5fd042: 主持人 07:14:27 离房,
+// EG_E8sHdDegwTzh 07:14:39 才走, 中间 12s 房里只剩它一个。
+// 凡是拿"房里有没有参与者"回答"会不会还在开/还有几个人"的地方都必须先剔掉它,
+// 否则主持人刚点完「结束会议」回到创建页, 探测照样答 active=true。
+// 判据用服务端按 grant 打的 kind(客户端伪造不了); kind 缺失(旧版 server)时按人处理,
+// 退化成修复前的行为, 不会把真人漏掉。SIP 是话机拨进来的人, 算人; INGRESS 是
+// 推拉流的媒体进程(它与配对的 SIP 参与者同场), 不算人。
+const KIND_INGRESS = 1;
+const KIND_EGRESS = 2;
+const KIND_AGENT = 4;
+const KIND_CONNECTOR = 7;
+const KIND_BRIDGE = 8;
+const MACHINE_KINDS = new Set([KIND_INGRESS, KIND_EGRESS, KIND_AGENT, KIND_CONNECTOR, KIND_BRIDGE]);
+function isHumanParticipant(p) {
+  return !MACHINE_KINDS.has(p?.kind);
+}
+
 // 签发时决定 roomAdmin: 房间无 host(本次签发者可能是主持人) 或 host 就是本人(主持人重连)
 //   => 授予; host 是别人 => 不授予。
 // 为何不校验"本人第一个连上 LiveKit": claimHost 发生在 connect 之后, 若以
@@ -1676,6 +1695,9 @@ async function handleRequest(req, res) {
   // 用户对着"创建会议"发懵。无需令牌: 只暴露"是否在开 + 人数", 与视频会议软件的
   // 入会前预检同等量级。人数用 listParticipants 而非 listRooms.numParticipants
   // (v1.9 按房间名过滤查询时该字段虚高, 见下方 room-state 的同款注释)。
+  // 人数与 active 都只数**人**(isHumanParticipant): 录制收尾窗口(全员已走、合成器
+  // 还在房里落盘)约占 12s, 按"有没有参与者"判会让刚散会的主持人照样看到
+  // 「你有一场进行中的会议」横幅, 点进去又被准入闸 403。
   if (url.pathname === "/api/room-status" && req.method === "GET") {
     const room = String(url.searchParams.get("room") ?? "").trim();
     let active = false;
@@ -1684,7 +1706,7 @@ async function handleRequest(req, res) {
       try {
         const rsc = new RoomServiceClient(LIVEKIT_API_URL, API_KEY, API_SECRET);
         if ((await rsc.listRooms([room])).length) {
-          participants = (await rsc.listParticipants(room)).length;
+          participants = (await rsc.listParticipants(room)).filter(isHumanParticipant).length;
           active = participants > 0;
         }
       } catch (e) {
@@ -1741,7 +1763,9 @@ async function handleRequest(req, res) {
       // 「房内是否还有别人」用 listParticipants 判定。注意**不能**用
       // listRooms()[0].numParticipants: 实测 LiveKit v1.9 在按房间名过滤查询时该字段
       // 恒为 0(连接 800ms 后仍为 0), 拿它判空会让每次入会都误判成新一轮, 把别人刚设的
-      // 会议级开关冲掉。listParticipants 则准确, 且本端已计入(故比对 identity 排除自己)。
+      // 会议级开关冲掉。listParticipants 则准确, 且本端已计入(故比对 identity 排除自己),
+      // 并且只数**人**(isHumanParticipant): 开着录制的场次房里恒有 EG_* 合成器陪住,
+      // 不剔掉它则"只剩自己"永远为假, 下面 resetSwitches 这条兜底形同虚设。
       //
       // 两个判据分开是因为代价不同(都源自下面向 gateway 的"开轮裁决"探询):
       //   openedNew      —— store 判定"确实开了新轮"。据此清 meta.ended/host 并重置
@@ -1754,7 +1778,7 @@ async function handleRequest(req, res) {
       let aloneInRoom = false;
       if (isJoin) {
         const peers = await rsc.listParticipants(room);
-        aloneInRoom = peers.filter((p) => p.identity !== auth.identity).length === 0;
+        aloneInRoom = peers.filter((p) => isHumanParticipant(p) && p.identity !== auth.identity).length === 0;
       }
       // 房间创建时刻(毫秒): LiveKit 侧的权威值, 元数据被抹/写竞态都影响不到它。
       // 进响应给前端做本轮录音分界。

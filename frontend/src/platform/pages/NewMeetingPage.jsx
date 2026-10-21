@@ -89,28 +89,39 @@ export default function NewMeetingPage() {
   // 上一场会还开着(sessionStorage 有记忆)就给一张"回去"的牌: 误触门户刷新会把人
   // 打回这张表单, 会中的房间号与入会凭证(core/liveMeeting.js 存的)原样带回。
   // 带着邀请意图(?room=&invite=)进来的人不需要它 —— 那本身就是一场要新进的会。
-  const [live, setLive] = useState(() => (entry.code ? null : readLiveMeeting()));
+  const [live, setLive] = useState(null);
 
-  // 横幅挂出来前先探一次会况: 记忆只是"离开页面那一刻"的快照, 会议可能在记忆之后
-  // 已经散了(主持人离会即散会)。探到没在开就清掉记忆 —— 否则横幅把人引过去、
-  // 准入闸再 403, 等于拿一块坏路牌把人往沟里带。探测失败按"还有会"处理(不拦人),
-  // 最终裁决交给入会准入闸。
+  // 记忆只在 effect 里读, 不放 useState 初值: 从会议室点「结束会议」跳回来时, 本页的
+  // render 早于会议室的卸载 cleanup(React 先渲染新页、再在同一个 commit 里跑旧页的
+  // destroy) —— 初值阶段必然读到"还没来得及清掉"的旧记忆, 横幅先挂出来一次, 能不能
+  // 撤下全押在下面那次一次性探测上。挪进 effect 后读到的一定是清理之后的状态:
+  // 主动散会=根本不出现, 整页刷新(卸载钩子不跑)=照样有牌。
+  //
+  // 顺带把探测并进来, 横幅只在"确认还在开"之后才画: 记忆只是"离开页面那一刻"的快照,
+  // 会议可能在记忆之后已经散了(主持人离会即散会)。探到没在开就清掉记忆 —— 否则横幅
+  // 把人引过去、准入闸再 403, 等于拿一块坏路牌把人往沟里带。探测失败按"还有会"处理
+  // (不拦人), 最终裁决交给入会准入闸。
   useEffect(() => {
-    if (!live?.room) return;
+    if (entry.code) return;
+    const memo = readLiveMeeting();
+    if (!memo?.room) return;
     let cancelled = false;
-    authedFetch(`/api/room-status?room=${encodeURIComponent(live.room)}`)
+    authedFetch(`/api/room-status?room=${encodeURIComponent(memo.room)}`)
       .then((r) => r.json())
       .then((j) => {
-        if (!cancelled && j && j.active === false) {
-          forgetLiveMeeting();
-          setLive(null);
-        }
+        if (cancelled) return;
+        if (j && j.active === false) forgetLiveMeeting();
+        else setLive(memo);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) setLive(memo);
+      });
     return () => {
       cancelled = true;
     };
-  }, [live?.room]);
+    // entry.code 在挂载期不变(邀请意图来自地址栏); 依赖留空 = 每次进本页探一次
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   /** 回到进行中的会议: 先清记忆再跳 —— 进房成功后会议室会重新写; 回不去(已散场/
    * 凭证失效)就让它消失, 横幅不该一直挂在表单上勾人。 */
