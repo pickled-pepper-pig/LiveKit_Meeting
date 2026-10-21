@@ -1728,7 +1728,19 @@ kbd {
 .confirm-actions button { padding: 7px 16px; font-size: 13.5px; }
 
 /* 「邀请他人」弹窗: 组织架构选人 + 复制链接双页签 */
-.inv-modal { width: 700px; max-width: calc(100vw - 32px); }
+/*
+ * 高度写死成一个值, 而不是随内容伸缩: 原先两栏用 max-height:340 兜着, 于是
+ * ① 搜出 1~2 个人时列表塌成一小条、整个弹窗跟着矮一截(正要点的行还会跳走),
+ * ② 切到「复制会议链接」时页签里只有两行字, 弹窗缩到一半。
+ * 现在弹窗是定高的 flex 列: 列表区吃满剩余空间(所以内容多寡不改总高),
+ * 加载/出错/复制链接三种"没有列表"的状态用 flex:1 占住同一块地方。
+ * 528 = 标题+页签+340 列表+已选条+底部按钮条的自然和; 短窗口下让位给视口。
+ */
+.inv-modal {
+  width: 700px; max-width: calc(100vw - 32px);
+  height: min(528px, calc(100vh - 48px));
+  display: flex; flex-direction: column;
+}
 .inv-modal .modal-head { padding-bottom: 10px; }
 .inv-close {
   background: none; border: none; color: var(--muted);
@@ -1738,6 +1750,7 @@ kbd {
 .inv-tabs {
   display: flex; gap: 2px; padding: 0 16px;
   border-bottom: 1px solid var(--border);
+  flex: none;
 }
 .inv-tabs button {
   background: none; border: none; cursor: pointer;
@@ -1745,10 +1758,11 @@ kbd {
   border-bottom: 2px solid transparent;
 }
 .inv-tabs button.on { color: var(--fg); font-weight: 600; border-bottom-color: var(--accent); }
-.inv-cols { display: grid; grid-template-columns: 220px 1fr; gap: 12px; padding: 12px 16px 4px; }
+/* 列表区吃满弹窗剩余高度(flex:1) —— 内容几条都不改弹窗总高; 原先是 max-height 让
+   整块随行数伸缩。min-height:0 是给里面的 .inv-scroll 让路, 否则它撑不住会顶破容器。 */
+.inv-cols { display: grid; grid-template-columns: 220px 1fr; grid-auto-rows: minmax(0, 1fr); gap: 12px; padding: 12px 16px 4px; flex: 1 1 auto; min-height: 0; }
 .inv-pane {
   display: flex; flex-direction: column; gap: 6px; min-height: 0;
-  max-height: 340px;
 }
 .inv-col-title { font-size: 12px; color: var(--muted); font-weight: 600; flex: none; }
 .inv-scroll { overflow: auto; min-height: 0; flex: 1; border: 1px solid var(--border); border-radius: 8px; padding: 4px; background: var(--panel-2); }
@@ -1783,9 +1797,12 @@ kbd {
   color: var(--fg); font-size: 12.5px; padding: 5px 10px; cursor: pointer;
 }
 .inv-all:hover { border-color: var(--accent); color: var(--accent); }
+/* 只有一个搜索结果时按钮不消失, 改成禁用: 原先它一出现/一消失, 列表框下沿就跳 29px */
+.inv-all:disabled { opacity: .45; cursor: not-allowed; }
+.inv-all:disabled:hover { border-color: var(--border); color: var(--fg); }
 .inv-picked {
   display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
-  padding: 8px 16px 4px; min-height: 34px;
+  padding: 8px 16px 4px; min-height: 34px; flex: none;
 }
 .inv-chip {
   display: inline-flex; align-items: center; gap: 4px;
@@ -1799,6 +1816,11 @@ kbd {
 .inv-tip.inv-err { color: #ff8589; }
 .inv-link p { margin: 4px 0 0; font-size: 13.5px; color: #d7dade; line-height: 1.6; }
 .inv-link-btn { margin-top: 12px; }
+/* 「没有列表」的三种状态(加载中 / 目录出错 / 复制链接页签)顶替 .inv-cols 的位置并吃满
+   同一块高度 —— 否则它们只有两三行字, 切过去弹窗就矮一截。正文仍从顶部排, 不居中拉伸。 */
+.inv-modal .modal-body { flex: 1 1 auto; min-height: 0; }
+.inv-modal .inv-link { align-content: start; }
+.inv-modal .confirm-actions { flex: none; }
 
 /* 「更多」菜单里的危险操作(结束全员会议) */
 .menu-row.danger-row { color: #ff6b6f; }

@@ -235,11 +235,11 @@ export default function InviteDialog({ room, showState, invite, onClose }) {
                       <div className="inv-tip">仅显示前 {RENDER_CAP} 条，请用搜索或选部门缩小范围</div>
                     )}
                   </div>
-                  {visibleUsers.length > 1 && (
-                    <button type="button" className="inv-all" onClick={toggleAll}>
-                      {allVisiblePicked ? "取消全选" : "全选当前列表"}
-                    </button>
-                  )}
+                  {/* 恒渲染、不足两人时置灰: 原先整只按钮随结果条数出现/消失, 列表框下沿会跳 29px。
+                      文案也只在真正可全选时才切成「取消全选」, 免得出现灰着的「取消全选」。 */}
+                  <button type="button" className="inv-all" onClick={toggleAll} disabled={visibleUsers.length < 2}>
+                    {visibleUsers.length > 1 && allVisiblePicked ? "取消全选" : "全选当前列表"}
+                  </button>
                 </div>
               </div>
               <div className="inv-picked">
