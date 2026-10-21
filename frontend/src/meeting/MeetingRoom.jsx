@@ -38,6 +38,8 @@ import { PLATFORM_PATHS } from "../platform/routes.jsx";
 import IS_EMBEDDED from "../core/embedMode.js";
 // 头像色板/首字母: 与历史页共用同一实现(同一人在会内/回看处颜色一致)
 import { avColor, avInitial } from "./avatarColor.js";
+// 进行中会议的记忆(sessionStorage)与防误触上报: 见 core/liveMeeting.js 文件头
+import { rememberLiveMeeting, forgetLiveMeeting } from "../core/liveMeeting.js";
 
 /**
  * 嵌入门户时的邀请链接基底: 门户壳的「发起 / 加入会议」frame 路由。
@@ -214,6 +216,13 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
     if (msg && ms > 0) stateTimer.current = setTimeout(() => setState(""), ms);
   }, []);
   useEffect(() => () => clearTimeout(stateTimer.current), []);
+  // 进行中会议的记忆(core/liveMeeting.js): 挂载写、卸载清。整页刷新时卸载钩子
+  // 不会跑 —— 恰好只有"误触刷新"那一种场景需要保留, 语义正好。room/invite 由
+  // MeetingPage 的 boot 冻结传入, 挂载后不变, 这对钩子一生只跑一轮。
+  useEffect(() => {
+    rememberLiveMeeting({ room: roomName, invite: inviteToken });
+    return () => forgetLiveMeeting();
+  }, [roomName]);
   const [transcripts, setTranscripts] = useState([]);
   // 采集能力探测(纯同步、只跑一次): 不支持的浏览器不会自己报错, 只会表现为
   // "字幕永远出不来", 必须在入会前后都显式告知原因。

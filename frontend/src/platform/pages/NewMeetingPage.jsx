@@ -39,6 +39,8 @@ import { POPUP_CLASS } from "../antdTheme.js";
 import { toast } from "../toast.jsx";
 import Icon from "../icons.jsx";
 import silanLogo from "../../assets/silan.png";
+// 上一场会还开着时的"回到会议"记忆(误触门户刷新的救援), 见 core/liveMeeting.js
+import { readLiveMeeting, forgetLiveMeeting } from "../../core/liveMeeting.js";
 // .fm/.field-err 等表单类与本页的 nm-* 卡同类, 都在 peripherals.css
 import "./peripherals.css";
 
@@ -81,6 +83,21 @@ export default function NewMeetingPage() {
   const { companies, categories, dictLoading, identity, me, isAdmin } = useMinutes();
 
   const [entry] = useState(() => readEntry(search));
+
+  // 上一场会还开着(sessionStorage 有记忆)就给一张"回去"的牌: 误触门户刷新会把人
+  // 打回这张表单, 会中的房间号与入会凭证(core/liveMeeting.js 存的)原样带回。
+  // 带着邀请意图(?room=&invite=)进来的人不需要它 —— 那本身就是一场要新进的会。
+  const [live] = useState(() => (entry.code ? null : readLiveMeeting()));
+
+  /** 回到进行中的会议: 先清记忆再跳 —— 进房成功后会议室会重新写; 回不去(已散场/
+   * 凭证失效)就让它消失, 横幅不该一直挂在表单上勾人。 */
+  const resumeLive = () => {
+    if (!live) return;
+    forgetLiveMeeting();
+    const q = new URLSearchParams({ room: live.room });
+    if (live.invite) q.set("invite", live.invite);
+    navigate(`${PLATFORM_PATHS.meeting}?${q}`, { replace: true });
+  };
 
   // 服务端身份优先, 退回门户/上次入会名字; "匿名"不是人名, 不该被当成主持人
   const suggestedName = identity && identity !== "匿名" ? identity : me && me !== "匿名" ? me : "";
@@ -339,6 +356,18 @@ export default function NewMeetingPage() {
           </div>
         </div>
         <div className="nm-sep" />
+
+        {/* 误触刷新后的救援入口: 上面的表单是"新进一场", 这条横幅是"回上一场"。
+            放在卡片最上面 —— 它的优先级高于任何一栏表单, 用户点它就完事。 */}
+        {live ? (
+          <div className="nm-live" role="status">
+            <span className="nm-live-dot" aria-hidden="true" />
+            <span className="nm-live-text">你有一场进行中的会议（{live.room}）</span>
+            <button type="button" className="nm-live-btn" onClick={resumeLive}>
+              回到会议
+            </button>
+          </div>
+        ) : null}
 
         {/* 两段都把名字取成只读的验签身份, 所以"没身份"这条警告也提到共用层:
             在发起段它是"服务端会拒建档", 在加入段它是"没法以参会人入会"。 */}
