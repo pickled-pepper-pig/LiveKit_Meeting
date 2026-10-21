@@ -213,6 +213,10 @@ function AttendeeCell({ row }) {
  * 「有没有录音」问两个证据里任一个: audioSec 是历来的口径, recCount 是后加的 —— 只认后者
  * 会在"前端已上新包、gateway 还是旧版"那段时间里把每一行都说成"无录音"。
  *
+ * 主行的单位**恒为时长**(2026-10-21 统一): 净覆盖为 0 但确有录音(尾巴段落在墙钟外)时
+ * 降级用资产总时长 recSumSec, 而不是换写成"1 段" —— 一格里两种单位让人以为口径随机。
+ * "共 N 段"只进悬停文案, 逐段清单在详情页。
+ *
  * audioSec 的口径(2026-10-20 起)是各录音**时段与会议墙钟求交后的并集净时长**:
  * 并行录制的多路同一时刻只计一次、散会后才停的录制尾巴不计入, 所以这个数不会超过
  * 「时长」列的会议墙钟。此前是各段 DurationMs 直加, SL-20261020-73812eec 那场
@@ -224,20 +228,30 @@ function AudioCell({ row }) {
     return <span className="pill" style={{ color: "#a8b1c2" }}><Icon name="lock" />受保护</span>;
   }
   const audioSec = Number(row.audioSec) || 0;
-  // 段数取服务端真数(见 api.js 的 recCount 契约), 只作降级用: 录音已起、时长还没落定时
-  // 这一格里唯一站得住的事实就是"有几段", 此时绝不能说成"未开启混音录音"。
+  // 段数取服务端真数(见 api.js 的 recCount 契约): 只用于文案说明, 不再当主数字 ——
+  // 整列主行统一为"时长"一种单位(2026-10-21), "几段"的说法留给详情页。
   const recCount = Number(row.recCount) || 0;
+  // 资产总时长(不与墙钟求交): 尾巴段整体落在会议墙钟之外时净覆盖 audioSec=0 而录音真实存在
+  // (实例: SL-20261019-8b5224cc, 33 秒的收尾落在散会后 0.6 秒), 此时用它保住"时长"单位。
+  const assetSec = Number(row.recSumSec) || 0;
   const sentences = Number(row.transcriptCount) || 0;
 
   let main;
   if (audioSec) {
     main = (
-      <span className="pill" title={`会内录音覆盖(并行段去重) ${fmtDur(audioSec)}`}>
+      <span className="pill" title={`会内录音覆盖(并行段去重) ${fmtDur(audioSec)}${recCount > 1 ? ` · 共 ${recCount} 段` : ""}`}>
         <Icon name="audio" />{fmtDur(audioSec)}
       </span>
     );
+  } else if (assetSec) {
+    main = (
+      <span className="pill" title={`录音 ${recCount} 段共 ${fmtDur(assetSec)}，均在会议时间窗外(散会后落盘的收尾)`}>
+        <Icon name="audio" />{fmtDur(assetSec)}
+      </span>
+    );
   } else if (recCount) {
-    main = <span className="pill" title="录音已起，时长尚未落定">{recCount} 段</span>;
+    // 走到这里的只有"completed 但 DurationMs 缺失"的旧行: 时长无从得知, 段数是唯一事实
+    main = <span className="pill" title="录音已落盘，时长未记录">段数未知 · {recCount} 段</span>;
   } else {
     main = (
       <span className="pill" style={{ color: "#a8b1c2", borderColor: "#dfe4ec" }} title="本会议未开启混音录音">

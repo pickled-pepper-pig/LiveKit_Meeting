@@ -976,6 +976,11 @@ const minuteDerivedCols = (pfx, a, midExpr, mtgExpr = `${a}.Id`) => {
                                                    ISNULL(x.EndedAt, x.StartedAt)) AS e0
                                        ${rec}) v) w) t) u
         WHERE u.e > u.cs)                                                   AS AudioSec,
+       -- 名下 completed 录音的**资产总时长**(秒, 各段 DurationMs 直加, 不与墙钟求交):
+       -- 服务列表页那个"净秒数为 0 但确有录音"的降级格(散会瞬间才落盘的尾巴段),
+       -- 让它还能报出时长而不是换一种单位。刻意与 AudioSec 并存而不是替换它 ——
+       -- 覆盖率口径(不超墙钟、并行去重)才是列表主数字, 这里只兜底。
+       (SELECT ISNULL(SUM(x.DurationMs), 0) / 1000${rec})                   AS RecSumSec,
        (SELECT COUNT(*)${rec})                                              AS RecCount,
        (SELECT COUNT(*) FROM dbo.${pfx}MinuteAttendee ta
          WHERE ta.MinuteId = ${midExpr})                                    AS AttendeeCount`;
@@ -3287,6 +3292,9 @@ export class SqlServerTranscriptStore {
       // 录音段数: 与 audioSec 同一条归属谓词(见 minuteRecordingScopeSql), 所以"0 秒 0 段"
       // 永远同时成立。前端列表页据此说"分 N 段录制", 不再靠 audioSec 反推段数。
       recCount: Number(row.RecCount ?? 0),
+      // completed 录音的资产总时长(不与墙钟求交): audioSec=0 而确有录音时(尾巴段落盘在
+      // 散会之后)前端用它把格子仍报成"时长", 保证这一列整列同一个单位。见 minuteDerivedCols。
+      recSumSec: Number(row.RecSumSec ?? 0),
       attendeeCount: Number(row.AttendeeCount ?? 0),
       // 与 keywords 同一条区分: null = 无权读(meta), [] = 读了, 确实没名单
       // (未建档的"待归档"行没有 MinuteId, 自然也没有名单)

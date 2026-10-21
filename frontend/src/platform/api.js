@@ -141,11 +141,15 @@ export function getPlatformStats(query = {}) {
  *     myRole          'host' | 'attendee' | ''(我与会的关系, 服务端算)
  *     isHost          这行是我主持的(服务端 personMatch 双路判定; 管理库据此画删除按钮)
  *     transcriptCount 转写句数
- *     audioSec        录音时长(秒), 无录音给 0
+ *     audioSec        录音在会议墙钟内的**净覆盖**时长(秒; 并行段去重、墙钟截断), 无则为 0
  *     recCount        录音段数(会中反复开关「语音转文字」会留下多段), 无录音给 0。
- *                   与 audioSec 出自后端同一条归属谓词, 因此恒有 "audioSec=0 <=> recCount=0";
- *                   段数**只能**问这个字段 —— 用 audioSec 与 durationMin 的比值反推段数, 在
- *                   多次开关时必然推出错的结论(见 LibraryPage 的 AudioCell)。
+ *                   与 audioSec 同一条归属谓词(见后端 minuteRecordingScopeSql), 段数**只能**
+ *                   问这个字段 —— 用比值反推在多次开关时必然推出错的结论(见 AudioCell)。
+ *                   注意 audioSec=0 并不蕴含 recCount=0: 尾巴段整体落在会议墙钟之外时
+ *                   净覆盖为 0 而资产仍在, 此时前端用 recSumSec 兜底展示时长。
+ *     recSumSec       名下 completed 录音的资产总时长(秒, 各段直加不求交墙钟); 只在
+ *                   audioSec=0 而确有录音时作为「音频资产」格的降级主数字,
+ *                   保证该列整列单位统一为时长而不是换写成"几段"。
  *     qaCount         该场问答条数
  *     summary         AI 摘要(vis=meta 时前端不渲染)
  *     keywords        string[](vis=meta 时前端不渲染)

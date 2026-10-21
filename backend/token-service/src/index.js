@@ -4201,6 +4201,9 @@ function shapeMinuteRow(row, actor, mineIds) {
     // "0 秒却有 3 段"这种自相矛盾的行不可能出现。列表页据此直说"分 N 段录制", 不再拿
     // audioSec 与会议时长的比值去猜段数(那套反推在多次开关时给出的文案是错的)。
     recCount: Number(row.recCount) || 0,
+    // completed 录音的资产总时长(秒, 不与墙钟求交): 净覆盖 audioSec=0 而确有录音时
+    // (尾巴段落盘在散会后), 列表的「音频资产」格靠它把整列单位统一成时长。
+    recSumSec: Number(row.recSumSec) || 0,
     qaCount: Number(row.qaCount) || 0,
     summary: row.aiSummary ?? null,
     keywords: Array.isArray(row.keywords) ? row.keywords : [],
