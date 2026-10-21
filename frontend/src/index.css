@@ -138,6 +138,14 @@ input:focus { border-color: var(--accent); }
   font-size: 12.5px; white-space: nowrap;
   box-shadow: 0 6px 20px rgba(0, 0, 0, .45);
 }
+/* 上行(麦克风)自检三轮仍未产出时的提示: 与上面那粒同款, 但往下让一格 —— 一台机器被
+   自动播放策略同时拦上下行很常见, 两粒叠在一起就读不出话了。橙色而非红色: 它可点、
+   一点就好(点它既充当浏览器要的那次手势, 也立刻再跑一遍自救), 不是已经坏了。 */
+.audio-blocked-pill.mic-blocked {
+  top: 52px; border: none; font-family: inherit; cursor: pointer;
+  background: rgba(196, 132, 32, .95);
+}
+.audio-blocked-pill.mic-blocked:hover { background: rgba(216, 148, 40, .98); }
 
 /* 底部工具栏: 鼠标移动/按键唤醒显示, 空闲 3.5s 自动收起(Jitsi 行为)。
    顶栏与顶部缩略条不受影响 —— 它们始终常驻, 故这里只压 .toolbar 与底部渐变。 */

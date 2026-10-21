@@ -90,6 +90,9 @@ export class AudioCaptureLinkA {
     // 仍无电平则上报 "down" 让 UI 可见。收到任何电平回调即归零。
     this._noAudioTimer = null;
     this._rebuildTries = 0;
+    // 最近一次收到电平回调的时刻(0 = 从未)。上层据此区分"没人说话"(电平有, 只是小)
+    // 与"采集图根本没跑"(一条回调都没有) —— 后者是"麦克风开着却没声音"的真根因之一。
+    this._lastLevelAt = 0;
     // 上一次采集设置快照: 内容未变则不重复日志/上报(频繁静音切换会刷屏)
     this._lastSettingsSig = null;
     this._seq = 0;
@@ -122,6 +125,38 @@ export class AudioCaptureLinkA {
   /** 是否在向网关推 PCM —— AI 转写是否真正生效 */
   get isTranscribing() {
     return this._transcribing;
+  }
+
+  /**
+   * 采集 AudioContext 的实时状态: "running" | "suspended" | "closed" | "none"。
+   * 非 "running" 意味着 worklet 的 process() 根本不执行 —— 一条 PCM 都不会发,
+   * 而日志/状态位看着一切正常(字幕不出、别人听不到, 表现成"麦克风没开")。
+   */
+  get captureCtxState() {
+    return this._ctx?.state ?? "none";
+  }
+
+  /** 最近一次电平回调时刻(ms, 0=从未): 上层判"采集图是否真的在产出"用 */
+  get lastLevelAt() {
+    return this._lastLevelAt;
+  }
+
+  /**
+   * 把采集图拉回"真的在产出"—— 供上层在**用户手势**或入会自检时调用。
+   *
+   * 为什么单独开一个入口: 自动播放策略会把新建的 AudioContext 压在 suspended, 而
+   * resume 只在有用户手势时才可能成功; 原先只有 start()(开转写/解除静音那一刻)会
+   * 走 _ensureCaptureLive, 于是"转写关着 + 入会即被挂起"的设备上, 采集图一路死到
+   * 用户自己察觉"好像没录音"、去点一下麦克风按钮才复活。这里给出一条不依赖推流、
+   * 任意手势都能调用的自救路径。
+   * 未启动过则按 level-only 起图(不建 WS、不推 PCM)。
+   */
+  async ensureLive() {
+    if (!this._running) {
+      await this.startCapture();
+      return;
+    }
+    await this._ensureCaptureLive();
   }
 
   /**
@@ -477,6 +512,7 @@ export class AudioCaptureLinkA {
         this._sendFrame(new Int16Array(d.data), d.sampleRate);
       } else if (d.type === "level") {
         // 收到任何电平回调都证明采图层活着: 清掉无电平哨兵、归零重建计数
+        this._lastLevelAt = Date.now();
         clearTimeout(this._noAudioTimer);
         this._noAudioTimer = null;
         this._rebuildTries = 0;
@@ -582,6 +618,7 @@ export class AudioCaptureLinkA {
   stop() {
     this._running = false;
     this._transcribing = false;
+    this._lastLevelAt = 0; // 整套拆掉后"最近电平"必须归零: 留着旧值会让上层把死图读成活图
     this._gen++;    // 作废进行中的 startCapture()(await 回来后比对代际自行退出)
     this._wsGen++;  // 作废进行中的 start()(其 _connect 由下面唤醒并 reject)
     this._lastSettingsSig = null; // 下次采集重新报告一次, 不受上次快照抑制

@@ -196,6 +196,10 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
   const audioPubRef = useRef(null);
   // 轨道数字静默自愈状态: 限频 + 封顶, 防止"轨道持续静默"时每 3s 重取一次麦克风死循环
   const silentSelfHealRef = useRef({ lastAt: 0, attempts: 0 });
+  // 入会后"麦克风是否真的开着"自检(见下方 selfCheckMic): 定时器句柄 + 供入会 effect 取用的引用
+  // (入会 effect 依赖为空且声明在前, 直接引用后面的函数会踩 TDZ, 故走 ref)
+  const selfCheckMicRef = useRef(null);
+  const micCheckTimersRef = useRef([]);
   const camPubRef = useRef(null);        // 摄像头 publication(开=发布, 关=unpublish+stop 释放设备)
   const screenPubRef = useRef(null);     // 屏幕共享 publication
   const [localVideo, setLocalVideo] = useState(null);
@@ -1095,6 +1099,15 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
           console.warn("[linkA] 采集图启动失败(不影响通话):", e?.message ?? e);
         });
         if (cancelled) return;
+
+        // 入会后自检"麦克风是否真的开着"(见 selfCheckMic): 意图开麦 ≠ 链路真的在产出。
+        // 1.5s/4s/8s 三轮, 每轮只补当前需要的那一级; 三轮都救不活才向用户开口。
+        micCheckTimersRef.current = [1500, 4000, 8000].map((ms, i, all) =>
+          setTimeout(() => {
+            if (!cancelled) selfCheckMicRef.current?.(i === all.length - 1);
+          }, ms)
+        );
+
         // 转写开启(入会即为开)才真正推流; 房间内还没人设置过开关则把本端默认值广播出去
         if (aiOnRef.current && micOnInit) await linkARef.current.start().catch(() => {});
         else if (!room.metadata) applyAiRef.current(aiOnRef.current, true);
@@ -1114,6 +1127,8 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
       cancelled = true;
       clearTimeout(dominantTimer.current);
       clearTimeout(hostLeaveTimer.current);
+      micCheckTimersRef.current.forEach(clearTimeout);
+      micCheckTimersRef.current = [];
       // 摘掉 Restarted 监听, 防止离会后 SDK 再换轨时回调访问已停的链路A
       if (audioPubRef.current?._onTrackRestarted) {
         try { audioPubRef.current.track?.off?.(TrackEvent.Restarted, audioPubRef.current._onTrackRestarted); } catch {}
@@ -1268,10 +1283,25 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
   // 自动播放策略会把新建的 AudioContext 压在 suspended, 此时分析读数全 0。
   // 复用与 retryAudio 相同的手势时机(独立注册, 不并进上面的 effect: 那边早于本块声明,
   // 引用这里的回调会踩 TDZ)。
+  //
+  // 顺带把**上行**的采集图也纳进来: 它同样是被自动播放策略压在 suspended 的 AudioContext,
+  // 而原先只有 start()(开转写/解除静音那一刻)会去 resume —— 于是"转写关着 + 入会即被挂起"
+  // 的机器上, 采集图一路死到用户自己察觉"好像没录音"去点麦克风按钮(那次点击顺带当了手势)。
+  // 现在任意一次手势/回到前台都试着拉活, 用户不必知道这件事存在。
+  // 限流 1s: keydown 会随按键重复触发, 而救不活时每键一次就会整套重建一次。
   useEffect(() => {
+    let lastCaptureAt = 0;
     const unlock = () => {
       const ctx = remoteCtxRef.current;
       if (ctx && ctx.state === "suspended") ctx.resume().catch(() => {});
+      const linkA = linkARef.current;
+      if (!linkA) return;
+      const now = Date.now();
+      if (now - lastCaptureAt < 1000) return;
+      lastCaptureAt = now;
+      // 只读一眼就放行: 采集图正常(running)时不必走一遍 await
+      if (linkA.captureCtxState === "running") return;
+      linkA.ensureLive().catch(() => {});
     };
     document.addEventListener("click", unlock, true);
     document.addEventListener("keydown", unlock, true);
@@ -1574,6 +1604,69 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
   }, []);
   const healSilentTrackRef = useRef(healSilentTrack);
   healSilentTrackRef.current = healSilentTrack;
+
+  // ---- 入会后"麦克风是否真的开着"自检 ----
+  // 开会前那个「麦克风开启」开关只代表**意图**; 意图落地是一串异步动作(publishTrack →
+  // 建 AudioContext+worklet → 推 WS), 每一环都可能悄悄不成立而界面上一切正常:
+  //   - 自动播放策略把新建的 AudioContext 压在 suspended, 而 resume 要有用户手势才可能成
+  //     (本机实测症状: 入会后一路没声音, 直到用户自己去点一下麦克风按钮 —— 那次点击顺带
+  //      充当了手势, 于是"必须点一下才好"看起来像玄学)
+  //   - 轨道被系统/设备切换打成 ended, 或 SDK 内部换轨后本地仍留在静音
+  //   - 采集图构建失败(入会路径只 warn, 不阻断通话)
+  // 共同表现: 字幕/转写一直不出、本端"正在说话"的描边不亮(而语音通话本身走 LiveKit 发布,
+  // 对方往往仍然听得到你 —— 于是更难判断是坏了还是没开)。原先只能靠用户"感觉好像没录音"
+  // 再补一次点击。这里把那条隐式路径改成显式的自检 + 逐级自救, 实在救不活才向用户开口。
+  const [micBlocked, setMicBlocked] = useState(false);
+  const selfCheckMic = useCallback(async (isLast = false) => {
+    const pub = audioPubRef.current;
+    const linkA = linkARef.current;
+    if (!pub?.track || !linkA) return;
+    const readyState = pub.track.mediaStreamTrack?.readyState ?? "live";
+    // worklet 约 10Hz 上报电平: 2.5s 一条都没有 = 采集图根本没跑(与"没人说话"是两回事,
+    // 安静时电平照样来, 只是数值小)
+    const producing = Date.now() - linkA.lastLevelAt < 2500;
+    // 入会前明确选了「闭麦」的人不该被算成故障 —— 那是意图, 不是坏了
+    const mutedUnexpectedly = pub.track.isMuted && micOnInit;
+    if (!mutedUnexpectedly && readyState === "live" && producing) {
+      setMicBlocked(false);
+      return;
+    }
+    console.warn(
+      `[micCheck] 麦克风未真正工作 (静音=${pub.track.isMuted} 轨道=${readyState} ` +
+        `采集图=${linkA.captureCtxState} 最近电平=${linkA.lastLevelAt ? `${Date.now() - linkA.lastLevelAt}ms前` : "从未"})`
+    );
+    // ① 意图开麦却被静音: 解除并补推流。刻意**不**写 lm_join_mic —— 那是"上次选择"的记忆位,
+    //    本次是系统纠错, 不该反过来把下次入会也带成闭麦。
+    if (mutedUnexpectedly) {
+      try {
+        await pub.track.unmute();
+        setMuted(false);
+        if (aiOnRef.current) await linkA.start().catch(() => {});
+        showState("检测到麦克风未真正打开，已自动为你开启", 5000);
+        return;
+      } catch { /* 解不开就继续往下试 */ }
+    }
+    // ② 轨道已死(设备被回收/拔出): 与数字静默自愈同法重取音轨
+    if (readyState !== "live") {
+      healSilentTrackRef.current?.();
+      return;
+    }
+    // ③ 采集图没产出: 原地 resume(此刻可能仍缺手势), 救不活就整套重建
+    await linkA.ensureLive().catch((e) => console.warn("[micCheck] 采集图自救失败", e?.message ?? e));
+    // ④ 三轮下来仍不产出 → 常驻提示: 剩下的可能只有浏览器要的那一次手势, 得让人点得到
+    if (isLast && Date.now() - linkA.lastLevelAt >= 2500) setMicBlocked(true);
+  }, [micOnInit]);
+  selfCheckMicRef.current = selfCheckMic;
+
+  // 提示条唯一的消失条件: 电平真的流起来(用户点了提示条/麦克风按钮, 或某次手势顺带解锁了采集图)
+  useEffect(() => {
+    if (!micBlocked) return undefined;
+    const t = setInterval(() => {
+      const la = linkARef.current;
+      if (la && Date.now() - la.lastLevelAt < 2500) setMicBlocked(false);
+    }, 2000);
+    return () => clearInterval(t);
+  }, [micBlocked]);
 
   const applySpeakerChange = useCallback(async (deviceId) => {
     // SDK 会对所有已挂载的远端音频元素 setSinkId; 失败(如 Safari 不支持)则抛错由面板回退
@@ -2201,6 +2294,18 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
       {/* 被浏览器自动播放策略拦截时提示(点任意处即可恢复, 见 retryAudio 兜底) */}
       {audioBlocked && (
         <div className="audio-blocked-pill">🔇 浏览器已拦截声音，点击页面任意处解除</div>
+      )}
+
+      {/* 上行自检三轮仍没救回来的兜底(见 selfCheckMic): 剩下的往往只差浏览器要的那一次手势,
+          所以这粒提示本身可点 —— 点它既充当手势, 也立刻再跑一遍自救; 电平一流起来就自动收。 */}
+      {micBlocked && (
+        <button
+          type="button"
+          className="audio-blocked-pill mic-blocked"
+          onClick={() => selfCheckMicRef.current?.(false)}
+        >
+          🎙 麦克风未采集到声音，点这里恢复
+        </button>
       )}
 
       {/* 顶部信息条(悬停浮现) */}
