@@ -54,8 +54,10 @@
  * 但每一档都留回可读的余量:
  *   · 字段一行一个, 不再两列并排(并排时"主持人｜归属"两个标签贴在一起, 是最先被说挤的地方)
  *   · 内边距/行高只收到"白给的那几 px"(11.5px 的标签本来就不需要 18.6px 的行), 不动字号
- * 但"收"是有下限的: 第一版收到 7px 后同日就被反馈"行边距有点小", 现回到 10px(比 platform.css
- * 基线的 9px 还松一档) —— 这一格只有 5 行, 再紧就省不出可读性, 只会顶到用户的耐心上。
+ * 但"收"是有下限的: 第一版收到 7px 后同日就被反馈"行边距有点小", 回到 10px; 2026-10-21 又被
+ * 说"太紧凑", 于是纵向再放宽到 14px(横向不动, 免得标签与值看着散)。上面那组实测数字是**放宽前**
+ * 那一版的, 现在整列约再高 ~36px(4 个字段 × 上下各 4px + 标签间距 1px) —— 这部分**刻意不再回收**:
+ * 这一格只有 4 行, 省出来的高度换不来什么, 挤掉的却是可读性。
  * 安全网仍在下面的 .stack overflow-y: 门户 iframe 有多高不是我们决定的, 矮下来时右栏滚在
  * 自己这一列里, 绝不许再顶出页面级滚动条。
  * ⚠ 一律只在 .detail-page 作用域内收, 不改 platform.css 的 .fld/.card-hd 基线: 归档弹窗、
@@ -66,8 +68,8 @@
 /* 主持人/归属 各占一行: platform.css 的 .flds 默认两列, 右栏只有 ~360px 宽, 并排时两个
    标签几乎贴在一起(第一版压缩后就是这里被说"太紧凑")。本页只有这一处 .flds, 直接改列数。 */
 .plf .detail-page .flds { grid-template-columns: 1fr; }
-.plf .detail-page .fld { padding: 10px 13px; }
-.plf .detail-page .fld .k { margin-bottom: 3px; line-height: 1.35; }
+.plf .detail-page .fld { padding: 14px 13px; }
+.plf .detail-page .fld .k { margin-bottom: 4px; line-height: 1.35; }
 .plf .detail-page .fld .v { line-height: 1.5; }
 /* 「出席」那排头像药丸: .pill 自己不设高, 行高就是它的高度; 里面头像 18px, 1.5 留得住气口 */
 .plf .detail-page .fld .pill { line-height: 1.5; }
@@ -192,6 +194,16 @@
 .plf .detail-page .ask-log .qa-turn + .qa-turn {
   margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line-2);
 }
+/* 输入卡钉底: .card-bd 是本页唯一的滚动层, 内容长于视口时输入卡会跟着滚走。
+   把 composer+说明文字包进 .qa-dock 做 sticky, 始终贴在滚动视口下沿。
+   负 margin 抵消 .card-bd 的 16px 内边距(自然位置与卡底齐平, sticky 前后不跳),
+   再用自己的 padding 补回间距; 不透明背景让消息从输入卡下方"钻过"时不可见。 */
+.plf .detail-page .qa-dock {
+  position: sticky; bottom: 0; z-index: 5; flex: none;
+  margin: 0 -16px -16px; padding: 10px 16px 16px;
+  background: var(--panel);
+  border-radius: 0 0 var(--r) var(--r);
+}
 /* 每轮开头那行灰字(时间 · 仅某人 · 基于 N 条转写): index.css 里对应的是抽屉的
    .hist-qa-meta, 本页不引那个类名, 用 .muted + 这里三个尺寸。 */
 .plf .detail-page .ask-meta { display: block; margin-bottom: 7px; font-size: 11.5px; }
@@ -286,7 +298,11 @@
   font-variant-numeric: tabular-nums;
 }
 .plf .detail-page .p-meta .lg { width: 16px; height: 6px; border-radius: 999px; }
-.plf .detail-page .p-meta .lg.seg { background: linear-gradient(90deg, #2a6bff, #5b8cff); }
+/* 「已录」这块刻意叫 .rec 而不是 .seg: index.css 里有个**全局**的 `.seg`(转写原文的一条),
+ * 它带 padding-bottom:8px + border-bottom:1px, 在 border-box 下会把这块 6px 的色条顶成 9px
+ * 并多画一条灰线 —— 与右边 .hole 的高度就对不上了(2026-10-21 实测: 蓝块粗一截、白块细一条)。
+ * 平台层的选择器权重压得住 width/height, 压不住没写过的 padding/border, 所以只能换个不撞的名字。 */
+.plf .detail-page .p-meta .lg.rec { background: linear-gradient(90deg, #2a6bff, #5b8cff); }
 .plf .detail-page .p-meta .lg.hole {
   margin-left: 8px;
   background: repeating-linear-gradient(135deg, #e6ebf4 0 3px, #f4f7fc 3px 6px);

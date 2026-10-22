@@ -3,11 +3,10 @@
 //   - 视频即主角: 全屏舞台; 演讲者模式(大画面模糊铺满 + 顶部横排缩略条) / 画廊模式
 //   - 顶栏与底部工具栏悬停浮现、空闲 3.5s 自动隐藏(连鼠标指针一起藏)
 //   - 瓦片悬停出现 pin 钉选; 钉选者优先作为大画面; 新共享自动接管焦点
-//   - 工具栏: 静音/摄像头/共享/聊天/举手/参会者/字幕/⋯菜单/挂断(「布局」暂不露出, 见 SHOW_LAYOUT_TOGGLE)
-//   - ⋯ 菜单: 邀请 / 全屏 / 快捷键; 快捷键: M V Shift+H F Esc
+//   - 工具栏: 静音/摄像头/共享/聊天/举手/参会者/字幕/挂断(「布局」暂不露出, 见 SHOW_LAYOUT_TOGGLE)
+//   - 快捷键: M V Shift+H F Esc
 // 数据链路(不动): livekit-client 进会发布订阅 + 链路A PCM 直推 gateway + 字幕面板
 import React, { useEffect, useRef, useState, useCallback, useMemo } from "react";
-import { useNavigate } from "react-router-dom";
 import silanLogo from "../assets/silan.png";
 import {
   Room,
@@ -23,17 +22,13 @@ import { TranscriptClient } from "../core/audio/transcriptClient.js";
 import DeviceSettings from "./DeviceSettings.jsx";
 import RecordingPanel from "./RecordingPanel.jsx";
 import TourModal from "./TourModal.jsx";
-import ConfirmDialog from "./ConfirmDialog.jsx";
 import InviteDialog from "./InviteDialog.jsx";
 import Markdown from "./Markdown.jsx";
-import { QaComposer, QaWelcome } from "./QaShared.jsx";
+import { QaComposer, QaWelcome, QaCoverageNote } from "./QaShared.jsx";
 import useRecording from "./useRecording.js";
 import { fmtClock, reportChat, getMeetingAi, updateMeetingAiItem, getMeetingChat } from "../core/api/recording.js";
 import { askQaStream } from "../core/api/qa.js";
 import { setJoinToken, configureTokenRefresh, authedFetch, getJoinToken, issueRoomInvite, prefetchOrgDirectory } from "../core/api/joinToken.js";
-// 旧「历史会议」抽屉已退役, 会内所有"会后去哪回看"的指引统一指向平台纪要库;
-// 路径从 platform/routes.jsx 取, 不在这里手写字面量(改路径时只有一处真源)。
-import { PLATFORM_PATHS } from "../platform/routes.jsx";
 // 嵌入门户判定: 复制邀请链接时据此改用门户壳地址(见下方 portalInviteBase 的说明)
 import IS_EMBEDDED from "../core/embedMode.js";
 // 头像色板/首字母: 与历史页共用同一实现(同一人在会内/回看处颜色一致)
@@ -185,9 +180,6 @@ const EMPTY_SET = new Set();
 // 换台机器或改系统输入音量就整体失效。
 
 export default function MeetingRoom({ roomName, identity, invite: inviteToken = "", onLeave, micOn: micOnInit = true, camOn: camOnInit = true, autoTranscribe = false }) {
-  // 会内跳平台纪要库用(旧「历史会议」入口的替代)。会议室始终渲染在 BrowserRouter 内,
-  // 因此这里可以安全用 hook; 会后回看一律落平台纪要库(旧「历史会议」界面已删除)。
-  const navigate = useNavigate();
   // webAudioMix=false(SDK 默认值): 远端音频走 <audio> 元素直出, 由 RemoteAudioSink 显式挂载。
   // (若开启 webAudioMix, 元素会被强制静音并依赖 AudioContext, 是"没声音"的常见根因)
   const roomRef = useRef(new Room({ webAudioMix: false }));
@@ -304,14 +296,15 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
   // 结束会议并回创建页。主持人主动结束全员会议时也会走到这里 ——
   // ended 标记写进房间元数据后, 服务端会把 RoomMetadataChanged 广播给**包括发起者本人**
   // 在内的所有客户端, 故主持人无需特殊处理, 与全员同步退出(行为一致、无竞态)。
-  const endMeeting = useCallback((reason) => {
+  // dwellMs: 默认 1.8s —— 正常散会那句"会议已结束"不用读; 但"准入被拒"那句原因(为什么进
+  // 不去、下一步该去哪)必须留够时间读, 由调用方给更长值。
+  const endMeeting = useCallback((reason, dwellMs = 1800) => {
     if (meetingEndedRef.current) return;
     meetingEndedRef.current = true;
     setEndedReason(reason || "会议已结束");
     try { linkARef.current?.stop(); } catch {}
     setMeetingEnded(true);
-    // 展示提示 1.8s 后自动回到创建页
-    setTimeout(() => onLeaveRef.current?.(), 1800);
+    setTimeout(() => onLeaveRef.current?.(), dwellMs);
   }, []);
   const endMeetingRef = useRef(endMeeting);
   endMeetingRef.current = endMeeting;
@@ -348,42 +341,11 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
     }
   }, [roomName, identity, showState]);
 
-  // 主持人主动结束全员会议: 走 /api/moderate {end:true} 把 ended 写进房间元数据,
-  // 服务端广播 RoomMetadataChanged -> 全员(含主持人自己)同步退出回创建页;
-  // 服务端随后(延迟 5s)真正销毁房间。
-  // 与「离开会议」的区别: 后者只是本端退出, 其余人还要等 15s 宽限才判定会议结束。
-  const [endAllOpen, setEndAllOpen] = useState(false);
-  const [endingAll, setEndingAll] = useState(false);
-  // 「邀请他人」弹窗: 站内通知(组织架构选人) + 复制链接两页签; 顶栏/⋯菜单/参会者面板共用
+  // 「邀请他人」弹窗: 站内通知(组织架构选人) + 复制链接两页签; 顶栏/参会者面板共用
   const [inviteOpen, setInviteOpen] = useState(false);
   const openInvite = useCallback(() => {
-    setMoreOpen(false);
     setInviteOpen(true);
   }, []);
-  const confirmEndAll = useCallback(async () => {
-    setEndingAll(true);
-    try {
-      const r = await authedFetch("/api/moderate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ room: roomName, end: true }),
-      });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) {
-        // 失败时不开遮罩, 主持人留在会议里可重试
-        setEndAllOpen(false);
-        setEndingAll(false);
-        showState(j.error || `结束会议失败(HTTP ${r.status})`, 4000);
-        return;
-      }
-      // 成功: 保持遮罩, 等 ended 元数据广播回来触发 endMeeting
-      setEndAllOpen(false);
-    } catch (e) {
-      setEndAllOpen(false);
-      setEndingAll(false);
-      showState(`结束会议请求失败: ${e.message}`, 4000);
-    }
-  }, [roomName, identity]);
 
   // 房间元数据 -> 本地应用(两个 apply 的 ref 在下方定义后赋值, 避免声明顺序问题)
   const applyAiTranscribeRef = useRef(null);
@@ -655,12 +617,9 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
   const [now, setNow] = useState(() => Date.now());
   const [layout, setLayout] = useState("speaker");  // speaker | gallery
   const [pinnedKey, setPinnedKey] = useState(null); // 钉选的视觉流 key
-  const [moreOpen, setMoreOpen] = useState(false);
-  const [showKbd, setShowKbd] = useState(false);
   // 功能分步引导: 首次进入会议室自动弹一次(localStorage 记录), 顶栏 ? 可随时重开
   // 步骤进度由 TourModal 内部维护(每次打开都是全新挂载, 自然回到第一步)
   const [tourOpen, setTourOpen] = useState(false);
-  const [isFull, setIsFull] = useState(false);
   // 底部工具栏自动隐藏: 鼠标移动显示, 空闲 3.5s 隐藏(顶栏不受影响, 始终常驻)
   const [toolbarShown, setToolbarShown] = useState(true);
   const toolbarTimer = useRef(null);
@@ -761,7 +720,7 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
     };
   }, [wake]);
   const toolbarHidden =
-    !toolbarShown && !panel && !moreOpen && !showKbd && !devSettingsOpen && !state && !tourOpen;
+    !toolbarShown && !panel && !devSettingsOpen && !state && !tourOpen;
 
   const refreshRemotes = useCallback((r) => {
     const list = [];
@@ -1117,8 +1076,18 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
         refreshRemotes(room);
       } catch (err) {
         console.error(err);
-        // 常驻(ms=0): 入会进度条本身是常驻的, 它的终态错误若 3.5s 就消失, 用户只会看到
-        // 一个"能点但没声音"的空房间 —— 非安全上下文被拒麦克风时尤其容易误判成设备坏了。
+        // 准入被拒(散会锁/无权/需要登录身份)不该把人留在会议室里: 顶栏那行红字是"进度条的
+        // 终态", 而此刻用户看到的仍是一间有计时、有「结束会议」按钮的空房间 —— 他会以为会还
+        // 开着(2026-10-21 实发: 已结束的会议刷新后停在这种状态, 只有一行 LiveKit 报错)。
+        // /api/token 是唯一真正挡人的那道门(换票、继续会议横幅、旧邀请链接、直接刷新 URL
+        // 都可能先把人放进这间房), 所以被它拒了就必须请出去, 并且把服务端那句原因读得完。
+        // 创建页那条"会议仍在进行"的记忆由本组件卸载钩子清掉(见 forgetLiveMeeting)。
+        if (err?.status === 403 || err?.status === 400) {
+          endMeetingRef.current?.(err.message || "无法进入该会议室", 7000);
+          return;
+        }
+        // 其余(麦克风被拒、非安全上下文、网络): 常驻(ms=0)—— 入会进度条本身是常驻的, 它的
+        // 终态错误若 3.5s 就消失, 用户只会看到一个"能点但没声音"的空房间, 误判成设备坏了。
         showState(`错误: ${err.message}`, 0);
       }
     })();
@@ -1851,15 +1820,23 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
       const items = Array.isArray(d?.items) ? d.items : [];
       if (!items.length) return;
       setChat((prev) => {
-        // 去重: 历史已含"入会前"的消息, 实时广播可能与之重复, 按 from+text+ts 合并
-        const map = new Map();
-        for (const m of prev) map.set(`${m.from}|${m.text}|${m.ts}`, m);
+        const CHAT_CLOCK_SKEW_MS = 60_000;
+        const arr = [...prev];
         for (const it of items) {
           const from = it.actor ?? "?";
+          const text = String(it.text ?? "");
           const ts = it.createdAt ? new Date(it.createdAt).getTime() : Date.now();
-          map.set(`${from}|${it.text}|${ts}`, { from, text: String(it.text ?? ""), ts });
+          // 实时路的 ts 是收方本机时钟, 历史路的 ts 是服务端时钟, 同一条消息两路 ts
+          // 必差着毫秒到秒级 —— 精确按 ts 去重永远命不中, 之前"两条一模一样"即此因。
+          // 先按 from+text+时间窗找到实时路那条, 把它的 ts 归一成服务端时间,
+          // 之后的精确键(from|text|ts)去重即可稳定命中。
+          const hit = arr.find(
+            (m) => m.from === from && m.text === text && Math.abs(m.ts - ts) < CHAT_CLOCK_SKEW_MS,
+          );
+          if (hit) hit.ts = ts;
+          else arr.push({ from, text, ts });
         }
-        return [...map.values()].sort((a, b) => a.ts - b.ts).slice(-199);
+        return arr.sort((a, b) => a.ts - b.ts).slice(-199);
       });
     } catch {
       // 聊天历史不可用(服务未起/库不可达)不打扰: 聊天本身经 DataChannel 实时照常收发
@@ -2010,7 +1987,6 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
       }
       return next;
     });
-    setMoreOpen(false);
   }, []);
 
   // ---- 举手 (participant attributes, 对新加入者也同步) ----
@@ -2031,7 +2007,6 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
   // 而"我上周存的链接怎么失效了"这种问题没人能从界面上自查。
   // 签失败必须显式报错: 沉默地复制一个进不去的链接, 比当场报错糟糕得多。
   const invite = useCallback(async () => {
-    setMoreOpen(false);
     let url = "";
     try {
       const { room, invite: ticket } = await issueRoomInvite(roomName);
@@ -2109,14 +2084,8 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
 
   // ---- 全屏 ----
   const toggleFullscreen = useCallback(() => {
-    setMoreOpen(false);
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
     else document.documentElement.requestFullscreen().catch(() => {});
-  }, []);
-  useEffect(() => {
-    const onFs = () => setIsFull(!!document.fullscreenElement);
-    document.addEventListener("fullscreenchange", onFs);
-    return () => document.removeEventListener("fullscreenchange", onFs);
   }, []);
 
   // ---- 快捷键 (Jitsi 风格): M 静音 / V 摄像头 / Shift+H 举手 / F 全屏 / Esc 关闭 ----
@@ -2133,8 +2102,6 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
         // 引导打开时 Esc 交给 TourModal 处理(只退出引导, 保留它切出来的面板)
         if (tourOpen) return;
         if (devSettingsOpen) setDevSettingsOpen(false);
-        else if (showKbd) setShowKbd(false);
-        else if (moreOpen) setMoreOpen(false);
         else if (panel) setPanel(null);
         return;
       }
@@ -2149,7 +2116,7 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [toggleMute, toggleCam, toggleHand, toggleFullscreen, showKbd, moreOpen, panel, devSettingsOpen, tourOpen]);
+  }, [toggleMute, toggleCam, toggleHand, toggleFullscreen, panel, devSettingsOpen, tourOpen]);
 
   const allHands = [
     ...(handRaised ? [{ identity, color: avColor(identity) }] : []),
@@ -2504,37 +2471,6 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
             <LayoutIcon />
           </Tb>
         )}
-        <div className="more-wrap">
-          <Tb title="更多" label="更多" onClick={() => setMoreOpen((v) => !v)} on={moreOpen}>
-            <MoreIcon />
-          </Tb>
-          {moreOpen && (
-            <div className="more-menu">
-              <button className="menu-row" onClick={openInvite}><InviteIcon size={17} /> 邀请他人</button>
-              {/* 设备设置走麦克风旁的齿轮; 视图切换(布局)入口目前整体收起, 见 SHOW_LAYOUT_TOGGLE */}
-              <button className="menu-row" onClick={toggleFullscreen}><FullIcon size={17} /> {isFull ? "退出全屏" : "进入全屏"}</button>
-              {/* 「结束全员会议」只在真的有其他人时出现: 独自开会时"全员"就是自己,
-                  点「结束会议」离会后房间随即因 empty_timeout 销毁, 效果完全相同 ——
-                  多摆一个红色危险项只会增加误点成本, 不带来任何能力。
-                  用 remotes(不含本端)判人数: 它只影响这个临时菜单是否显示, 入会瞬间
-                  列表尚未同步完导致短暂不显示, 无副作用。 */}
-              {isHost && remotes.length > 0 && (
-                <>
-                  <div className="menu-sep" />
-                  <button
-                    className="menu-row danger-row"
-                    title="结束整场会议：所有人立即退回「发起 / 加入会议」页"
-                    onClick={() => { setMoreOpen(false); setEndAllOpen(true); }}
-                  >
-                    <PowerIcon size={17} /> 结束全员会议
-                  </button>
-                </>
-              )}
-              <div className="menu-sep" />
-              <button className="menu-row" onClick={() => { setShowKbd(true); setMoreOpen(false); }}><KbdIcon size={17} /> 查看快捷键</button>
-            </div>
-          )}
-        </div>
         <div className="tb-hold">
           <Tb title="离开会议" label="结束会议" onClick={onLeave} danger>
             <PhoneIcon />
@@ -2551,61 +2487,6 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
           invite={invite}
           onClose={() => setInviteOpen(false)}
         />
-      )}
-
-      {/* 主持人结束全员会议: 二次确认 */}
-      {endAllOpen && (
-        <ConfirmDialog
-          title="结束全员会议"
-          confirmText="确认结束"
-          busy={endingAll}
-          danger
-          onConfirm={confirmEndAll}
-          onCancel={() => setEndAllOpen(false)}
-        >
-          <div>
-            会议将立即结束，<b>所有 {remotes.length + 1} 位</b>参会者都会退回「发起 / 加入会议」页。
-            <div className="hint" style={{ marginTop: 8 }}>
-              已生成的转写与录音会归档到「纪要管理库」，会后随时可回看。
-              {/* 会内唯一指向旧「历史会议」的文案，改成平台入口。点它等于离开本场会
-                  (卸载 MeetingRoom 会 disconnect)，而本弹窗的语义正是"结束会议"，
-                  所以此时跳走没有误伤; 带修饰键的点击则放行给浏览器开新标签 ——
-                  "想现在去看库但不想把会开了"也是真实诉求。 */}
-              <a
-                href={PLATFORM_PATHS.library}
-                style={{ display: "inline-block", marginTop: 6, cursor: "pointer", color: "var(--accent)" }}
-                onClick={(e) => {
-                  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-                  e.preventDefault();
-                  setEndAllOpen(false);
-                  navigate(PLATFORM_PATHS.library);
-                }}
-              >
-                前往纪要管理库 →
-              </a>
-            </div>
-          </div>
-        </ConfirmDialog>
-      )}
-
-      {/* 快捷键弹窗 */}
-      {showKbd && (
-        <div className="modal-mask" onClick={() => setShowKbd(false)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-head">
-              快捷键
-              <button className="icon-btn" onClick={() => setShowKbd(false)}><CloseIcon /></button>
-            </div>
-            <div className="modal-body">
-              <div className="kbd-row"><span>静音 / 取消静音</span><kbd>M</kbd></div>
-              <div className="kbd-row"><span>开启 / 关闭摄像头</span><kbd>V</kbd></div>
-              <div className="kbd-row"><span>举手 / 放下手</span><kbd>Shift + H</kbd></div>
-              {SHOW_LAYOUT_TOGGLE && <div className="kbd-row"><span>切换布局(演讲者/画廊)</span><kbd>L</kbd></div>}
-              <div className="kbd-row"><span>进入 / 退出全屏</span><kbd>F</kbd></div>
-              <div className="kbd-row"><span>关闭弹窗 / 面板</span><kbd>Esc</kbd></div>
-            </div>
-          </div>
-        </div>
       )}
 
       {/* 右侧滑出面板 */}
@@ -2771,13 +2652,15 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
                 ) : (
                   <div className="chat-list">
                     {chat.map((m, i) => (
-                      <div className="chat-msg" key={i}>
-                        <div className="who">
-                          <span className="avatar sm" style={{ background: avColor(m.from) }}>{avInitial(m.from)}</span>
-                          <b style={{ color: m.from === identity ? "#9db4ff" : undefined }}>{m.from}</b>
-                          <span className="t">{new Date(m.ts).toLocaleTimeString()}</span>
+                      <div className={`chat-msg${m.from === identity ? " mine" : ""}`} key={i}>
+                        <span className="avatar sm" style={{ background: avColor(m.from) }}>{avInitial(m.from)}</span>
+                        <div className="chat-main">
+                          <div className="who">
+                            <b>{m.from}</b>
+                            <span className="t">{new Date(m.ts).toLocaleTimeString()}</span>
+                          </div>
+                          <div className="body">{m.text}</div>
                         </div>
-                        <div className="body">{m.text}</div>
                       </div>
                     ))}
                   </div>
@@ -2827,13 +2710,7 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
                               </>
                             )}
                           </div>
-                          {it.coverage && it.coverage.complete === false && (
-                            <div className="qa-coverage-note">
-                              ⚠ 本回答未覆盖全场：基于 {it.coverage.coveredSegs}/{it.coverage.totalSegs} 条发言
-                              {it.coverage.coveredFromMs ? `（自 ${new Date(it.coverage.coveredFromMs).toLocaleTimeString()} 起）` : ""}
-                              ，已按时间分块压缩处理。
-                            </div>
-                          )}
+                          <QaCoverageNote coverage={it.coverage} />
                         </div>
                       </div>
                     ))}
@@ -3301,14 +3178,11 @@ const CaptionIcon = ({ size = 20 }) => svg(size, <><rect x="2" y="5" width="20" 
 const InviteIcon = ({ size = 18 }) => svg(size, <><circle cx="9" cy="8" r="3.2" /><path d="M2.5 19a6.5 6.5 0 0 1 13 0" /><line x1="19" y1="7" x2="19" y2="13" /><line x1="16" y1="10" x2="22" y2="10" /></>);
 const PhoneIcon = ({ size = 20 }) => svg(size, <><path d="M4.5 4.5h3.2l1.3 3.6-2 1.4a11 11 0 0 0 5.5 5.5l1.4-2 3.6 1.3v3.2a1.5 1.5 0 0 1-1.7 1.5A15.5 15.5 0 0 1 3 6.2 1.5 1.5 0 0 1 4.5 4.5z" transform="rotate(135 12 12)" /></>);
 const CloseIcon = ({ size = 18 }) => svg(size, <><line x1="5" y1="5" x2="19" y2="19" /><line x1="19" y1="5" x2="5" y2="19" /></>);
-const MoreIcon = ({ size = 20 }) => svg(size, <><circle cx="5" cy="12" r="1.4" fill="currentColor" /><circle cx="12" cy="12" r="1.4" fill="currentColor" /><circle cx="19" cy="12" r="1.4" fill="currentColor" /></>);
 const LayoutIcon = ({ size = 20 }) => svg(size, <><rect x="3" y="4" width="8" height="7" rx="1.5" /><rect x="13" y="4" width="8" height="7" rx="1.5" /><rect x="3" y="13" width="8" height="7" rx="1.5" /><rect x="13" y="13" width="8" height="7" rx="1.5" /></>);
 const PinIcon = ({ size = 16 }) => svg(size, <><path d="M12 16v6" /><path d="M8 4h8l-1 6 3 2H6l3-2-1-6z" /></>);
 const FullIcon = ({ size = 17 }) => svg(size, <><path d="M4 9V4h5" /><path d="M20 9V4h-5" /><path d="M4 15v5h5" /><path d="M20 15v5h-5" /></>);
 // "退出全屏": 四角箭头朝内(与 FullIcon 特意反相, 一眼区分当前状态)
 const FullExitIcon = ({ size = 17 }) => svg(size, <><path d="M9 4v5H4" /><path d="M15 4v5h5" /><path d="M9 20v-5H4" /><path d="M15 20v-5h5" /></>);
-const KbdIcon = ({ size = 17 }) => svg(size, <><rect x="2" y="6" width="20" height="12" rx="2" /><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8" /></>);
-const PowerIcon = ({ size = 17 }) => svg(size, <><path d="M12 3v9" /><path d="M18.4 6.6a9 9 0 1 1-12.8 0" /></>);
 const CaretUpIcon = ({ size = 14 }) => svg(size, <polyline points="5 14 12 8 19 14" />);
 const DockIcon = ({ size = 18 }) => svg(size, <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M14 4v16" /><rect x="14" y="4" width="7" height="16" rx="1" fill="currentColor" fillOpacity=".45" stroke="none" /></>);
 

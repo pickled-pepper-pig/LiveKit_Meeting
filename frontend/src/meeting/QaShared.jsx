@@ -84,7 +84,13 @@ export function QaComposer({ speakers = [], busy = false, onAsk, placeholder, qu
       {/* 斜杠菜单: 定位在输入卡上方, 不挤压布局 */}
       {slashOpen && (
         <div className="qa-slash" role="listbox" aria-label="选择发言人">
-          <div className="qa-slash-title">🙋 选择发言人{slashFilter ? `（匹配“${slashFilter}”）` : ""}</div>
+          {/* 候选人列表里混着两类东西: 采集端注册名, 以及形如"某某·说话人N"的**声纹簇标签**
+              (前缀就是那个采集端, N 是声纹在这一路里分出的第几个人)。不说明, 用户会以为
+              列表里是八个真人, 选中后再问"他说了什么" —— 那一路其实围坐着好几个人。 */}
+          <div className="qa-slash-title">
+            🙋 选择发言人{slashFilter ? `（匹配“${slashFilter}”）` : ""}
+            {speakers.some((s) => String(s).includes("·")) ? "；「·说话人N」是声纹在同一路上分出的人，不是姓名" : ""}
+          </div>
           {slashList.length ? (
             <div className="qa-slash-items" ref={slashItemsRef}>
               {slashList.map((s, i) => (
@@ -195,7 +201,9 @@ export function QaComposer({ speakers = [], busy = false, onAsk, placeholder, qu
               }}
               placeholder={
                 speaker
-                  ? "向这位发言人提问…"
+                  // 不说"这位发言人": 限定值可能是采集端注册名(那一路围坐着好几个人),
+                  // 也可能是声纹分出的一簇 —— "记录"对两种都是实话。
+                  ? `只依据 ${speaker} 的记录提问…`
                   : placeholder ??
                     (speakers.length ? "输入你感兴趣的内容，输入 / 可指定发言人" : "输入你感兴趣的内容，回车发送")
               }
@@ -221,6 +229,43 @@ export function QaComposer({ speakers = [], busy = false, onAsk, placeholder, qu
         </div>
       </div>
     </form>
+  );
+}
+
+/**
+ * 答案下方的覆盖声明(流式收尾 chunk 的 coverage)。
+ *
+ * 为什么抽到共享组件里: 这段文案的**存在理由**是"绝不让人误以为答案是全场口径的", 而它在
+ * 会中面板与纪要详情页必须说同一句话 —— 两处各写一份, 迟早有一处漏掉某个条件(历史上
+ * 历史页那份就只认 truncated、把未覆盖全场整件事咽了下去), 而这类漏法没有报错, 只有
+ * 读者拿着半份材料做决策。
+ *
+ * 那句"摘要欠 N 段"是这个组件存在的主要理由: 光说"基于 520/1000 条"看不出漏的是哪一截,
+ * 也看不出它会不会自愈。会中滚动摘要每 150 段一轮, 落后时(网关抖、进程重启)未摘要的
+ * 恰好是**最近**那一段, 于是"AI 漏听"表现为回答得像在胡说, 而用户无从判断该重问还是该
+ * 人工补录。N 会随着会议推进与散会补偿扫描自己变小, 所以这里给的是"稍后再问"这个动作。
+ *
+ * "未纳入的时段"则是另一半: 缺口不一定在末尾。材料装不进窗口时服务端会按时间均匀采样压缩,
+ * 于是缺的是**中间**某段 —— 只报条数, 用户必然以为"缺的是最近的", 转而去等新摘要, 而真正
+ * 该做的是把那段时间人工补进问法里。区间与时钟同源(与转写行首时间一致), 所以这里照抄服务端
+ * 拼好的 gapText, 不在前端重算 —— 两套算法必错一套。
+ *
+ * @param {object} p
+ * @param {object|null} [p.coverage] /api/qa 收尾 chunk 的 coverage; complete!==false 时不渲染
+ */
+export function QaCoverageNote({ coverage }) {
+  if (!coverage || coverage.complete !== false) return null;
+  const lag = Number(coverage.summaryLagSegs) || 0;
+  const gapText = String(coverage.gapText ?? "").trim();
+  const gapSegs = Number(coverage.gapSegs) || 0;
+  const gapSentence = gapText ? ` 中间有${gapSegs ? ` ${gapSegs} 段` : ""}缺失：${gapText}。` : "";
+  return (
+    <div className="qa-coverage-note">
+      ⚠ 本回答未覆盖全场：基于 {coverage.coveredSegs}/{coverage.totalSegs} 条发言
+      {coverage.coveredFromMs ? `（${new Date(coverage.coveredFromMs).toLocaleTimeString()} 起）` : ""}。
+      {gapSentence}
+      {lag > 0 ? ` 会中摘要尚未覆盖最近 ${lag} 段，稍后重问会更完整。` : ""}
+    </div>
   );
 }
 

@@ -22,6 +22,7 @@ import { useMinutes } from "../MinutesContext.jsx";
 import {
   getMinute, updateMinute, regenerateMinute, createAccessRequest,
   deleteAttachment, attachmentDownloadUrl, requestAttachmentUploadUrl,
+  listAccessGrants,
   fmtDur, fmtYMDHM, fmtMD,
 } from "../api.js";
 import { PLATFORM_PATHS, AI_SEARCH_ENABLED } from "../routes.jsx";
@@ -35,7 +36,7 @@ import ConfirmModal from "../components/ConfirmModal.jsx";
 import { useTranscript, speakerOf } from "../components/useTranscript.js";
 import { getMeetingQa, getMeetingChat, fmtSize, getRecordingUrl, isPlayable } from "../../core/api/recording.js";
 import { askQaStream } from "../../core/api/qa.js";
-import { QaComposer, QaWelcome } from "../../meeting/QaShared.jsx";
+import { QaComposer, QaWelcome, QaCoverageNote } from "../../meeting/QaShared.jsx";
 import { avColor } from "../../meeting/avatarColor.js";
 import { exportTranscript } from "../../core/transcript/export.js";
 import { buildPlaybackAxis, findActiveIndex, wallOffsetSec } from "../../core/transcript/playback.js";
@@ -55,7 +56,7 @@ import "./detail.css";
  * 旁路记录, 排在纪要/转写/问答这些主内容前面会本末倒置。
  */
 const TABS = [
-  { k: "body", n: "纪要正文" },
+  { k: "body", n: "AI 纪要" },
   { k: "trans", n: "转写原文" },
   { k: "ask", n: "提问" },
   { k: "qa", n: "问答记录" },
@@ -231,8 +232,8 @@ function HeadCard({ m, masked, companyOf, categoryOf, onBack, children }) {
           {masked ? (
             <span className="pill" style={{ color: "#a8b1c2", borderColor: "#dfe4ec" }}><Icon name="lock" />仅目录可见</span>
           ) : null}
-          <span className="pill"><Icon name="cal" />{fmtYMDHM(m.startedAt)}</span>
-          {m.durationMin ? <span className="pill"><Icon name="clock" />{m.durationMin} 分钟</span> : null}
+          {/* 开始时间与「N 分钟」两个 pill 已按要求撤下(2026-10-21): 右侧「会议信息 › 会议时长」
+              那两行给的是同一个事实且更准(精确到秒 + 完整起止), 页头不必重复播报一遍。 */}
           <span className="pill"><Icon name="people" />{m.attendeeCount || 0} 人</span>
           <span className="sp" />
           {children}
@@ -327,6 +328,15 @@ function PlayerCard({ spans, tot, coveredSec, gapSec, seek, onProgress, onMeasur
   // idx -> 待补拨的局部秒。<audio preload="none"> 在元数据到位前设 currentTime 会被浏览器丢掉,
   // 而"拖一下就松手"正是最常见的动作 —— 不记账就会表现为"指针回到开头"。
   const pendRef = useRef({});
+  // —— 链接自愈 ——
+  // 签名直链有 TTL(token-service 默认 600s), 页面放久了必然过期: 过期后每次 seek 的
+  // 补 Range 请求都会 403, <audio> 报错。旧实现把 src 烧成 error 态就再没人管, playAt 被
+  // url 门挡住, dial 不执行 —— 表现就是"拖到 9:34 松手, 旋钮弹回 5:11"。
+  const lastWantRef = useRef(null); // 被拦下的那次 seek: { recId, i, local, autoplay }
+  const lastDialRef = useRef(null); // 最近一次 playAt 的落点, 媒体中途报错时按它回位
+  const errTriesRef = useRef({});   // recId -> 连续媒体错误次数(防"重签-再错-再重签"死循环)
+  const resigningRef = useRef({});  // recId -> 重签进行中
+  const resignFailRef = useRef({}); // recId -> 连续重签失败次数(>=2 不再自动重试)
   const [src, setSrc] = useState({}); // recId -> { url } | { error }
   const [ui, setUi] = useState({ playing: false, idx: 0, cur: 0, rate: 1 });
   const [scrub, setScrub] = useState(null);  // 拖拽中的轴上秒(只显示, 不动音频)
@@ -420,6 +430,25 @@ function PlayerCard({ spans, tot, coveredSec, gapSec, seek, onProgress, onMeasur
     onProgress?.(gsec(i, v));
   };
 
+  /** 静默重签录音直链(链接自愈)。返回是否真的发起了重签; false = 进行中或已放弃重试。 */
+  const resign = (recId) => {
+    if (resigningRef.current[recId] || (resignFailRef.current[recId] || 0) >= 2) return false;
+    resigningRef.current[recId] = true;
+    getRecordingUrl(recId)
+      .then((d) => {
+        if (!d?.url) throw new Error(d?.error || "取签名地址失败");
+        resignFailRef.current[recId] = 0;
+        setSrc((m) => ({ ...m, [recId]: { url: d.url } }));
+      })
+      .catch((e) => {
+        resignFailRef.current[recId] = (resignFailRef.current[recId] || 0) + 1;
+        setSrc((m) => ({ ...m, [recId]: { error: e.message || "取签名地址失败" } }));
+        toast.error("录音链接已失效且自动重试失败，请刷新页面");
+      })
+      .finally(() => { resigningRef.current[recId] = false; });
+    return true;
+  };
+
   /**
    * autoplay=false 是本轮交互的关键分工: 拖动/点击是"挪指针", 不是"开始播放"。
    * 之前点轨道必定播起来, 想先找个位置再听的人只能立刻再点一次暂停。
@@ -429,13 +458,22 @@ function PlayerCard({ spans, tot, coveredSec, gapSec, seek, onProgress, onMeasur
     const s = spans[i];
     if (!el || !s) return;
     const got = src[s.rec.id];
-    if (!got?.url) { toast.error(got?.error || "录音地址尚未就绪，请稍后重试"); return; }
+    if (!got?.url) {
+      // 链接失效/未就绪时不再把用户卡死在旧位置: 记下这次 seek, 静默换新签名地址,
+      // 新链接到位后由下面的补拨 effect 自动回到拖拽目标。
+      lastWantRef.current = { recId: s.rec.id, i, local, autoplay };
+      if (!resign(s.rec.id) && (resignFailRef.current[s.rec.id] || 0) >= 2) {
+        toast.error(got?.error || "录音地址尚未就绪，请稍后重试");
+      }
+      return;
+    }
     // 不早于 localFromSec: 与前段重叠的那几秒已经在上一段里听过了
     // 单段播放的互斥在这里兜底, 而不是只在 seekGlobal 里做: 「第 N 段」筹码是直接调
     // playAt 的, 漏这一步会让旧段继续播 —— 两段 audio 的 timeupdate 各自 4Hz 抢写
     // ui.idx, 轴上的高亮与填充就来回横跳(表现为两条进度条不停闪烁)。
     spans.forEach((_, k) => { if (k !== i) els.current[k]?.pause(); });
     el.playbackRate = ui.rate;
+    lastDialRef.current = { i, local, autoplay };
     dial(i, local);
     if (autoplay) { try { await el.play(); } catch { /* 浏览器自动播放策略: 用户再点一次就好 */ } }
     else el.pause();
@@ -456,6 +494,17 @@ function PlayerCard({ spans, tot, coveredSec, gapSec, seek, onProgress, onMeasur
     spans.forEach((_, k) => { if (k !== i) els.current[k]?.pause(); });
     playAt(i, spans[i].localFromSec + Math.max(0, t - spans[i].fromSec), opts);
   };
+
+  // 链接自愈的下半场: 新签名地址到位后, 把被拦下的那次 seek 补回去(拖到哪就回到哪,
+  // 而不是弹回拖拽起点)。src 变化即触发, url 未就绪时自动空过、留待下一次。
+  useEffect(() => {
+    const w = lastWantRef.current;
+    if (!w || !src[w.recId]?.url) return;
+    lastWantRef.current = null;
+    playAt(w.i, w.local, { autoplay: w.autoplay });
+    // playAt 是随渲染重建的闭包, 依赖收敛到 src 即可
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [src]);
 
   // 从转写页签跳过来(nonce 保证同一次点击只生效一遍, 重渲染不会重复 seek)
   // 这条路 autoplay 恒真: 点一句就是"我要听这句"。
@@ -598,9 +647,9 @@ function PlayerCard({ spans, tot, coveredSec, gapSec, seek, onProgress, onMeasur
           />
         </div>
         {/* 轴下面这一行: 左边点段跳转, 右边用轴上那两种颜色的色块标出各自的量。
-            整行**恒渲染**(以前单段且空档不足 30 秒时整行不出现): 这三个数是这条轴的全部
-            事实 —— 会议多长、其中录下了多少、没录的是几分钟。缺了它, 用户只能从一条看不出
+            整行**恒渲染**(以前单段且空档不足 30 秒时整行不出现): 缺了它, 用户只能从一条看不出
             差别的蓝条上猜"这段录音是不是覆盖了整场会"。
+            会议总时长不在这里重复一遍 —— 轴右端那个读数就是它(见 .p-tot)。
             「未录」按四舍五入后非零才显示, 否则只说已录, 不编出一个 0:00 的空洞。 */}
         <div className="p-meta">
           {spans.length > 1 ? spans.map((s, i) => (
@@ -614,13 +663,12 @@ function PlayerCard({ spans, tot, coveredSec, gapSec, seek, onProgress, onMeasur
             </span>
           )) : null}
           <span className="p-sum" title="整条轴是会议的时间，实心块才是录下来的声音">
-            <i className="lg seg" />已录 {fmtDur(coveredSec)}
+            <i className="lg rec" />已录 {fmtDur(coveredSec)}
             {Math.round(gapSec) > 0 ? (
               <>
                 <i className="lg hole" />未录 {fmtDur(gapSec)}
               </>
             ) : null}
-            {`／会议 ${fmtDur(tot)}`}
           </span>
         </div>
         {spans.map((s, i) => (
@@ -645,6 +693,8 @@ function PlayerCard({ spans, tot, coveredSec, gapSec, seek, onProgress, onMeasur
               // 长度能差 1~2 秒, 段多时这个偏差会累积成"轴上最后一段被截短一截"。
               const d = e.currentTarget.duration;
               if (Number.isFinite(d) && d > 0) onMeasured?.(s.rec.id, d);
+              // 元数据重新加载成功, 解除链接自愈的循环保护
+              delete errTriesRef.current[s.rec.id];
               // 补拨: 拖拽/点击发生在元数据到位之前时, 那一次 currentTime 被浏览器丢掉了,
               // 不补就会"拖到 3:10 松手, 播放头弹回开头"。
               const v = pendRef.current[i];
@@ -670,7 +720,20 @@ function PlayerCard({ spans, tot, coveredSec, gapSec, seek, onProgress, onMeasur
               else { setUi((x) => ({ ...x, playing: false, cur: 0 })); onProgress?.(0); onPlaying?.(false); }
             }}
             onError={() => {
-              if (src[s.rec.id]?.url) setSrc((m) => ({ ...m, [s.rec.id]: { error: "音频加载失败（链接可能已过期）" } }));
+              if (!src[s.rec.id]?.url) return;
+              setSrc((m) => ({ ...m, [s.rec.id]: { error: "音频加载失败（链接可能已过期）" } }));
+              const tries = (errTriesRef.current[s.rec.id] || 0) + 1;
+              errTriesRef.current[s.rec.id] = tries;
+              if (tries >= 2) return; // 重签过仍失败(录音可能真没了), 不再循环自愈
+              // 典型场景: 补 Range 时签名 URL 已过期。记下回位目标并静默换新链接,
+              // 不让播放器从此卡死在报错态。
+              if (!lastWantRef.current) {
+                const ld = lastDialRef.current;
+                lastWantRef.current = ld && ld.i === i
+                  ? { recId: s.rec.id, i, local: ld.local, autoplay: ld.autoplay ?? ui.playing }
+                  : { recId: s.rec.id, i, local: s.localFromSec, autoplay: false };
+              }
+              resign(s.rec.id);
             }}
           />
         ))}
@@ -784,6 +847,55 @@ function EditPane({ draft, setDraft, companies, categories, busy, onSave, onCanc
 const KPI_BOX = { padding: "9px 12px", boxShadow: "none" };
 const SIDE_NOTE = { marginTop: 8 };
 
+/**
+ * 右栏「查阅授权」卡: 列出席名单之外被授予本篇只读/读写的人。
+ * 数据源 GET /access-grants?code= —— 服务端只对能看全文的身份放行(vis=full 才透传),
+ * 所以这里不需要再判一遍权限。只报生效中的行: 过期行仍在台账里, 但摆在界面上会
+ * 误导成"这人还能看"。
+ */
+function GrantCard({ code }) {
+  const res = useResource(
+    () => (code ? listAccessGrants(code) : Promise.resolve({ grants: [] })),
+    [code],
+  );
+  const grants = (Array.isArray(res.data?.grants) ? res.data.grants : []).filter((g) => g.effective);
+  const by = (lv) => grants.filter((g) => (g.accessLevel === "write" ? "write" : "read") === lv);
+  const groups = [
+    { lv: "write", k: "读写", n: by("write") },
+    { lv: "read", k: "只读", n: by("read") },
+  ];
+  return (
+    <div className="card" style={{ flex: "0 0 auto" }}>
+      <div className="card-hd"><h3>查阅授权</h3></div>
+      <div className="card-bd" style={{ padding: 9 }}>
+        {res.loading && !res.data ? (
+          <div className="muted" style={{ fontSize: 12 }}>加载中…</div>
+        ) : res.error ? (
+          <div className="muted" style={{ fontSize: 12 }}>授权名单加载失败</div>
+        ) : !grants.length ? (
+          <div className="muted" style={{ fontSize: 12 }}>未对其他用户额外授权，仅出席者可查看。</div>
+        ) : groups.filter((x) => x.n.length).map((x) => (
+          <div key={x.lv} className="fld" style={{ marginBottom: 6 }}>
+            <div className="k">{x.k}（{x.n.length}）</div>
+            <div className="row wrap" style={{ gap: 6, marginTop: 3 }}>
+              {x.n.map((g) => (
+                <span
+                  key={g.id ?? `${g.grantee}-${g.createdAt}`}
+                  className="pill"
+                  style={{ paddingRight: 8 }}
+                  title={g.expiresAt ? `${g.grantedBy ? `${g.grantedBy} 授权 · ` : ""}有效期至 ${fmtYMDHM(g.expiresAt)}` : (g.grantedBy ? `${g.grantedBy} 授权 · 长期有效` : "长期有效")}
+                >
+                  <Avatar name={g.grantee} size={18} />{g.grantee}
+                </span>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function SideCards({ m, companyOf, speakerN, qaMine, audio, audioSec }) {
   const coverPct = audio.totalSec ? Math.round((audio.coveredSec / audio.totalSec) * 100) : 0;
   const shownSec = audio.hasAudio ? audio.coveredSec : audioSec;
@@ -817,16 +929,12 @@ function SideCards({ m, companyOf, speakerN, qaMine, audio, audioSec }) {
                 {companyOf(m.companyKey).name}
               </div>
             </div>
-            <div className="fld full">
-              <div className="k">纪要生成</div>
-              <div className="v">
-                <span className="row" style={{ gap: 6 }}>
-                  <Icon name="ai" />AI 自动生成 · 主持人可修订
-                </span>
-              </div>
-            </div>
-            {/* 页头那个「5 分钟」来自 durationMin, 只精确到分钟; 这里给到秒并与播放器同一口径,
-                免得"轴走到 5:29 而信息卡说会议只有 5 分钟"这种两头不认账的读数。
+            {/* 「纪要生成 = AI 自动生成 · 主持人可修订」这一档已按要求撤下(2026-10-21):
+                它能说的两件事在别处都有 —— 正文由 AI 起草写在「AI 纪要」页签的头部提示里,
+                谁能改则由「修改」按钮的有无直接表达, 不必在信息卡里再播报一遍。 */}
+            {/* 时长与起止: 页头那两个 pill 撤掉后(见 HeadCard), 这里就是全场唯一的出口 ——
+                必须给到秒并与播放器同一口径, 免得"轴走到 5:29 而这里说会议只有 5 分钟"这种
+                两头不认账的读数。
                 两行显示: 时长说人话("9 分 04 秒"), 起止单独一行带日期("2026-10-16 09:10 开始
                 → 09:15 结束", 跨天才给结束补 MM-DD)—— 原先"9:04 09:10–09:15"挤一行,
                 既像钟表又像时长, 用户要求"内容具体点"(2026-10)。 */}
@@ -863,6 +971,8 @@ function SideCards({ m, companyOf, speakerN, qaMine, audio, audioSec }) {
         </div>
       </div>
 
+      <GrantCard code={m?.code} />
+
       <div className="card" style={{ flex: "0 0 auto" }}>
         <div className="card-hd"><h3>音频与转写资产</h3></div>
         <div className="card-bd" style={{ padding: 9 }}>
@@ -875,10 +985,11 @@ function SideCards({ m, companyOf, speakerN, qaMine, audio, audioSec }) {
               <div className="lb">录音</div>
               <div className="vl" style={{ fontSize: 20, color: "var(--cyan)" }}>{shownSec ? fmtDur(shownSec) : "—"}</div>
               {/* 段数是这场"开开关关"唯一的直白交代: 时长 12:34 既可能是整场一路, 也可能是
-                  五段拼的。前者不用打扰, 后者必须让人看见(与播放器下方「第 N 段」同一口径)。 */}
-              <div className="fo">
-                {audio.segN > 1 ? `共 ${audio.segN} 段` : audio.segN === 1 ? "1 段" : audioSec ? "处理中" : "无"}
-              </div>
+                  五段拼的。整场一路是常态、不用打扰(以前标一句"1 段"反而让人以为还有别的段),
+                  所以只在多段时才说 —— 与播放器下方「第 N 段」同一口径。 */}
+              {audio.segN !== 1 && (
+                <div className="fo">{audio.segN > 1 ? `共 ${audio.segN} 段` : audioSec ? "处理中" : "无"}</div>
+              )}
             </div>
             <div className="kpi" style={KPI_BOX}>
               <div className="lb">发言人</div>
@@ -932,7 +1043,54 @@ function SideCards({ m, companyOf, speakerN, qaMine, audio, audioSec }) {
  * 录音对应位置"，而 jumpToRecording 在无音频时直接 return —— 挂一个必然落空的承诺，
  * 比不写这句话更糟（本场纪要就是这种状态）。
  */
-function TranscriptTab({ tr, meetingId, minute, speakerN, spans, axisOriginMs, playT, playing, onJump, canPlay, audioPending }) {
+/** asrModel 的落库值 -> 界面短名(与会中顶栏那个切换按钮同一口径, 见 meeting/MeetingRoom.jsx 的 shortModel) */
+const ASR_MODEL_SHORT = { SenseVoiceSmall: "SenseVoice", "paraformer-zh-streaming": "Paraformer" };
+
+/**
+ * 本篇转写实际用了哪些模型、在哪一刻切的 —— 只从段级 AsrModel 统计(audio-gateway 逐段落库,
+ * /transcript 原样下发), 不从"平台支持什么"推。
+ *
+ * 为什么必须来自数据: 这里从前写死一串「双模型转写 · paraformer / SenseVoice 热切换」, 而实测
+ * 全库 2814 条转写只有 SenseVoiceSmall 一种、15 场里没有一场切换过模型 —— 那行字对**每一篇**
+ * 纪要都是假的, 和它下面那条已撤的「声纹归属 N 人」是同一类毛病(把能力说成这篇的属性)。
+ *
+ * @param {Array<{asrModel?: string, startMs?: number}>} segs 整场转写(useTranscript all=true)
+ * @returns {{text: string, title: string}|null} 一段都没标模型时返回 null: 界面宁可不显示这条
+ */
+function asrModelNote(segs) {
+  const models = [];
+  let switchMs = NaN;
+  let switches = 0;
+  let prev;
+  for (const s of segs) {
+    const m = String(s?.asrModel ?? "").trim();
+    if (!m) continue; // 旧数据未落这一列: 不参与统计, 也不拿"未知"凑数
+    if (prev === undefined) models.push(m);
+    else if (m !== prev) {
+      switches += 1;
+      if (!Number.isFinite(switchMs)) switchMs = Number(s?.startMs);
+      if (!models.includes(m)) models.push(m);
+    }
+    // 必须记"上一条的模型"而不是"去重队列的末尾": 后者在 S→P→S→P 这种来回切里会把
+    // 第三次切换静默吞掉(末尾一直是 P), 少报次数 = 又一次对读者隐瞒。
+    prev = m;
+  }
+  if (!models.length) return null;
+  const names = models.map((m) => ASR_MODEL_SHORT[m] || m).join(" → ");
+  if (!switches) {
+    return { text: `转写模型 · ${names}`, title: `本场的发言全部由 ${names} 转写` };
+  }
+  const at = Number.isFinite(switchMs) ? hhmm(switchMs) : "";
+  const when = !at ? "切换时刻未知" : switches > 1 ? `${at} 起 ${switches} 次切换` : `${at} 切换`;
+  return {
+    text: `转写模型 · ${names}（${when}）`,
+    title: at
+      ? `${at} 之后换用下一个模型转写；对照左侧时间列可看到分界（本场共切换 ${switches} 次）`
+      : "本场换用过模型，但部分段落缺起止时间，切换时刻无法定位",
+  };
+}
+
+function TranscriptTab({ tr, meetingId, minute, spans, axisOriginMs, playT, playing, onJump, canPlay, audioPending }) {
   const [limit, setLimit] = useState(TRANSCRIPT_CHUNK);
   // 自动跟随默认开; 用户往上翻着看时会被"下一句"拽回底部, 所以任何一次用户手动滚动就把它关掉。
   const [follow, setFollow] = useState(true);
@@ -940,6 +1098,8 @@ function TranscriptTab({ tr, meetingId, minute, speakerN, spans, axisOriginMs, p
   const listRef = useRef(null);
   const segs = tr.segments;
   const origin = Number(axisOriginMs);
+  // 工具条上那条模型说明取自整场数据(不是本页渲染的 shown), 所以依赖是 segs 而非分页窗口
+  const modelNote = useMemo(() => asrModelNote(segs), [segs]);
   const wantCues = playT != null && spans.length > 0;
   /** 轴上某一秒有没有声音: 命中某一段的显示区间即可(区间已由墙上时间算好并削掉重叠) */
   const coveredAt = useCallback((sec) => spans.some((s) => sec >= s.fromSec && sec < s.toSec), [spans]);
@@ -1018,8 +1178,19 @@ function TranscriptTab({ tr, meetingId, minute, speakerN, spans, axisOriginMs, p
       {/* tr-bar: 卡体滚动时这条工具栏置顶悬浮(样式见 detail.css), 长转写里滚到中部也能
           随时导出/切筛选, 不用先滚回顶部 */}
       <div className="row tr-bar" style={{ gap: 9, flexWrap: "wrap" }}>
-        <span className="pill"><Icon name="mic" />双模型转写 · paraformer / SenseVoice 热切换</span>
-        <span className="pill">声纹归属 {speakerN} 人</span>
+        {/* 模型这条从前写死「双模型转写 · paraformer / SenseVoice 热切换」—— 那是平台能力,
+            不是这篇的事实(详见 asrModelNote)。现在按段级 AsrModel 统计, 整场没落过这一列的
+            旧数据就干脆不显示, 不拿"未知"占位。 */}
+        {modelNote ? (
+          <span className="pill" title={modelNote.title}>
+            <Icon name="mic" />
+            {modelNote.text}
+          </span>
+        ) : null}
+        {/* 「声纹归属 N 人」这条已撤(2026-10-21): 那个数来自 COUNT(DISTINCT Speaker), 而 Speaker
+            记的是"这条音频来自谁的麦克风", 开不开声纹识别都不变 —— 说成"声纹归属"是错话。
+            真正的声纹证据是段级的 SpeakerLabel(形如"魏楚洁·说话人2"), 会议侧没有留存这个开关,
+            前端也无从判定。人数看右侧「发言人」kpi 即可, 同一口径不必在这里再说一遍。 */}
         <span className="sp" />
         {/* 跟随开关: 用户手动往上翻就会被自动关掉(见上面的 scroll 监听), 但没有开关的话他就
             只能靠"重新点一句"找回跟随 —— 而且他根本不知道发生了什么。开始播之后才出现。 */}
@@ -1103,8 +1274,11 @@ function TranscriptTab({ tr, meetingId, minute, speakerN, spans, axisOriginMs, p
  *
  * 清单由上层取(见 MinuteDetailPage 里 qaHist 那段): 页签徽标与右侧「我的问答」两个数字
  * 都要用它, 放在本页里就得为了一个数字把整张列表再拉一遍。
+ *
+ * 每行不再写"我 提问于": 这份清单本来就是服务端按验签身份过滤出来的(见下面的空态文案),
+ * 每一行都是本人, 那个主语是废话 —— 只留时间与悬停入口。
  */
-function QaTab({ items, loading, error, onRetry, me, refs, onAsk, canAsk }) {
+function QaTab({ items, loading, error, onRetry, refs, onAsk, canAsk }) {
   const [q, setQ] = useState("");
 
   const submit = () => {
@@ -1121,7 +1295,6 @@ function QaTab({ items, loading, error, onRetry, me, refs, onAsk, canAsk }) {
         ) : items.length ? items.map((t) => {
           const when = fmtYMDHM(t.createdAt);
           const answer = String(t.answer ?? "").trim();
-          const who = t.actorKnown ? (t.actor === me ? "我" : t.actor) : "未验签";
           /* 浮层交给 antd Popover(portal 到 body), 不再是 .qa-i 内的 position:absolute:
              页签卡体是"定高 + 卡内滚"(见 detail.css), 绝对定位的浮层会被裁在滚动容器下沿、
              也压不住右侧卡片; portal 出去才在最顶层。root 上必须带 plf —— 弹层在 .plf 子树
@@ -1137,7 +1310,7 @@ function QaTab({ items, loading, error, onRetry, me, refs, onAsk, canAsk }) {
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ fontSize: 13, fontWeight: 500 }}>{t.question}</div>
                   <div className="muted" style={{ fontSize: "11.4px", marginTop: 3 }}>
-                    {who} 提问于 {when || "—"} ·{" "}
+                    {when || "—"} ·{" "}
                     <Popover
                       trigger={["hover"]}
                       placement="rightTop"
@@ -1214,9 +1387,6 @@ function ChatTab({ items, loading, error, onRetry, me }) {
   if (!items.length) return <div className="empty">这场会议没有人发过聊天消息</div>;
   return (
     <div>
-      <div className="note">
-        会中「聊天」面板的留档，共 <b>{items.length}</b> 条 · 只读回看，不能事后补写
-      </div>
       {items.map((c, i) => {
         const known = Boolean(c.actorKnown && c.actor);
         const who = known ? (c.actor === me ? "我" : c.actor) : "未验签";
@@ -1343,6 +1513,9 @@ function AskTab({ meetingId, speakers, onPersisted }) {
       finish({
         ...base,
         answer: r.text || "（没有返回内容）",
+        // coverage 必须跟着并入历史列表: 只留 contextSegs 的话, 这一轮下一帧就变成
+        // "基于 120 条转写"而无从看出分母是 120 还是 1000(未覆盖全场的声明整条消失)。
+        coverage: r.coverage ?? null,
         contextSegs: r.coverage?.coveredSegs ?? null,
         truncated: !!r.coverage?.truncated,
         failed: r.errored,
@@ -1387,6 +1560,10 @@ function AskTab({ meetingId, speakers, onPersisted }) {
         {!isLive && !it.failed && it.truncated ? (
           <div className="qa-coverage-note">本场材料超出上下文预算，已压缩后作答。</div>
         ) : null}
+        {/* 未覆盖全场的声明(与会中面板同一个组件): 本页此前只认 truncated, 于是"摘要落后
+            导致的少看几百段"在这儿是完全安静的 —— 只有上面那行「基于 N 条转写」, 而 N 是
+            已用条数、没有分母, 120 既可能是整场就 120 条也可能是三小时会的最后 120 条。 */}
+        <QaCoverageNote coverage={it.failed ? null : it.coverage} />
       </div>
     </div>
   );
@@ -1403,9 +1580,11 @@ function AskTab({ meetingId, speakers, onPersisted }) {
           </>
         )}
       </div>
-      <QaComposer speakers={speakers} busy={busy} onAsk={ask} />
-      <div className="snote" style={{ marginTop: 8 }}>
-        这里的每一轮都会存入「问答记录」，计入右侧「我的问答」；本页的会话列表在离开后不再保留，以「问答记录」为准。
+      <div className="qa-dock">
+        <QaComposer speakers={speakers} busy={busy} onAsk={ask} />
+        <div className="snote" style={{ marginTop: 8 }}>
+          这里的每一轮都会存入「问答记录」，计入右侧「我的问答」；本页的会话列表在离开后不再保留，以「问答记录」为准。
+        </div>
       </div>
     </>
   );
@@ -2264,7 +2443,6 @@ export default function MinuteDetailPage() {
         tr={tr}
         meetingId={m.meetingId}
         minute={m}
-        speakerN={speakerN}
         spans={spans}
         axisOriginMs={axisOriginMs}
         playT={playT}
@@ -2280,7 +2458,6 @@ export default function MinuteDetailPage() {
         loading={qaHist.loading}
         error={qaHist.error}
         onRetry={qaHist.reload}
-        me={identity}
         refs={qaRefs}
         onAsk={(q) => navigate(PLATFORM_PATHS.aiAsk(m.code ? [m.code] : [], q))}
         canAsk={AI_SEARCH_ENABLED}
@@ -2315,7 +2492,7 @@ export default function MinuteDetailPage() {
           {t.n}
           {counts[t.k] != null ? <span className="c">{counts[t.k]}</span> : null}
           {/* 录音还在播而这一屏看不见当前句 = 用户随时可能丢掉上下文; 页签上留个呼吸点,
-              切去「纪要正文」改字时也还看得见进度没停。 */}
+              切去「AI 纪要」改字时也还看得见进度没停。 */}
           {t.k === "trans" && playing ? <i className="tab-live" aria-hidden /> : null}
         </>
       ),

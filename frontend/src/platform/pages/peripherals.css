@@ -82,12 +82,12 @@
 .plf .ovf-scroll { scrollbar-gutter: stable; padding: 2px 0; }
 .plf .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: 0 0 8px; }
 
-/* ---------- ④ 查阅授权 ---------- */
-/* 申请人名: 不再用实心蓝胶囊(标题/诉求 pill/胶囊三个蓝色块挤一行, 视觉重心全在天灵盖上),
-   改成"浅蓝圆头像 + 加粗姓名", 头部只留一个蓝色焦点(诉求 pill), 谁是申请人反而更清楚 */
+/* ---------- ④ 查阅授权(表格行内的单元样式; 列表 2026-10-22 已从卡片流改成 .tbl 表格) ---------- */
+/* 申请人名: 不用实心蓝胶囊, "浅蓝圆头像 + 加粗姓名" —— 表格里蓝只有标题 hover 与
+   操作按钮, 头像这一枚浅蓝负责"这是个人" */
 .plf .g-user {
   display: inline-flex; align-items: center; gap: 7px; flex: 0 0 auto;
-  color: var(--t1); font-size: 13px; font-weight: 650;
+  color: var(--t1); font-size: 13px;
 }
 .plf .g-user .ini {
   width: 22px; height: 22px; border-radius: 50%;
@@ -95,21 +95,14 @@
   display: inline-flex; align-items: center; justify-content: center;
   font-size: 10.5px; font-weight: 700; flex: 0 0 22px;
 }
-/* 卡片标题是个真链接(点开详情): 静默时与正文同色, hover 才染主色 —— 卡上曾有链接/诉求
-   pill/批准钮三个蓝色块挤一行, 视觉重心全在天灵盖上; 现在蓝色只属于「动作」。 */
-.plf .gcard .gt a { color: var(--t1); cursor: pointer; text-decoration: none; }
-.plf .gcard .gt a:hover { color: var(--pri); text-decoration: underline; }
-.plf .gcard.revoked .gt a { color: var(--t2); }
-/* 头部行: 申请人 + 诉求 pill …… 时间靠右。诉求 pill: 只读=中性, 读写=橙(多给一组写权,
-   让人多看一眼再点), 动词「申请查阅」并进 pill 里。 */
-.plf .g-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+/* 诉求 pill: 只读=中性, 读写=橙(多给一组写权, 让人多看一眼再决定) */
 .plf .g-ask {
   flex: 0 0 auto; font-size: 11px; padding: 1px 8px;
   color: var(--t2); border-color: var(--line-2); background: var(--panel-2, #f2f5f9);
 }
 .plf .g-ask.write { color: #b06c0f; border-color: #f2d9b3; background: var(--orange-s, #fdf3e7); }
 .plf .g-time { font-size: 11.5px; color: var(--t3); white-space: nowrap; }
-.plf .g-tabs { padding: 0 14px; }
+.plf .g-tabs { padding: 2px 16px 0; }
 
 /* ---------- ⑤ 发起会议页(NewMeetingPage)与表单零碎类 ---------- */
 .plf .field-err { font-size: 11.5px; color: var(--red); }

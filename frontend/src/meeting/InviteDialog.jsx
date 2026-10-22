@@ -263,10 +263,16 @@ export default function InviteDialog({ room, showState, invite, onClose }) {
         )}
 
         {tab === "link" && (
-          <div className="modal-body inv-link">
-            <p>生成一枚带签名与有效期的邀请链接。链接走门户，同事打开门户的「加入会议」页即可入会（需门户登录态）。</p>
-            <button className="primary inv-link-btn" onClick={invite}>生成并复制邀请链接</button>
-          </div>
+          <>
+            <div className="modal-body inv-link">
+              <p>生成一枚带签名与有效期的邀请链接。链接走门户，同事打开门户的「加入会议」页即可入会（需门户登录态）。</p>
+            </div>
+            {/* 与「发送站内通知」页签同一套底部操作条: 取消 + 主操作靠右 */}
+            <div className="confirm-actions">
+              <button onClick={onClose}>取消</button>
+              <button className="primary" onClick={invite}>生成并复制邀请链接</button>
+            </div>
+          </>
         )}
       </div>
     </div>

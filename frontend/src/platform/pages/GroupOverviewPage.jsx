@@ -17,7 +17,7 @@
 // 资产累计、最近入库与横向对比表。
 import React, { useCallback, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { Button, DatePicker, Select } from "antd";
+import { Button, DatePicker, Select, Skeleton } from "antd";
 import dayjs from "dayjs";
 import { useMinutes, SCOPE_ALL } from "../MinutesContext.jsx";
 import { fmtDay, fmtMonth, getPlatformStats, listMinutes } from "../api.js";
@@ -28,7 +28,7 @@ import LineChart from "../charts/LineChart.jsx";
 import BarList from "../charts/BarList.jsx";
 import Icon from "../icons.jsx";
 import ScopeChip from "../components/ScopeChip.jsx";
-import { Failed, Loading } from "../components/PageState.jsx";
+import { Failed } from "../components/PageState.jsx";
 import { PLATFORM_PATHS } from "../routes.jsx";
 import "./peripherals.css";
 
@@ -86,14 +86,58 @@ function Kpi({ label, value, foot, color, icon }) {
   );
 }
 
+/* ---------- 骨架屏(2026-10-22): 首载按真实版式占位, 页面不闪跳 ----------
+ * 刻意不是一根居中的 spinner: 这一页有 /stats 与明细两条独立在途的数据流,
+ * 各区块按各自的到达时刻逐块填实, 版式从加载到就绪几乎不动。 */
+
+/** KPI 卡形状的骨架(标签 + 大数 + 注脚三行) */
+function SkelKpi() {
+  return (
+    <div className="kpi">
+      <Skeleton active title={false} paragraph={{ rows: 3, width: ["46%", "62%", "80%"] }} />
+    </div>
+  );
+}
+
+/** 资产/授权小格形状的骨架 */
+function SkelTile() {
+  return (
+    <div className="kpi">
+      <Skeleton active title={false} paragraph={{ rows: 2, width: ["52%", "70%"] }} />
+    </div>
+  );
+}
+
+/** 图表区形状的骨架: 高度与真实图表同量级, 数据到位前后卡片不跳高 */
+function SkelChart({ h = 220 }) {
+  return (
+    <div style={{ height: h, paddingTop: 6, overflow: "hidden" }}>
+      <Skeleton active title={{ width: "30%" }} paragraph={{ rows: Math.max(2, Math.round(h / 40)) }} />
+    </div>
+  );
+}
+
+/** 表格形状的骨架行(数量级与真实表相当即可) */
+function SkelRows({ n = 5 }) {
+  return (
+    <div style={{ padding: "4px 0" }}>
+      {Array.from({ length: n }, (_, i) => (
+        <div key={i} style={{ padding: "11px 16px", borderBottom: "1px solid var(--line-2)" }}>
+          <Skeleton active title={false} paragraph={{ rows: 1, width: `${88 - i * 9}%` }} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 /**
  * 图没有数据时**不画空图**。/stats 是"多路上游拼装"的接口: 单路失败仍回 200, 只是对应
  * 数组为空(见 buildPlatformStats 的 degraded 分支, 而 degraded 不在 200 的响应体里)。
  * 空数组渲染出来的是一张坐标轴都在、什么都不显示的图 —— 那会被读成"这个范围真的没有会",
  * 而真相是"这一路统计没回来"。两者必须说不同的话。
  */
-function ChartOrGap({ loading, error, has, retry, children, label = "该维度统计暂不可用" }) {
-  if (loading && !has) return <Loading />;
+function ChartOrGap({ loading, error, has, retry, height, children, label = "该维度统计暂不可用" }) {
+  if (loading && !has) return <SkelChart h={height} />;
   if (error) return <Failed error={error} onRetry={retry} />;
   if (!has) return <div className="state-box">{label}：上游这一路没有返回数据，已按"暂不可用"显示而不是画一张空图。</div>;
   return children;
@@ -326,7 +370,7 @@ function OverviewBody() {
             换上的「覆盖组织」与下方「集团组织分布」同源(byCompany)。 */}
         <div className="grid g4" style={{ marginBottom: 14 }}>
           {stats.loading && !s ? (
-            <div style={{ gridColumn: "1 / -1" }}><Loading text="统计加载中…" /></div>
+            <><SkelKpi /><SkelKpi /><SkelKpi /><SkelKpi /></>
           ) : stats.error ? (
             <div style={{ gridColumn: "1 / -1" }}><Failed error={stats.error} onRetry={stats.reload} /></div>
           ) : (
@@ -371,7 +415,7 @@ function OverviewBody() {
               <span className="pill">{trendLabel}</span>
             </div>
             <div className="card-bd">
-              <ChartOrGap loading={stats.loading} error={stats.error} retry={stats.reload} has={trendData.length}>
+              <ChartOrGap loading={stats.loading} error={stats.error} retry={stats.reload} has={trendData.length} height={230}>
                 <LineChart data={trendData} />
               </ChartOrGap>
             </div>
@@ -379,7 +423,7 @@ function OverviewBody() {
           <div className="card">
             <div className="card-hd"><h3>集团组织分布</h3></div>
             <div className="card-bd">
-              <ChartOrGap loading={stats.loading} error={stats.error} retry={stats.reload} has={byCompany.length}>
+              <ChartOrGap loading={stats.loading} error={stats.error} retry={stats.reload} has={byCompany.length} height={210}>
                 <Donut
                   items={byCompany.map((c) => ({ name: c.name, value: c.count, color: c.color }))}
                   total={total}
@@ -408,7 +452,7 @@ function OverviewBody() {
               <span className="sub">全部纪要由散会 AI 自动生成归档，无其他来源</span>
             </div>
             <div className="card-bd">
-              <ChartOrGap loading={stats.loading} error={stats.error} retry={stats.reload} has={byCategory.length}>
+              <ChartOrGap loading={stats.loading} error={stats.error} retry={stats.reload} has={byCategory.length} height={190}>
                 <BarList
                   items={[...byCategory]
                     .sort((a, b) => b.count - a.count)
@@ -427,13 +471,15 @@ function OverviewBody() {
             </div>
             <div className="card-bd">
               {stats.loading && !stats.data ? (
-                <Loading />
+                <div className="grid" style={{ gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                  <SkelTile /><SkelTile /><SkelTile /><SkelTile />
+                </div>
               ) : stats.error ? (
                 <Failed error={stats.error} onRetry={stats.reload} />
               ) : (
                 <>
                   <div className="snote" style={{ margin: "0 0 8px" }}>
-                    全库的查阅申请与审批数据（只给计数，不显示单子）。
+                    全库的查阅申请与审批数据（只给计数，不显示单子）
                   </div>
                   <div className="grid" style={{ gridTemplateColumns: "1fr 1fr", gap: 10 }}>
                     <Tile
@@ -461,6 +507,12 @@ function OverviewBody() {
             </span>
           </div>
           <div className="card-bd">
+            {/* 明细没到位前这些格子只会显示一屏 0 与 — —— 那是假数字, 先给骨架 */}
+            {detail.loading && !detail.data ? (
+              <div className="grid g4" style={{ gap: 10 }}>
+                {Array.from({ length: 8 }, (_, i) => <SkelTile key={i} />)}
+              </div>
+            ) : (
             <div className="grid g4" style={{ gap: 10 }}>
               <Tile label="转写句数" value={assets.tr.toLocaleString()} foot="只计你可读正文的篇目" color="#1650e6" />
               <Tile
@@ -486,6 +538,7 @@ function OverviewBody() {
                 color="#e07800"
               />
             </div>
+            )}
           </div>
         </div>
 
@@ -501,7 +554,7 @@ function OverviewBody() {
           </div>
           <div className="card-bd" style={{ padding: 0 }}>
             {detail.loading && !detail.data ? (
-              <Loading text="明细加载中…" />
+              <SkelRows n={companies.length || 5} />
             ) : detail.error ? (
               <Failed error={detail.error} onRetry={detail.reload} />
             ) : compRows.length ? (

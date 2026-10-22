@@ -357,9 +357,17 @@ input:focus { border-color: var(--accent); }
 }
 .st-btn:hover { border-color: var(--accent); background: rgba(0, 164, 224, .16); color: var(--accent); }
 .st-btn:active { transform: scale(.92); }
+/* 鼠标点击后不留浏览器默认聚焦圈(按钮自带边框态); 键盘 Tab 聚焦仍显示焦点环 */
+.st-btn:focus { outline: none; }
+.st-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 /* 处于"已关闭"状态: 红色示警 */
 .st-btn.off { color: var(--danger, #ff5d5d); border-color: rgba(255, 93, 93, .45); background: rgba(255, 93, 93, .12); }
-/* 会议结束遮罩(主持人离开/主持人结束 -> 全员回创建页) */
+/* 会议结束遮罩: 主持人离开/主持人结束 -> 全员回创建页; 入会准入被拒也复用它请用户离开
+ * (见 MeetingRoom 入会失败的 catch), 所以标题可能是一句很长的服务端原因。
+ * ⚠ 这一组不带 .plf 前缀, 是有意为之: 会议室由 MeetingPage 全屏渲染, 挂在 PlatformShell
+ *   那个 `plf plf-app` 根的**外面**(routes.jsx 里它是与 PlatformShell 同级的另一条 Route),
+ *   平台浅色令牌在这棵子树上不生效 —— 加了前缀只会让下面的规则整条选不中, 卡片连带背景与
+ *   内边距一起消失, 症状比"颜色不对"难查得多。(同一事实另记于 peripherals.css 第 20 行。) */
 .ended-mask {
   position: absolute; inset: 0;
   background: rgba(10, 12, 14, .82);
@@ -374,9 +382,12 @@ input:focus { border-color: var(--accent); }
   border-radius: 14px;
   padding: 28px 40px;
   box-shadow: 0 12px 40px rgba(0, 0, 0, .55);
+  /* 长句要能换行: 「准入被拒」直接把服务端那句原因当标题渲染(见 MeetingRoom 入会失败的
+     catch), 不封顶会顶穿屏幕, 不换行则整句溢到遮罩外面读不完。 */
+  max-width: min(520px, 88vw);
 }
 .ended-icon { font-size: 34px; }
-.ended-title { font-size: 17px; font-weight: 600; color: var(--fg); }
+.ended-title { font-size: 17px; font-weight: 600; color: var(--fg); text-align: center; line-height: 1.5; }
 .ended-sub { font-size: 12.5px; color: var(--muted); }
 
 /* ---------- 舞台 ---------- */
@@ -724,36 +735,10 @@ input:focus { border-color: var(--accent); }
   display: grid; place-items: center;
   padding: 0 3px;
 }
-/* ⋯ 更多菜单(向上弹出) */
-.more-wrap { position: relative; flex: none; }
-.more-menu {
-  position: absolute;
-  bottom: 66px; left: 50%;
-  transform: translateX(-50%);
-  width: 216px;
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  box-shadow: 0 12px 40px rgba(0, 0, 0, .6);
-  padding: 6px;
-  z-index: 30;
-}
-.menu-row {
-  width: 100%;
-  display: flex; align-items: center; gap: 10px;
-  background: transparent;
-  border-radius: 7px;
-  padding: 9px 10px;
-  font-size: 13.5px;
-  text-align: left;
-  color: #e8eaed;
-}
-.menu-row:hover { background: var(--hover); }
-.menu-sep { height: 1px; background: var(--border); margin: 6px 4px; }
 
 .tb-hold { position: relative; flex: none; }
 
-/* 快捷键弹窗 */
+/* 通用弹窗(邀请/确认等) */
 .modal-mask {
   position: fixed; inset: 0;
   background: rgba(0, 0, 0, .55);
@@ -775,17 +760,6 @@ input:focus { border-color: var(--accent); }
   font-weight: 700; font-size: 15px;
 }
 .modal-body { padding: 10px 16px 16px; display: grid; gap: 8px; }
-.kbd-row { display: flex; align-items: center; justify-content: space-between; font-size: 13.5px; color: #d7dade; }
-kbd {
-  background: #15191c;
-  border: 1px solid var(--border);
-  border-bottom-width: 2px;
-  border-radius: 5px;
-  padding: 2px 8px;
-  font-family: inherit;
-  font-size: 12px;
-  color: var(--fg);
-}
 
 /* 设备设置: 麦克风按钮右上角的 ^ 入口(贴工具栏) */
 .mic-wrap { position: relative; display: flex; align-items: center; flex: none; }
@@ -1071,10 +1045,29 @@ kbd {
 
 /* 聊天 */
 .chat-list { display: flex; flex-direction: column; gap: 10px; }
+/* 微信式左右分栏: 他人靠左, 自己靠右(行反转); 头像外侧、气泡贴内侧 */
+.chat-msg { display: flex; gap: 8px; align-items: flex-start; }
+.chat-msg .avatar { flex: none; margin-top: 2px; }
+.chat-msg .chat-main { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; }
 .chat-msg .who { display: flex; gap: 6px; align-items: baseline; }
 .chat-msg .who b { color: var(--accent); font-size: 13px; }
 .chat-msg .who .t { color: var(--muted); font-size: 11px; }
-.chat-msg .body { color: #d7dade; font-size: 13.5px; margin-top: 2px; word-break: break-word; }
+.chat-msg .body {
+  margin-top: 3px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, .07);
+  color: #d7dade;
+  font-size: 13.5px;
+  word-break: break-word;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.chat-msg.mine { flex-direction: row-reverse; }
+.chat-msg.mine .chat-main { align-items: flex-end; }
+.chat-msg.mine .who { flex-direction: row-reverse; }
+.chat-msg.mine .who b { color: #9db4ff; }
+.chat-msg.mine .body { background: rgba(0, 164, 224, .18); color: #e8f4fb; }
 .chat-form {
   flex: none;
   display: flex; gap: 6px;
@@ -1095,6 +1088,11 @@ kbd {
    自然归零回到顶部, 不必让 JS 去判断"这是不是空态"。
    只挂在 .qa-msgs 的直接子节点上: 会中侧栏的欢迎卡不在 .qa-msgs 里, 那里没有可居中的余量。 */
 .qa-msgs > .qa-welcome { margin: auto 0; }
+/* 会中问答面板空态: 欢迎卡在整块滚动区里垂直居中。
+   .qa-chat(.side-body)默认是块级滚动区, margin:auto 不生效, 先转成 flex 列;
+   有对话后子节点换成 .qa-msgs(自带 flex 列), 不受影响。 */
+.qa-chat { display: flex; flex-direction: column; }
+.qa-chat > .qa-welcome { margin: auto 0; }
 
 /* 对话流: 提问右气泡 / 回答左侧卡片 */
 .qa-msgs { display: flex; flex-direction: column; }
@@ -1366,7 +1364,16 @@ kbd {
   font-size: 13.5px;
 }
 .p-row .name { flex: 1; color: #d7dade; }
-.p-row .st { display: flex; gap: 8px; color: var(--muted); }
+.p-row .st {
+  display: flex; gap: 8px; align-items: center;
+  color: var(--muted);
+}
+/* 行内只读图标与 .st-btn 同占 28px 圆形盒: 主持人的管控按钮行与普通只读行的
+   麦/摄像头两列才能纵向对齐, 行内大小图标也不会一高一矮 */
+.p-row .st > span {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 28px; height: 28px;
+}
 
 /* 字幕 */
 .seg { margin-bottom: 10px; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
@@ -1823,16 +1830,11 @@ kbd {
 .inv-tip { padding: 16px; font-size: 13px; color: var(--muted); display: flex; gap: 10px; align-items: center; }
 .inv-tip.inv-err { color: #ff8589; }
 .inv-link p { margin: 4px 0 0; font-size: 13.5px; color: #d7dade; line-height: 1.6; }
-.inv-link-btn { margin-top: 12px; }
 /* 「没有列表」的三种状态(加载中 / 目录出错 / 复制链接页签)顶替 .inv-cols 的位置并吃满
    同一块高度 —— 否则它们只有两三行字, 切过去弹窗就矮一截。正文仍从顶部排, 不居中拉伸。 */
 .inv-modal .modal-body { flex: 1 1 auto; min-height: 0; }
 .inv-modal .inv-link { align-content: start; }
 .inv-modal .confirm-actions { flex: none; }
-
-/* 「更多」菜单里的危险操作(结束全员会议) */
-.menu-row.danger-row { color: #ff6b6f; }
-.menu-row.danger-row:hover { background: rgba(224, 52, 58, .14); color: #ff8589; }
 
 /* 面板/弹窗里跟在控件下方的一行小字说明(会中录音面板用) */
 .hint-sub { margin-top: 4px; font-size: 12px; color: var(--muted); }

@@ -168,11 +168,11 @@ export default function DashboardPage() {
   // 「仅目录」= 可见集 − 可读正文集; 服务端万一给反了(脏数据)不能让页面显示负数
   const catalogOnly = Math.max(0, (mine.visibleTotal ?? 0) - (mine.visibleFull ?? 0));
 
-  const recentRows = recent.data?.rows || [];
+  const recentRows = (recent.data?.rows || []).slice(0, 4);
   const actRows = activity.data?.rows || [];
   const pendRows = actRows.filter((r) => r.status === "pending" && (r.canDecide || r.applicant === me)).slice(0, 3);
   const doneRows = actRows.filter((r) => r.status && r.status !== "pending").slice(0, 3);
-  const qaItems = qa.data?.items || [];
+  const qaItems = (qa.data?.items || []).slice(0, 3);
   const roleChip = isAdmin ? { k: "admin", n: "管理员" } : { k: "member", n: "普通成员" };
 
   return (
@@ -260,7 +260,7 @@ export default function DashboardPage() {
       </div>
 
       {/* 剩余高度分给下面两块列表(配比见 dashboard.css): 整页不该有滚动条,
-          但 5 篇最近会议 + 4 条问答留档在矮屏上一定装不下, 所以各自在卡内滚。 */}
+          但 4 场最近会议 + 3 条问答留档在矮屏上一定装不下, 所以各自在卡内滚。 */}
       <div className="grid g-2-1 fit" style={{ alignItems: "stretch", marginBottom: 14 }}>
         {/* ---------- recent: 点行进详情(原型 mcard 的两行字段, 不多不少) ---------- */}
         <div className="card">

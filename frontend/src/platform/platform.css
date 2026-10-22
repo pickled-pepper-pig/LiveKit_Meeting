@@ -444,46 +444,21 @@
 .plf .locked .li svg { width: 22px; height: 22px; }
 .plf .locked h3 { font-size: 14.5px; margin-bottom: 7px; }
 .plf .locked p { font-size: 12.4px; color: var(--t2); max-width: 520px; margin: 0 auto 5px; line-height: 1.75; }
-/* 申请/授权卡: 左侧内容列 + 右侧决策栏的两栏结构。
-   左缘 3px 状态条先声夺人: 蓝=待我处理, 绿=已批, 红=已拒, 橙=待他人处理 —— 扫一眼边缘即知全局 */
-.plf .gcard {
-  position: relative; display: flex; flex-wrap: wrap; gap: 10px 20px; align-items: center;
-  border: 1px solid var(--line); border-radius: 12px; padding: 13px 16px 13px 20px;
-  background: #fff; margin-bottom: 8px;
-  transition: border-color .15s ease, box-shadow .15s ease;
+/* 申请/授权列表: 2026-10-22 三个页签从卡片流改成表格(复用 .tw/.tbl 通用表样式),
+ * 原 .gcard/.g-side/.g-pair 一族规则随组件退场。行内头像/诉求 pill 配色见
+ * peripherals.css ④ 段; 下面是表格专有的两个单元样式。 */
+/* 会议主题: 常显主色蓝字 + 手型 —— 静默黑色时没人知道这一列能点(2026-10-22 用户反馈),
+   列表里它本来就是详情页跳转链接, 就该长得像链接 */
+.plf .tbl .g-link {
+  display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--pri); cursor: pointer; font-weight: 600; text-decoration: none;
 }
-.plf .gcard::before {
-  content: ""; position: absolute; left: -1px; top: 14px; bottom: 14px; width: 3px;
-  border-radius: 0 3px 3px 0; background: #d9d9e3;
+.plf .tbl .g-link:hover { text-decoration: underline; }
+/* 理由列: 单行省略, hover 看全文 —— 表格行高要压得住, 长理由不能把行撑开 */
+.plf .tbl .g-reason {
+  max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 12.4px; color: var(--t2);
 }
-.plf .gcard.can { border-color: var(--pri-b); box-shadow: 0 4px 14px rgba(22, 80, 230, .10); }
-.plf .gcard.can::before { background: var(--pri); }
-/* 待我处理的卡给一个可按压的悬停反馈(只加深投影, 不位移 —— 列表里位移会让行高发虚) */
-.plf .gcard.can:hover { box-shadow: 0 6px 20px rgba(22, 80, 230, .16); }
-.plf .gcard.st-approved::before { background: var(--green); }
-.plf .gcard.st-rejected::before { background: #d9363e; }
-.plf .gcard.st-pending::before { background: #f0a13c; }
-/* 已批准但授权已撤销: 绿条会让人误以为权利还在, 压成中性灰 */
-.plf .gcard.revoked::before { background: #98a2b3; }
-.plf .gcard.revoked .gt { color: var(--t2); }
-.plf .g-main { flex: 1 1 320px; min-width: 0; }
-.plf .gcard .gt { font-size: 14.5px; font-weight: 650; margin: 2px 0 0; letter-spacing: -.2px; }
-/* 理由: 左缘引文线, 宽度随文字走 —— 通栏灰底块会把四个字的理由撑成一条跑道 */
-.plf .gcard .gw {
-  display: inline-block; max-width: 100%; box-sizing: border-box;
-  font-size: 12.4px; line-height: 1.65; color: var(--t2);
-  padding: 1px 0 1px 9px; margin: 7px 0 0; border-left: 2px solid #d9dfe9;
-}
-/* 决策栏: 与内容列用一根虚线隔开; 按钮竖排等宽, 视线一列扫完 */
-.plf .g-side {
-  flex: 0 0 132px; display: flex; flex-direction: column; gap: 6px;
-  padding-left: 18px; border-left: 1px dashed var(--line);
-}
-.plf .g-side .ant-btn { width: 100%; }
-.plf .g-side .pill { justify-content: center; width: 100%; }
-/* 审批人/时间刻意两排: 132px 的窄栏里挤一行会把日期折成两截, 反而割裂 */
-.plf .g-by { font-size: 11.5px; color: var(--t3); text-align: center; display: flex; flex-direction: column; gap: 1px; }
-.plf .g-by > span { white-space: nowrap; }
 .plf .vrow { display: flex; align-items: center; gap: 9px; padding: 10px 12px; border-bottom: 1px solid var(--line-2); font-size: 12.4px; }
 .plf .vrow:last-child { border-bottom: none; }
 .plf .who { display: inline-flex; align-items: center; gap: 6px; }
@@ -700,12 +675,11 @@
    常态就是灰底灰字, **选中态也跟着变蓝**。所以这里只给 pill 补"与文字隔 6px"
    (原型靠 .tab 的 flex gap:6, antd 的 tab-btn 不是 flex), 配色继续由 `.plf .pill` 管。 */
 .plf .ant-tabs-tab .pill { margin-left: 6px; }
-/* 授权页那排分类页签在原型里是"无边框版"(原型 1742 行给 .tabs 直接写了
-   padding:0;background:none;border-bottom:none)。原先用 `.g-tabs .tabs` 命中, 换成
-   antd Tabs 后那个类名不存在了 —— 这里既要去掉渐变底, 也要把 antd 自己那条
-   ::before 分隔线关掉, 并沿用原型 `.tab` 的 margin-bottom:-1(容器因此 42 高, 与原型一致)。 */
-.plf .g-tabs .ant-tabs-nav { padding: 0; background: none; }
-.plf .g-tabs .ant-tabs-nav::before { display: none; }
+/* 授权页的分类页签(2026-10-22 起与列表合进同一张白卡, 参照纪要详情页):
+   去掉渐变底与 nav 自带的下间距, 但**保留** antd 的 ::before 分隔线 —— 同一张卡里
+   页签与表格靠这条线分层(以前它是独立薄卡, 卡框就是分界, 线被关掉了)。
+   margin-bottom:-1 让选中页签的墨条压着分隔线, 与详情页同款。 */
+.plf .g-tabs .ant-tabs-nav { padding: 0; background: none; margin-bottom: 0; }
 .plf .g-tabs .ant-tabs-nav .ant-tabs-tab,
 .plf .g-tabs .ant-tabs-nav .ant-tabs-tab + .ant-tabs-tab { margin-bottom: -1px; }
 

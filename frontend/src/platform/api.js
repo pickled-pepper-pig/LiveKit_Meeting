@@ -249,6 +249,14 @@ export const withdrawAccessRequest = (id) =>
 export const revokeAccessGrant = (body) =>
   req(`${BASE}/access-grants/revoke`, { method: "POST", body });
 
+/**
+ * 这篇当前放行的查阅授权名单(纪要详情右栏「查阅授权」卡)。
+ * @returns {Promise<{grants:Array<{grantee:string,accessLevel:'read'|'write',
+ *   effective:boolean,expiresAt:string|null,grantedBy:string,createdAt:string}>}>}
+ */
+export const listAccessGrants = (code) =>
+  req(`${BASE}/access-grants${qs({ code })}`);
+
 // ---------------- AI 跨纪要检索 ----------------
 
 /**
