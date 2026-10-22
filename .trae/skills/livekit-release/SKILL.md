@@ -205,13 +205,16 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
    >    认一眼**再决定；本次若改了 compose（加环境变量等），必须记得 rsync 它，否则代码发了、
    >    配置没发，功能会静默关闭。
    >
-   >    ⚠ **`asr-service` 是这条的活体例外（2026-10-21 实测）**：服务器上 compose 写的是
-   >    `livekit-meeting/asr-service:local`（新拼写），但 `.86` 上**根本没有这个 tag**，
-   >    只有 `livikit-meeting/asr-service:local`（旧拼写，12 天前构建）—— 在跑的容器用的正是旧的
-   >    那份，所以一直"正常"。后果：一旦对 asr-service 执行 `--force-recreate`（或任何让它重建的
-   >    `up -d`），compose 会去要新拼写的镜像 → 无外网 → 拉取失败/ASR 直接起不来。
-   >    要发 asr-service 时**先** `docker tag livikit-meeting/asr-service:local livekit-meeting/asr-service:local`
-   >    补上别名再动，且别顺手 `docker compose up -d`（不带服务名）把六个服务一起 reconcile。
+   >    ⚠ **`asr-service` 曾是这条的活体例外 —— 2026-10-21 已修**。当时服务器上 compose 写的是
+   >    `livekit-meeting/asr-service:local`（新拼写），但 `.86` 上**根本没有这个 tag**，只有
+   >    `livikit-meeting/asr-service:local`（旧拼写，12 天前构建）—— 在跑的容器用的正是旧那份，
+   >    所以一直"正常"。后果：任何让 asr-service 重建的操作（**连不带服务名的 `docker compose
+   >    up -d` 都会踩**）都会去要新拼写的镜像 → 无外网 → 拉取失败 / ASR 直接起不来。
+   >    现已补出 `livekit-meeting/asr-service:local`（构建办法见下节），**漂移消除**，旧那份留成
+   >    `livekit-meeting/asr-service:rollback-20261021`。但这次核对还翻出**第二层漂移**：那份旧镜像
+   >    比仓库落后 51 分钟，缺 `2394af6` 给 `server.py` 加的离线钉权重（`model_kwargs`）—— 现网只是
+   >    靠"联网失败回落本地缓存"活着，属于运气。**教训：镜像名对了不等于代码是新的**，发 asr 前先
+   >    `docker inspect --format '{{.Created}}' <镜像>` 对一眼镜像构建时间和仓库最后一次 asr 提交。
    >    同日逐个核对：`token-service`/`plain-frontend`/`egress-ctl`/`audio-gateway` 四个**新拼写
    >    镜像都在**，不受影响；`wss-proxy` 两种拼写都没有镜像，但它挂在 `profiles: ["wss"]` 下
    >    默认不启动（证书是 gitignore 的本机产物），**属正常，别当成上面这类漂移去"修"**。
@@ -254,6 +257,52 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
    - 判"有没有人在开会"要用**服务器**的 `GET /api/room-status?room=xxx`（它查的是真实 SFU），
      并看网关 `[gate]` 日志最后一条的时间距现在多久 —— 别说"应该散了吧"。
    - 构建可以先做（`docker compose build` 不动运行中的容器），只把最后那一下 `up -d` 留到空档。
+   - v2.21.1 起 `/api/room-status` **只数人**（剔掉 `kind=EGRESS` 的录制合成器），所以"主持人走了、
+     录制还在收尾"那十几秒它会返回 `active:false` —— 判空场更准，但别拿它当"录制已落盘"。
+
+### asr-service 镜像怎么补（本机 arm64 建不动，得到 .86 上做 overlay 增量构建）
+
+`Dockerfile.asr` 的依赖层含 torch CPU 轮子（184MB）。在本机（arm64）用
+`DOCKER_DEFAULT_PLATFORM=linux/amd64` 全量构建时，**pip 在 QEMU 模拟下解压/校验那个轮子十分钟
+都跑不完**（同一文件 `curl` 只要 19 秒）—— 这条路不成立，别反复重试。
+
+asr 的改动通常只有 `server.py`（依赖常年不变），所以直接在 `.86` 上**基于现网镜像做 overlay**，
+依赖层 100% 复用、零网络：
+
+```dockerfile
+# /tmp/asr-overlay/Dockerfile
+FROM livikit-meeting/asr-service:local   # 现网在跑的那份（旧拼写也无妨，只是构建输入）
+USER root
+COPY server.py /app/backend/asr-service/server.py
+USER app
+```
+
+```bash
+rsync -a backend/asr-service/server.py root@192.168.65.86:/tmp/asr-overlay/
+ssh root@192.168.65.86 'cd /tmp/asr-overlay && docker build -t livekit-meeting/asr-service:local .'
+# 构建前先把旧镜像留成回滚位：docker tag <旧ID> livekit-meeting/asr-service:rollback-<日期>
+# 之后照例：确认空场 → cd infra/app && docker compose up -d --force-recreate asr-service
+```
+
+overlay 的**代价**是只补上被 COPY 的文件，不会带上依赖层该有的变化。所以：构建后要核对新镜像的
+`pip freeze` 与旧镜像逐行一致；**一旦 `requirements-torch.txt` / `requirements-docker.txt` 真的变了，
+就必须找一台能联网的 amd64 机器全量构建**，不能再 overlay。
+
+> **ASR 的验证不许停在"模型加载完成"** —— 真正的证据是推一路真音、拿到带标点的 final。本机就能做
+> （`.86` 的 18891 只绑 `127.0.0.1`，走隧道）：
+>
+> ```bash
+> say -v Tingting -o /tmp/sv_test_raw.aiff "一段中文…" \
+>   && ffmpeg -y -i /tmp/sv_test_raw.aiff -ar 16000 -ac 1 -sample_fmt s16 -f wav /tmp/sv_test.wav
+> ssh -N -L 28891:127.0.0.1:18891 root@192.168.65.86 &    # ⚠ 别用 18891：本机开发栈常占这个端口
+> cd backend/audio-gateway && node tests/smoke_asr_real.mjs  # 读 /tmp/sv_test.wav
+> ```
+>
+> 两个实测坑：① `smoke_*.mjs` 里端点是**硬编码** `ws://localhost:18891`，换端口得临时改脚本且别提交；
+> ② `end_session` 的 flush 含标点恢复推理，16.5 秒音频实测要 **10~15 秒**才回，脚本里 `sleep(8000)`
+> 会误判成"无 final"（服务端其实正常出了 `[agg-final]`）。
+> 旁证核对：`curl -s http://127.0.0.1:18891/metrics | grep ^livekit_asr_` 应为**新**指标名（旧版是
+> `livikit_asr_*`），且 `docker logs` 里三个模型都写着「钉住本地权重目录: /models/…」、零 modelscope 联网尝试。
 
 ## 硬性约束
 
@@ -265,3 +314,7 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 - 部署验证通过后**立刻**往上面「已发布版本」表补一行（tag + 升位 + 一句话内容 + 前缀复核），
   别攒到下次再补：那张表落后时，下一次定版就会拿错基线（v2.20.0 那次就撞过）。
 - 已经推出去的版本号**不重写**，发错了就再发一个更高版本。
+- **`asr-service` 不在版本体系内**：它没有 `version.json`，右下角也看不见它，所以"发 asr"属**无版本号
+  的补部署** —— 不动 version、不打 tag，回滚点用服务器上的 `:rollback-<日期>` 镜像 tag 承担
+  （2026-10-21 补齐 asr 漂移时就是这样）。别为了"看起来有版本"去动 `version.json`，那会让对外版本号
+  和实际发布内容不符。
