@@ -28,12 +28,38 @@ const fmtDateTime = (v) => {
     : "";
 };
 
-/** 一条转写渲染成模型看到的一行。问答与抽取共用, 保证两处时间格式的口径一致。
- *  优先用声纹说话人标签(speakerLabel), 没有才回退到采集端(speaker/sender)。
- *  同一条目在标签与采集端间保持一致, 是问答"按说话人N"与整场总结读到同一归属的关键。 */
+/**
+ * 拆声纹簇标签。`SpeakerLabel` 的取值形如 **"GS·说话人3"**(见 schema.sql 与 asr-service 的
+ * spk_mode=diarize): 前缀**就是采集端注册名**(实测全库 2039 条标签, 前缀与 Speaker 列
+ * 不一致的有 0 条), 后半是 asr-service 在这一路音频里在线聚类的序号。
+ *
+ * 它不是人名, 也没有"簇 → 姓名"的映射 —— 唯一带人名含义的字段 SpkSimOtherName(1:N 最像谁)
+ * 目前全库为空。所以任何把 SpeakerLabel 当"声纹认出的这个人"来断言的话都是假话。
+ *
+ * @returns {{channel:string, cluster:string}} 无间隔号时 cluster 为空串
+ */
+export function splitSpeakerLabel(label) {
+  const s = String(label ?? "").trim();
+  if (!s) return { channel: "", cluster: "" };
+  const i = s.lastIndexOf("·");
+  if (i <= 0 || i === s.length - 1) return { channel: s, cluster: "" };
+  return { channel: s.slice(0, i), cluster: s.slice(i + 1) };
+}
+
+/**
+ * 一条转写渲染成模型看到的一行。问答与抽取共用, 保证两处时间格式的口径一致。
+ *
+ * 名字位**只放采集端注册名**, 不再像从前那样让 speakerLabel 抢先: 那样模型读到的"说话人"
+ * 是 "GS·说话人3" 这种串, 而它一定会当成一个人名写进纪要并据此归因观点 —— 那正是"把别人的
+ * 话硬安到某个名字头上"。簇号是有用的事实(同一路上声纹听出了不同的人), 所以照实带上,
+ * 但以"（声纹：说话人N）"的形式标注它的来源与性质, 而不是冒充姓名。
+ */
 export function formatLine(item) {
   const t = fmtTime(msOf(item));
-  return `[${t}] ${item?.speakerLabel || item?.speaker || item?.sender || "unknown"}：${String(item?.text ?? "")}`;
+  const { channel, cluster } = splitSpeakerLabel(item?.speakerLabel);
+  const base = String(item?.speaker || item?.sender || channel || "");
+  const who = `${base || "unknown"}${cluster ? `（声纹：${cluster}）` : ""}`;
+  return `[${t}] ${who}：${String(item?.text ?? "")}`;
 }
 
 /** 时间间隙超过这个值就断开轮次(两个人隔十分钟各说一句, 不是一轮发言) */
@@ -59,6 +85,10 @@ export function buildChunks(items, { maxChars = 40_000, gapMs = TURN_GAP_MS } = 
   // 1) 归并轮次
   const turns = [];
   for (const it of list) {
+    // 这里的身份**刻意与 formatLine 不同**: 分组要的是"最细的可用信号"(声纹簇), 因为同一
+    // 采集端连说两句若被声纹判成两个人, 并成一轮就会让切块把两个声音的话混成一段。
+    // 而渲染出来的名字必须是采集端注册名(见 formatLine), 不能拿簇号冒充人名。
+    // 两者不一致不是 bug, 是"分组键"与"署名"各自的口径。
     const who = it?.speakerLabel || it?.speaker || it?.sender || "unknown";
     const prev = turns[turns.length - 1];
     if (prev && prev.who === who && msOf(it) - prev.lastEnd < gapMs) {
@@ -242,13 +272,15 @@ export const hhmmss = (ms) => fmtTime(ms);
  * @param {string[]} [p.tail] 最近原文行, 时间升序
  * @param {object} [p.coverage] 覆盖范围说明用的数字; 除 totalSegs/coveredSegs/coveredFromMs/
  *   droppedSummaries 外, 还可带服务端已知的事实(缺省即不渲染对应行):
- *   meetingStartedMs/questionAtMs/participantCount/summarySegs/tailSegs/tailFromMs/tailToMs
+ *   meetingStartedMs/questionAtMs/participantCount/summarySegs/compiledSegs/tailSegs/
+ *   tailFromMs/tailToMs/gapText(未纳入的**中间**时段, 形如 "10:12:03-10:41:55、11:02:10-11:30:00")
  */
 export function buildQaUserPrompt({ question, speaker = "", summaryBlocks = [], compiled = [], tail = [], coverage = {} }) {
   const parts = [];
   const total = Number(coverage.totalSegs) || 0;
   const coveredSegs = Number(coverage.coveredSegs) || 0;
   const summarySegs = Number(coverage.summarySegs) || 0;
+  const compiledSegs = Number(coverage.compiledSegs) || 0;
   const tailSegs = Number(coverage.tailSegs) || 0;
 
   // 【会议元信息】: 开始时间/提问时刻/人数是"组装器知道、模型看不到"的事实 —— 摘要与压缩
@@ -272,6 +304,7 @@ export function buildQaUserPrompt({ question, speaker = "", summaryBlocks = [], 
     // 条数构成如实拆开: 模型据此写"发言条数"，覆盖不全时也不会把尾巴当成整场
     const detail = [];
     if (summarySegs > 0) detail.push(`${summarySegs} 条为更早讨论的压缩摘要`);
+    if (compiledSegs > 0) detail.push(`${compiledSegs} 条为更早讨论的分段压缩笔记`);
     if (tailSegs > 0) {
       const range =
         Number(coverage.tailFromMs) > 0 && Number(coverage.tailToMs) > 0
@@ -279,7 +312,11 @@ export function buildQaUserPrompt({ question, speaker = "", summaryBlocks = [], 
           : "";
       detail.push(`${tailSegs} 条为最近的转写原文${range}`);
     }
-    const whole = coveredSegs >= total ? "（全部，均为转写原文）" : "（未含全部）";
+    // "全部"后面能不能补一句"均为转写原文", 取决于构成里有没有压缩料 —— 那是模型判断
+    // "我看到的逐字记录有多少"的依据, 说错了它会把自己压出来的笔记当原文引用。
+    const whole = coveredSegs >= total
+      ? `（全部${detail.length > 1 ? "，其中部分为压缩记录" : "，均为转写原文"}）`
+      : "（未含全部）";
     parts.push(
       `【本场会议转写规模】共 ${total} 条发言；本次输入包含其中 ${coveredSegs} 条${whole}` +
         (detail.length ? `：${detail.join("，")}。` : "。")
@@ -288,15 +325,30 @@ export function buildQaUserPrompt({ question, speaker = "", summaryBlocks = [], 
     parts.push(`【本场会议转写规模】共 ${total || "若干"} 条发言。`);
   }
   // 限定发言人时必须显式说出来: 用户的问题几乎总用代词("她刚才提的方案可行吗"),
-  // 指代没有落点就只能靠猜。同时声明材料口径 —— 本分支的原文与压缩笔记都只含
-  // 此人发言(全场摘要刻意不入上下文: 它没有发言人颗粒度, 混进来只会污染观点归属),
-  // 不写清楚, 模型可能因"看不到别人的话"而推断会议没发生过别的讨论。
+  // 指代没有落点就只能靠猜。同时声明材料口径 —— 本分支的原文与压缩笔记都只含这一路的
+  // 发言(全场摘要刻意不入上下文: 它没有发言人颗粒度, 混进来只会污染观点归属), 不写清楚,
+  // 模型可能因"看不到别人的话"而推断会议没发生过别的讨论。
+  //
+  // 但"只含 X 本人的发言"这句是假话, 已改掉: 服务端按人过滤的真实口径是
+  // `Speaker = X OR Participant = X OR SpeakerLabel = X`(见 sqlServerStore 三处过滤),
+  // 而 X 有两种来路 —— ① 采集端注册名: 单路采集多人时, 这一路里别人的话也会一起进来
+  //   (实测一场里 "GS" 这一路声纹分出 7 个簇);
+  // ② 完整簇标签 "GS·说话人3"(会议内 "/" 选发言人就是走这条): 那是声纹的**聚类结论**,
+  //   未经人工确认, 相邻簇可能互相串。
+  // 两种都不是"某个人"的保证, 所以按 X 的形态各说各的实话, 让模型自己带着这个保留去答题。
   if (speaker) {
+    const { channel, cluster } = splitSpeakerLabel(speaker);
+    const 口径 = cluster
+      ? `这是声纹在「${channel}」那一路音频里分出的「${cluster}」，属**算法聚类结论**而非人工确认：` +
+        `同一个人的话可能被拆进相邻的簇，别的簇的话也不在这里。`
+      : `这里的边界是**「${speaker}」这一路麦克风采到的发言**，不等于"${speaker} 亲口说的每一句"：` +
+        `一台设备旁围坐多人时，其他人的话同样会进这一路（材料里以（声纹：说话人N）标出的，正是声纹认为不属于同一人的段落）。`;
     parts.push(
-      `\n【本次提问限定发言人】${speaker}。用户的问题只关于这个人的发言` +
-        `（"他/她/这位"等指代都指 ${speaker}）。下面的「压缩记录」（若有）与「转写原文」` +
-        `均已过滤为只含 ${speaker} 本人的发言，不含其他人的内容；` +
-        `会议中其他人说过什么不在本次输入里，不要把观点归给 ${speaker} 之外的任何人，也不要因材料里只有一个人而断言会议只有此人参与。`
+      `\n【本次提问限定的发言人口径】${speaker}。用户问题里的"他/她/这位"都指 ${speaker}。` +
+        `下面的「压缩记录」（若有）与「转写原文」都只含这一口径的内容，其他人的发言不在本次输入里：` +
+        `${口径}` +
+        `引用观点时按材料里的署名来，材料分不清是谁的就说分不清，不要替${cluster ? "这一路" : speaker}补齐身份。` +
+        `也不要因为材料里只有一路就断言会议只有这一个人在说话。`
     );
   }
 
@@ -310,9 +362,24 @@ export function buildQaUserPrompt({ question, speaker = "", summaryBlocks = [], 
   if (coverage.droppedSummaries > 0) {
     parts.push(`\n(注意：更早的 ${coverage.droppedSummaries} 轮讨论因长度限制未纳入。)`);
   }
-  if (coverage.coveredFromMs && total > 0 && Number(coverage.coveredSegs) < total) {
+  // **中间的缺口**与上面的"更早的部分"是两件事, 必须分开说: 前者是采样/压缩失败/取数上限
+  // 造成的时间空洞, 而模型拿到的材料读起来仍是一段段连续散文 —— 不说, 它对"会议没讨论过 X"
+  // 这类结论毫无保留。少一段内容是质量问题, 把缺口当成"没有内容"是事实问题。
+  // (与正文生成降级稿的 gapNotice 同一条立场: 声明由服务端拼, 绝不指望模型自觉写。)
+  const gapText = String(coverage.gapText ?? "").trim();
+  if (gapText) {
     parts.push(
-      `\n(注意：以上内容覆盖自 ${hhmmss(coverage.coveredFromMs)} 起的发言，不含更早的部分。` +
+      `\n(注意：以上内容在时间上**不连续**。以下区间的发言未纳入本次输入：${gapText}。` +
+        `这些区间里讨论过什么你完全不知道 —— 禁止推断或补写, 也不要用"会议还讨论了其它议题"` +
+        `这类含糊话糊过去; 问题若正落在这段区间上, 请直接说明该时段未纳入本次回答的依据。)`
+    );
+  }
+  if (coverage.coveredFromMs && total > 0 && Number(coverage.coveredSegs) < total) {
+    // 措辞用"最早的内容始于", 不用"覆盖自 X 起": 后者在有中间缺口时是一句假话(它承诺了
+    // X 之后是连续的), 而那正是这一整套改动要消灭的东西 —— 声明必须与实喂的材料对得上。
+    parts.push(
+      `\n(注意：本次输入最早的内容始于 ${hhmmss(coverage.coveredFromMs)}，更早的发言不在这里` +
+        (gapText ? "，且中间还有上面列出的若干时段缺失。" : "。") +
         `回答涉及全局的问题时，请明确说明结论所依据的范围，不要把上面这些当成整场会议的全部内容。)`
     );
   }
@@ -362,6 +429,70 @@ export function planQaBudget({ summaryLens, tailLines, maxChars, tailRatio = 0.7
   return { keptSummaries: kept, tail, droppedSummaries: lens.length - kept, used };
 }
 
+/** 把"未被采纳"的连续块聚成区间; pickChunks 与 coverageGaps 共用, 免得两套口径漂开。
+ *  isChosen(块, 下标) 由调用方决定按什么认块: 前者按下标(计划采样), 后者按对象身份(实取)。 */
+function runsOfExcluded(list, isChosen) {
+  const gaps = [];
+  let run = null;
+  for (let i = 0; i < list.length; i++) {
+    const c = list[i];
+    if (isChosen(c, i)) {
+      if (run) { gaps.push(run); run = null; }
+      continue;
+    }
+    if (!run) run = { fromMs: Number(c.fromMs) || 0, toMs: Number(c.toMs) || 0, count: Number(c.count) || 0 };
+    else { run.toMs = Number(c.toMs) || run.toMs; run.count += Number(c.count) || 0; }
+  }
+  if (run) gaps.push(run);
+  return gaps;
+}
+
+/**
+ * 降级档(map 压缩)**实际敢开几块**: 由剩余墙钟与单块耗时反推, 而不是照抄块数上限。
+ *
+ * 为什么块数上限不够用: MINUTE_GEN_DEGRADE_COMPILES(24) 是"愿意为一篇标注了覆盖不全的稿子
+ * 等多久"的价值判断, 它不知道网关今天有多慢。而 callLlmRaw 内部还带一轮重试 —— 单块从十几秒
+ * 变成一分多钟是常事。按固定 24 块跑的真实下场是跑到中途被 MINUTE_GEN_DEADLINE_MS 掐死,
+ * 那一掐是整次生成失败: 前面十几块的笔记白压缩, 读者连那六成内容都拿不到。**主动少压几块并
+ * 把缺口写进声明, 永远优于什么都不出。**
+ *
+ * availableMs 必须是"距刹车线"而不是"距硬截止": 调用方要先扣掉留给 reduce(整篇正文那一次
+ * 调用)与回写的余量。不扣的症状是笔记全压齐了、正文生成却被自己的截止掐死。
+ *
+ * 下限取 1 而不是 0: 时间不够到一块都跑不完时, 交出一份零笔记的稿子比判失败更坏(gapNotice
+ * 会写成"只依据 0 段生成"), 所以这种情况由调用方按"一块都没压出来"另行判失败。
+ *
+ * @param {object} p
+ * @param {number} p.availableMs 距刹车线还剩多少毫秒(可负, 按 0 处理)
+ * @param {number} p.etaMs 单块压缩的经验耗时(毫秒, 已被实测均值抬高过)
+ * @param {number} p.max 块数上限(MINUTE_GEN_DEGRADE_COMPILES)
+ * @returns {number} 本次计划采纳的块数(>=1)
+ */
+export function compileCapByBudget({ availableMs, etaMs, max }) {
+  const avail = Math.max(0, Math.floor(Number(availableMs) || 0));
+  const per = Math.max(1, Math.floor(Number(etaMs) || 1));
+  const cap = Math.floor(avail / per);
+  return Math.max(1, Math.min(Math.max(1, Math.floor(Number(max) || 0)), cap));
+}
+
+/**
+ * 单块耗时的下一次估计: **只上调不下调**, 配置值在这里是托底而非上限。
+ *
+ * 一次特别快的调用多半赶上的是短块(或模型提前收尾), 拿它当均值会把后面的长块乐观地排进来,
+ * 于是这一整个函数要防的那次"被 deadline 掐死"又被请回来了。
+ *
+ * @param {number} p.floorMs 配置的经验值(下限)
+ * @param {number} p.spentSum 已压完各块的耗时之和
+ * @param {number} p.done 已压完的块数(0 时直接回 floorMs, 不除零)
+ * @returns {number}
+ */
+export function nextCompileEta({ floorMs, spentSum, done }) {
+  const floor = Math.max(1, Math.floor(Number(floorMs) || 1));
+  const n = Math.max(0, Math.floor(Number(done) || 0));
+  if (!n) return floor;
+  return Math.max(floor, Math.round((Number(spentSum) || 0) / n));
+}
+
 /**
  * 块数超过上限时, 从 chunks 里最多取 max 块 —— **时间上均匀分布且首尾必取**。
  *
@@ -372,6 +503,9 @@ export function planQaBudget({ summaryLens, tailLines, maxChars, tailRatio = 0.7
  *
  * max 大于等于块数时原样返回且 gaps 为空 —— 调用方因此可以无脑走这一条路径,
  * "全覆盖"与"降级"在代码里是同一个函数的两个结果, 不存在第二套分支会漂开。
+ *
+ * ⚠ 这里的 gaps 描述的是"**计划**取 max 块"。计划跑不完时(降级档被墙钟中途刹车)必须改用
+ * coverageGaps 按实取块重算, 否则缺口声明会与真正喂给模型的笔记对不上。
  *
  * @param {Array<{text:string,count:number,fromMs:number,toMs:number}>} chunks buildChunks 的产物
  * @param {number} max 最多采纳几块
@@ -391,18 +525,27 @@ export function pickChunks(chunks, max) {
   );
   const picked = [...chosen].sort((a, b) => a - b).map((i) => list[i]);
 
-  const gaps = [];
-  let run = null;
-  for (let i = 0; i < list.length; i++) {
-    const c = list[i];
-    if (chosen.has(i)) {
-      if (run) { gaps.push(run); run = null; }
-      continue;
-    }
-    if (!run) run = { fromMs: Number(c.fromMs) || 0, toMs: Number(c.toMs) || 0, count: Number(c.count) || 0 };
-    else { run.toMs = Number(c.toMs) || run.toMs; run.count += Number(c.count) || 0; }
-  }
-  if (run) gaps.push(run);
+  return { picked, gaps: runsOfExcluded(list, (_c, i) => chosen.has(i)), pickedSegs: segsOf(picked), totalSegs };
+}
 
-  return { picked, gaps, pickedSegs: segsOf(picked), totalSegs };
+/**
+ * 已知"**实际**采纳了哪几块"时反推缺口区间。
+ *
+ * 为什么 pickChunks 带的 gaps 不够用: 那一句描述的是"**计划**取哪几块"。而串行压缩跑到中途
+ * 会因为墙钟不够而主动刹车(见 compileMinuteInput 的 L2), 此时真正有笔记的只是 picked 的
+ * 一个前缀 —— 沿用计划里的 gaps 会漏掉"计划内却没来得及跑"的那几块, 于是正文首段声明的
+ * 区间与实际喂给模型的笔记对不上: 用过的没说、说了的没用。后者比缺口本身更糟, 因为它让
+ * 那份声明从"如实"变成"误导"。
+ *
+ * 按**对象身份**认块, 所以调用方要把 picked 里那同一批对象交回来(它们本就是 buildChunks
+ * 的产物, 中途别 map/序列化)。空正文的块与 pickChunks 同样先滤掉, 再计入缺口。
+ *
+ * @param {Array} chunks 全量块(buildChunks 的产物)
+ * @param {Array} picked 实际压缩过的块(必须取自 chunks)
+ * @returns {Array<{fromMs:number,toMs:number,count:number}>}
+ */
+export function coverageGaps(chunks, picked) {
+  const list = (Array.isArray(chunks) ? chunks : []).filter((c) => String(c?.text ?? "").trim());
+  const taken = new Set(Array.isArray(picked) ? picked : []);
+  return runsOfExcluded(list, (c) => taken.has(c));
 }

@@ -343,6 +343,7 @@ console.log("\n== 跨层源码契约(改坏时这里立刻红, 端到端看不�
   const gwIdx = read("backend", "audio-gateway", "src", "index.js");
   const mg = read("backend", "audio-gateway", "src", "minuteGenerate.js");
   const tsIdx = read("backend", "token-service", "src", "index.js");
+  const tsAi = read("backend", "token-service", "src", "aiExtract.js");
   const sql = read("backend", "audio-gateway", "src", "persistence", "sqlServerStore.js");
   const mem = read("backend", "audio-gateway", "src", "persistence", "transcriptStore.js");
 
@@ -369,10 +370,71 @@ console.log("\n== 跨层源码契约(改坏时这里立刻红, 端到端看不�
     /async listMeetingsPendingSummary/.test(sql) && /async listMeetingsPendingSummary/.test(mem));
 
   // --- 超长正文不得再直接判失败(这一条是整个方案的立论, 退回旧写法等于功能消失)
-  ok("块数超限处不再 throw",
+  ok("块数超限处不再直接 throw",
     !/if \(chunks\.length > MINUTE_GEN_MAX_COMPILES\)\s*\{?\s*throw/.test(tsIdx));
-  ok("超限走 pickChunks 均匀采样", /pickChunks\(use, MINUTE_GEN_DEGRADE_COMPILES\)/.test(tsIdx));
-  ok("问答超上限同样按实际采样数标注", /pickChunks\(chunks, QA_MAX_COMPILES\)/.test(tsIdx));
+  ok("超限走 pickChunks 且块数由剩余墙钟反推",
+    /pickChunks\(use, cap\)/.test(tsIdx) && /compileCapByBudget\(/.test(tsIdx));
+  ok("中途刹车后按实取块重算缺口(不沿用计划 gaps)",
+    /coverageGaps\(use, taken\)/.test(tsIdx) && /nextCompileEta\(/.test(tsIdx));
+
+  // --- 问答的 map 步: 与正文生成同一道算术题, 但立场不同(人在等, 所以宁可少压)。
+  //     这四条各钉一个"退回旧写法后端到端看不出来"的点: 旧写法会整问失败、会瞒着缺口。
+  ok("问答超上限也按剩余墙钟反推块数", /pickChunks\(chunks, cap\)/.test(tsIdx));
+  ok("问答单块压缩失败不再冒泡(有 try/catch 且不重试)",
+    /片段压缩失败/.test(tsIdx) && /retries: 1/.test(tsIdx));
+  ok("问答缺口同时告知模型与前端",
+    /gapText/.test(tsIdx) && /gapSegs/.test(tsIdx) && /未纳入本次输入/.test(tsAi));
+  ok("压完的段数计入覆盖(complete 才敢说全场)",
+    /\) \+ tailSegs \+ compressedSegs;/.test(tsIdx));
+  // 单块经验耗时若大于总预算, 第一块就永远塞不进预算 —— 症状是"问答再也不压缩了",
+  // 覆盖面悄悄掉回改动前, 端到端只会看到"答案变浅", 没人会去查两个常量的大小关系。
+  const qaEta = num(tsIdx.match(/QA_COMPILE_ETA_MS\s*\?\?\s*([\d_]+)/)?.[1]);
+  const qaBudget = num(tsIdx.match(/QA_COMPILE_BUDGET_MS\s*\?\?\s*([\d_]+)/)?.[1]);
+  const qaCompileTimeout = num(tsIdx.match(/QA_COMPILE_TIMEOUT_MS\s*\?\?\s*([\d_]+)/)?.[1]);
+  ok("问答 eta 初值 < 总预算(至少塞得下一块)",
+    Number.isFinite(qaEta) && Number.isFinite(qaBudget) && qaEta < qaBudget, `eta=${qaEta} budget=${qaBudget}`);
+  ok("问答单块超时不长于全局 LLM 超时",
+    qaCompileTimeout <= num(tsIdx.match(/LLM_TIMEOUT_MS\s*\?\?\s*([\d_]+)/)?.[1]), `qa=${qaCompileTimeout}`);
+  // 问答是"人在等"的交互, 它的最坏等待必须显著短于后台正文生成那道 9 分钟截止 ——
+  // 否则等于把后台批处理的等待曲线搬进了会议室。
+  ok("问答 map 最坏等待 << 正文生成截止",
+    qaBudget + qaCompileTimeout < tsDeadline / 4, `${qaBudget}+${qaCompileTimeout}=${qaBudget + qaCompileTimeout} vs ${tsDeadline}`);
+
+  // --- 跨纪要问答「观点总结某人」必须取**最近**的发言: /transcript/tail 的语义是
+  //     "afterSegId 之后按 Id 升序取前 N 条", 拿它按人取材 = 只给这个人最早的几百条,
+  //     问"某某的观点"就只剩他的开场自我介绍。/qa-context 才带回最近的尾巴与截断事实。
+  ok("跨纪要按人取材走 /qa-context(取最近而非最早)",
+    /qa-context\?meetingId=[\s\S]{0,160}QA_SPEAKER_TAIL_SEGS/.test(tsIdx));
+  ok("按人取材的块在预算不够时保尾而不是保头",
+    /b\.keep === "tail"/.test(tsIdx) && /keep: keepTail \? "tail" : "head"/.test(tsIdx));
+
+  // --- 「按人取材」的口径必须各只有一处定义, 且上层不许再把它说成"本人" ---
+  // 三处 SQL 各抄一遍 / 内存版另写一份, 漂移的症状是"分母与材料来自两个集合";
+  // 而"只含 X 本人的发言"这句假话的症状是模型替一个采集端署名背书别人的话。
+  const sqlUses = (src, re) => (src.match(re) || []).length;
+  ok("SQL 版按人口径只定义一次并被三处查询共用",
+    sqlUses(sql, /SpeakerLabel = @spk/g) === 1 && sqlUses(sql, /\$\{SPEAKER_MATCH_SQL\}/g) === 3,
+    `def=${sqlUses(sql, /SpeakerLabel = @spk/g)} use=${sqlUses(sql, /\$\{SPEAKER_MATCH_SQL\}/g)}`);
+  ok("内存版同一口径只定义一次并被三处共用",
+    sqlUses(mem, /r\.speakerLabel === sp/g) === 1 && sqlUses(mem, /matchesSpeakerFilter\(r, sp\)\) continue/g) === 3,
+    `def=${sqlUses(mem, /r\.speakerLabel === sp/g)} use=${sqlUses(mem, /matchesSpeakerFilter\(r, sp\)\) continue/g)}`);
+  ok("SQL 与内存两版筛的是同三列",
+    /Speaker = @spk OR Participant = @spk OR SpeakerLabel = @spk/.test(sql)
+      && /\(r\.speaker \?\? r\.participant\) === sp \|\| r\.participant === sp \|\| r\.speakerLabel === sp/.test(mem));
+  ok("上层不再断言『只含 X 本人发言/已按人筛过』",
+    !/只含 \$\{speaker\} 本人/.test(tsAi) && !/已按人筛过原文/.test(tsIdx));
+  // 声纹簇标签("GS·说话人3")不是人名: 署名列必须用采集端, 簇号只能作为附注出现。
+  ok("署名不再拿声纹簇标签冒充人名, 簇号降为附注",
+    /（声纹：\$\{cluster\}）/.test(tsAi) && !/speakerLabel \|\| item\?\.speaker/.test(tsAi));
+  // 降级档的纸面账必须落在硬截止之内: 否则"默认配置常态性刹车", L2 那一档被悄悄废掉,
+  // 症状只是"稿子比以前粗", 没人会去查常量。与上面「投递超时 > 生成截止」同一类跨常量契约。
+  const degrade = num(tsIdx.match(/MINUTE_GEN_DEGRADE_COMPILES\s*\?\?\s*([\d_]+)/)?.[1]);
+  const compileEta = num(tsIdx.match(/MINUTE_GEN_COMPILE_ETA_MS\s*\?\?\s*([\d_]+)/)?.[1]);
+  const reduceReserve = num(tsIdx.match(/MINUTE_GEN_REDUCE_RESERVE_MS\s*\?\?\s*([\d_]+)/)?.[1]);
+  ok("降级档最坏耗时 + 正文预留 <= 生成截止",
+    Number.isFinite(degrade) && Number.isFinite(compileEta) && Number.isFinite(reduceReserve)
+      && degrade * compileEta + reduceReserve <= tsDeadline,
+    `${degrade}×${compileEta}+${reduceReserve}=${degrade * compileEta + reduceReserve} vs deadline=${tsDeadline}`);
 
   // --- 降级必须留下三处痕迹, 且痕迹不能被清洗器吃掉。
   //     顺序(拼在 sanitize 之后)与"不带 class"都是踩过的坑, 这里各钉一枚钉子。

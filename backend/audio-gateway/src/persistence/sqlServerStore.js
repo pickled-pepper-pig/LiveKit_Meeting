@@ -1091,6 +1091,27 @@ function snippetAround(html, kw, width = 160) {
   return `${from > 0 ? "…" : ""}${text.slice(from, to)}${to < text.length ? "…" : ""}`;
 }
 
+/**
+ * 「按人取材」的**唯一**过滤口径(三处查询共用: listSegmentsAfter / listRecentSegmentsAfter /
+ * countSegmentsAfter)。写成常量而不是在三条 SQL 里各抄一遍, 是因为这三处一旦漂移, 症状是
+ * "分母与材料来自两个集合" —— 界面显示"某人的 40 条", 底下只喂了 12 条, 端到端看不出来。
+ *
+ * 三个条件各自接住一种真实来路(缺一个就会有一类提问直接空):
+ *   Speaker / Participant = 传入值  → 传入的是**采集端注册名**(会议里 "/" 选的人、
+ *     纪要页的发言人)。注意它的语义是"这一路麦克风采到的发言": 单设备围坐多人时,
+ *     别人的话也在这条结果里(实测一场会议里 "GS" 一路被声纹分出 7 个簇)。
+ *   SpeakerLabel = 传入值           → 传入的是**完整声纹簇标签**(形如 "GS·说话人3",
+ *     会议内 "/" 候选列表就列这个值)。它是 asr-service 会话内在线聚类的序号,
+ *     **不是人名**, 也没有"簇 → 姓名"的映射; 前缀恰好等于 Speaker。
+ *
+ * 所以这个条件**筛不出"某个自然人的全部发言"** —— 那需要 1:N 声纹比对(字段
+ * SpkSimOtherName 已预留, 目前全库为空)。上层提示词/界面据此只能说"这一路的发言",
+ * 不许说"本人"(见 token-service/src/aiExtract.js 的 formatLine 与发言人声明)。
+ * 内存版同一口径见 transcriptStore.js 的 matchesSpeakerFilter。
+ */
+export const SPEAKER_MATCH_SQL =
+  "(@spk IS NULL OR Speaker = @spk OR Participant = @spk OR SpeakerLabel = @spk)";
+
 export class SqlServerTranscriptStore {
   /**
    * @param {object} config
@@ -2213,7 +2234,7 @@ export class SqlServerTranscriptStore {
           SELECT TOP (@lim) Id, Speaker, SpeakerLabel, Participant, Text, StartMs, EndMs
           FROM dbo.${this._tbl('TranscriptSegment')}
           WHERE MeetingId = @id AND Link = N'A' AND Id > @after
-            AND (@spk IS NULL OR Speaker = @spk OR Participant = @spk OR SpeakerLabel = @spk)
+            AND ${SPEAKER_MATCH_SQL}
           ORDER BY Id;`);
       return r.recordset.map((x) => ({
         id: Number(x.Id),
@@ -2235,7 +2256,9 @@ export class SqlServerTranscriptStore {
    * 那个要的是区间起点往后(抽取必须从头按序看), 这个要的是末尾(问答只看最近原文)。
    * 用 listSegmentsAfter 取 limit 条再截尾, 会把中间那段白读回来。
    *
-   * @param {string} [speaker] 只取该发言人的条目。「观点总结 · Alice」用它把窗口预算
+   * @param {string} [speaker] 只取该"发言人"的条目 —— 注意口径是**采集端一路**(同一台设备旁
+   *   别人的话也算在内), 传入完整声纹簇标签时才是"这一路的第 N 个簇"; 见 SPEAKER_MATCH_SQL。
+   *   「观点总结 · Alice」用它把窗口预算
    *   全花在 Alice 的发言上 —— 否则先按全场取满 400 条再在前端过滤, Alice 说的不到
    *   一成时, 真正进上下文的只有最后几十句她自己的话, 而覆盖范围仍然按全场算, 数字是假的。
    */
@@ -2251,7 +2274,7 @@ export class SqlServerTranscriptStore {
           SELECT TOP (@lim) Id, Speaker, SpeakerLabel, Participant, Text, StartMs, EndMs
           FROM dbo.${this._tbl('TranscriptSegment')}
           WHERE MeetingId = @id AND Link = N'A' AND Id > @after
-            AND (@spk IS NULL OR Speaker = @spk OR Participant = @spk OR SpeakerLabel = @spk)
+            AND ${SPEAKER_MATCH_SQL}
           ORDER BY Id DESC;`);
       return r.recordset
         .map((x) => ({
@@ -2284,7 +2307,7 @@ export class SqlServerTranscriptStore {
         .query(`
           SELECT COUNT(*) AS Cnt FROM dbo.${this._tbl('TranscriptSegment')}
           WHERE MeetingId = @id AND Link = N'A' AND Id > @after
-            AND (@spk IS NULL OR Speaker = @spk OR Participant = @spk OR SpeakerLabel = @spk);`);
+            AND ${SPEAKER_MATCH_SQL};`);
       return Number(r.recordset[0]?.Cnt ?? 0);
     }, 0);
   }

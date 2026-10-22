@@ -20,6 +20,21 @@ const MEETING_IDLE_GRACE_MS = Number(process.env.MEETING_IDLE_GRACE_MS ?? 10 * 1
 // 无内容的场次行在窗内被下次使用直接复用, 不再另建 —— 历史页"一场会议只留一行"。
 const MEETING_EMPTY_SHELL_ADOPT_MS = Number(process.env.MEETING_EMPTY_SHELL_ADOPT_MS ?? 2 * 3600 * 1000);
 
+/**
+ * 「按人取材」在本文件内的**唯一**判定(三处: listSegmentsAfter / listRecentSegmentsAfter /
+ * countSegmentsAfter)。与 SqlServerTranscriptStore 的 SPEAKER_MATCH_SQL 同一口径 —— 那边
+ * 的注释解释了这三个条件各自接住什么(采集端注册名 / 完整声纹簇标签), 以及**为什么它筛不出
+ * "某个自然人的全部发言"**(SpeakerLabel 是"采集端·说话人N"的聚类序号, 不是人名)。
+ *
+ * 收敛成一个函数而不是在三处各写一遍: 三处一旦漂移, 症状是"分母与材料来自两个集合"
+ * —— 界面显示某人的 40 条, 底下只喂了 12 条, 端到端看不出来。
+ * 内存版是 DB_ENABLED=false 的演示实现, 它必须与 SQL 版逐字同意, 否则换个开关就换一套归属。
+ */
+export function matchesSpeakerFilter(r, sp) {
+  if (!sp) return true;
+  return (r.speaker ?? r.participant) === sp || r.participant === sp || r.speakerLabel === sp;
+}
+
 // 决策/待办正文与负责人的入库长度上限(与 SQL Server 列宽一致; 超长截断而不是让整次
 // 写入失败 —— LLM 输出长度不可控, 单条超长不该连带丢掉本场其它纪要项)
 const AI_TEXT_MAX = 1024;
@@ -721,7 +736,7 @@ class MemoryTranscriptStore {
     for (const list of this.segments.values()) {
       for (const r of list) {
         if (r.meetingId !== mid || String(r.link ?? "A") !== "A" || r.id <= after) continue;
-        if (sp && (r.speaker ?? r.participant) !== sp && r.participant !== sp && r.speakerLabel !== sp) continue;
+        if (!matchesSpeakerFilter(r, sp)) continue;
         rows.push({
           id: r.id,
           speaker: r.speaker ?? r.participant ?? "",
@@ -749,7 +764,7 @@ class MemoryTranscriptStore {
     for (const list of this.segments.values()) {
       for (const r of list) {
         if (r.meetingId !== mid || String(r.link ?? "A") !== "A" || r.id <= after) continue;
-        if (sp && (r.speaker ?? r.participant) !== sp && r.participant !== sp && r.speakerLabel !== sp) continue;
+        if (!matchesSpeakerFilter(r, sp)) continue;
         rows.push({
           id: r.id,
           speaker: r.speaker ?? r.participant ?? "",
@@ -793,7 +808,7 @@ class MemoryTranscriptStore {
     for (const rows of this.segments.values()) {
       for (const r of rows) {
         if (r.meetingId !== mid || String(r.link ?? "A") !== "A" || r.id <= after) continue;
-        if (sp && (r.speaker ?? r.participant) !== sp && r.participant !== sp && r.speakerLabel !== sp) continue;
+        if (!matchesSpeakerFilter(r, sp)) continue;
         n++;
       }
     }

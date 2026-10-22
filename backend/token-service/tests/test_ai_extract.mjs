@@ -1,4 +1,4 @@
-// aiExtract.js 纯函数回归(分块 / 块采样 / 抽取解析 / 预算分配 / 问答 prompt 覆盖范围)
+// aiExtract.js 纯函数回归(分块 / 块采样 / 缺口重算 / 抽取解析 / 预算分配 / 问答 prompt 覆盖范围)
 //
 // 为什么必须有这个文件: aiExtract.js 是"长会议失忆"改动里唯一"错了也看不出来"的部分
 // (见 docs/技术方案.md §11 4.4) —— 分块切在半句话中间、JSON 解析漏掉一条待办,
@@ -9,10 +9,14 @@
 import {
   buildChunks,
   pickChunks,
+  coverageGaps,
+  compileCapByBudget,
+  nextCompileEta,
   parseExtraction,
   planQaBudget,
   buildQaUserPrompt,
   formatLine,
+  splitSpeakerLabel,
   msOf,
 } from "../src/aiExtract.js";
 
@@ -100,7 +104,9 @@ console.log("\n== buildQaUserPrompt: 覆盖范围写进 prompt ==");
     coverage: { totalSegs: 500, coveredSegs: 120, coveredFromMs: 1725000000000 },
   });
   ok("写明转写规模", p.includes("500 条发言"));
-  ok("覆盖范围标注时间起点", p.includes("覆盖自") && p.includes("起的发言"));
+  // 措辞是"最早的内容始于", 不是从前那句"覆盖自 X 起的发言": 后者承诺了 X 之后是连续的,
+  // 而中间有缺口时这句假话会直接教模型把空洞当成"没讨论过"(见 4.5 那组用例)
+  ok("覆盖范围标注时间起点", p.includes("最早的内容始于") && p.includes("更早的发言不在这里"));
   ok("问题保留在末尾", p.includes("用户的问题：q"));
 
   const p2 = buildQaUserPrompt({ question: "q", coverage: {} });
@@ -111,11 +117,15 @@ console.log("\n== buildQaUserPrompt: 覆盖范围写进 prompt ==");
     tail: ["[10:00:00] Alice：方案 A"],
     coverage: { totalSegs: 30, coveredSegs: 30 },
   });
-  ok("限定发言人时标注发言人与指代落点", p3.includes("限定发言人") && p3.includes("Alice"));
-  // 个人分支的料只有此人自己的(全场摘要已被 answerQuestion 刻意排除) —— prompt 必须
-  // 声明这一点, 否则模型可能因"看不到别人的话"而推断会议没发生过别的讨论
-  ok("点明材料只含本人发言且不含他人内容",
-    p3.includes("只含 Alice 本人的发言") && p3.includes("不含其他人的内容"));
+  ok("限定发言人时标注发言人与指代落点", p3.includes("限定的发言人口径") && p3.includes("Alice"));
+  // 个人分支的料只来自一路(全场摘要已被 answerQuestion 刻意排除) —— prompt 必须声明
+  // 边界, 否则模型会因"看不到别人的话"而推断会议没发生过别的讨论。
+  // 但措辞只能说"这一口径的内容", 不能说"本人": 实测 SpeakerLabel 里根本没有裸人名,
+  // 而 Speaker 是采集端注册名 —— 一台设备旁围坐多人时他人的话也在这一路里。
+  ok("点明材料只含这一口径且不含他人内容",
+    p3.includes("只含这一口径的内容") && p3.includes("其他人的发言不在本次输入里"));
+  ok("不再冒充『只含本人发言』", !p3.includes("本人的发言"));
+  ok("裸名按采集端口径声明边界", p3.includes("这一路麦克风采到的发言") && p3.includes("亲口说的每一句"));
   ok("不再出现全场摘要混入的旧口径警示", !p3.includes("全场的讨论"));
   ok("未限定发言人时不出现该标注", !buildQaUserPrompt({ question: "q", coverage: {} }).includes("限定发言人"));
 }
@@ -157,12 +167,80 @@ console.log("\n== buildQaUserPrompt: 会议元信息与条数构成 ==");
   ok("无元信息时不渲染该段", !bare.includes("【会议元信息】"));
 }
 
+// ---------------- 4.5 buildQaUserPrompt: 中间缺口与压缩笔记 ----------------
+// 采样/刹车/单块失败都会在材料中间留下空洞。不说, 模型就有关于"会议没讨论过 X"的底气;
+// 而说成"覆盖自 X 起的发言"更是一句假话(它承诺了 X 之后连续) —— 两条都在这里钉住。
+console.log("\n== buildQaUserPrompt: 中间缺口必须显式说出来 ==");
+{
+  const gapped = buildQaUserPrompt({
+    question: "预算定了吗？",
+    compiled: ["【14:10:00 前后】讨论了排期"],
+    tail: ["[16:20:00] A：好"],
+    coverage: {
+      totalSegs: 900, coveredSegs: 480, coveredFromMs: 1725000000000,
+      summarySegs: 200, tailSegs: 80,
+      gapText: "14:55:00-15:20:00、15:40:00-16:00:00", gapSegs: 420,
+    },
+  });
+  ok("报出未纳入的区间", gapped.includes("未纳入本次输入：14:55:00-15:20:00、15:40:00-16:00:00"));
+  ok("禁止模型拿缺口当'没讨论过'", /禁止推断或补写/.test(gapped));
+  ok("声明材料不连续", /时间上\*\*不连续\*\*/.test(gapped));
+  ok("不再承诺'X 起是连续的'", !/覆盖自 .* 起的发言/.test(gapped) && /最早的内容始于/.test(gapped));
+  ok("左端与中间的缺口两句话并存", /更早的发言不在这里/.test(gapped) && /中间还有.*若干时段缺失/.test(gapped));
+
+  const clean = buildQaUserPrompt({
+    question: "q",
+    tail: ["[16:20:00] A：好"],
+    coverage: { totalSegs: 9, coveredSegs: 9, tailSegs: 9 },
+  });
+  ok("无缺口时一个字都不多说", !clean.includes("未纳入本次输入") && !clean.includes("不连续"));
+
+  // 压缩笔记是第三路料: 漏报它会让"包含其中 700 条"与"200 条摘要 + 400 条原文"对不上账
+  const mixed = buildQaUserPrompt({
+    question: "q",
+    compiled: ["【14:10:00 前后】笔记"],
+    tail: ["[16:20:00] A：好"],
+    coverage: { totalSegs: 605, coveredSegs: 605, summarySegs: 200, compiledSegs: 195, tailSegs: 10 },
+  });
+  ok("条数构成单列压缩笔记", mixed.includes("195 条为更早讨论的分段压缩笔记"));
+  ok("构成相加等于已覆盖条数", /200 条/.test(mixed) && /195 条/.test(mixed) && /10 条/.test(mixed));
+  ok("全覆盖但有压缩料时不许说'均为转写原文'",
+    mixed.includes("其中部分为压缩记录") && !mixed.includes("均为转写原文"));
+}
+
 // ---------------- 5. formatLine / msOf ----------------
 console.log("\n== formatLine / msOf: 时间口径与兜底 ==");
 {
   ok("msOf 优先 ts", msOf({ ts: 5, startMs: 9 }) === 5);
   ok("msOf 缺字段按 0", msOf({}) === 0);
   ok("formatLine 缺 speaker 兜底 unknown", formatLine({ text: "hi" }).endsWith("unknown：hi"));
+}
+
+// ---------------- 5.5 声纹簇标签不是人名 ----------------
+// SpeakerLabel 的取值形如 "GS·说话人3": 前缀就是采集端注册名, 后半是会话内聚类序号。
+// 从前它**优先**占用署名位, 于是模型读到 "GS·说话人3：……" 必然当成一个人名写进纪要,
+// 而"观点总结 · GS"的提示词又断言"只含 GS 本人" —— 一句假话套着另一句假话。
+// 现在: 署名只用采集端, 簇号降级为括号附注; 声明按 X 的形态各说各的实话。
+console.log("\n== 声纹簇标签: 署名不冒充人名, 声明不冒充归属 ==");
+{
+  ok("拆开采集端与簇号", JSON.stringify(splitSpeakerLabel("GS·说话人3")) === JSON.stringify({ channel: "GS", cluster: "说话人3" }));
+  ok("裸名字没有簇", splitSpeakerLabel("张三").cluster === "");
+  ok("尾部间隔号脏数据不炸", splitSpeakerLabel("张三·").channel === "张三·");
+
+  const line = formatLine({ speaker: "GS", speakerLabel: "GS·说话人3", text: "预算先压一压", ts: 1725000000000 });
+  ok("署名位是采集端而不是簇标签", /^\[\d{2}:\d{2}:\d{2}\] GS（声纹：说话人3）：预算先压一压$/.test(line), line);
+  ok("簇标签整串不再出现在署名位置", !line.includes("] GS·说话人3："));
+  ok("没有采集端名时用标签前缀兜底而不是 unknown",
+    formatLine({ speakerLabel: "GS·说话人2", text: "x" }).includes("GS（声纹：说话人2）："));
+
+  const byChannel = buildQaUserPrompt({ question: "q", speaker: "GS", tail: ["[16:20:00] GS：好"], coverage: {} });
+  ok("按采集端提问时说清边界是一路而非本人",
+    byChannel.includes("这一路麦克风采到的发言") && !byChannel.includes("本人的发言"), byChannel.slice(0, 0));
+  ok("不再出现『不要把观点归给 X 之外的任何人』那句", !/不要把观点归给 .* 之外的任何人/.test(byChannel));
+
+  const byCluster = buildQaUserPrompt({ question: "q", speaker: "GS·说话人3", tail: [], coverage: {} });
+  ok("按簇提问时说明这是算法聚类结论", byCluster.includes("算法聚类结论") && byCluster.includes("「说话人3」"));
+  ok("按簇提问时不谎称整路都是他", !byCluster.includes("这一路麦克风采到的发言"));
 }
 
 // ---------------- 6. pickChunks: 超长转写降级时的块采样 ----------------
@@ -204,6 +282,66 @@ console.log("\n== pickChunks: 均匀采样、首尾必取、gaps 与 picked 互�
   const dirty = mk(10).map((c, i) => (i === 3 ? { ...c, text: "   " } : c));
   const d = pickChunks(dirty, 10);
   ok("空白块不占名额", d.picked.length === 9 && d.totalSegs === 90);
+}
+
+// ---------------- 6.5 coverageGaps: 中途刹车后按"实际压过的块"重算缺口 ----------------
+// 钉的是 compileMinuteInput 里最容易写错的一条路径: 降级档计划取 cap 块, 压到第 k 块发现
+// 剩余墙钟不够就主动刹车。此时若沿用 pickChunks 带的 gaps, "计划内却没跑完"的那几块既没有
+// 笔记、也不算缺口 —— 正文首段就会声明一组与喂给模型的笔记对不上的区间(用过的没说、
+// 说了的没用), 那份声明从"如实"变成"误导", 比缺口本身更糟。
+console.log("\n== coverageGaps: 实取块优先于计划 gaps ==");
+{
+  const mk = (n) => Array.from({ length: n }, (_, i) => ({
+    text: `块${i} 正文`, count: 10, fromMs: i * 60_000, toMs: i * 60_000 + 55_000,
+  }));
+  const all = mk(10); // 100 段, 每块 10 段
+  ok("全部实取时无缺口", coverageGaps(all, all).length === 0);
+  ok("空输入不炸", coverageGaps([], []).length === 0 && coverageGaps(null, null).length === 0);
+
+  const plan = pickChunks(all, 4); // 索引 0,3,6,9
+  ok("计划只报「未采样」的缺口", plan.gaps.length === 3 && plan.gaps.every((g) => g.count > 0));
+
+  // 跑到第 2 块(索引 0、3)就刹车: 索引 6、9 也要变成缺口
+  const braked = plan.picked.slice(0, 2);
+  const g = coverageGaps(all, braked);
+  ok("刹车后把「计划内未跑」的块算进缺口", g.reduce((a, x) => a + x.count, 0) === 80,
+    `runs=${g.map((x) => `${Math.round(x.fromMs / 60000)}-${Math.round(x.toMs / 60000)}`).join(",")}`);
+  ok("缺口与实取块互补(条数自洽)",
+    braked.reduce((a, c) => a + c.count, 0) + g.reduce((a, x) => a + x.count, 0) === 100);
+  ok("缺口区间不与实取块重叠",
+    g.every((x) => !braked.some((c) => c.fromMs < x.toMs && x.fromMs < c.toMs)));
+  ok("缺口仍按连续区间聚合而非逐块", g.length === 2, `runs=${g.length}`);
+
+  // 按对象身份认块: 内容一样的副本不算实取(调用方必须把 picked 那批对象原样交回)
+  const lookAlike = all.map((c) => ({ ...c }));
+  ok("同内容副本不算实取", coverageGaps(all, lookAlike).length === 1);
+  // 空白块与 pickChunks 同口径(先滤掉): 滤掉后不该凭空多出一段 10 段的缺口
+  const dirty = mk(6).map((c, i) => (i === 2 ? { ...c, text: "  " } : c));
+  ok("空白块不计入缺口",
+    coverageGaps(dirty, [dirty[0], dirty[5]]).reduce((a, x) => a + x.count, 0) === 30);
+}
+
+// ---------------- 6.6 降级档的墙钟账: 敢开几块 / 单块耗时怎么估 ----------------
+// 这两个纯函数管的是"超长正文会不会整篇失败"。默认的 MINUTE_GEN_DEADLINE_MS(540s) 减去
+// 留给正文的 150s = 390s, 除以单块 15s = 26 块 > 上限 24 —— 也就是说**正常情况下墙钟不该
+// 改变计划**; 只有网关真的变慢时才应当刹车。这条基线要是被算反了(比如常态就砍到 6 块),
+// L2 那一档等于被悄悄废掉, 而症状只是"稿子比以前粗"。
+console.log("\n== compileCapByBudget / nextCompileEta: 墙钟反推块数 ==");
+{
+  const cap = (availableMs, etaMs, max) => compileCapByBudget({ availableMs, etaMs, max });
+  ok("默认账(390s ÷ 15s)不砍计划块数", cap(390_000, 15_000, 24) === 24);
+  ok("预算充裕时仍不越过块数上限", cap(10 * 60_000, 15_000, 24) === 24);
+  ok("网关慢到 60s/块时按实际砍块", cap(390_000, 60_000, 24) === 6, `cap=${cap(390_000, 60_000, 24)}`);
+  ok("不足一块时按 1 块兜底而非 0", cap(1_000, 15_000, 24) === 1);
+  ok("剩余时间为负(已越过刹车线)也给 1 块机会", cap(-50_000, 15_000, 24) === 1);
+  ok("eta 非法不除零", cap(390_000, 0, 24) >= 1 && cap(390_000, NaN, 24) >= 1);
+  ok("max 非法按 1 块", cap(390_000, 15_000, 0) === 1 && cap(390_000, 15_000, undefined) === 1);
+
+  const eta = (floorMs, spentSum, done) => nextCompileEta({ floorMs, spentSum, done });
+  ok("一块没跑时回配置值(不除零)", eta(15_000, 0, 0) === 15_000);
+  ok("实测更快时不下调(配置值是托底)", eta(15_000, 4_000, 1) === 15_000);
+  ok("实测更慢时按均值抬高", eta(15_000, 40_000, 2) === 20_000);
+  ok("入参脏值不产 NaN", Number.isFinite(eta(NaN, undefined, undefined)) && Number.isFinite(eta(15_000, NaN, 2)));
 }
 
 console.log(`\n结果: ${pass} passed, ${fail} failed`);

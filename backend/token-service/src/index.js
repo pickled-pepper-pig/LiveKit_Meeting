@@ -23,6 +23,9 @@ import { installShutdown, runSteps } from "../../../shared/shutdown.mjs";
 import {
   buildChunks,
   pickChunks,
+  coverageGaps,
+  compileCapByBudget,
+  nextCompileEta,
   buildExtractUserPrompt,
   buildCompileUserPrompt,
   parseExtraction,
@@ -107,6 +110,18 @@ const QA_SPEAKER_TAIL_SEGS = Number(process.env.QA_SPEAKER_TAIL_SEGS ?? 2000);
 // 标注范围 —— 不设上限的话, 一场五小时的会能排二十几次串行 LLM 调用, 问答会等到用户放弃
 // 且费用随会议时长线性膨胀(那已经不是"问答", 是后台批处理该做的事)。
 const QA_MAX_COMPILES = Number(process.env.QA_MAX_COMPILES ?? 6);
+// 问答 map 步的**单块**超时。刻意不用 LLM_TIMEOUT_MS(60s): 问答是人在会议室里等的交互,
+// 而压缩只是"让答案更完整"的增益步骤 —— 一块卡 60s 意味着用户为一个可能少一段笔记的片段
+// 干等一分钟。超时即跳过这块并入缺口声明(gapText), 比等下去划算。
+const QA_COMPILE_TIMEOUT_MS = Number(process.env.QA_COMPILE_TIMEOUT_MS ?? 25_000);
+// 问答 map 步的**总**墙钟预算。QA_MAX_COMPILES 只说"愿意压几块", 不知道网关今天多慢:
+// 6 块 × 25s = 150s 才是最坏等待, 而实测均值慢起来没有上限。这里由剩余预算反推实际敢开
+// 几块(compileCapByBudget)、每压完一块用实测均值重算(nextCompileEta), 不够就主动刹车。
+// 与正文生成的 MINUTE_GEN_* 那套是同一道算术题, 只是这边刹车不是为了不死在 deadline 上,
+// 而是为了"别让人干等" —— 所以预算给得比那边紧得多。
+const QA_COMPILE_BUDGET_MS = Number(process.env.QA_COMPILE_BUDGET_MS ?? 60_000);
+// 单块压缩的经验耗时初值(只会因实测而上调, 不会下调)
+const QA_COMPILE_ETA_MS = Number(process.env.QA_COMPILE_ETA_MS ?? 8_000);
 
 // audio-gateway HTTP(转写持久化查询); 前端跨端口不可直连, 统一经本服务代理
 const GATEWAY_HTTP = (process.env.GATEWAY_HTTP ?? "http://localhost:18882").replace(/\/$/, "");
@@ -164,6 +179,16 @@ const MINUTE_GEN_CHUNK_CHARS_MAX = Number(process.env.MINUTE_GEN_CHUNK_CHARS_MAX
 // L2: 摊薄到顶仍然超, 降级稿愿意多等几块。**与上面那个数分开记是刻意的**:
 // 12 是"值得为一篇正文等多久", 24 是"愿意为一篇标注了覆盖不全的稿子多等多久"。
 const MINUTE_GEN_DEGRADE_COMPILES = Number(process.env.MINUTE_GEN_DEGRADE_COMPILES ?? 24);
+// 降级档**实际敢开几块**还要由剩余墙钟说了算, 不能只看上面那个数。15s 是单块压缩的经验耗时
+// (即 MINUTE_GEN_DEADLINE_MS 注释里那句"每次十几秒"), 只用于开计划; 跑到中途会换成实测均值,
+// 且**只上调不下调**(见 compileMinuteInput)。拿 LLM_TIMEOUT_MS(60s) 当均值会把可跑块数算得
+// 过分保守(540s 的预算里只敢排 6 块), 那等于把 L2 这一档废掉一半。
+const MINUTE_GEN_COMPILE_ETA_MS = Number(process.env.MINUTE_GEN_COMPILE_ETA_MS ?? 15_000);
+// 压缩步结束后必须留给"整篇正文那一次调用 + 回写"的时间。算法照抄那边最坏的一圈:
+// callLlmRaw 内部带一轮重试 → LLM_TIMEOUT_MS × LLM_RETRIES + 退避 ≈ 121s, 再加 gen-result /
+// background / merge-attendees 三次往返 ≈ 28s, 取整 150s。留少了的症状是"笔记全压缩齐了,
+// 正文那一次调用被自己的硬截止掐死" —— 白花几十秒 LLM 钱, 还是一篇没有稿子。
+const MINUTE_GEN_REDUCE_RESERVE_MS = Number(process.env.MINUTE_GEN_REDUCE_RESERVE_MS ?? 150_000);
 // 跨纪要问答一次最多读几篇的正文。每篇一次详情往返, 且正文是几 KB 量级的 token 消耗;
 // 检索召回的 top-N 里第 7 篇往后对答案的边际贡献远小于这两项代价。
 const PLATFORM_QA_MAX_MINUTES = Number(process.env.PLATFORM_QA_MAX_MINUTES ?? 6);
@@ -2910,7 +2935,11 @@ async function handleRequest(req, res) {
     audit(req, {
       action: "qa.ask",
       room: ctx.room || room || who?.room || null,
-      detail: `问题: ${question.slice(0, 300)}｜本场 ${totalSegs} 段｜游标 ${ctx.coveredToSegId}`,
+      // 欠摘要(tailTotal)跟着游标一起记: 光有游标要换算才知道"这一问漏听了多少",
+      // 而事后从 MeetingQa 里翻出"那几周答复普遍不全"时, 这一列就是直接的证据。
+      // 带 speaker 时它是"此人从第 1 段起的条数", 不是欠账 —— 那里恒记 0, 不跨口径凑数。
+      detail: `问题: ${question.slice(0, 300)}｜本场 ${totalSegs} 段｜游标 ${ctx.coveredToSegId}` +
+        `｜欠摘要 ${speaker ? 0 : Number(ctx.tailTotal) || 0}`,
       actor: who?.identity ?? null,
       actorKnown: Boolean(who),
     });
@@ -3444,8 +3473,10 @@ function completionObject({ id, created, model, text, coverage }) {
  *   1. 滚动摘要 + 最近原文能塞进窗口 -> 一次调用。绝大多数会议走这条。
  *   2. 塞不下 -> 把"摘要没覆盖、又装不进窗口"的那部分原文按轮次分块, 各压成笔记(map),
  *      再连同摘要一起合成答案(reduce)。map 步串行而非常见并发, 见下方注释。
- *   3. 分块数超过 QA_MAX_COMPILES -> 放弃压缩, 只用摘要 + 最近原文, 并在答案里如实写明
- *      覆盖范围。**绝不**假装覆盖了全场。
+ *   3. map 步跑不完(块数超 QA_MAX_COMPILES / 墙钟预算只够开几块 / 某几块调用失败) ->
+ *      **少压几块继续答题**, 并把没压的时段作为 gapText 同时告诉模型与用户。
+ *      三种成因都不构成整问失败: 压缩是增益步骤, 它没跑完只是让答案少一段依据。
+ *      **绝不**假装覆盖了全场。
  *
  * @param {object} p.coverage 覆盖范围(来自 /qa-context)
  * @param {(chunk:string)=>void} [p.onDelta] 最终答案的 content 增量回调(流式输出用)
@@ -3484,6 +3515,9 @@ async function answerQuestion({ question, speaker, tail, summaries, coverage, on
   let compiled = [];
   let compiledChunks = 0;
   let compressedSegs = 0;
+  let compiledFromMs = 0;
+  let gaps = [];
+  let braked = false;
   if (missingSegs > 0) {
     // 被压缩段的下界: 全场分支是"摘要游标之后"(游标前已被摘要覆盖, 再压就重复);
     // 个人分支的材料从会议第一条起算(gateway 对 speaker 从 0 起取尾巴), 压缩必须
@@ -3493,32 +3527,91 @@ async function answerQuestion({ question, speaker, tail, summaries, coverage, on
     const droppedFrom = speaker ? 0 : coverage.coveredToSegId;
     const dropped = await fetchDroppedSegments(coverage.meetingId, droppedFrom, missingSegs, speaker);
     const chunks = buildChunks(dropped, { maxChars: LLM_CHUNK_CHARS });
+    // 块数上限之外还有一道墙钟: QA_COMPILE_BUDGET_MS 是"愿意为一段更完整的答案让提问者
+    // 多等多久"。计划块数由它反推, 每压完一块再用实测均值重算能否塞得下下一块, 不够就
+    // 主动刹车 —— 剩下的块连同区间一起进缺口声明。
+    const stopAt = Date.now() + QA_COMPILE_BUDGET_MS;
+    let compileEta = QA_COMPILE_ETA_MS;
+    const cap = compileCapByBudget({ availableMs: stopAt - Date.now(), etaMs: compileEta, max: QA_MAX_COMPILES });
+    if (cap < QA_MAX_COMPILES) {
+      console.warn(`[qa] 压缩块数 ${QA_MAX_COMPILES}→${cap}: 预算 ${QA_COMPILE_BUDGET_MS}ms ÷ 单块 ${compileEta}ms`);
+    }
     // 块数超上限时**均匀采样, 而不是整体跳过**。旧行为是"压不动就全弃", 于是摘要严重
     // 落后的长会里, 模型只剩下滚动摘要 + 最近 400 条 —— 覆盖面比采 6 块窄得多, 而两种
-    // 做法同样会标注"部分覆盖", 没有理由选那个更空的。采样后仍按实际算 compressedSegs,
-    // 覆盖声明不会因为多压了几块就变得乐观。
-    const { picked, gaps: skippedChunks } = pickChunks(chunks, QA_MAX_COMPILES);
-    if (skippedChunks.length) {
-      console.warn(
-        `[qa] 未覆盖片段 ${chunks.length} 块超过上限 ${QA_MAX_COMPILES}, ` +
-          `均匀采样压 ${picked.length} 块(答案覆盖范围按实际数标注)`
-      );
-    }
-    if (picked.length) {
-      // 串行而不是并发: LLM 网关的 429 就发生在我们对它并发的时候, 而这一层的失败
-      // 代价不对称 —— 少压一个片段等于答案少一段内容, 而慢几秒只是用户多等一会儿。
-      for (const c of picked) {
+    // 做法同样会标注"部分覆盖", 没有理由选那个更空的。
+    const { picked } = pickChunks(chunks, cap);
+    // 串行而不是并发: LLM 网关的 429 就发生在我们对它并发的时候, 而这一层的失败代价不对称
+    // —— 少压一个片段等于答案少一段内容, 而慢几秒只是用户多等一会儿(总等待由上面的
+    // QA_COMPILE_BUDGET_MS 兜着, 不会因为串行就退化成"等不完")。
+    // 单块失败(超时/5xx)一律跳过并计入缺口, **绝不让整问失败**。摘要 + 最近原文本来可以
+    // 答出七成, 而一次网关抖动会把这七成一起抹掉 —— 这是最坏的结果。fetchDroppedSegments
+    // 的注释早就写了这个立场("压缩是增益步骤, 它挂了应当退回而不是让整个问答失败"), 但 map
+    // 循环此前连 try/catch 都没有: 异常一路冒到 /api/qa 的 catch, 流刚开了头就 sseAbort,
+    // 用户盯着一个空答案。相应地单块**不重试** —— 重试把最坏等待翻倍, 而这里失败的代价
+    // 只是少一段笔记, 两边不对称。
+    const taken = [];
+    let spentSum = 0;
+    for (const c of picked) {
+      if (Date.now() + compileEta > stopAt) {
+        braked = true;
+        break;
+      }
+      const t0 = Date.now();
+      try {
         const note = await callLlmRaw({
           system: COMPILE_SYSTEM_PROMPT + glossarySection(),
           user: buildCompileUserPrompt(c.text, `${hhmmss(c.fromMs)} - ${hhmmss(c.toMs)}`),
           task: "compile",
+          timeoutMs: QA_COMPILE_TIMEOUT_MS,
+          retries: 1,
         });
+        spentSum += Date.now() - t0;
+        taken.push(c);
         compiled.push(`【${hhmmss(c.fromMs)} 前后${speaker ? `·${speaker} 的更早发言` : ""}】${note}`);
         compiledChunks += 1;
         compressedSegs += Number(c.count) || 0;
+        if (!compiledFromMs) compiledFromMs = Number(c.fromMs) || 0;
+      } catch (e) {
+        console.warn(`[qa] 片段压缩失败(${hhmmss(c.fromMs)}-${hhmmss(c.toMs)}, ${c.count} 段), 跳过: ${e.message}`);
       }
+      compileEta = nextCompileEta({ floorMs: QA_COMPILE_ETA_MS, spentSum, done: taken.length });
+    }
+    // 缺口按**实际压过的块**算: 采样跳过的、失败跳过的、刹车没跑到的, 三类成因在这个数字
+    // 面前是同一件事 —— 模型都没看到。pickChunks 带的计划 gaps 只说了第一类, 拿它当全部
+    // 会把后两类瞒下来(声明与实喂对不上, 比不声明更糟)。
+    gaps = coverageGaps(chunks, taken);
+    // 还有一处不在任何块里的洞: fetchDroppedSegments 单次最多取 2000 条, 差额那段既没进
+    // dropped 也不在尾巴里, 上面的块根本不知道它存在 —— 只能按"少取回多少条"这个事实补上。
+    const unfetched = Math.max(0, missingSegs - dropped.length);
+    if (unfetched > 0 && dropped.length) {
+      gaps.push({
+        fromMs: Number(dropped[dropped.length - 1].endMs) || 0,
+        toMs: tail.length ? Number(tail[0].startMs) || 0 : 0,
+        count: unfetched,
+      });
+      gaps.sort((a, b) => (Number(a.fromMs) || 0) - (Number(b.fromMs) || 0));
+    }
+    if (gaps.length) {
+      console.warn(
+        `[qa] 存在未纳入片段: 待压 ${chunks.length} 块 → 实压 ${taken.length} 块` +
+          `${braked ? "(墙钟刹车)" : ""}｜缺口 ${gaps.reduce((n, g) => n + (Number(g.count) || 0), 0)} 段`
+      );
     }
   }
+  // 只报端点齐全的区间: 时刻缺失的缺口(取数失败等)写进 gapText 会变成"08:00:00-…"这种假钟点,
+  // 而那正是这一套声明要消灭的东西。这类缺口仍按条数体现(coveredSegs 少算)。
+  const gapText = gaps
+    .filter((g) => Number(g.fromMs) > 0 && Number(g.toMs) > 0)
+    .map((g) => `${hhmmss(g.fromMs)}-${hhmmss(g.toMs)}`)
+    .join("、");
+  const gapSegs = gaps.reduce((n, g) => n + (Number(g.count) || 0), 0);
+
+  // 覆盖数字与起点各算一次就够(下面发给模型的声明、返回给前端的 coverage 必须同源,
+  // 两处分别现算迟早会漂开 —— 漂开的表现是"界面说 700 条, 模型看到的是 550 条")
+  const coveredSegs = coveredSegsOf({
+    summaries: keptSummaries, tailSegs: tailSegsUsed, speaker, compressedSegs,
+  });
+  const coveredFromMs = coveredFromMsOf({ keptSummaries, tail, coverage, compiledFromMs });
 
   const user = buildQaUserPrompt({
     question,
@@ -3528,10 +3621,12 @@ async function answerQuestion({ question, speaker, tail, summaries, coverage, on
     tail: keptTail,
     coverage: {
       totalSegs,
-      coveredSegs: coveredSegsOf({ summaries: keptSummaries, tailSegs: tailSegsUsed, speaker, compressedSegs }),
-      coveredFromMs: coveredFromMsOf({ keptSummaries, tail, coverage }),
+      coveredSegs,
+      coveredFromMs,
       // speaker 分支是"刻意不用摘要", 不是"摘要装不下被丢弃" —— 不该向模型播报丢弃
       droppedSummaries: speaker ? 0 : summaries.length - keptSummaries.length,
+      // 未纳入的**中间**时段(采样跳过 / 单块压缩失败 / 墙钟刹车 / 取数上限四类成因合并)
+      gapText,
       // 以下供【会议元信息】与条数构成使用(缺省即不渲染): 组装器知道但模型
       // 从内容里读不到的事实 —— 没有它们, 总结的时间范围会从原文尾巴开始、
       // 发言条数会变成对行数的清点(13widpq8ee 实测两处都错)。
@@ -3542,6 +3637,9 @@ async function answerQuestion({ question, speaker, tail, summaries, coverage, on
       // 条数构成里的"压缩记录"来源: 全场分支是滚动摘要; 个人分支是此人自己的
       // 压缩笔记(同样该计入构成 —— 同一份过滤口径, 不会造出跨口径谎数)
       summarySegs: speaker ? compressedSegs : keptSummaries.reduce((n, s) => n + (Number(s.segCount) || 0), 0),
+      // 全场分支还多一路料: map 步压出来的更早讨论笔记。它必须单列, 否则
+      // "包含其中 700 条"与"150 条摘要 + 400 条原文"这两个数在模型眼里对不上账。
+      compiledSegs: speaker ? 0 : compressedSegs,
       tailSegs: tailSegsUsed,
       // planQaBudget 从后往前装且保持时序 -> 纳入的正是 tail 末尾的 N 条, 首末即覆盖端点
       tailFromMs: keptTail.length ? msOf(tail[tail.length - tailSegsUsed]) : 0,
@@ -3559,18 +3657,39 @@ async function answerQuestion({ question, speaker, tail, summaries, coverage, on
   // 最终答案走流式(标准 OpenAI stream:true), 增量即时上抛给 /api/qa 转发给浏览器。
   const text = await callLlmRawStream({ system: systemPrompt(), user, task: "qa", onDelta });
 
-  const coveredSegs = coveredSegsOf({ summaries: keptSummaries, tailSegs: tailSegsUsed, speaker, compressedSegs });
   const complete = coveredSegs >= totalSegs && totalSegs > 0;
+  // 摘要欠账 = 游标之后还没被任何一轮滚动摘要吃掉的段数(gateway 的 tailTotal 就是这个数,
+  // 不必另算一次)。注意它是"最近的那些段"——游标本就是按 Id 往后推进的。
+  // speaker 分支恒 0: 那条链路从第 1 段起取原文、压根不用摘要, 拿全场游标报"欠了几段"
+  // 是跨口径的假数(与 /qa-context 里 tailFrom 对 speaker 归零同一立场)。
+  const summaryLagSegs = speaker ? 0 : (coverage.tailTotal || 0);
+  // 覆盖不全的成因在这里必须分开看: 欠账为 0 却仍不完整, 是"原文装不进窗口"(预算问题,
+  // 只能靠压缩兜底); 欠账很大, 是摘要没跟上(链路问题, 会随会议推进/散会补偿自愈);
+  // 还有缺口(gapSegs)时, 是压缩这一步没跑完 —— 采样上限、墙钟刹车、单块失败三种。
+  // 前端只回一句"基于 X/Y 条", 这几种情况看起来一模一样 —— 所以现场日志要说清是哪一种。
+  if (!complete) {
+    console.warn(
+      `[qa] 覆盖不全 room=${coverage.meetingId ?? "-"}: 全场 ${totalSegs} 段｜入窗原文 ${tailSegsUsed} 段` +
+        `｜压缩 ${compiledChunks} 块(${compressedSegs} 段)｜摘要 ${keptSummaries.length} 轮` +
+        `｜摘要欠 ${summaryLagSegs} 段` +
+        `${gapSegs ? `｜缺口 ${gapSegs} 段${braked ? "(墙钟刹车)" : ""}${gapText ? `: ${gapText}` : ""}` : ""}`
+    );
+  }
   return {
     text,
     coverage: {
       totalSegs,
       coveredSegs,
-      coveredFromMs: coveredFromMsOf({ keptSummaries, tail, coverage }),
+      coveredFromMs,
       summaryRounds: keptSummaries.length,
       tailSegs: tailSegsUsed,
       tailDropped: coverage.tailDropped || 0,
       compiledChunks,
+      summaryLagSegs,
+      // 未纳入的中间时段: 前端与正文生成降级稿说同一句话(见 QaCoverageNote / gapNotice),
+      // 只报条数不报区间, 用户无法判断"缺的那段"是不是他正要问的那段。
+      gapText,
+      gapSegs,
       promptChars,
       // 前端据此在答案下标注"本回答基于 xx:xx 起的 N 条发言"。complete 时不必标注。
       complete,
@@ -3579,27 +3698,44 @@ async function answerQuestion({ question, speaker, tail, summaries, coverage, on
 }
 
 /**
- * 已覆盖条数 = 摘要覆盖条数 + 本次纳入的原文条数。
+ * 已覆盖条数 = 摘要覆盖条数 + 压缩笔记覆盖条数 + 本次纳入的原文条数。
  *
  * 摘要表的 SegCount 是**每轮各自**的条数; 各轮区间无缝衔接且从第 0 条起, 所以求和就是
  * 覆盖条数 —— 不需要 Id 到序号的映射(那要额外查一次库, 而这个数字只用于展示覆盖范围)。
  * 传入的必须是**实际进入上下文**的摘要(keptSummaries): 用被丢弃的那些算分母, 等于把
  * "没给模型看的内容"也算成覆盖 —— 那正是本次改动要消灭的谎报。
  *
+ * compressedSegs 两边都要算: 它是"游标之后、又装不进窗口"那一段被压成笔记的条数, 与摘要
+ * 区间和尾巴区间都互不重叠(fetchDroppedSegments 取的就是与尾巴互补的最旧 N 条)。
+ * 从前全场分支漏算它, 后果是把"全压完了"的一次问答永远标成"未覆盖全场" —— 一个天天说谎
+ * 的警告和一个从不说话的警告一样没用, 所以这个数必须准。
+ *
  * 「观点总结 · 某人」走另一条口径: 分母(totalSegs)是按该发言人过滤后的条数,
  * 全场摘要与这个分母毫无关系(相加会算出"覆盖了 300/80 条"这种荒谬数字), 所以
- * speaker 分支**不碰 summaries** —— 覆盖 = 纳入的原文 + 压缩过的此人片段(两者
+ * speaker 分支**不碰 summaries** —— 覆盖 = 纳入的原文 + 压缩过的该口径片段(两者
  * 同一份过滤口径, 相加合法)。压缩失败/跳过时宁可少报, 由 complete=false 逼出界面提示。
  */
 function coveredSegsOf({ summaries, tailSegs, speaker, compressedSegs = 0 }) {
   if (speaker) return tailSegs + compressedSegs;
-  return summaries.reduce((n, s) => n + (Number(s.segCount) || 0), 0) + tailSegs;
+  return summaries.reduce((n, s) => n + (Number(s.segCount) || 0), 0) + tailSegs + compressedSegs;
 }
 
-/** 覆盖起点: 用了摘要就是全场首条, 否则是本次纳入的第一条原文 */
-function coveredFromMsOf({ keptSummaries, tail, coverage }) {
+/**
+ * 覆盖起点: 用了摘要就是全场首条; 否则取"本次纳入的最早一条原文"与"最早一段压缩笔记"
+ * 里更靠前的那个。
+ *
+ * 压缩笔记必须参与计算: 它记的正是**比尾巴更早**的讨论, 只看 tail 会把起点报晚一大截,
+ * 于是发给模型的声明成了"本次输入最早的内容始于 15:40" —— 而 14:10 那段其实压成笔记给过
+ * 它了。少报覆盖范围与多报一样是假话(它会让模型把已看到的早段内容当成不存在)。
+ */
+function coveredFromMsOf({ keptSummaries, tail, coverage, compiledFromMs = 0 }) {
   if (keptSummaries.length) return coverage.firstSegMs || 0;
-  return tail.length ? Number(tail[0].startMs) || 0 : coverage.firstSegMs || 0;
+  const candidates = [
+    tail.length ? Number(tail[0].startMs) || 0 : 0,
+    Number(compiledFromMs) || 0,
+  ].filter((n) => n > 0);
+  if (candidates.length) return Math.min(...candidates);
+  return coverage.firstSegMs || 0;
 }
 
 /**
@@ -3736,9 +3872,9 @@ async function postGateway(base, id, suffix, payload) {
  * (问答要留摘要 + 尾巴, 抽取按块, 压缩按片段)。把"怎么拼"留在各调用点、"怎么调"收在
  * 这里, 才不会出现问答改一处、抽取照着抄一遍却抄漏重试的处境。
  */
-async function callLlmRawOnce({ system, user }) {
+async function callLlmRawOnce({ system, user, timeoutMs = LLM_TIMEOUT_MS }) {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), LLM_TIMEOUT_MS);
+  const timer = setTimeout(() => ctrl.abort(), Math.max(1, Number(timeoutMs) || LLM_TIMEOUT_MS));
   const startedAt = process.hrtime.bigint();
   try {
     const resp = await llmFetch(`${LLM_BASE_URL}/chat/completions`, {
@@ -3781,12 +3917,15 @@ async function callLlmRawOnce({ system, user }) {
  * @param {string} p.system 系统提示词(已含术语表, 由调用方拼好)
  * @param {string} p.user   用户消息全文
  * @param {string} p.task   固定枚举: qa | extract | compile —— 只用于指标标签
+ * @param {number} [p.timeoutMs] 本次调用的超时(覆盖 LLM_TIMEOUT_MS) —— 问答的 map 步用短得多
+ * @param {number} [p.retries] 本次调用的尝试次数(覆盖 LLM_RETRIES); 传 1 即"不重试, 失败就地认"
  */
-async function callLlmRaw({ system, user, task = "qa" }) {
+async function callLlmRaw({ system, user, task = "qa", timeoutMs, retries }) {
+  const attempts = Math.max(1, Number(retries) || Math.max(1, LLM_RETRIES));
   let lastErr;
-  for (let i = 0; i < Math.max(1, LLM_RETRIES); i++) {
+  for (let i = 0; i < attempts; i++) {
     try {
-      const out = await callLlmRawOnce({ system, user });
+      const out = await callLlmRawOnce({ system, user, timeoutMs });
       metrics.lastLlmAt = Date.now();
       counter("livekit_token_llm_results_total", {
         help: 'LLM calls by final outcome (after retries). Labels: qa|extract|compile.',
@@ -3796,7 +3935,7 @@ async function callLlmRaw({ system, user, task = "qa" }) {
     } catch (e) {
       lastErr = e;
       const retryable = !e.status || e.status >= 500 || e.status === 429;
-      if (!retryable || i === LLM_RETRIES - 1) break;
+      if (!retryable || i === attempts - 1) break;
       console.warn(`[llm:${task}] 调用失败(第 ${i + 1} 次), 退避后重试: ${e.message}`);
       await new Promise((r) => setTimeout(r, LLM_RETRY_DELAY_MS * (i + 1)));
     }
@@ -5005,36 +5144,81 @@ async function compileMinuteInput({ code, meetingId, meta, segments, summaries, 
   // 判失败的旧做法会把整篇正文推给人工(而记录人多半不会去点), 换成分级降级后缺口必须
   // 变成看得见的东西: gaps 既写进给模型的输入(禁止它推断未纳入区间), 也由调用方拼成
   // 正文首段的声明(见 gapNotice)。取"前 N 块"是这里最危险的写法 —— 那份稿子长得像完整的。
-  const sel = pickChunks(use, MINUTE_GEN_DEGRADE_COMPILES);
+  //
+  // 块数不只由 MINUTE_GEN_DEGRADE_COMPILES 决定, 还要被**剩余墙钟**再卡一道。24 块 × 单块
+  // 十几秒只是纸面账: callLlmRaw 内部还带一轮重试, 网关抖起来单块能吃掉一分多钟, 于是固定
+  // 24 的真实下场是跑到第十几块被 deadline 掐死 —— 而那一掐是 throw, 前面十几块的笔记白压缩、
+  // 整篇仍推给人工。所以先按"距墙钟刹车线还剩多久"算出敢开几块, 中途不够就当场停下并把后面
+  // 的区间并进 gaps(变成读者看得见的声明)。宁可少覆盖一段并写明, 也不要什么稿子都没有。
+  const compileEnd = deadlineAt - MINUTE_GEN_REDUCE_RESERVE_MS;
+  let compileEta = MINUTE_GEN_COMPILE_ETA_MS;
+  const cap = compileCapByBudget({
+    availableMs: compileEnd - Date.now(), etaMs: compileEta, max: MINUTE_GEN_DEGRADE_COMPILES,
+  });
+  if (cap < MINUTE_GEN_DEGRADE_COMPILES) {
+    console.warn(
+      `[minute-gen] code=${code} 降级档块数 ${MINUTE_GEN_DEGRADE_COMPILES}→${cap}: ` +
+        `距墙钟刹车线只剩 ${compileEnd - Date.now()}ms(单块按 ${compileEta}ms 估, 已给正文生成留 ${MINUTE_GEN_REDUCE_RESERVE_MS}ms)`
+    );
+  }
+  const sel = pickChunks(use, cap);
   if (!sel.picked.length) throw new Error(tail(deadlineAt));
 
   const notes = [];
+  const taken = [];
+  let spentSum = 0;
+  let braked = false;
   for (const c of sel.picked) {
-    if (Date.now() > deadlineAt) throw new Error(tail(deadlineAt));
+    // 每一块都重算一次能不能塞下下一块: 计划是开局按经验值做的, 网关实际的快慢要跑起来才知道。
+    if (Date.now() + compileEta > compileEnd) { braked = true; break; }
+    const t0 = Date.now();
     const note = await callLlmRaw({
       system: COMPILE_SYSTEM_PROMPT + glossarySection(),
       user: buildCompileUserPrompt(c.text, `${hhmmss(c.fromMs)} - ${hhmmss(c.toMs)}`),
       task: "compile",
     });
+    const spent = Date.now() - t0;
+    spentSum += spent;
+    taken.push(c);
     notes.push(`【${hhmmss(c.fromMs)} - ${hhmmss(c.toMs)}】${note}`);
+    // 实测均值只上调、不下调(配置值在这里是**托底**而非上限), 理由见 nextCompileEta。
+    compileEta = nextCompileEta({ floorMs: MINUTE_GEN_COMPILE_ETA_MS, spentSum, done: taken.length });
   }
-  const gapText = sel.gaps.map((g) => `${hhmmss(g.fromMs)}-${hhmmss(g.toMs)}`).join("、");
+  if (!notes.length) {
+    // 一块都没压缩成: 不是"覆盖不全", 而是这一轮根本来不及做事(通常是取材就吃掉了截止时间)。
+    // 这时候交出一份零笔记的稿子比判失败更糟, 因为 gapNotice 会写成"只依据 0 段生成"。
+    throw new Error(
+      `生成超时: 距硬截止已不足以压缩任何一块(留给正文的 ${MINUTE_GEN_REDUCE_RESERVE_MS}ms 之外只剩 ` +
+        `${Math.max(0, compileEnd - Date.now())}ms, 单块实测 ${compileEta}ms)`
+    );
+  }
+  // 主动刹车后必须按**实际压过的块**重算缺口与条数: sel.gaps 说的是"计划取 cap 块"时的缺口,
+  // 而计划内没跑完的那几块此刻也变成了缺口。沿用旧 gaps 会让正文首段声明一组与喂给模型的
+  // 笔记对不上的区间 —— 用过的没说、说了的没用, 那比缺口本身更糟(见 coverageGaps 注释)。
+  const gaps = braked ? coverageGaps(use, taken) : sel.gaps;
+  const pickedSegs = braked ? taken.reduce((n, c) => n + (Number(c.count) || 0), 0) : sel.pickedSegs;
+  const gapText = gaps.map((g) => `${hhmmss(g.fromMs)}-${hhmmss(g.toMs)}`).join("、");
   const coverage = {
-    partial: sel.gaps.length > 0,
+    partial: gaps.length > 0,
     totalSegs: segments.length,
-    pickedSegs: sel.pickedSegs,
+    pickedSegs,
     notes: notes.length,
-    gaps: sel.gaps,
+    gaps,
     gapText,
+    // 缺口是"墙钟不够"造成的还是"块数超上限采样"造成的: 两者的处置动作完全不同(前者加长
+    // 截止或调小 RESERVE 就有, 后者只能加预算或接受粗粒度), 所以这个痕迹要一路带到台账。
+    braked,
     // L1 有没有生效也带出去: 排查"这篇为什么比从前粗"时, 摊薄与采样是两种完全不同的原因
     spread: use !== chunks,
   };
   // 这一行是"这篇纪要凭什么只有六成内容"的唯一现场证据: GenError 里只留得下 500 字符的
   // 结论, 而块数/预算/摊薄与否这些过程量只有这里说得清。
   console.log(
-    `[minute-gen] code=${code} 分块压缩 ${use.length} 块(预算 ${LLM_CHUNK_CHARS}${coverage.spread ? `→${MINUTE_GEN_CHUNK_CHARS_MAX} 摊薄` : ""})` +
+    `[minute-gen] code=${code} 分块压缩 ${use.length} 块(预算 ${LLM_CHUNK_CHARS}${coverage.spread ? `→${MINUTE_GEN_CHUNK_CHARS_MAX} 摊薄` : ""}, ` +
+      `上限 ${MINUTE_GEN_DEGRADE_COMPILES}${cap < MINUTE_GEN_DEGRADE_COMPILES ? `→墙钟只敢开 ${cap}` : ""})` +
       ` → 采纳 ${coverage.notes} 块 / 转写 ${coverage.pickedSegs}/${coverage.totalSegs} 段` +
-      `${coverage.partial ? ` **降级稿**, 未纳入 ${sel.gaps.length} 段区间: ${coverage.gapText}` : ""}`
+      `${braked ? " **墙钟中途刹车**" : ""}` +
+      `${coverage.partial ? ` **降级稿**, 未纳入 ${gaps.length} 段区间: ${gapText}` : ""}`
   );
   return {
     facts,
@@ -5042,7 +5226,7 @@ async function compileMinuteInput({ code, meetingId, meta, segments, summaries, 
     summaryBlock,
     body:
       (coverage.partial
-        ? `【会议内容: 全场 ${segments.length} 段转写，本次只压缩了其中 ${sel.pickedSegs} 段（${notes.length} 段笔记）。`
+        ? `【会议内容: 全场 ${segments.length} 段转写，本次只压缩了其中 ${pickedSegs} 段（${notes.length} 段笔记）。`
           + `以下区间未纳入：${gapText}。这些区间里讨论过什么你完全不知道，禁止推断或补写，`
           + `也不要在正文里说"会议还讨论了其它议题"这类含糊话糊过去。】`
         : `【会议内容: 全场分 ${notes.length} 段压缩后的笔记(已覆盖全部 ${segments.length} 段转写)】`)
@@ -5201,7 +5385,8 @@ async function runMinuteGeneration({ code, meetingId, room, source = "auto" }) {
         // 成功但带缺口时 GenError 不是"错误"而是**留痕**: 沿用 finishMinuteGen 里
         // kept-manual-content(...) 那个先例(提示写进这一列, 不另加列)。
         note: cov.partial
-          ? `partial-coverage(segs=${cov.pickedSegs}/${cov.totalSegs} notes=${cov.notes}${cov.spread ? " spread" : ""})`
+          ? `partial-coverage(segs=${cov.pickedSegs}/${cov.totalSegs} notes=${cov.notes}` +
+            `${cov.spread ? " spread" : ""}${cov.braked ? " clock-brake" : ""})`
           : undefined,
       },
       timeout: 12_000,
@@ -5325,19 +5510,39 @@ async function gatherQaMaterial(actor, sp, { question, codes, speaker }) {
     // speaker 是**服务端过滤**: 指定发言人时改取该人的原文(SQL 侧按 Speaker 过滤),
     // 而不是把全场正文交给模型再叮嘱"只看某人" —— 后者会让模型拿全场纪要凑个人的观点。
     let body = "";
+    let tailNote = "";
+    // 这块材料要不要"截断时保尾": 按人取材是时间升序的发言流水, 结论几乎总在末尾
+    let keepTail = false;
     if (speaker && d.meetingId) {
+      // 必须走 /qa-context, 不能用 /transcript/tail: 后者的语义是"afterSegId 之后按 Id **升序**
+      // 取前 N 条", 于是 limit=400 拿到的就是这个人的**最早** 400 条 —— 问"某某的观点"却只给他
+      // 开场的自我介绍, 后面真正的表态一概不在, 而且原先连一句"取不全"都没说。
+      // /qa-context 对 speaker 从第 1 段起取**最近** tail 条, 还带回 tailTotal/tailDropped
+      // —— 与会议内问答同一份口径(那边为此专门放宽到 QA_SPEAKER_TAIL_SEGS, 理由见其注释)。
       const t = await gwPlatform(
-        `/transcript/tail?meetingId=${encodeURIComponent(d.meetingId)}&speaker=${encodeURIComponent(speaker)}&limit=400`,
+        `/qa-context?meetingId=${encodeURIComponent(d.meetingId)}` +
+          `&speaker=${encodeURIComponent(speaker)}&tail=${QA_SPEAKER_TAIL_SEGS}`,
         { timeout: 10_000 }
       );
-      const segs = isOk(t.status) && Array.isArray(t.data?.segments) ? t.data.segments : [];
-      body = segs.length ? segs.map(formatLine).join("\n") : `(该场没有 ${speaker} 的发言记录)`;
+      if (!isOk(t.status)) {
+        // 取不到与"这个人没说话"是两件事, 写成后者会让模型理直气壮地说"该场他没有参与"
+        body = `(该场 ${speaker} 的原文未取得: ${t.data?.error ?? `gateway HTTP ${t.status}`})`;
+      } else {
+        const segs = Array.isArray(t.data?.tail) ? t.data.tail : [];
+        const total = Number(t.data?.tailTotal) || 0;
+        const dropped = Number(t.data?.tailDropped) || 0;
+        body = segs.length ? segs.map(formatLine).join("\n") : `(该场没有 ${speaker} 的发言记录)`;
+        keepTail = segs.length > 0;
+        // 截断事实写进块头: fitQaBlocks 之后正文可能被切, 但头一行不会被切 —— 依据范围
+        // 这种话必须比材料本身更长寿。
+        if (dropped > 0) tailNote = `｜${speaker} 发言 ${total} 条，此处只取最近 ${segs.length} 条（更早 ${dropped} 条未纳入）`;
+      }
     } else {
       body = htmlToText(d.content) || d.aiSummary || "(该篇尚无正文)";
     }
     const head = `【${d.code ?? code}】${d.title ?? ""}｜${String(d.startedAt ?? "").slice(0, 10)}` +
-      `${d.hostName || d.host ? `｜主持 ${d.hostName || d.host}` : ""}`;
-    blocks.push({ code: d.code ?? code, head, text: body });
+      `${d.hostName || d.host ? `｜主持 ${d.hostName || d.host}` : ""}${tailNote}`;
+    blocks.push({ code: d.code ?? code, head, text: body, keep: keepTail ? "tail" : "head" });
   }
   return { blocks, locked, usedCodes, hits };
 }
@@ -5358,14 +5563,22 @@ function fitQaBlocks(blocks, budget) {
   const out = blocks.map((b) => {
     if (b.text.length <= per) return b;
     truncated.push(b.code);
-    return { ...b, text: `${b.text.slice(0, per)}\n(以下内容因长度预算被省略)` };
+    // 默认留头(纪要正文的"背景/议题"在前), 但按人取材的流水必须**留尾**: 那种块里
+    // 开场的自我介绍最不值钱, 而刚费劲换成"取最近 N 条"的成果, 不该在下一层被
+    // "从头部截"重新丢回去 —— 那等于这个改动什么都没修。
+    return b.keep === "tail"
+      ? { ...b, text: `(更早的内容因长度预算被省略)\n${b.text.slice(-per)}` }
+      : { ...b, text: `${b.text.slice(0, per)}\n(以下内容因长度预算被省略)` };
   });
   return { blocks: out, truncated };
 }
 
 function buildPlatformQaPrompt({ question, speaker, blocks, truncated, locked }) {
   const head = [
-    speaker ? `【发言人过滤】只依据各场中 ${speaker} 的发言回答(服务端已按人筛过原文)` : "",
+    // 措辞如实: 服务端过滤的是"这一路采集端的原文"(见 sqlServerStore 的 speaker 条件),
+    // 不是"这个人说过的每一句" —— 一台设备旁围坐多人时别人的话也在里面, 说成"已按人筛过"
+    // 会让模型毫无保留地替这个署名背书。
+    speaker ? `【发言人过滤】只依据各场中标为 ${speaker} 的发言回答(服务端按采集端筛过原文，同一设备旁他人的话可能混在其中)` : "",
     truncated.length ? `【注意】以下档案号的材料被截断过: ${truncated.join("、")}` : "",
     locked.length ? `【注意】以下档案号只有目录、正文对你上锁: ${locked.join("、")}` : "",
     `【召回材料】共 ${blocks.length} 篇`,
@@ -6177,6 +6390,20 @@ async function handlePlatform(req, res, url) {
         actorKnown: true,
       });
     }
+    return replyUpstream(send, r);
+  }
+
+  // ---- 查这篇当前放行的查阅授权名单(纪要详情右栏「查阅授权」卡的数据源) ----
+  // gateway 的 GET /access-grants 只按 code/grantee 过滤、不认身份(它是内网服务),
+  // 把关全在本层: 先按验签身份取一次详情, 连正文都看不到的人(vis != full)不发名单。
+  if (p === "/api/platform/access-grants" && method === "GET") {
+    if (!needActor()) return;
+    const code = String(sp.get("code") ?? "").trim().replace(/[^\w.\-]/g, "").slice(0, 64);
+    if (!code) return send(400, { error: "code 必填" });
+    const mine = await gwPlatform(`/minute/${encodeURIComponent(code)}?${platformQs(actor, sp, {}).toString()}`, { timeout: 8000 });
+    if (!isOk(mine.status)) return replyUpstream(send, mine);
+    if (mine.data?.vis !== "full") return send(403, { error: "无权查看该篇的授权名单" });
+    const r = await gwPlatform(`/access-grants?${new URLSearchParams({ code }).toString()}`, { timeout: 8000 });
     return replyUpstream(send, r);
   }
 
