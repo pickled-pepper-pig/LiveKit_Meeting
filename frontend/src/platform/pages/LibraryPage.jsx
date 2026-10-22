@@ -15,6 +15,7 @@ import dayjs from "dayjs";
 import { useMinutes } from "../MinutesContext.jsx";
 import { getPlatformStats, listMinutes, listAccessRequests, fmtDur, fmtMDHM } from "../api.js";
 import { PLATFORM_PATHS } from "../routes.jsx";
+import { gotoMinuteTab } from "../../core/portalTabs.js";
 import { POPUP_CLASS } from "../antdTheme.js";
 import useResource from "../useResource.js";
 import Icon from "../icons.jsx";
@@ -99,12 +100,19 @@ const REQ_ST = {
   revoked: ["授权已撤销", "#5a6675", "#d7dee8"],
 };
 
+/**
+ * 主题行上的角标尺寸。
+ * marginLeft 不是装饰：JSX 会吃掉相邻元素之间那段换行的空白，三枚角标（待归档/涉密/未生成）
+ * 原本零间距直接贴在一起，读起来像一个词。间距统一由这里给，标题后面不再补 `{" "}`。
+ */
+const BADGE = { fontSize: "10.5px", padding: "1px 6px", marginLeft: 4 };
+
 function ReqPill({ status }) {
   const [label, color, border] = REQ_ST[status] || ["未知", "#a8b1c2", "#dfe4ec"];
   return (
     <span
       className="pill"
-      style={{ fontSize: "10.5px", padding: "1px 6px", color, borderColor: border, background: "transparent" }}
+      style={{ ...BADGE, color, borderColor: border, background: "transparent" }}
       title="我的查阅申请状态"
     >
       {label}
@@ -265,13 +273,13 @@ function RowBadges({ row }) {
   return (
     <>
       {pending ? (
-        <span className="pill" style={{ fontSize: "10.5px", padding: "1px 6px", color: "#b06c0f", borderColor: "#f2d9b3", background: "var(--orange-s)" }} title="尚未建档，或正文尚未归档入库，或集团组织/类别分区未确认">待归档</span>
+        <span className="pill" style={{ ...BADGE, color: "#b06c0f", borderColor: "#f2d9b3", background: "var(--orange-s)" }} title="尚未建档，或正文尚未归档入库，或集团组织/类别分区未确认">待归档</span>
       ) : null}
       {row.visibility === "restricted" ? (
-        <span className="pill" style={{ fontSize: "10.5px", padding: "1px 6px", color: "#d9363e", borderColor: "#f3c8cb", background: "var(--red-s)" }} title="涉密会议：非参会人完全不可见，也不在接受查阅申请之列">涉密</span>
+        <span className="pill" style={{ ...BADGE, color: "#d9363e", borderColor: "#f3c8cb", background: "var(--red-s)" }} title="涉密会议：非参会人完全不可见，也不在接受查阅申请之列">涉密</span>
       ) : null}
       {notGenerated ? (
-        <span className="pill" style={{ fontSize: "10.5px", padding: "1px 6px" }} title={`正文生成状态：${gen}`}>
+        <span className="pill" style={{ ...BADGE }} title={`正文生成状态：${gen}`}>
           {gen === "running" ? "生成中" : gen === "pending" ? "未生成" : "生成失败"}
         </span>
       ) : null}
@@ -408,7 +416,7 @@ export default function LibraryPage() {
    * (Code / Minute.Id / Meeting.Id，见 sqlServerStore 的 minuteKeyWhere)，
    * 所以退一步用 meetingId 当路径参数照样能打开 —— 不必把用户丢回旧历史页。
    */
-  const openRow = (row) => navigate(PLATFORM_PATHS.minute(row.code ?? row.meetingId));
+  const openRow = (row) => gotoMinuteTab(navigate, PLATFORM_PATHS.minute(row.code ?? row.meetingId), row.title);
 
   /**
    * 删除会议: 该场主持人或管理员可删。
@@ -632,9 +640,9 @@ export default function LibraryPage() {
                       </td>
                       <td>
                         <div style={{ fontWeight: 500, lineHeight: 1.45 }}>
-                          {row.title || "（未命名会议）"}{" "}
+                          {row.title || "（未命名会议）"}
                           <RowBadges row={row} />
-                          {meta ? <span className="lock" title="仅目录可见，正文需申请查阅"><Icon name="lock" /></span> : null}
+                          {meta ? <span className="lock" style={{ marginLeft: 4 }} title="仅目录可见，正文需申请查阅"><Icon name="lock" /></span> : null}
                           {/* 原型只在 role=req 筛选下画这枚 pill；后端没有那一档、chip 改成了
                               跳转，所以这里在所有行上按映射画它 —— 它是「我对这篇申请过没有」的
                               客观状态，本来就不该依赖某个筛选条件才出现 */}
@@ -670,7 +678,7 @@ export default function LibraryPage() {
                         {qaEntry ? (
                           <Tooltip title="提问">
                             <button type="button" className="ask-btn ico" aria-label={`就 ${row.code || row.meetingId} 提问`}
-                              onClick={() => navigate(`${PLATFORM_PATHS.minute(row.code ?? row.meetingId)}?tab=ask`)}>
+                              onClick={() => gotoMinuteTab(navigate, `${PLATFORM_PATHS.minute(row.code ?? row.meetingId)}?tab=ask`, row.title)}>
                               <Icon name="ep-chat" />
                             </button>
                           </Tooltip>
