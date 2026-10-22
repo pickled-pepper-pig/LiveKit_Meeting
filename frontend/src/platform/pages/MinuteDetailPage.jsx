@@ -25,6 +25,7 @@ import {
   listAccessGrants,
   fmtDur, fmtYMDHM, fmtMD,
 } from "../api.js";
+import { closePortalTab, openPortalTab, setPortalTabTitle } from "../../core/portalTabs.js";
 import { PLATFORM_PATHS, AI_SEARCH_ENABLED } from "../routes.jsx";
 import { POPUP_CLASS } from "../antdTheme.js";
 import useResource from "../useResource.js";
@@ -2020,6 +2021,21 @@ export default function MinuteDetailPage() {
   }, [codeParam]);
 
   const m = res.data?.minute;
+  // 门户多标签：详情数据到位后把标签占位标题换成真实会议主题（独立部署下是 no-op）
+  useEffect(() => {
+    const t = String(m?.title ?? "").trim();
+    if (t) setPortalTabTitle(t);
+  }, [m?.title]);
+  /**
+   * 详情「返回」：在门户里 = 关掉本 iframe 所在的那个标签（列表标签原样留着），
+   * 独立部署 = 照常跳管理库。closePortalTab 只是通知、等不到门户回话，所以本地
+   * 一并导航兜底 —— 门户认协议的话这个 iframe 马上就被销毁，看不到这次跳转；
+   * 不认（旧门户）则退化成原来的「当前页回列表」。
+   */
+  const backToLibrary = useCallback(() => {
+    closePortalTab();
+    navigate(PLATFORM_PATHS.library);
+  }, [navigate]);
   const vis = res.data?.vis ?? (m ? "meta" : "");
   const masked = vis !== "full";
   const editableKey = m?.code ?? codeParam;
@@ -2380,7 +2396,7 @@ export default function MinuteDetailPage() {
             它被标记为涉密，且你不在参会名单内。系统不会向你暴露它的标题、时间与参会人，
             因此这里与"链接失效"表现一致 —— 这正是要的效果。
           </p>
-          <Button size="small" style={{ marginTop: 12 }} onClick={() => navigate(PLATFORM_PATHS.library)}>
+          <Button size="small" style={{ marginTop: 12 }} onClick={backToLibrary}>
             <Icon name="back" />返回纪要管理库
           </Button>
         </div></div></div>
@@ -2435,7 +2451,12 @@ export default function MinuteDetailPage() {
         onSaveContent={saveContent}
         onSaveKeywords={saveKeywords}
         onSaveBackground={saveBackground}
-        onKeyword={(kw) => navigate(`${PLATFORM_PATHS.library}?${new URLSearchParams({ q: kw }).toString()}`)}
+        onKeyword={(kw) => {
+          // 门户多标签：在管理库检索 = 请门户切回（并激活）列表标签本身，本页不动；
+          // 门户没回执（旧版）或独立部署则照常本地跳
+          const href = `${PLATFORM_PATHS.library}?${new URLSearchParams({ q: kw }).toString()}`;
+          openPortalTab(href).then((acked) => { if (!acked) navigate(href); });
+        }}
       />
     ),
     trans: (
@@ -2521,7 +2542,7 @@ export default function MinuteDetailPage() {
         masked={masked}
         companyOf={companyOf}
         categoryOf={categoryOf}
-        onBack={() => navigate(PLATFORM_PATHS.library)}
+        onBack={backToLibrary}
       >
         {masked ? null : (
           isHost ? (

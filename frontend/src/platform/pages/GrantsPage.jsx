@@ -24,6 +24,7 @@ import {
 import { POPUP_CLASS } from "../antdTheme.js";
 import useResource from "../useResource.js";
 import { PLATFORM_PATHS } from "../routes.jsx";
+import { gotoMinuteTab } from "../../core/portalTabs.js";
 import { Failed, Loading } from "../components/PageState.jsx";
 import Icon from "../icons.jsx";
 import { toast } from "../toast.jsx";
@@ -475,7 +476,7 @@ export default function GrantsPage() {
                 onWithdraw={withdraw}
                 onRevoke={tab === "done" && rows.some((x) => x.grantedLevel != null) ? setRevokeRow : null}
                 onUpgrade={upgrade}
-                onOpen={(row) => navigate(PLATFORM_PATHS.minute(row.code))}
+                onOpen={(row) => gotoMinuteTab(navigate, PLATFORM_PATHS.minute(row.code), row.minuteTitle)}
               />
               {/* 服务端 total 与本页行数的差要说出口: 否则"我发起的申请 87 条"底下只有 50 行,
                   读起来像是有一笔笔申请被吞了。原型没有分页(它的 REQ 就几十条), 真库会有。 */}

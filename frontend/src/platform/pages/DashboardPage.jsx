@@ -18,6 +18,7 @@ import { useMinutes } from "../MinutesContext.jsx";
 import { getPlatformStats, listMinutes, listAccessRequests, listMyQa, fmtDur, fmtMDHM, fmtMD } from "../api.js";
 import { PLATFORM_PATHS, AI_SEARCH_ENABLED } from "../routes.jsx";
 import { IS_EMBEDDED } from "../../core/embedMode.js";
+import { gotoMinuteTab } from "../../core/portalTabs.js";
 import useResource from "../useResource.js";
 import Icon from "../icons.jsx";
 import { CompanyTag, CategoryTag } from "../components/Tags.jsx";
@@ -282,7 +283,7 @@ export default function DashboardPage() {
                 key={m.code}
                 className="mcard"
                 style={{ marginBottom: 9, padding: "11px 13px" }}
-                onClick={() => navigate(PLATFORM_PATHS.minute(m.code))}
+                onClick={() => gotoMinuteTab(navigate, PLATFORM_PATHS.minute(m.code), m.title)}
               >
                 <span className="rail" style={{ background: companyOf(m.companyKey).color }} />
                 <div style={{ flex: 1, minWidth: 0 }}>
@@ -391,7 +392,7 @@ export default function DashboardPage() {
                         key={r.id ?? `${r.code}-${r.createdAt}`}
                         row={r}
                         mine={r.applicant === me}
-                        onOpen={() => navigate(PLATFORM_PATHS.minute(r.code))}
+                        onOpen={() => gotoMinuteTab(navigate, PLATFORM_PATHS.minute(r.code), r.minuteTitle)}
                       />
                     ))}
                     {!pendRows.length && !doneRows.length ? (
@@ -439,7 +440,7 @@ export default function DashboardPage() {
                         className="qa-q"
                         style={{ cursor: "pointer" }}
                         title="跳到该篇纪要的问答记录"
-                        onClick={() => navigate(`${PLATFORM_PATHS.minute(first.code)}?tab=qa`)}
+                        onClick={() => gotoMinuteTab(navigate, `${PLATFORM_PATHS.minute(first.code)}?tab=qa`, first.title)}
                       >
                         {q.question}
                       </a>

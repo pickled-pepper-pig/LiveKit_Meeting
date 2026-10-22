@@ -35,6 +35,7 @@ import { startUpdateCheck } from "../../core/updateCheck.js";
 import { useMinutes } from "../MinutesContext.jsx";
 import { createMinute, fmtMDHM, fetchJoinTicket } from "../api.js";
 import { PLATFORM_PATHS } from "../routes.jsx";
+import { gotoMinuteTab } from "../../core/portalTabs.js";
 import { POPUP_CLASS } from "../antdTheme.js";
 import { toast } from "../toast.jsx";
 import Icon from "../icons.jsx";
@@ -532,7 +533,7 @@ export default function NewMeetingPage() {
                 className="nm-alert-link"
                 type="link"
                 size="small"
-                onClick={() => navigate(PLATFORM_PATHS.minute(ended.code))}
+                onClick={() => gotoMinuteTab(navigate, PLATFORM_PATHS.minute(ended.code))}
               >
                 查看该场纪要
               </Button>
