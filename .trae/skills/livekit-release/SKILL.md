@@ -111,8 +111,9 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 | v2.20.1 | PATCH | 入会后自动检测麦克风是否真的在采集并逐级自救；播放轴零点恒取会议开始（两态不再换尺） | ✓ |
 | v2.21.0 | MINOR | 主持人离会即自动散会 + 散会后一律拒绝再入（散会锁，新增 `/api/internal/participant-left` 与 `TOKEN_SERVICE_HTTP`）；「回到会议」横幅挂出前先探会况 | ✓ |
 | v2.21.1 | PATCH | 主持人结束会议回到创建页后「回到会议」横幅不再残留（`/api/room-status` 与 `aloneInRoom` 只数人，剔掉 kind=EGRESS 的录制合成器；横幅的记忆改在 effect 里读，不再抢在旧页 cleanup 之前）；纪要管理库「出席人员」hover 名单样式全部失效（portal 弹层的选择器写成了后代式）；站内通知文案统一改说「消息中心」 | ✓ |
+| v2.22.0 | MINOR | 问答取材与口径全面改说真话（单块压缩失败不再拖垮整问、按剩余墙钟反推块数、缺口如实声明且「看过的+明说没看的=全场」、跨纪要「观点总结某人」改取**最近**而非最早、发言人过滤收敛为单一定义且署名不再拿声纹簇冒充人名）；会中「更多」下拉退役（邀请他人提到顶栏，「结束全员会议」连同二次确认一起撤——v2.21.0 起主持人离会即自动散会，那条按钮已冗余；全屏只剩 F 键、快捷键说明弹窗删除，均经用户确认有意为之）；「双模型转写 · paraformer/SenseVoice 热切换」写死在每篇上而实测全库 2814 条只有一种模型、15 场无一切换，改为按段级 `AsrModel` 统计 | ✓（`feat` + `fix`；MINOR 的判据是**可见入口/行为退役**，与 v2.11.0「旧入会卡片退役」同一把尺） |
 
-> **最新已发布 = v2.21.1（2026-10-21）**，下次从它往后推。
+> **最新已发布 = v2.22.0（2026-10-22）**，下次从它往后推。
 >
 > v2.12~v2.21 这一段是 2026-10-21 用 `git log <前一 tag>..<tag>` 逐段**反推补录**的 —— 这张表当时
 > 停在 v2.11.0，于是照着表推的人会把基线当成 v2.18.0，而实际最新 tag 已经是 v2.19.0（那一版是
@@ -192,6 +193,15 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
    > 1. **本机是 arm64，`.86` 是 x86_64。** 构建必须
    >    `DOCKER_DEFAULT_PLATFORM=linux/amd64 docker compose build <服务>`；
    >    默认构建出的 arm64 镜像 load 上去会 `exec format error`。
+   >    ⚠ **只设这个变量还不够 —— 2026-10-22 实测**：`infra/app/.env` 的 `NODE_BASE` 若指向
+   >    某个本机只缓存了 **arm64** 变体的 tag（当时是 `docker.1ms.run/library/node:22-alpine`），
+   >    buildkit 会去镜像站补拉 amd64 的那份，而镜像站慢到 90 秒只挪 1MB（56MB 那层），
+   >    看着像卡死；此时若有人不带 `DOCKER_DEFAULT_PLATFORM` 手搓过一次 build，本机
+   >    `plain-frontend:local` 就被换成 arm64 且**没有任何报错**。
+   >    两个动作缺一不可：① 构建前 `docker image inspect <NODE_BASE 那个 tag> -f '{{.Architecture}}'`
+   >    认一眼本机缓存的是不是 amd64（本机 `node:22-alpine` 与 `docker.m.daocloud.io/library/node:22-alpine`
+   >    是同一个 amd64 镜像，可直接 `NODE_BASE=node:22-alpine` 覆盖走本地缓存、零网络）；
+   >    ② 构建后对**每个**镜像再查一次 `.Architecture` 再 save —— 顺序反了就是把 arm64 推上去。
    > 2. **同 tag 换镜像，`up -d` 不会重建容器。** 镜像内容变了但 tag 还是 `:local`
    >    → compose 认为无需变动 → 容器里跑的仍是旧代码，且一切"健康"。
    >    **发布必须写 `docker compose up -d --force-recreate <服务>`。**
