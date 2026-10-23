@@ -1070,6 +1070,29 @@ const MINUTE_VIS_VALUES = Object.freeze(["normal", "open", "restricted"]);
 const ANON_PARTICIPANT_RE = /^(user-\d+|guest[-\w.]*|anon[-\w.]*|\d+)$/i;
 const isAnonymousName = (v) => ANON_PARTICIPANT_RE.test(String(v ?? "").trim());
 
+/**
+ * 入会合并时"这个采集端该以什么名字进名单"。
+ *
+ * 默认沿用旧口径(显示名优先, 退回采集端标识), 但加了一道**折叠**: 两个候选里若有一个
+ * 已经在名单上, 就选它 —— 同一个人不该因为采集端自报了个更短的显示名而多出第二行。
+ *
+ * 为什么必须折叠: 名单是权限判定的基准集合, 而工号缺席时 personMatch 按姓名判(见上);
+ * 多出来的一行不是无害的重复 —— 它让"出席(N)"读数虚高, 而 scripts/backfill-employee-ids.mjs
+ * 对着一行假名字永远回填不上工号(该列缺席又反向把权限判定压在姓名上)。
+ * 实测 2026-10-22 会议 170(SL-20261022-9da44e81): MeetingParticipant 只有 1 行
+ * {Participant:'过申', DisplayName:'过'}, 门单已有手填 '过申'(host, 工号 SL101234),
+ * 合并却按 DisplayName 新增了 '过' 一行 -> 一个人被数成两个人(用户报的现象是"另一路没转写")。
+ *
+ * @param {{displayName?:string|null, participant?:string|null, rosterNames?:Iterable<string>}} p
+ * @returns {string|null} 要写进名单的姓名; null = 两个候选都不是人名(匿名采集端), 不进名单
+ */
+export function pickAttendeeName({ displayName, participant, rosterNames } = {}) {
+  const cands = [clip(displayName, 128), clip(participant, 128)].filter((v) => v && !isAnonymousName(v));
+  if (!cands.length) return null;
+  const roster = rosterNames instanceof Set ? rosterNames : new Set(rosterNames ?? []);
+  return cands.find((v) => roster.has(v)) ?? cands[0];
+}
+
 // 剥 HTML 标签后按关键词截一段上下文。两步都是必须的:
 //   * 先 replace 标签再截断: 直接对 HTML 定长切会切出 `<span class="hl` 这种半截标签,
 //     喂给模型是噪音, 拼回页面则直接打断 DOM(摘要卡片显示成乱码即此)。
@@ -3927,7 +3950,11 @@ export class SqlServerTranscriptStore {
    *
    * 刻意**跳过匿名值**(user-827 / guest-xxx / 纯数字): 那是采集端标识不是人名, 进了名单
    * 就等于把一个匿名设备登记成参会人并授予正文阅读权。宁可名单少一人, 不能多一个假人。
-   * @returns {Promise<{ok,code,added,skipped}|{error,httpStatus}|null>}
+   *
+   * 另一个方向也一样要紧: 采集端自报的显示名与名单上已有的姓名不一致时, 优先折回既有行
+   * (见 pickAttendeeName) —— 同一个人记两行同样是"名单错了", 而且它会虚增"出席(N)"。
+   * 折叠的条数随结果一并回传(`folded`), 不静默。
+   * @returns {Promise<{ok,code,added,folded,skipped,merged}|{error,httpStatus}|null>}
    */
   async mergeMinuteAttendeesFromParticipants(code) {
     const { keyS, keyN } = minuteKeyParams(code);
@@ -3954,15 +3981,25 @@ export class SqlServerTranscriptStore {
             FROM dbo.${this._tbl('MeetingParticipant')} p
             WHERE p.MeetingId = (SELECT mn.MeetingId FROM dbo.${this._tbl('Minute')} mn WHERE mn.Id = @mid)
             ORDER BY p.Id;`);
+      // 名单上已有的姓名: 用来把"同一个采集端的不同写法"折回既有行, 见 pickAttendeeName
+      const as = await pool
+        .request()
+        .input("mid2", sql.BigInt, Number(minute.Id))
+        .query(`SELECT Name FROM dbo.${this._tbl('MinuteAttendee')} WHERE MinuteId = @mid2`);
+      const rosterNames = new Set(as.recordset.map((r) => String(r.Name ?? "").trim()).filter(Boolean));
       // 显示名优先, 退回采集端标识; 同名多次入会只留一条(@in 的 Name 是主键, 天然去重)
       const byName = new Map();
       let skipped = 0;
+      let folded = 0;
       for (const p of ps.recordset) {
-        const name = clip(p.DisplayName, 128) ?? clip(p.Participant, 128);
-        if (!name || isAnonymousName(name)) {
+        const dn = clip(p.DisplayName, 128);
+        const name = pickAttendeeName({ displayName: p.DisplayName, participant: p.Participant, rosterNames });
+        if (!name) {
           skipped += 1;
           continue;
         }
+        // 显示名本来会用上, 却因为名单里已有另一个写法而折过去: 这就是"同一个人差点多一行"
+        if (dn && name !== dn) folded += 1;
         if (!byName.has(name)) byName.set(name, clip(p.Participant, 64));
       }
       const list = Array.from(byName, ([name, userId]) => ({
@@ -3974,7 +4011,12 @@ export class SqlServerTranscriptStore {
         source: "joined",
       }));
       const added = await this._upsertAttendees(pool, Number(minute.Id), list, { curated: false });
-      return { ok: true, code: minute.Code, added, skipped, merged: list.length };
+      if (folded) {
+        // 折叠不报错, 但必须留痕: 它改的是"谁在场"这个事实的记法, 静默做掉就等于宣称
+        // 名单本来就对(实测的 过/过申 那一次正是无声发生的, 直到有人对着"出席(2)"发问)
+        console.log(`[attendee-merge] ${minute.Code} 折叠 ${folded} 条重名采集端(显示名与名单已有姓名不同, 未新增行)`);
+      }
+      return { ok: true, code: minute.Code, added, folded, skipped, merged: list.length };
     }, null);
   }
 
