@@ -152,6 +152,18 @@
 .plf .detail-page .tr-i.on .tr-nm { color: var(--pri); }
 .plf .detail-page .tr-i.on .tr-t { font-weight: 600; }
 .plf .detail-page .tr-i.on .tr-x { color: #16203a; }
+/* 段内已播部分(见 MinuteDetailPage 的 spokenFrac)。
+ * 一段只有 StartMs/EndMs 两个时间戳, 中间说到哪个字是**按时间比例估**出来的, 所以这一档
+ * 底色只做到"比整段高亮更细一点", 刻意不做得像逐字跟读(karaoke)那样确凿 —— 精度上限就在
+ * 段边界上, 画得越精确越是撒谎。工具条与行 title 都写明了是估算。
+ * box-decoration-break: clone 让跨行的底色在每行都带圆角, 否则折行处会连成一条硬边。 */
+.plf .detail-page .tr-said {
+  background: rgba(42, 107, 255, .2);
+  border-radius: 2px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  padding: 0 1px;
+}
 /* 三根竖条: 用 scaleY 而不是改 height(那会每帧重排), transform-origin 在底才像电平表。
    暂停时冻住而不是拆掉 —— 拆了会让人以为"标记没了 = 播完了?" */
 .plf .detail-page .tr-eq {

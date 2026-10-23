@@ -936,21 +936,22 @@ function SideCards({ m, companyOf, speakerN, qaMine, audio, audioSec }) {
             {/* 时长与起止: 页头那两个 pill 撤掉后(见 HeadCard), 这里就是全场唯一的出口 ——
                 必须给到秒并与播放器同一口径, 免得"轴走到 5:29 而这里说会议只有 5 分钟"这种
                 两头不认账的读数。
-                两行显示: 时长说人话("9 分 04 秒"), 起止单独一行带日期("2026-10-16 09:10 开始
-                → 09:15 结束", 跨天才给结束补 MM-DD)—— 原先"9:04 09:10–09:15"挤一行,
-                既像钟表又像时长, 用户要求"内容具体点"(2026-10)。 */}
+                一排显示(2026-10-22 用户要求): "5 分 02 秒 · 2026-10-22 10:14 开始 → 10:19 结束"。
+                曾经为了"内容具体点"拆成两行(时长一行、带日期的起止一行), 但侧栏这个格子本来就宽,
+                两行读起来像两个不相干的字段。改回自然行内流, 靠 .fld .v 的 break-word 在窄屏自行
+                折行 —— 不锁死 nowrap, 那会把结束时间截掉。跨天时结束仍补 MM-DD。 */}
             <div className="fld full">
               <div className="k">会议时长</div>
               <div className="v">
                 {spanSec > 0 ? (
-                  <div title="与播放器时间轴同一口径（起止墙钟 / 台账分钟数 / 末句转写取最大）">
-                    <div style={{ fontVariantNumeric: "tabular-nums" }}>{durCn(spanSec)}</div>
+                  <div title="与播放器时间轴同一口径（起止墙钟 / 台账分钟数 / 末句转写取最大）" style={{ fontVariantNumeric: "tabular-nums" }}>
+                    {durCn(spanSec)}
                     {Number.isFinite(startMs) ? (
-                      <div className="muted" style={{ fontSize: 11.5, marginTop: 1, fontVariantNumeric: "tabular-nums" }}>
-                        {fmtYMDHM(m.startedAt)} 开始 → {Number.isFinite(endMs)
+                      <span className="muted" style={{ fontSize: 11.5 }}>
+                        {` · ${fmtYMDHM(m.startedAt)} 开始 → ${Number.isFinite(endMs)
                           ? `${fmtMD(m.endedAt) === fmtMD(m.startedAt) ? "" : `${fmtMD(m.endedAt)} `}${hhmm(endMs)} 结束`
-                          : "进行中"}
-                      </div>
+                          : "进行中"}`}
+                      </span>
                     ) : null}
                   </div>
                 ) : "—"}
@@ -1091,6 +1092,22 @@ function asrModelNote(segs) {
   };
 }
 
+/**
+ * 当前段"说到第几个字"的比例(0..1)，-1 表示给不出(缺 endMs、时长为 0、播放位置未知)。
+ *
+ * 为什么只能给比例：库里一段只有一个 StartMs/EndMs（服务端 VAD 切出来的整段，实测
+ * 6~15 秒、六七十字），没有词级/句级时间戳，前端无从知道"两层"这个词落在第几秒。
+ * 于是按"匀速说话"估算：已播时长 / 段时长 → 换算到字数。段内语速确有起伏（举例子、
+ * 停顿、被打断都会让实际进度落后于比例），所以这是**估算**，凡显示它的地方都要
+ * 在 tooltip 里这么说 —— 冒充逐字对齐就是把 10 秒的粒度谎报成 1 秒。
+ */
+function spokenFrac(seg, originMs, sec) {
+  const t0 = wallOffsetSec(Number(seg.startMs), originMs);
+  const t1 = wallOffsetSec(Number(seg.endMs), originMs);
+  if (!Number.isFinite(t0) || !Number.isFinite(t1) || t1 <= t0 || !Number.isFinite(sec)) return -1;
+  return Math.min(1, Math.max(0, (sec - t0) / (t1 - t0)));
+}
+
 function TranscriptTab({ tr, meetingId, minute, spans, axisOriginMs, playT, playing, onJump, canPlay, audioPending }) {
   const [limit, setLimit] = useState(TRANSCRIPT_CHUNK);
   // 自动跟随默认开; 用户往上翻着看时会被"下一句"拽回底部, 所以任何一次用户手动滚动就把它关掉。
@@ -1204,8 +1221,16 @@ function TranscriptTab({ tr, meetingId, minute, spans, axisOriginMs, playT, play
             <Icon name="arrow" />跟随播放
           </span>
         ) : null}
-        <span className="muted" style={{ fontSize: "11.8px" }}>
-          {canPlay ? "点击任意一句跳到录音对应位置" : audioPending ? "录音处理中，暂不可回听" : "本会议无混音录音，逐句不可回听"}
+        <span
+          className="muted"
+          style={{ fontSize: "11.8px" }}
+          title={canPlay
+            ? "转写的时间戳只到「段」这一段粒度（服务端按停顿切出的整段，通常几秒到十几秒），没有逐句/逐字时间戳。所以高亮定位到整段，段内深色是按已播时间比例估算的进度，不是逐字对齐。"
+            : undefined}
+        >
+          {canPlay
+            ? "点击整段跳到录音位置 · 段内深色为估算进度"
+            : audioPending ? "录音处理中，暂不可回听" : "本会议无混音录音，逐句不可回听"}
         </span>
         <Button
           type="link"
@@ -1220,12 +1245,22 @@ function TranscriptTab({ tr, meetingId, minute, spans, axisOriginMs, playT, play
           const who = speakerOf(s);
           const wallMs = Number(s.startMs);
           const wall = `墙上时刻 ${Number.isFinite(wallMs) ? hhmm(wallMs) : "未知"}`;
+          const isActive = i === activeIdx;
+          const text = String(s.text ?? "").replace(/[【】]/g, "");
+          // 行内进度只在"就是这一行正在播"时算，其余行不给底色（否则满屏深浅不一，
+          // 反而读不出"现在该看哪句"）
+          const frac = isActive && canPlay ? spokenFrac(s, origin, playT) : -1;
+          const cut = frac >= 0 ? Math.round(frac * text.length) : -1;
           return (
             <div
               key={s.id ?? `${i}-${s.startMs}`}
               ref={i === activeShown ? activeRef : null}
-              className={`tr-i${canPlay ? "" : " no-jump"}${i === activeIdx ? " on" : ""}`}
-              title={canPlay ? `跳到录音对应位置 · ${wall}` : `${wall} · 无可回听录音`}
+              className={`tr-i${canPlay ? "" : " no-jump"}${isActive ? " on" : ""}`}
+              title={
+                canPlay
+                  ? `跳到录音对应位置 · ${wall}${isActive && cut >= 0 ? " · 行内深色为已播部分（按时间比例估算，非逐字对齐）" : ""}`
+                  : `${wall} · 无可回听录音`
+              }
               onClick={canPlay ? () => { setFollow(true); onJump(s); } : undefined}
             >
               <span className="tr-t">{Number.isFinite(wallMs) ? clockOf(wallMs - origin) : "—"}</span>
@@ -1236,13 +1271,16 @@ function TranscriptTab({ tr, meetingId, minute, spans, axisOriginMs, playT, play
                   {/* 三根竖条 = 这一句正在播。它放在发言人那一列(名字长短都会换行留不住位置),
                       暂停时靠 animation-play-state 冻在原样而不是删掉 —— 删了会让人以为
                       "当前句的标记没了=是不是播完了"。 */}
-                  {i === activeIdx && canPlay ? (
+                  {isActive && canPlay ? (
                     <i className={`tr-eq${playing ? " go" : ""}`} aria-hidden>
                       <i /><i /><i />
                     </i>
                   ) : null}
                 </div>
-                <div className="tr-x">{String(s.text ?? "").replace(/[【】]/g, "")}</div>
+                <div className="tr-x">
+                  {cut > 0 ? <span className="tr-said">{text.slice(0, cut)}</span> : null}
+                  {cut >= 0 ? text.slice(cut) : text}
+                </div>
               </div>
             </div>
           );
