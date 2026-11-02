@@ -16,6 +16,15 @@ import { randomBytes } from "node:crypto";
 // DB_ENABLED 一开一关就会看到两套不同的去重结果。
 import { normAiItems, normAiKey } from "./transcriptStore.js";
 
+/**
+ * 墙钟毫秒 -> SQL Server 可直接 CAST 成 DATETIME2(3) 的 UTC 朴素串("YYYY-MM-DD HH:mm:ss.SSS")。
+ * 与 SYSUTCDATETIME() 同口径(都是 UTC 分量), 但不经过驱动的时区序列化。
+ * 用途见 _newMeetingShell 里对 StartedAt 的说明。
+ */
+function utcNaive(ms) {
+  return new Date(ms).toISOString().slice(0, 23).replace("T", " ");
+}
+
 // 会议"刷新窗": 同名房间的链路A 连接在此时间内重新入会视为同一场会议的延续
 // (只兜快速刷新页面 / 网络抖动/断线秒级重连 —— 这本来就是"宽限"这个词的语义);
 // 超过刷新窗再进同名房间 = 开新的一场, 上一场的录音/转写/问答不再混入本次会议。
@@ -1441,11 +1450,18 @@ export class SqlServerTranscriptStore {
         }
       }
     }
+    // StartedAt 显式写**本机墙钟**而不是吃建表默认的 SYSUTCDATETIME():
+    // 这一列是前端播放轴的零点(buildPlaybackAxis 的 originMs), 而轴上另外两样东西
+    // 都在本机时钟口径上 —— 转写的 StartMs/EndMs 是本进程 Date.now() 锚出来的,
+    // 录音文件的第 0 秒是 egress worker 在本机落盘的时刻。三者同源后, 宿主机与
+    // 数据库服务器即便时钟不一致, 音文也仍然锁在一起(否则 2026-11-02 那种
+    // 漂移 10.9s 的现网会把"跟随播放"整体错位, 并把录音开头削掉同样几秒)。
     const ins = await pool
       .request()
       .input("room", sql.NVarChar, room)
       .input("servedBy", sql.NVarChar(64), this.servedBy)
-      .query(`INSERT INTO dbo.${this._tbl('Meeting')} (RoomName, Status, ServedBy) OUTPUT inserted.Id VALUES (@room, N'active', @servedBy);`);
+      .input("startedUtc", sql.NVarChar, utcNaive(Date.now()))
+      .query(`INSERT INTO dbo.${this._tbl('Meeting')} (RoomName, Status, ServedBy, StartedAt) OUTPUT inserted.Id VALUES (@room, N'active', @servedBy, CAST(@startedUtc AS DATETIME2(3)));`);
     const id = Number(ins.recordset[0].Id);
     // #dbg 空壳排查: 任何新建场次都留一条, 与 _meetingForJoin 的 decision 日志配对定位来源
     console.log(`[dbg-meeting] INSERT meeting id=${id} room=${room} at=${new Date().toISOString()}`);
