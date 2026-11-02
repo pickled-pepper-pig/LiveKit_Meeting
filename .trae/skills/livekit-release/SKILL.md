@@ -118,7 +118,20 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 
 | v2.24.0 | MINOR | 入会默认不开摄像头（`lm_join_cam` 口径由"只有显式关过才是关"翻成"只有显式开过才是开"，没显式开过就不申请视频设备）；新增自拍视图开关（`lm_self_view`，默认关 —— 自己那格不再渲染本地摄像头，避免镜头拍到正在显示本页的外接屏绕成无限镜像）；大画面里摄像头轨道改 `object-fit: cover` 铺满舞台（共享仍 `contain`，修"外接 21:9 屏时画面缩成中间一小块"） | ✓（`feat`×2 + `fix`×1；MINOR 的判据是**默认行为规则变了** + 新增配置项，不是 UI 打磨） |
 
-> **最新已发布 = v2.24.0（2026-11-02）**，下次从它往后推。
+| v2.24.1 | PATCH | 录音 `StartedAt` 改显式写**宿主机墙钟**（原来吃建表默认 `SYSUTCDATETIME()`，把这一列写到数据库服务器时钟上，而它要对齐的 mp3 第 0 秒与转写 `StartMs/EndMs` 都在本机的 `Date.now()` 口径上） | ✓ |
+
+| v2.24.2 | PATCH | 场次 `Meeting.StartedAt` 同样改显式写本机墙钟 —— 它是前端播放轴的零点（`buildPlaybackAxis` 的 `originMs`），v2.24.1 只搬了录音轴，两钟一旦再失步，轴零点会算出 `rawFrom<0` 从而**把录音开头削掉同样几秒**。转写时间戳 / 文件第 0 秒 / 轴零点三者必须同源 | ✓ |
+
+> ⚠ **v2.24.1/2 的由来 —— 排查"音文对不上"时先想到有两把钟。** 现网症状：播放头 2:27、听到的却是标注 2:03 那句话（会议 172，差约 24s）。
+> 根因**不是** ASR 也不是播放换算，而是 **`.86` 宿主机的钟比数据库慢 10.7s**：`NTP enabled: no` + VMware Tools timesync 被禁，
+> 开机 19 天自由漂移 ≈6.6ppm。转写/录音用宿主机钟，`Meeting/Recording.CreatedAt·StartedAt` 用 `SYSUTCDATETIME()`，两套口径一错层，
+> "跟随播放"就整体平移。取证办法（都可复用）：① 查库里 `CreatedAt − 段尾 EndMs` 是否**恒定**（恒定 = 错钟，不是抖动；该差值与 ASR 延迟无关，
+> 因为 CreatedAt 也走库钟）；② 把 egress 的 mp3 解成 50ms RMS 包络（阈值取固定 −45dB，别用分位数——全零帧会把阈值打到 −180dB），
+> 对标注做**整体平移求 IoU**，最优平移量就是错位的秒数，不需要逐句 VAD 对齐；③ 三方对表 `mac ↔ .86 ↔ SQL`。
+> 处置：`hwclock --hctosys` 步进 + `vmware-toolbox-cmd timesync enable`，再按上两版把三条轴收到同一把钟。
+> 顺带纠正一处历史结论：v2.23.1 提交里那个"5.64s/小时、1567ppm 线性提前"的拟合，**量的是这两把钟的相对漂移**，不是真的丢样。
+
+> **最新已发布 = v2.24.2（2026-11-02）**，下次从它往后推。
 >
 > ⚠ **v2.24.0 是纯前端发版，`.86` 上没有走"rsync dist + up -d"** —— plain-frontend 镜像里
 > `dist` 是 `COPY --from=web-build` 烧进去的，compose **没有给它挂任何 volume**（`docker inspect -f
