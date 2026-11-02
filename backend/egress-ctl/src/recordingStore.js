@@ -8,6 +8,14 @@
 //   有它才能把"某场会议"与其录音精确关联; 早期行为 NULL, 由前端按 room 兜底匹配。
 import sql from "mssql";
 
+/**
+ * 墙钟毫秒 -> SQL Server 可直接 CAST 成 DATETIME2(3) 的 UTC 朴素串("YYYY-MM-DD HH:mm:ss.SSS")。
+ * 与 SYSUTCDATETIME() 同口径(都是 UTC 分量), 但不经过驱动的时区序列化。见 create() 的说明。
+ */
+function utcNaive(ms) {
+  return new Date(ms).toISOString().slice(0, 23).replace("T", " ");
+}
+
 // 幂等建表 DDL(无 GO; tedious 不支持 GO, 每个元素作为一个 batch 执行)。
 // pfx = 表名前缀(服务器为 "Meet_", 本地为空字符串): 表名 = dbo.<前缀>base。
 // 约束名/索引名(PK_/DF_/IX_...)保持裸名不变 —— 它们是 schema/表级作用域,
@@ -146,7 +154,22 @@ export class RecordingStore {
     };
   }
 
-  /** 创建录制记录(发起 egress 成功后调用) */
+  /**
+   * 创建录制记录(发起 egress 成功后调用)
+   *
+   * StartedAt **必须显式传宿主机墙钟**, 不能吃建表默认的 SYSUTCDATETIME():
+   * 那会把这一列写到**数据库服务器时钟**口径上, 而它下游要对齐的两样东西都在
+   * 本机的时钟口径上 —— ① mp3 文件的第 0 秒(egress worker 在本机落盘)
+   * ② 转写的 StartMs/EndMs(audio-gateway 在本机 Date.now())。
+   * 两套钟一旦不同步, 纪要页的"跟随播放"就整体错位: 实测 .86 未开对时、开机 19 天
+   * 自由漂移 10.9s(≈6.6ppm), 于是库里"落库 CreatedAt − 段尾 EndMs"恒为 ~11s,
+   * 用户看到的是"播放头 2:27 却还在听 2:03 那句话"(2026-11-02 会议 172, 取 egress
+   * 录音做语音包络拟合: 标注右移 9~13s 才与声音吻合)。
+   * 同钟之后, 就算宿主机时间整体偏一天, 音频与文字也仍然锁在一起 —— 偏的只是读数。
+   *
+   * 串用 CAST 而不是 sql.DateTime: tedious 发 DateTime 参数按**本地**分量序列化、
+   * 读 datetime2 按 UTC 解析, 一旦某台容器 TZ 不是 UTC 就会写出偏移 8 小时的行。
+   */
   async create({ room, meetingId, egressId, filePath, title, operator }) {
     const pool = await this._getPool();
     const r = await pool
@@ -157,8 +180,9 @@ export class RecordingStore {
       .input("filePath", sql.NVarChar, filePath)
       .input("title", sql.NVarChar, title ?? null)
       .input("operator", sql.NVarChar, operator ?? null)
-      .query(`INSERT INTO dbo.${this._tbl('Recording')} (RoomName, MeetingId, EgressId, FilePath, Title, Operator, Status, UpdatedAt)
-              OUTPUT inserted.Id VALUES (@room, @meetingId, @egressId, @filePath, @title, @operator, N'recording', SYSUTCDATETIME());`);
+      .input("startedUtc", sql.NVarChar, utcNaive(Date.now()))
+      .query(`INSERT INTO dbo.${this._tbl('Recording')} (RoomName, MeetingId, EgressId, FilePath, Title, Operator, Status, StartedAt, UpdatedAt)
+              OUTPUT inserted.Id VALUES (@room, @meetingId, @egressId, @filePath, @title, @operator, N'recording', CAST(@startedUtc AS DATETIME2(3)), SYSUTCDATETIME());`);
     return Number(r.recordset[0].Id);
   }
 
