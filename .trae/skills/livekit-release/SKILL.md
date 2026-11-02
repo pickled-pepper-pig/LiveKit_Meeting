@@ -131,7 +131,21 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 > 处置：`hwclock --hctosys` 步进 + `vmware-toolbox-cmd timesync enable`，再按上两版把三条轴收到同一把钟。
 > 顺带纠正一处历史结论：v2.23.1 提交里那个"5.64s/小时、1567ppm 线性提前"的拟合，**量的是这两把钟的相对漂移**，不是真的丢样。
 
-> **最新已发布 = v2.24.2（2026-11-02）**，下次从它往后推。
+| v2.24.3 | PATCH | 收尾时刻 `EndedAt` 跟上 `StartedAt` 的口径（`endMeeting`/`startNewMeeting(force)`/`finalize`/`forceTerminate` 四处）—— v2.24.1/2 只搬了开始时刻，而 `endedAt − startedAt` 正是"会议时长"与播放轴总长的算法，两列分属两把钟时**时钟差会被算进时长**（10.9s 漂移下一场 3 分钟的会显示成 3 分 11 秒）。`UpdatedAt` 是纯审计列不参与相减，留库钟；`endMeetingById` 与启动对账写的是"最后活动时间"（取段 `CreatedAt`），语义本就不是收尾动作时刻，刻意不动 | ✓（`fix`，且是补 v2.24.1/2 自己的漏，PATCH 无疑） |
+
+> ⚠ **改"某一列的时钟口径"必须把与它相减的那一列一起改。** v2.24.1/2 连着发两版都只动了 `StartedAt`，
+> 直到 v2.24.3 才补上 `EndedAt` —— 单看每版都自洽，合起来却把时长读数的口径改坏了。落这类改动前先把
+> "**哪几处会拿这两列做差**"列出来（本次是 `meetingSpanSec` 与 `recWindowMs`），成对改完再发。
+>
+> 验证这类改动的手法（比"跑一遍看对不对"有区分度）：**把 `Date.now()` 伪装成比真实墙钟早 7 秒**，
+> 走真实代码路径建行 + 收尾，再读回两列。同钟则 `endedAt − startedAt` 只剩真实耗时、`库钟 − startedAt ≈ 7s`；
+> 仍吃库钟的那一列会直接把 7s 显在时长里。两把钟已校准的现网**不加这个偏移根本分不出谁是谁** ——
+> 只在同步着的钟上跑一遍，改前改后都是"看起来对"。
+> 两个坑：① 探针脚本必须放在**被 import 那个服务自己的目录下**，跨服务 import 会让 tedious 拿到另一份
+> `mssql` 的 Type 实例，报 `parameter.type.validate is not a function`；② 容器内 `/tmp/probe.mjs` 里
+> `import("mssql")` 解析不到包（ESM 按文件位置找），得放进 `/app/backend/<svc>/` 下再跑，用完 `rm`。
+
+> **最新已发布 = v2.24.3（2026-11-02）**，下次从它往后推。
 >
 > ⚠ **v2.24.0 是纯前端发版，`.86` 上没有走"rsync dist + up -d"** —— plain-frontend 镜像里
 > `dist` 是 `COPY --from=web-build` 烧进去的，compose **没有给它挂任何 volume**（`docker inspect -f
