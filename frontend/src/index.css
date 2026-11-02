@@ -593,6 +593,13 @@ input:focus { border-color: var(--accent); }
   object-fit: contain;
   background: transparent;
 }
+/* 摄像头画面铺满舞台: 用 cover 裁掉超出的部分。
+   共享(.screen)仍走上面的 contain —— 整屏内容一页都不能少, 裁了就等于看不见别人的 PPT。
+   摄像头的画幅却经常不等于舞台(外接屏时舞台可能拉到 21:9、手机当摄像头时又是竖幅),
+   contain 的观感就是「中间一小块 + 两侧大空边」, 正是反馈里那张"缩成卡片"的大画面。
+   注意竖幅摄像头会被上下裁掉较多, 这是"铺满"的必然代价; 觉得裁得狠就换横画幅的设备。 */
+.spot-wrap.cam-fill .spot-fg { object-fit: cover; }
+
 .spot-avatar {
   position: absolute;
   top: var(--spot-top, 0px); right: var(--spot-right, 0px);
