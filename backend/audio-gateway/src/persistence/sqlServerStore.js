@@ -1649,14 +1649,21 @@ export class SqlServerTranscriptStore {
     }, undefined);
   }
 
-  /** 会议结束(房间内无活跃链路A 连接时); 只结束该房间的场次 */
+  /**
+   * 会议结束(房间内无活跃链路A 连接时); 只结束该房间的场次。
+   *
+   * EndedAt 与 StartedAt 成对相减就是前端侧栏那个"会议时长", 也是播放轴总长的候选
+   * 之一(meetingSpanSec 三来源取最大) —— 两者必须同一把钟, 否则宿主钟与库钟之差会
+   * 被算进时长。StartedAt 见 _insertMeeting, 同口径取本机墙钟。
+   */
   async endMeeting(room) {
     return this._run(async (pool) => {
       await pool
         .request()
         .input("room", sql.NVarChar, room)
+        .input("endedUtc", sql.NVarChar, utcNaive(Date.now()))
         .query(`
-          UPDATE dbo.${this._tbl('Meeting')} SET Status = N'ended', EndedAt = SYSUTCDATETIME()
+          UPDATE dbo.${this._tbl('Meeting')} SET Status = N'ended', EndedAt = CAST(@endedUtc AS DATETIME2(3))
           WHERE RoomName = @room AND Status = N'active';`);
     }, undefined);
   }
@@ -1687,8 +1694,9 @@ export class SqlServerTranscriptStore {
       await pool
         .request()
         .input("room", sql.NVarChar, room)
+        .input("endedUtc", sql.NVarChar, utcNaive(Date.now()))
         .query(`
-          UPDATE dbo.${this._tbl('Meeting')} SET Status = N'ended', EndedAt = SYSUTCDATETIME()
+          UPDATE dbo.${this._tbl('Meeting')} SET Status = N'ended', EndedAt = CAST(@endedUtc AS DATETIME2(3))
           WHERE RoomName = @room AND Status = N'active';`);
       // force 必须真开新行(adoptShell=false): token-service 按 openedNew=true 才清
       // meta.ended/host 并重置 sessionStart —— 收编会让 openedNew=false, meta.ended
@@ -1740,7 +1748,14 @@ export class SqlServerTranscriptStore {
     }, []);
   }
 
-  /** 结束指定场次(运行期对账用; EndedAt 取最后活动时间, 与启动对账同口径) */
+  /**
+   * 结束指定场次(运行期对账 sweep 用): 收尾"没人正常散会"的那一场。
+   *
+   * 与 endMeeting 不同: EndedAt 这里取的是**最后活动时间**(该场最后一条转写的落库时刻,
+   * 无转写则回落到开始时刻), 而不是收尾动作发生的墙钟 —— 语义要的是"会到什么时候为止"。
+   * 因此它与 StartedAt(本机墙钟)不同源, 时长读数里会带进宿主机与库两钟之差(现网校准后
+   * 约 0.5s)。这条只是兜底路径上的近似, 刻意不为此把 bigint epoch-ms 换算进 T-SQL。
+   */
   async endMeetingById(id) {
     return this._run(async (pool) => {
       const r = await pool

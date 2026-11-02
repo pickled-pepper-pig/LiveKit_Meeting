@@ -195,7 +195,13 @@ export class RecordingStore {
       .query(`UPDATE dbo.${this._tbl('Recording')} SET Status = N'stopping', UpdatedAt = SYSUTCDATETIME() WHERE EgressId = @egressId AND Status = N'recording';`);
   }
 
-  /** egress_ended 收尾: 写文件路径/大小/时长/终态 */
+  /**
+   * egress_ended 收尾: 写文件路径/大小/时长/终态
+   *
+   * EndedAt 与 StartedAt 成对相减(前端 recWindowMs 用它推该段在播放轴上的末尾),
+   * 所以它必须和 StartedAt 同一把钟 —— 否则"时钟差"会被算进时长。
+   * 只改**本进程显式收尾**的这两处; UpdatedAt 是审计列, 不参与相减, 留库钟。
+   */
   async finalize(egressId, { status, filePath, fileSize, durationMs, error }) {
     const pool = await this._getPool();
     await pool
@@ -206,6 +212,7 @@ export class RecordingStore {
       .input("fileSize", sql.BigInt, fileSize ?? null)
       .input("durationMs", sql.BigInt, durationMs ?? null)
       .input("error", sql.NVarChar, error ? String(error).slice(0, 1000) : null)
+      .input("endedUtc", sql.NVarChar, utcNaive(Date.now()))
       .query(`
         UPDATE dbo.${this._tbl('Recording')}
         SET Status = @status,
@@ -213,14 +220,14 @@ export class RecordingStore {
             FileSize = @fileSize,
             DurationMs = @durationMs,
             Error = @error,
-            EndedAt = SYSUTCDATETIME(),
+            EndedAt = CAST(@endedUtc AS DATETIME2(3)),
             UpdatedAt = SYSUTCDATETIME()
         WHERE EgressId = @egressId AND Status NOT IN (N'completed', N'failed', N'aborted');`);
   }
 
   /**
    * 按主键强制置终态(对账兜底用): 不依赖 EgressId 是否已知。
-   * 与 finalize 一样带终态幂等保护, 不会覆盖已完成的记录。
+   * 与 finalize 一样带终态幂等保护, 不会覆盖已完成的记录。EndedAt 同口径取本机墙钟。
    */
   async forceTerminate(id, { status, error }) {
     const pool = await this._getPool();
@@ -229,9 +236,10 @@ export class RecordingStore {
       .input("id", sql.BigInt, Number(id))
       .input("status", sql.NVarChar, status)
       .input("error", sql.NVarChar, error ? String(error).slice(0, 1000) : null)
+      .input("endedUtc", sql.NVarChar, utcNaive(Date.now()))
       .query(`
         UPDATE dbo.${this._tbl('Recording')}
-        SET Status = @status, Error = @error, EndedAt = SYSUTCDATETIME(), UpdatedAt = SYSUTCDATETIME()
+        SET Status = @status, Error = @error, EndedAt = CAST(@endedUtc AS DATETIME2(3)), UpdatedAt = SYSUTCDATETIME()
         OUTPUT deleted.Id
         WHERE Id = @id AND Status NOT IN (N'completed', N'failed', N'aborted');`);
     return r.recordset.length > 0;
