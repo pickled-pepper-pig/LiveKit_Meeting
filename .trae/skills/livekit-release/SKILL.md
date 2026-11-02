@@ -116,7 +116,21 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 
 | v2.23.1 | PATCH | 转写时间戳改按音频帧到达时刻锚定（旧算法把"进流音频比墙钟少"当成 0，实测 5.64s/小时线性提前，表现为"播放头 16:17 听到的是标注 16:09 那句"；重连后那 12 段端到端滞后从 7s 跳到 38s 同源）；入会合并把同一采集端折回名单已有行（实测 1 个采集端被记成"出席(2)"，门单是判权基准集合）；转写高亮补段内估算进度并三处写明是估算、工具条不再说"任意一句"；侧栏会议时长与起止并回一排 | ✓（三条都是 `fix`：修 bug + 文案/排版，段内底色属既有跟随播放的打磨，非新能力 → PATCH） |
 
-> **最新已发布 = v2.23.1（2026-10-23）**，下次从它往后推。
+| v2.24.0 | MINOR | 入会默认不开摄像头（`lm_join_cam` 口径由"只有显式关过才是关"翻成"只有显式开过才是开"，没显式开过就不申请视频设备）；新增自拍视图开关（`lm_self_view`，默认关 —— 自己那格不再渲染本地摄像头，避免镜头拍到正在显示本页的外接屏绕成无限镜像）；大画面里摄像头轨道改 `object-fit: cover` 铺满舞台（共享仍 `contain`，修"外接 21:9 屏时画面缩成中间一小块"） | ✓（`feat`×2 + `fix`×1；MINOR 的判据是**默认行为规则变了** + 新增配置项，不是 UI 打磨） |
+
+> **最新已发布 = v2.24.0（2026-11-02）**，下次从它往后推。
+>
+> ⚠ **v2.24.0 是纯前端发版，`.86` 上没有走"rsync dist + up -d"** —— plain-frontend 镜像里
+> `dist` 是 `COPY --from=web-build` 烧进去的，compose **没有给它挂任何 volume**（`docker inspect -f
+> '{{json .Mounts}}'` 实测为 `[]`），所以照上面第 6 步 rsync dist 再 `up -d` 只会得到"代码上了、
+> 页面没变"的静默无效发布。本次走的是 §0 硬约束 1 里那条小改动路子：本机 `npm run build` →
+> `rsync frontend/dist/ .86:/tmp/…` → `docker exec -u root … rm -rf /app/frontend/dist/{assets,fonts}`
+> （**必须 `-u root`**：容器以 `node`(1000) 运行而 dist 属 root，普通 exec 会全部
+> `Permission denied`）→ `docker cp /tmp/…/. …:/app/frontend/dist/` → `chown -R root:root &&
+> chmod -R a+rX` → `docker commit … livekit-meeting/plain-frontend:local` 固化。
+> 好处是零重建（容器不重启、不连带重建 token-service/gateway，`Up` 天数不动）；
+> 代价是换文件那零点几秒首页探针会失败一次（`docker ps` 短暂显示 unhealthy，随后自愈，
+> 别据此回滚）。发布前先留 `docker tag <旧ID> …:rollback-<日期>`，本次为 `rollback-20261102`。
 >
 > v2.12~v2.21 这一段是 2026-10-21 用 `git log <前一 tag>..<tag>` 逐段**反推补录**的 —— 这张表当时
 > 停在 v2.11.0，于是照着表推的人会把基线当成 v2.18.0，而实际最新 tag 已经是 v2.19.0（那一版是
