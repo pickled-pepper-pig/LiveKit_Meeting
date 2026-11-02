@@ -77,14 +77,15 @@ export default function MeetingPage() {
   const ready = !!(boot.room && boot.name);
 
   // 入会设备开关(与「发起 / 加入会议」页同一份 localStorage): MeetingRoom 只在首挂载时取用
+  // 摄像头默认关: 没显式开过就不碰摄像头(不申请设备、灯不亮), 麦克风仍沿用「默认开」口径
   const [devices] = useState(() => {
     try {
       return {
         micOn: localStorage.getItem("lm_join_mic") !== "0",
-        camOn: localStorage.getItem("lm_join_cam") !== "0",
+        camOn: localStorage.getItem("lm_join_cam") === "1",
       };
     } catch {
-      return { micOn: true, camOn: true };
+      return { micOn: true, camOn: false };
     }
   });
 

@@ -179,7 +179,7 @@ const EMPTY_SET = new Set();
 // 也不能用固定 RMS 门限: 原先取 0.008(按某台"静音 0.0009 / 说话 0.01~0.03"的设备校准),
 // 换台机器或改系统输入音量就整体失效。
 
-export default function MeetingRoom({ roomName, identity, invite: inviteToken = "", onLeave, micOn: micOnInit = true, camOn: camOnInit = true, autoTranscribe = false }) {
+export default function MeetingRoom({ roomName, identity, invite: inviteToken = "", onLeave, micOn: micOnInit = true, camOn: camOnInit = false, autoTranscribe = false }) {
   // webAudioMix=false(SDK 默认值): 远端音频走 <audio> 元素直出, 由 RemoteAudioSink 显式挂载。
   // (若开启 webAudioMix, 元素会被强制静音并依赖 AudioContext, 是"没声音"的常见根因)
   const roomRef = useRef(new Room({ webAudioMix: false }));
@@ -196,6 +196,12 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
   const screenPubRef = useRef(null);     // 屏幕共享 publication
   const [localVideo, setLocalVideo] = useState(null);
   const [camOn, setCamOn] = useState(camOnInit); // 创建页可选择入会时不带摄像头
+  // 自拍视图: 本端要不要渲染自己的摄像头画面。默认关。
+  // 镜头拍到正在显示本会议页的屏幕时, 「镜头 → 屏幕 → 镜头」会绕成无限镜像
+  // (镜头成像是倒立的, 每绕一圈转 180°, 于是看到一层层左右翻转的重影), 而 Web 端
+  // 做不到像原生客户端那样把自家窗口从采集里抠掉 —— 本端不渲染自家共享是同一个道理
+  // (见 entries 处)。只影响本地观看, 别人看到的画面不变。
+  const [selfView, setSelfView] = useState(() => localStorage.getItem("lm_self_view") === "1");
   const [sharing, setSharing] = useState(false);
   // 本地共享开始时间(通过 attributes 广播, 全员按同一规则选出同一个焦点)
   const sharingAtRef = useRef(0);
@@ -1515,6 +1521,15 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
     }
   }, []);
 
+  // 自拍视图开关(自己那格上的按钮): 只切本端渲染, 不动发布 —— 关掉≠关摄像头,
+  // 别人照常看到你的画面, 设备也照常占用(灯仍亮)。
+  const toggleSelfView = useCallback(() => {
+    setSelfView((v) => {
+      localStorage.setItem("lm_self_view", v ? "0" : "1");
+      return !v;
+    });
+  }, []);
+
   // ---- 设备设置(麦克风/降噪/扬声器/摄像头) ----
   // 麦克风或降噪开关变化: restartTrack 重新获取音轨(保留浏览器 AEC/NS/AGC),
   // 再用 replaceTrack 同步重建链路A, 保证 ASR 消费新轨道的 PCM。
@@ -2145,7 +2160,9 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
   const selfShareMirrored = Boolean(selfScreenTrack);
   entries.push({
     key: identity, identity, self: true,
-    track: camOn && localVideo ? localVideo : null,
+    // 自拍视图关着时自己这格不挂视频、退回头像(camLive 让头像上仍能标出「摄像头已开」)
+    track: selfView && camOn && localVideo ? localVideo : null,
+    camLive: camOn,
     screen: false,
     hand: handRaised, micMuted: muted, sharing, sharingAt: sharingAtRef.current || 0, speaking: selfSpeaking,
   });
@@ -2374,6 +2391,8 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
             hasStrip={stripItems.length > 0}
             pinned={pinnedKey === focus.key}
             onUnpin={() => setPinnedKey(null)}
+            selfView={selfView}
+            onSelfView={toggleSelfView}
           />
         )}
 
@@ -2782,7 +2801,7 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
 
 // 演讲者大画面: 轨道自身模糊铺底 + 清晰前景(Jitsi 式无黑边体验)
 // hasStrip: 顶部有 filmstrip 时, 右上角按钮下移避开缩略条
-function Spotlight({ entry, hasStrip, pinned, onUnpin }) {
+function Spotlight({ entry, hasStrip, pinned, onUnpin, selfView, onSelfView }) {
   const isOff = !entry.track || (entry.track.isMuted && !entry.screen);
   const wrapRef = useRef(null);
   const [isFs, setIsFs] = useState(false);
@@ -2807,7 +2826,7 @@ function Spotlight({ entry, hasStrip, pinned, onUnpin }) {
   const showFs = !entry.self;
 
   return (
-    <div className={`spot-wrap${isFs ? " is-fs" : ""}`} ref={wrapRef}>
+    <div className={`spot-wrap${isFs ? " is-fs" : ""}${!isOff && !entry.screen ? " cam-fill" : ""}`} ref={wrapRef}>
       {!isOff && (
         <>
           <video className="spot-bg" autoPlay playsInline muted />
@@ -2830,6 +2849,18 @@ function Spotlight({ entry, hasStrip, pinned, onUnpin }) {
       {entry.hand && <span className="hand-badge">✋</span>}
       {/* 右上角操作区: 用 flex 排一行, 免得靠 right 像素猜宽度(带文字的按钮宽度是变的) */}
       <div className="spot-actions" style={{ top: actionTop }}>
+        {/* 自拍视图: 摄像头开着时给一个「显/隐我的画面」的口子。默认隐 —— 镜头拍到
+            自家屏幕会绕成无限镜像(见 selfView 状态处); 关掉只是本端不看, 不释放设备。 */}
+        {entry.self && entry.camLive && (
+          <button
+            className="fs-btn"
+            title={selfView ? "不再渲染自己的摄像头画面（他人视角不受影响）" : "渲染自己的摄像头画面（镜头对着屏幕会出现无限镜像）"}
+            onClick={onSelfView}
+          >
+            {selfView ? <CamOffIcon size={15} /> : <CamIcon size={15} />}
+            <span>{selfView ? "隐藏我的画面" : "显示我的画面"}</span>
+          </button>
+        )}
         {pinned && (
           <button className="pin-btn pinned-on" title="取消钉选" onClick={onUnpin}>
             <PinIcon size={15} />
@@ -2893,6 +2924,13 @@ function Tile({ entry, strip, pinned, onPin }) {
         </button>
       )}
       {entry.hand && <span className="hand-badge">✋</span>}
+      {/* 自拍视图关着时格子里只剩头像, 容易被读成"摄像头没开" —— 右下角标一句状态。
+          开关本身在大画面右上角(单击本格即切过去), 这里不重复放, 缩略条 168px 也放不下。 */}
+      {!strip && entry.self && entry.camLive && isOff && (
+        <span className="tag warn" title="摄像头开着，其他人能看到你的画面；本端不显示是为了避免镜头拍到屏幕形成无限镜像">
+          摄像头已开
+        </span>
+      )}
       <span className="tag">
         {entry.screen ? <ScreenIcon size={12} /> : entry.micMuted ? <MicOffIcon size={12} /> : <MicIcon size={12} />}
         {entry.identity}{entry.self ? "（我）" : ""}{entry.self && entry.sharing ? " · 共享中" : ""}

@@ -163,10 +163,10 @@ export default function NewMeetingPage() {
   // 查出来是"已结束的会"时的专属提示(与 fatal 分开: 这不是失败, 是不该让你进)
   const [ended, setEnded] = useState(null);
   // 进房那一刻的麦克风/摄像头。读写的就是 MeetingPage 首挂载时取用的那一份 localStorage
-  // (键一致、口径一致: 只有显式关过 "0" 才是关), 所以这里拨一下等于替用户预置好入会
-  // 设备, 而不是长出第二套平行设置 —— 进房后照旧随时可改。
+  // (键一致、口径一致: 麦克风只有显式关过 "0" 才是关, 摄像头只有显式开过 "1" 才是开),
+  // 所以这里拨一下等于替用户预置好入会设备, 而不是长出第二套平行设置 —— 进房后照旧随时可改。
   const [micOn, setMicOn] = useState(() => localStorage.getItem("lm_join_mic") !== "0");
-  const [camOn, setCamOn] = useState(() => localStorage.getItem("lm_join_cam") !== "0");
+  const [camOn, setCamOn] = useState(() => localStorage.getItem("lm_join_cam") === "1");
 
   const set = (k, v) => {
     setForm((f) => ({ ...f, [k]: v }));
