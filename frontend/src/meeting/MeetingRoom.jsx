@@ -1082,6 +1082,22 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
         refreshRemotes(room);
       } catch (err) {
         console.error(err);
+        // 信令层报 "invalid authorization token": 令牌是服务端现签现用的, 首连不该被拒;
+        // 被拒几乎只有一种来路 —— 挂着不用超过 TTL(6h) 后 SDK 拿旧令牌自动重连(门户
+        // iframe 保活池会留下这种页面, 2026-11-04 王婷凤两次实发)。它不该以一句英文
+        // ConnectionError 收场: 用户读不懂, 只会反复重点按钮或怀疑服务器坏了。
+        // 与 403 同等待遇请出房间, 并说清下一步该做什么(找主持人重新发链接)。
+        if (
+          err?.name === "ConnectionError" &&
+          /authorization/i.test(String(err?.message))
+        ) {
+          setJoinToken(""); // 这把令牌连信令门都进不去, 留着只会再次自动重连撞同一面墙
+          endMeetingRef.current?.(
+            "入会凭证已失效（长时间未打开本页）。请重新打开主持人发的邀请链接，或请主持人重新发一份。",
+            10000
+          );
+          return;
+        }
         // 准入被拒(散会锁/无权/需要登录身份)不该把人留在会议室里: 顶栏那行红字是"进度条的
         // 终态", 而此刻用户看到的仍是一间有计时、有「结束会议」按钮的空房间 —— 他会以为会还
         // 开着(2026-10-21 实发: 已结束的会议刷新后停在这种状态, 只有一行 LiveKit 报错)。

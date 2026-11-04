@@ -249,6 +249,13 @@ export default function NewMeetingPage() {
     const code = String(join.code ?? "").trim();
     const missing = {};
     if (!code) missing.code = "请填写会议编号";
+    // 编号栏只收编号: 2026-11-04 实发 —— 有人把整条入会链接粘进这里, 它不匹配 SL- 前缀
+    // 就按"裸房间号"原样放行, 整条 URL 被压成房间名建了一场垃圾会议(粘进的那刻意图
+    // 明明是入会, 却"当上"了自己不认识的主持人)。带 : / ? # & = 或空白的必不是编号。
+    else if (/[\s:/?#&=]/.test(code)) {
+      missing.code =
+        "请只填写会议编号（SL- 开头）；若是主持人发来的邀请链接，请直接点开链接，或只复制链接里 SL- 开头的编号";
+    }
     setJoinErrors(missing);
     if (Object.keys(missing).length) return;
     setSubmitting(true);
