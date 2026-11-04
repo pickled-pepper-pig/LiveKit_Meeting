@@ -66,3 +66,20 @@
   不是闸门。凡要证明真实浏览器视角下的权限判定，都得显式带上一个假的 `x-internal-token`
   把注入压掉（两份 recording 测试里的 `NO_BYPASS` 常量即为此）。
 
+## 8. 本机局域网 IP 漂移（远端入会报 invalid authorization token / 媒体不通先查这里）
+
+- 本机在公司网 /22 大段走 DHCP，IP 会变（2026-11-04 由 192.0.36.195 漂到 192.0.38.73）。
+  配置里写死 IP 的位置有三处，漂移后必须一起更新，否则跨设备入会必挂：
+  1. `infra/livekit/.env` 的 `NODE_IP` —— LiveKit 对客户端上报的 ICE 地址，错了的症状是
+     「信令通、媒体不通、入会转圈」；
+  2. `infra/app/.env` 的 `LIVEKIT_INSECURE_URL` —— 直连客户端拿到的 serverUrl；
+  3. `backend/token-service/src/index.js` 的 `LIVEKIT_INSECURE_URL` 代码兜底默认值。
+- IP 错了的两种报法：地址无人接 → `could not establish signal connection`（网络层失败）；
+  地址被网内**其他设备/别人的测试栈**占用 → 对方 LiveKit 用它自己的密钥验签失败，报
+  `could not establish signal connection: invalid authorization token`。这与密钥不一致
+  （见 `scripts/deploy.sh` 预检）是两条独立成因，症状相同。
+- 改完 `NODE_IP` 后必须**重建**（非 restart）容器才生效：`docker compose -f
+  infra/livekit/docker-compose.yml up -d livekit`，用启动日志里的 `nodeIP` 字段核对。
+- 复现取证清单（再遇到直接找 wangtingfeng 要）：浏览器地址栏 host、DevTools 报错瞬间
+  正在连的 ws 地址（Network → WS）、报错时间点。三样凑齐即可判定连到了哪台 LiveKit。
+

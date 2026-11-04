@@ -729,9 +729,11 @@ const API_SECRET = process.env.LIVEKIT_API_SECRET ?? "devsecret_please_change_in
 // 合法的非空回退条件，于是 serverUrl 会变成空串 —— 客户端表现为"入会失败"且日志无异常。
 // 容器编排里"变量存在但留空"更是常态(compose 的 ${VAR:-} 就产生空串)。
 const LIVEKIT_URL = process.env.LIVEKIT_URL || "ws://localhost:18880";
-// 明文 ws serverUrl (免 CA 隧道客户端): 请求带 X-Livekit-Insecure: 1 时返回
+// 明文 ws serverUrl (免 CA 隧道客户端): 请求带 X-Livekit-Insecure: 1 时返回。
+// 兜底默认值里的 IP 是死值, 本机局域网 IP 漂移后必须同步改这里或用 LIVEKIT_INSECURE_URL
+// 覆盖(infra/app/.env) —— 否则远端客户端拿到一个连不上/连到别人机器的地址(见 .trae/rules/project_rules.md)。
 const LIVEKIT_INSECURE_URL =
-  process.env.LIVEKIT_INSECURE_URL || "ws://192.0.36.195:18880";
+  process.env.LIVEKIT_INSECURE_URL || "ws://192.0.38.73:18880";
 // 服务端调用 RoomServiceClient 的地址。未配置时回退 LIVEKIT_URL，
 // 这样宿主机部署(两者本来就相同)无需新增配置。
 const LIVEKIT_API_URL =
