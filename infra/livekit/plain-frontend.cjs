@@ -50,6 +50,24 @@ const LIVEKIT_PORT = Number(
   LIVEKIT_ORIGIN.port || process.env.LIVEKIT_PORT || 18880
 );
 
+/**
+ * 打到上游的出站请求**一律不复用连接**。
+ *
+ * Node 的 http.globalAgent 自 v19 起默认 keepAlive: true，所以本代理发给 token-service
+ * 的请求会落在一个连接池里 —— 而 /api 这一段恰好同时承载普通 JSON 与**问答的 SSE 长流**。
+ * 2026-11-03 在现网抓到实锤: 一条跑完 19KB 流式回答的池化连接闲置 3 秒后被复用，
+ * token-service 立刻对那条连接上的**下一个无辜请求**回了 47 字节的
+ * `HTTP/1.1 400 Bad Request`(零 body) 并关闭连接 —— 同一个 GET、同样的头、同样的大 Cookie，
+ * 在同一个窗口里另外两次都是 200。即"字节无毒，是那条连接的状态有毒": 上一轮流式/中断把
+ * 服务端的读位置与客户端错开，下一个请求就成了替罪羊。
+ * 症状是界面偶现一句毫无信息量的「HTTP 400」(前端取 data.error 取不到东西)，重试即好，
+ * 因此极难从代码层面归因。
+ *
+ * 关复用的代价只是同机容器间多一次 TCP 握手(微秒级)，换来整类错位问题不再可能发生。
+ * 注意 nginx(:10010) -> 本服务那一段带 Connection: close 本就不复用，无需处理。
+ */
+const NO_REUSE = new http.Agent({ keepAlive: false });
+
 const MIME = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript",
@@ -79,10 +97,12 @@ const server = http.createServer((req, res) => {
   //    /api/token 额外把响应里的 serverUrl 改写为同源地址(浏览器用什么 host 访问, 就用什么 host 连信令)
   if (urlPath.startsWith("/api/")) {
     const apiTarget = new URL(TOKEN_API);
+    let upstreamRes = null; // 上游响应(流式时要在浏览器断开后显式销毁)
     const proxyReq = http.request(
       TOKEN_API + req.url,
       {
         method: req.method,
+        agent: NO_REUSE,
         headers: {
           ...req.headers,
           host: apiTarget.host,
@@ -91,6 +111,7 @@ const server = http.createServer((req, res) => {
         },
       },
       (proxyRes) => {
+        upstreamRes = proxyRes;
         const isToken = urlPath === "/api/token";
         if (!isToken) {
           res.writeHead(proxyRes.statusCode, { ...proxyRes.headers, "Access-Control-Allow-Origin": "*" });
@@ -123,10 +144,21 @@ const server = http.createServer((req, res) => {
       }
     );
     proxyReq.on("error", () => {
+      // 已经开始往浏览器吐了就没有"改写状态码"的余地; 且客户端断开时这里收到的是
+      // 下面主动 destroy 触发的错误, 不该再写任何东西。
+      if (res.headersSent) return;
       res.writeHead(502, { "Content-Type": "text/plain" });
       res.end("bad gateway");
     });
     req.pipe(proxyReq);
+    // 浏览器侧断开(切页/刷新/AbortController)时必须主动拆掉上游: pipe 只搬运数据、
+    // 不传播中断, 否则 token-service 会对着一条没人读的连接持续产出(问答 SSE 正是如此),
+    // 而这正是上面那条池化连接被打脏的来路。
+    res.on("close", () => {
+      if (res.writableEnded) return;
+      proxyReq.destroy();
+      upstreamRes?.destroy();
+    });
     return;
   }
 
