@@ -12,6 +12,8 @@
 //   8. 非 full 的列表行不再带 roomName —— 前端不经手门票，见 NewMeetingPage
 //   9. 历史页那条链(/api/meetings、按 meetingId 的转写反查)同样不再带出房间名，
 //      且要求可识别身份；录音的 filePath 换成 playable 布尔
+//  10. 台账查无此房(从未开局)时，邀请凭证只有邀请人本人的**验签身份**能用来开局：
+//      受邀人先进场 = 替主持人开了场；自报邀请人姓名(i 字段人人可解码)一律 403
 //
 // 覆盖不到的（需要往台账写授权记录，本文件刻意只读）：
 //   AccessGrant 授权后的 member 放行、visibility=open 的公开会、工号参与的人形匹配。
@@ -21,6 +23,8 @@
 // 前置: token-service(18890) 已启动；livekit-server 与数据库**不需要**在线
 //       （房间状态读不到时退回普通成员签发，台账读不到时匿名请求根本走不到那一步）
 //       6b 那一组用例需要数据库里有历史场次，空库时它们会退化成"没有可比对样本"
+//       INTERNAL_TOKEN 必须配置：开局权收紧(不变式 10)后，"验签身份"只能借内部令牌
+//       旁路铸造 —— 没有它，本文件连一枚可用的 join token 都造不出来
 //
 // ⚠ 本文件刻意**不**导入 tests/lib/internal-auth.mjs 的 fetch 补丁：
 //   那份 lib 会给所有到 18890 的请求自动带上内部令牌，而本测试的正牌用例恰恰是
@@ -136,6 +140,10 @@ if (!INVITE_SECRET) {
   console.log("缺少 INVITE_SECRET / LIVEKIT_API_SECRET，无法构造邀请凭证用例");
   process.exit(2);
 }
+if (!INTERNAL_TOKEN) {
+  console.log("缺少 INTERNAL_TOKEN：开局权收紧后造「验签身份」令牌必须走内部令牌旁路，本用例无法运行");
+  process.exit(2);
+}
 
 // ---- 0. 服务可达 ----
 const health = await fetch(`${API}/health`).catch(() => null);
@@ -172,16 +180,30 @@ ok("篡改签名的邀请 -> 403", r.status === 403, `status=${r.status} ${r.jso
 r = await sign(ROOM, { identity: "Stranger", invite: "not-a-ticket" });
 ok("格式非法的邀请 -> 403", r.status === 403, `status=${r.status} ${r.json.error ?? ""}`);
 
-// ---- 3. 有效邀请: 放行，但仍要有名字 ----
+// ---- 3. 有效邀请: 台账查无此房时, 开局权只属于邀请人本人 ----
 r = await sign(ROOM, { invite: good });
 ok("有效邀请但无 identity -> 400(不是放行也不是拒绝入会)", r.status === 400,
   `status=${r.status} ${r.json.error ?? ""}`);
 
+// 受邀人先进场 = 替主持人开了场: 这场会从未开起来过, 非邀请人一律 403
 r = await sign(ROOM, { identity: "Invitee", invite: good });
+ok("台账无场次时受邀人先进 -> 403(会议还未开始)", r.status === 403,
+  `status=${r.status} ${r.json.error ?? ""}`);
+
+// 邀请载荷的 i 字段人人可解码: 自报邀请人姓名必须不算数, 开局权只认验签身份
+r = await sign(ROOM, { identity: "mint-host", invite: good });
+ok("自报邀请人姓名冒充 -> 403(开局权认验签身份)", r.status === 403,
+  `status=${r.status} ${r.json.error ?? ""}`);
+
+// 邀请人本人凭验签身份进场开局: 借内部令牌换一枚身份为 mint-host 的 join token 挂在
+// Authorization 上(跨房, 不会被续期支路吃掉), platformActor 因此拿得到验签身份。
+const inviterTok = (await sign(OTHER, { identity: "mint-host", internal: INTERNAL_TOKEN })).json.token ?? "";
+r = await sign(ROOM, { token: inviterTok, invite: good });
 const inviteToken = r.json.token ?? "";
-ok("有效邀请 -> 200 且签发令牌", r.status === 200 && !!inviteToken, `status=${r.status}`);
+ok("邀请人本人(验签身份)进场 -> 200 且签发令牌", r.status === 200 && !!inviteToken,
+  `status=${r.status} ${r.json.error ?? ""}`);
 ok("令牌的 room/identity 与请求一致", grantOf(inviteToken).video.room === ROOM
-  && (grantOf(inviteToken).sub === "Invitee" || grantOf(inviteToken).video.identity === "Invitee"),
+  && (grantOf(inviteToken).sub === "mint-host" || grantOf(inviteToken).video.identity === "mint-host"),
   JSON.stringify(grantOf(inviteToken)));
 
 // ---- 4. 会中续期: 带旧令牌即可, 不必再有凭证 ----
@@ -206,14 +228,24 @@ if (!rooms.length) {
 } else {
   const restricted = rooms[0];
   const R = restricted.room;
+  // 散会锁误伤探测: 样本场次已结束且本地 LiveKit 不在线时, endedGateOf 拿不到房间元数据
+  // 会按 fail-closed 落锁(v2.21.0 既有行为, 与本轮收紧无关), 「应放行」的 200 正例造不出
+  // —— 降级成 SKIP 而不是假 FAIL。指纹就是散会锁那条 403 文案, 它只可能出自 endedGateOf。
+  const endedLocked = (resp) =>
+    resp.status === 403 && String(resp.json.error ?? "").includes("该会议已结束");
+  const ENDED_LOCKED_WHY = "样本是已结束的场次且本地 LiveKit 不在线, 散会锁 fail-closed 落锁, 200 正例造不出";
   r = await sign(R, { token: inviteToken });
   ok(`拿 A 房令牌进台账里的 ${R} -> 403(续期不放大到别房)`, r.status === 403,
     `status=${r.status} ${r.json.error ?? ""} vis=${restricted.vis}`);
   r = await sign(R, { identity: "Stranger" });
   ok("可信身份裸进他人已存在的房间 -> 403", r.status === 403, `status=${r.status}`);
   r = await sign(R, { identity: "Stranger", invite: mintInvite(R) });
-  ok(`对该房间自签邀请 -> 200(邀请优先于名单)`, r.status === 200 && !!r.json.token,
-    `status=${r.status} ${r.json.error ?? ""}`);
+  if (endedLocked(r)) {
+    skipped("对该房间自签邀请 -> 200(邀请优先于名单)", ENDED_LOCKED_WHY);
+  } else {
+    ok(`对该房间自签邀请 -> 200(邀请优先于名单)`, r.status === 200 && !!r.json.token,
+      `status=${r.status} ${r.json.error ?? ""}`);
+  }
 
   // ---- 4b'. 「已结束且从未建档」的旧房名不得当成新会议 ----
   // 这是本轮实测出来的真洞: 没有 Minute 行时 vis 恒为 meta, 若判据只看 minuteExists/active,
@@ -226,10 +258,14 @@ if (!rooms.length) {
     ok(`已结束未建档的 ${ghost.room} 借他人可信身份 -> 403(不当成新会议)`, r.status === 403,
       `status=${r.status} ${r.json.error ?? ""}`);
     if (ghost.host) {
-      const asGhostHost = (await sign(OTHER, { identity: ghost.host, invite: mintInvite(OTHER) })).json.token ?? "";
+      const asGhostHost = (await sign(OTHER, { identity: ghost.host, internal: INTERNAL_TOKEN })).json.token ?? "";
       r = await sign(ghost.room, { token: asGhostHost });
-      ok(`该场主持人(${ghost.host})在同一房名重开 -> 200`, r.status === 200 && !!r.json.token,
-        `status=${r.status} ${r.json.error ?? ""}`);
+      if (endedLocked(r)) {
+        skipped(`该场主持人(${ghost.host})在同一房名重开 -> 200`, ENDED_LOCKED_WHY);
+      } else {
+        ok(`该场主持人(${ghost.host})在同一房名重开 -> 200`, r.status === 200 && !!r.json.token,
+          `status=${r.status} ${r.json.error ?? ""}`);
+      }
     } else {
       skipped("该场主持人重开", "这行没有 Host，认不出房主");
     }
@@ -239,10 +275,14 @@ if (!rooms.length) {
   // 借"他房令牌带出的可信身份 = 该场主持人姓名"走通 vis=full：
   // 这一支不需要门户 Cookie，却能证明 minuteVisExpr 认 m.Host —— 主持人不会因收紧被锁在门外。
   if (restricted.host) {
-    const asHost = (await sign(OTHER, { identity: restricted.host, invite: mintInvite(OTHER) })).json.token ?? "";
+    const asHost = (await sign(OTHER, { identity: restricted.host, internal: INTERNAL_TOKEN })).json.token ?? "";
     r = await sign(R, { token: asHost });
-    ok(`主持人本人身份进 ${R} -> 200(vis=full，无需邀请)`, r.status === 200 && !!r.json.token,
-      `status=${r.status} ${r.json.error ?? ""}`);
+    if (endedLocked(r)) {
+      skipped(`主持人本人身份进 ${R} -> 200(vis=full，无需邀请)`, ENDED_LOCKED_WHY);
+    } else {
+      ok(`主持人本人身份进 ${R} -> 200(vis=full，无需邀请)`, r.status === 200 && !!r.json.token,
+        `status=${r.status} ${r.json.error ?? ""}`);
+    }
   } else {
     skipped("member 分支放行", "台账里那一行没有 Host，构造不出 vis=full 的观察者");
   }
@@ -266,7 +306,7 @@ if (!rooms.length) {
     ok(`非 full 行 roomName 全为 null(${outsiderItems.length} 行)`, leaked.length === 0,
       leaked.length ? `泄露 ${leaked.length} 行: ${leaked.map((x) => x.roomName).join(", ")}` : "");
     const hostItems = restricted.host ? await listAs((await sign(OTHER, {
-      identity: restricted.host, invite: mintInvite(OTHER),
+      identity: restricted.host, internal: INTERNAL_TOKEN,
     })).json.token ?? "") : null;
     const own = (hostItems ?? []).find((x) => x.roomName === R);
     ok("full 行仍带 roomName(否则主持人自己也无法入会)", !!own,

@@ -780,6 +780,7 @@ async function verifyJoinToken(req, room) {
 //
 // 四种合法来路(顺序即优先级, 见 admissionOfJoin):
 //   内部令牌旁路 → 已在会中续期 → 主持人邀请凭证 → 该场 vis=full → 未建档房间+可信身份
+//   (未开过场的房间, 邀请凭证只有邀请人本人的**验签身份**能用来开局 —— 开局权收归创建者)
 // ===========================================================================
 
 // 邀请凭证的签名密钥: 默认复用 API_SECRET(LiveKit 服务端那对), 允许独立轮换。
@@ -941,7 +942,8 @@ async function endedGateOf(room, acc) {
  * 故障不影响这三类人的既有来路):
  *   internal  内网脚本/发布探针/回归用例(须显式带 INTERNAL_TOKEN) —— 唯一免检的来路
  *   renew     已经在会中(手里握着本房间的合法 join token) —— 刷新、断线重连、令牌到期续签
- *   invite    主持人邀请凭证有效
+ *   invite    主持人邀请凭证有效(台账查无此房时, 开局权只属于邀请人本人的验签身份,
+ *             见 invite 分支内注释)
  * 之后才问台账(vis 判定; 散会锁已经问过一次, 这里是重复查询的由来 —— 换取锁与
  * vis 解耦):
  *   member    该场对本人的 vis=full(主持人 / 名单内 / 已授权 / 公开 / 管理员)
@@ -956,7 +958,8 @@ async function endedGateOf(room, acc) {
  *   人形匹配就是 `m.Host`, 他在未建档的场次上照样拿到 vis=full(走 member)。
  *
  * 身份口径: 除 internal/renew/invite 三种来路外, identity **一律取验签结果**, 不接受请求体
- * 自报 —— 自报身份会把字幕说话人、主持人判定、录制归属全部变成可伪造的。
+ * 自报 —— 自报身份会把字幕说话人、主持人判定、录制归属全部变成可伪造的。invite 来路的
+ * 入会名仍可自报(受邀人未必有门户会话), 但"邀请人本人"的认定只认验签身份, 见 invite 分支。
  */
 async function admissionOfJoin(req, { room, bodyIdentity, invite, actor }) {
   if (internalBearerOk(req)) {
@@ -977,6 +980,16 @@ async function admissionOfJoin(req, { room, bodyIdentity, invite, actor }) {
   if (invited) {
     const who = actor.viewer || bodyIdentity || "";
     if (!who) return { ok: false, status: 400, error: "邀请链接有效, 但需要一个可识别的入会名称" };
+    // 开局权收归邀请人本人: 台账查无此房(found===false)说明这场会**从未开起来**, 而邀请
+    // 凭证只证明"被允许参会", 不证明"可以替主持人开局" —— 否则链接被转发后, 先点进去的
+    // 受邀人反而成了那场会的主人(2026-11 实发: 主持人还没进场, 房间已被别人开成另一场)。
+    // 且"是邀请人"必须以**验签身份**认定(门户快照或 join token): 载荷里的 i 字段人人可解码,
+    // 认请求体自报名等于零成本冒充。台账不可用(acc.state != "ok")时无从判断, 沿用既有的
+    // 降级放行方向, 不在此加码。
+    if (acc.state === "ok" && acc.access?.found === false &&
+        (!invited.inviter || actor.viewer !== invited.inviter)) {
+      return { ok: false, status: 403, error: "会议还未开始, 请等主持人到场后再加入" };
+    }
     return { ok: true, via: "invite", identity: who, inviter: invited.inviter, inviteExp: invited.expiresAt };
   }
 
