@@ -137,6 +137,7 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 | v2.26.0 | MINOR | 邀请链接不得替主持人开局：台账查无此房（从未开过场）时，邀请凭证只有邀请人本人的**验签身份**能进（行为规则变更——此前受邀人先点链接就能把房间开成自己的会、当上主持人）；自报邀请人姓名冒充一律 403（凭证 i 字段人人可解码，认自报等于零成本冒充）；回归用例同步改搭内部令牌铸身份，并把「样本已结束 + 本地 LiveKit 不在线 → 散会锁 fail-closed 落锁」的三处 200 正例降级为 SKIP | ✓（`feat`，行为规则变更，MINOR 无疑） |
 | v2.26.1 | PATCH | 过期令牌信令 401（`invalid authorization token`）不再裸报英文：清死令牌并请出房间，文案指路"重新打开/索取邀请链接"（保活 iframe 里 SDK 拿超 TTL 的旧令牌自动重连，王婷凤 2026-11-04 两次实发）；「会议编号」栏拒收整条 URL（不匹配 SL- 前缀时裸房间号分支会把粘贴的链接原样当房间名，建出垃圾会议，同一场事故的另一半） | ✓（两条 `fix`；纯前端，走 v2.24.0 的 docker cp + commit 热更新路径，零重建，回滚位 `:rollback-20261104`） |
 | v2.26.2 | PATCH | `clampNum` 未配的数值 env 被静默钳到 min（`Number("")===0` 不是 NaN，走到不了默认值）——现网 `INVITE_TTL_SEC` 从未配过，邀请凭证实际 TTL 一直是 **60 秒**而非默认 12h：主持人发微信、同事超一分钟才点开必 403，"链接时好时坏"这一长期悬案的真身（2026-11-04 审计实证 16:17:34 签→16:19:11 拒；重签 38 秒赶上→成）。修后现场实测 `ttl=43200s` | ✓（`fix`；后端 token-service 走完整镜像链（amd64 build→save/load→force-recreate，回滚位 `:rollback-20261104`），前端 dist 同步热更新使右下角显 v2.26.2；⚠ 本机 `NODE_BASE` 指向的 `docker.1ms.run/library/node:22-alpine` 缓存是 arm64，照 skill 用 `NODE_BASE=node:22-alpine` 覆盖成本地 amd64） |
+| v2.26.3 | PATCH | 会中参会者可邀请：invite/invite-notify 的"参会成员"此前只认纪要门单（建档手填 + 散会后 merge），中途入会者散会前不在门单里、会中邀请必然 403（实发：王狄在会议室里被拒）。`getRoomAccess` 新增 `joined` 位（入会台账 MeetingParticipant 实时行），两个邀请端点以它兜底；全局 vis 口径不动。⚠ 另案：REGISTER 帧 displayName 恒 undefined，`MeetingParticipant.DisplayName` 被转写段的 ASR 说话人标签写成截断值（"魏楚洁→魏"），会后 merge 的门单对不上全名 | ✓（`fix`；gateway+token-service 双服务镜像链（回滚位 `:rollback-20261104b`），前端热更新至 2.26.3；现网实证：重建后审计出现 `invite.issue Actor=王狄 ttl=43200s`。⚠ 本机跑 test_join_admission 会因共享真库台账样本漂移而个别断言 flaky（`full 行仍带 roomName` 一条取的是现网最新受限会），判失败前先对样本） |
 
 > ⚠ **改"某一列的时钟口径"必须把与它相减的那一列一起改。** v2.24.1/2 连着发两版都只动了 `StartedAt`，
 > 直到 v2.24.3 才补上 `EndedAt` —— 单看每版都自洽，合起来却把时长读数的口径改坏了。落这类改动前先把
@@ -150,7 +151,7 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 > `mssql` 的 Type 实例，报 `parameter.type.validate is not a function`；② 容器内 `/tmp/probe.mjs` 里
 > `import("mssql")` 解析不到包（ESM 按文件位置找），得放进 `/app/backend/<svc>/` 下再跑，用完 `rm`。
 
-> **最新已发布 = v2.26.2（2026-11-04）**，下次从它往后推。
+> **最新已发布 = v2.26.3（2026-11-04）**，下次从它往后推。
 >
 > ⚠ **v2.24.0 是纯前端发版，`.86` 上没有走"rsync dist + up -d"** —— plain-frontend 镜像里
 > `dist` 是 `COPY --from=web-build` 烧进去的，compose **没有给它挂任何 volume**（`docker inspect -f
