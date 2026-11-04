@@ -134,6 +134,7 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 | v2.24.3 | PATCH | 收尾时刻 `EndedAt` 跟上 `StartedAt` 的口径（`endMeeting`/`startNewMeeting(force)`/`finalize`/`forceTerminate` 四处）—— v2.24.1/2 只搬了开始时刻，而 `endedAt − startedAt` 正是"会议时长"与播放轴总长的算法，两列分属两把钟时**时钟差会被算进时长**（10.9s 漂移下一场 3 分钟的会显示成 3 分 11 秒）。`UpdatedAt` 是纯审计列不参与相减，留库钟；`endMeetingById` 与启动对账写的是"最后活动时间"（取段 `CreatedAt`），语义本就不是收尾动作时刻，刻意不动 | ✓（`fix`，且是补 v2.24.1/2 自己的漏，PATCH 无疑） |
 | v2.24.4 | PATCH | 取数遇到空体链路故障自动重试一次；代理出站一律不复用连接、浏览器断开时销毁上游流 | ✓（补录：本行 2026-11-04 发 v2.25.0 时补） |
 | v2.25.0 | MINOR | 主持人权威落到持久台账（store 新增 `getRoomHost`、`/meeting/new-round` 带 `roomHost`、room-state 的 claimHost 加台账仲裁——续场且台账有主时拒绝顶替并修回 meta）；归零重连宽限拆出 `MEETING_REJOIN_GRACE_MS`（默认 300s，对齐 empty_timeout），`MEETING_IDLE_GRACE_MS`(10s) 保持只管 recordingFinalize/asrSessionManager 口径 | ✓（新增配置项 + 行为规则变更：主持人不再先到先得；`fix` 前缀但含新配置/新字段，按内容判 MINOR） |
+| v2.26.0 | MINOR | 邀请链接不得替主持人开局：台账查无此房（从未开过场）时，邀请凭证只有邀请人本人的**验签身份**能进（行为规则变更——此前受邀人先点链接就能把房间开成自己的会、当上主持人）；自报邀请人姓名冒充一律 403（凭证 i 字段人人可解码，认自报等于零成本冒充）；回归用例同步改搭内部令牌铸身份，并把「样本已结束 + 本地 LiveKit 不在线 → 散会锁 fail-closed 落锁」的三处 200 正例降级为 SKIP | ✓（`feat`，行为规则变更，MINOR 无疑） |
 
 > ⚠ **改"某一列的时钟口径"必须把与它相减的那一列一起改。** v2.24.1/2 连着发两版都只动了 `StartedAt`，
 > 直到 v2.24.3 才补上 `EndedAt` —— 单看每版都自洽，合起来却把时长读数的口径改坏了。落这类改动前先把
@@ -147,7 +148,7 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 > `mssql` 的 Type 实例，报 `parameter.type.validate is not a function`；② 容器内 `/tmp/probe.mjs` 里
 > `import("mssql")` 解析不到包（ESM 按文件位置找），得放进 `/app/backend/<svc>/` 下再跑，用完 `rm`。
 
-> **最新已发布 = v2.25.0（2026-11-04）**，下次从它往后推。
+> **最新已发布 = v2.26.0（2026-11-04）**，下次从它往后推。
 >
 > ⚠ **v2.24.0 是纯前端发版，`.86` 上没有走"rsync dist + up -d"** —— plain-frontend 镜像里
 > `dist` 是 `COPY --from=web-build` 烧进去的，compose **没有给它挂任何 volume**（`docker inspect -f
