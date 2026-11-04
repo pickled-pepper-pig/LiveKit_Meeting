@@ -790,9 +790,14 @@ async function verifyJoinToken(req, room) {
 const INVITE_SECRET = (process.env.INVITE_SECRET ?? "").trim() || API_SECRET;
 const INVITE_TTL_SEC = clampNum(process.env.INVITE_TTL_SEC, 12 * 3600, 60, 7 * 24 * 3600);
 
-/** 数值型 env 的安全解析: 非法/越界一律取默认(和 clampInt 同口径, 不因手滑配崩签发) */
+/** 数值型 env 的安全解析: 未配/空/非法一律取默认, 越界钳到边界。
+ *  ⚠ 不能写成 Number(String(raw ?? "").trim()) 后直接判 finite —— Number("") 是 **0** 而不是
+ *  NaN, "没配置"会被静默钳到 min(2026-11-04 实发: INVITE_TTL_SEC 未配的现网拿到的默认值
+ *  不是 12h 而是 60s, 主持人发出去超过一分钟的邀请链接全部 403, 表现为"链接时好时坏")。 */
 function clampNum(raw, dflt, min, max) {
-  const n = Number(String(raw ?? "").trim());
+  const s = String(raw ?? "").trim();
+  if (!s) return dflt;
+  const n = Number(s);
   if (!Number.isFinite(n)) return dflt;
   return Math.min(max, Math.max(min, Math.trunc(n)));
 }
