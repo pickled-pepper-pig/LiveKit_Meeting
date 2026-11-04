@@ -5785,7 +5785,10 @@ async function handlePlatform(req, res, url) {
     // 要开的会都邀请不了。而**正在开却还没建档**的场次也在这里被挡住 —— 它的 vis 是
     // meta(没有 Minute 行可比名单), 若按"仅 minuteExists 才判"就等于任何登录用户都能替
     // 别人的进行中会议发门票; 房主不受影响, 因为 minuteVisExpr 认 m.Host => full。
-    if (a.found && a.vis !== "full") {
+    // 但门单口径漏"会中的人": 中途入会者要等散会正文生成才被 merge 进门单, 只认 vis
+    // 会让"参会者会中邀同事"必然 403(2026-11-04 实发) —— 故再加 joined 兜底: 入会台账
+    // 实时有他这一行, 就按参会成员放行(见 gateway getRoomAccess 的 Joined)。
+    if (a.found && a.vis !== "full" && !a.joined) {
       return send(403, { error: "仅该会议的参会成员可以生成邀请链接" });
     }
     const invite = issueInvite(room, actor.viewer);
@@ -5835,7 +5838,7 @@ async function handlePlatform(req, res, url) {
       return send(503, { error: "暂时无法校验会议归属, 请稍后重试" });
     }
     const a = acc.access ?? {};
-    if (a.found && a.vis !== "full") {
+    if (a.found && a.vis !== "full" && !a.joined) {
       return send(403, { error: "仅该会议的参会成员可以发送邀请" });
     }
     // 通知标题尽量带会议标题: 房间号是 SL-xxx 的才去台账反查, 手动房名直接用房名。

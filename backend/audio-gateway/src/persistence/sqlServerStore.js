@@ -3491,7 +3491,16 @@ export class SqlServerTranscriptStore {
                  m.Id AS MeetingId, m.RoomName, m.Host, m.Status,
                  mn.Id AS MinuteId, mn.Code, mn.Visibility,
                  ${vis} AS Vis,
-                 CASE WHEN ${personMatch("m.Host", "m.HostEmployeeId")} THEN 1 ELSE 0 END AS IsHost
+                 CASE WHEN ${personMatch("m.Host", "m.HostEmployeeId")} THEN 1 ELSE 0 END AS IsHost,
+                 -- "这个人实际进过这间房" —— 入会台账实时写入, 与门单(MinuteAttendee,
+                 -- 建档手填 + 会后合并)是两个口径。会中邀请放行以它为准: 中途进会的人
+                 -- 散会前不在门单里, 只认门单会让"参会者邀请同事"必然 403(2026-11-04 实发)。
+                 -- 只按 Participant(入会身份全名)对上; DisplayName 可能被 ASR 说话人标签
+                 -- 写成截断值, 不作判据。
+                 CASE WHEN @viewer IS NOT NULL AND EXISTS (
+                   SELECT 1 FROM dbo.${this._tbl('MeetingParticipant')} mp
+                   WHERE mp.MeetingId = m.Id AND mp.Participant = @viewer
+                 ) THEN 1 ELSE 0 END AS Joined
           FROM dbo.${this._tbl('Meeting')} m
           LEFT JOIN dbo.${this._tbl('Minute')} mn ON mn.MeetingId = m.Id
           WHERE m.Id = @meetingId OR (@meetingId IS NULL AND m.RoomName = @room)
@@ -3518,6 +3527,8 @@ export class SqlServerTranscriptStore {
         // personMatch, 所以不会出现"列表里算他主持、删除时说他无权"的错位。
         // 放这里而不是让调用方拿 host 去 JS 里比姓名: 工号那半边的匹配语义只存在于 SQL。
         isHost: !!row.IsHost,
+        // 「这人实际进过这一场」(入会台账, 实时): 供会中邀请判权兜底, 见 Joined 处注释。
+        joined: row.Joined === 1,
       };
     });
   }
