@@ -135,6 +135,7 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 | v2.24.4 | PATCH | 取数遇到空体链路故障自动重试一次；代理出站一律不复用连接、浏览器断开时销毁上游流 | ✓（补录：本行 2026-11-04 发 v2.25.0 时补） |
 | v2.25.0 | MINOR | 主持人权威落到持久台账（store 新增 `getRoomHost`、`/meeting/new-round` 带 `roomHost`、room-state 的 claimHost 加台账仲裁——续场且台账有主时拒绝顶替并修回 meta）；归零重连宽限拆出 `MEETING_REJOIN_GRACE_MS`（默认 300s，对齐 empty_timeout），`MEETING_IDLE_GRACE_MS`(10s) 保持只管 recordingFinalize/asrSessionManager 口径 | ✓（新增配置项 + 行为规则变更：主持人不再先到先得；`fix` 前缀但含新配置/新字段，按内容判 MINOR） |
 | v2.26.0 | MINOR | 邀请链接不得替主持人开局：台账查无此房（从未开过场）时，邀请凭证只有邀请人本人的**验签身份**能进（行为规则变更——此前受邀人先点链接就能把房间开成自己的会、当上主持人）；自报邀请人姓名冒充一律 403（凭证 i 字段人人可解码，认自报等于零成本冒充）；回归用例同步改搭内部令牌铸身份，并把「样本已结束 + 本地 LiveKit 不在线 → 散会锁 fail-closed 落锁」的三处 200 正例降级为 SKIP | ✓（`feat`，行为规则变更，MINOR 无疑） |
+| v2.26.1 | PATCH | 过期令牌信令 401（`invalid authorization token`）不再裸报英文：清死令牌并请出房间，文案指路"重新打开/索取邀请链接"（保活 iframe 里 SDK 拿超 TTL 的旧令牌自动重连，王婷凤 2026-11-04 两次实发）；「会议编号」栏拒收整条 URL（不匹配 SL- 前缀时裸房间号分支会把粘贴的链接原样当房间名，建出垃圾会议，同一场事故的另一半） | ✓（两条 `fix`；纯前端，走 v2.24.0 的 docker cp + commit 热更新路径，零重建，回滚位 `:rollback-20261104`） |
 
 > ⚠ **改"某一列的时钟口径"必须把与它相减的那一列一起改。** v2.24.1/2 连着发两版都只动了 `StartedAt`，
 > 直到 v2.24.3 才补上 `EndedAt` —— 单看每版都自洽，合起来却把时长读数的口径改坏了。落这类改动前先把
@@ -148,7 +149,7 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 > `mssql` 的 Type 实例，报 `parameter.type.validate is not a function`；② 容器内 `/tmp/probe.mjs` 里
 > `import("mssql")` 解析不到包（ESM 按文件位置找），得放进 `/app/backend/<svc>/` 下再跑，用完 `rm`。
 
-> **最新已发布 = v2.26.0（2026-11-04）**，下次从它往后推。
+> **最新已发布 = v2.26.1（2026-11-04）**，下次从它往后推。
 >
 > ⚠ **v2.24.0 是纯前端发版，`.86` 上没有走"rsync dist + up -d"** —— plain-frontend 镜像里
 > `dist` 是 `COPY --from=web-build` 烧进去的，compose **没有给它挂任何 volume**（`docker inspect -f
