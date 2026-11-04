@@ -16,6 +16,11 @@
 // 上一场的录音/转写/问答不再混入本次会议。默认 10s(理由见 sqlServerStore.js 同名常量)。
 const MEETING_IDLE_GRACE_MS = Number(process.env.MEETING_IDLE_GRACE_MS ?? 10 * 1000);
 
+// 「链路A 归零后重连」的直接证据窗口(lastEmptyAt) —— 与 SqlServerTranscriptStore 的
+// MEETING_REJOIN_GRACE_MS 同口径(默认 300s, 对齐 LiveKit empty_timeout, 理由见那边)。
+// 本文件只消费 lastEmptyAt 这一处; _lastActivity(LiveUntil) 仍归 IDLE 闸管。
+const MEETING_REJOIN_GRACE_MS = Number(process.env.MEETING_REJOIN_GRACE_MS ?? 300 * 1000);
+
 // 空壳收编窗(与 SqlServerTranscriptStore 的 MEETING_EMPTY_SHELL_ADOPT_MS 同口径, 理由见那边):
 // 无内容的场次行在窗内被下次使用直接复用, 不再另建 —— 历史页"一场会议只留一行"。
 const MEETING_EMPTY_SHELL_ADOPT_MS = Number(process.env.MEETING_EMPTY_SHELL_ADOPT_MS ?? 2 * 3600 * 1000);
@@ -199,7 +204,7 @@ class MemoryTranscriptStore {
     const inProgress =
       peersAlive > 0 ||
       (Number.isFinite(Number(lastEmptyAt)) &&
-        Date.now() - Number(lastEmptyAt) <= MEETING_IDLE_GRACE_MS);
+        Date.now() - Number(lastEmptyAt) <= MEETING_REJOIN_GRACE_MS);
     const m = this.current.get(room);
     if (m && (inProgress || Date.now() - this._lastActivity(m) < MEETING_IDLE_GRACE_MS)) {
       if (m.status !== "active") {
@@ -492,6 +497,21 @@ class MemoryTranscriptStore {
     if (!m || m.host != null) return false;
     m.host = h;
     return true;
+  }
+
+  /**
+   * 查某房间最近一场**已落主**的召集人 —— 与 SqlServerTranscriptStore.getRoomHost 同构。
+   * 跳过 host 为 null 的行往前找: 开轮即建新行, 新行 claimHost 前恒为 null,
+   * 只看最新一场会把"暂无主"误判成"无主"。
+   * @returns {Promise<{host: string, hostEmployeeId: string|null} | null>}
+   */
+  async getRoomHost(room) {
+    const key = String(room ?? "").trim().slice(0, 128);
+    if (!key) return null;
+    const row = this.meetingLog
+      .filter((x) => x.roomName === key && x.host != null)
+      .sort((a, b) => b.id - a.id)[0];
+    return row ? { host: String(row.host), hostEmployeeId: null } : null;
   }
 
   /**

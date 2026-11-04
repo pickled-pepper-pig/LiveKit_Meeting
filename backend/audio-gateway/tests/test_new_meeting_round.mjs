@@ -358,8 +358,8 @@ try {
 }
 
 // ---------------- 5. 端到端: 会议中途断线重连不得被误判成新场次 ----------------
-// 用短宽限(MEETING_IDLE_GRACE_MS=1s)把"安静超宽限"压到秒级, 复现真实现场的
-// "安静 6 分钟后刷新"。两条断言方向相反, 必须同时成立:
+// 用短宽限(MEETING_IDLE_GRACE_MS=MEETING_REJOIN_GRACE_MS=1s)把"安静超宽限"压到秒级,
+// 复现真实现场的"安静 6 分钟后刷新"。两条断言方向相反, 必须同时成立:
 //   宽限内重连(哪怕中间安静超宽限) -> 同一场次(重连保护);
 //   断开超过宽限再连               -> 新场次(跨场隔离的本职)。
 console.log("\n== gateway 端到端: 断线重连 vs 断开重开 ==");
@@ -373,6 +373,7 @@ console.log("\n== gateway 端到端: 断线重连 vs 断开重开 ==");
     env: {
       ...process.env, AUDIO_GATEWAY_PORT: String(GRACE_PORT),
       DB_ENABLED: "false", ASR_ENABLED: "false", MEETING_IDLE_GRACE_MS: "1000",
+      MEETING_REJOIN_GRACE_MS: "1000",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });

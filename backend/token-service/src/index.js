@@ -1746,7 +1746,8 @@ async function handleRequest(req, res) {
 
   // ---- 会议共享状态(房间级, 经 LiveKit 房间元数据广播全员) ----
   // body 支持部分更新: { room, aiTranscribe?: bool, asrModel?: string, claimHost?: identity }
-  //   claimHost: 主持人声明, 先到先得(房间已有 host 则不覆盖)。
+  //   claimHost: 主持人声明, 先到先得(房间已有 host 则不覆盖; 台账已落主时以台账
+  //   为权威, 声明者不符会被拒绝 —— 见下方 claimHost 分支的台账仲裁)。
   //   必须验签 join token 且 token identity === claimHost: 此前任何人都能把 host 声明成
   //   任意名字(冒名顶替主持人只需先抢注), 现在只能代表自己声明。
   //   aiTranscribe: 除写元数据外还**驱动本场录音自动启停**(true=开录, false=停录),
@@ -1824,6 +1825,8 @@ async function handleRequest(req, res) {
       // 把重连当重开、把主持人和本轮录音分界弄丢。
       let openedNew = false;
       let newMeetingId = null;
+      // 台账权威召集人(仅 isJoin 且 gateway 可达时有值): { host, hostEmployeeId } | null
+      let roomHost = null;
       if (isJoin) {
         try {
           const r = await gwFetch(`${GATEWAY_HTTP}/meeting/new-round`, {
@@ -1838,6 +1841,9 @@ async function handleRequest(req, res) {
             // 续场也要带 meetingId: 前端问答/历史需以**当前场次**定位, 而不是让服务端
             // 按 room 猜"最新一场"(那会命中 StartedAt 最新但可能 0 条的空场次)。
             if (Number.isFinite(Number(j.meetingId))) newMeetingId = Number(j.meetingId);
+            if (j.roomHost && typeof j.roomHost.host === "string" && j.roomHost.host) {
+              roomHost = { host: String(j.roomHost.host).slice(0, 128) };
+            }
           } else {
             console.error(`[room-state] 开轮探询失败 room=${room}: HTTP ${r.status} ${JSON.stringify(j).slice(0, 120)}`);
           }
@@ -1871,18 +1877,31 @@ async function handleRequest(req, res) {
       if (typeof payload.asrModel === "string" && payload.asrModel) meta.asrModel = payload.asrModel.slice(0, 64);
       if (typeof payload.spkVoiceprint === "boolean") meta.spkVoiceprint = payload.spkVoiceprint;
       if (payload.claimHost && !meta.host) {
-        meta.host = String(payload.claimHost).slice(0, 128);
-        // 召集人落库: meta.host 随房间销毁即消失, 历史会议页要永久展示"谁召开的"
-        // 只能在这里(裁决发生的现场)抄一份进 Meeting.Host。幂等在 gateway 侧
-        // (WHERE Host IS NULL), 重复 claimHost 覆盖不了第一次; 失败只记日志 ——
-        // 历史页少一列信息, 不能代价是入会链路多一个失败点。
-        if (newMeetingId != null) {
-          gwFetch(`${GATEWAY_HTTP}/meeting/host`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ meetingId: newMeetingId, host: meta.host }),
-            signal: AbortSignal.timeout(5000),
-          }).catch((e) => console.error(`[room-state] 召集人落库投递失败 room=${room}: ${e.message}`));
+        // 台账仲裁: meta.host 只是个易失缓存(LiveKit 重启/room-state 并发写竞态都会丢),
+        // 持久台账才是权威。续场(openedNew=false)且台账已落主时, 声明者不符 => 拒绝顶替,
+        // 把权威值修回 meta; 台账无主或刚开的新轮(openedNew=true, 本轮行 Host 还是 NULL,
+        // getRoomHost 会跳过它查到上一场, 不能拿来当本轮权威)才允许先到先得。
+        const claim = String(payload.claimHost).slice(0, 128);
+        const ledgerHost = !openedNew && roomHost ? roomHost.host : null;
+        if (ledgerHost && ledgerHost !== claim) {
+          console.warn(
+            `[room-state] 拒绝主持人顶替 room=${room} claimer=${claim} ledgerHost=${ledgerHost}`
+          );
+          meta.host = ledgerHost;
+        } else {
+          meta.host = claim;
+          // 召集人落库: meta.host 随房间销毁即消失, 历史会议页要永久展示"谁召开的"
+          // 只能在这里(裁决发生的现场)抄一份进 Meeting.Host。幂等在 gateway 侧
+          // (WHERE Host IS NULL), 重复 claimHost 覆盖不了第一次; 失败只记日志 ——
+          // 历史页少一列信息, 不能代价是入会链路多一个失败点。
+          if (newMeetingId != null) {
+            gwFetch(`${GATEWAY_HTTP}/meeting/host`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ meetingId: newMeetingId, host: meta.host }),
+              signal: AbortSignal.timeout(5000),
+            }).catch((e) => console.error(`[room-state] 召集人落库投递失败 room=${room}: ${e.message}`));
+          }
         }
       }
       // 本轮会话起点: 仅在"新一轮会议"开始时写(房间新建 / 上一场已结束后重开)。

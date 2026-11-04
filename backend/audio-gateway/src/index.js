@@ -1166,7 +1166,16 @@ const httpServer = createServer(async (req, res) => {
       // 那一篇正文该生成了。续场时上一场还没结束, 不触发。
       if (prevId != null) minuteGenerate.onMeetingEnded(room, prevId, "new-round");
     }
-    return json(200, { ok: true, room, meetingId: res.meetingId, openedNew: res.openedNew });
+    // 权威召集人(持久台账): 随裁决结果一并带回, token-service 用它做 claimHost 仲裁 ——
+    // 台账有主则 meta.host 的先到先得只是"补位", 顶替者在此被拒(见 /api/room-state)。
+    const roomHost = await transcriptStore.getRoomHost?.(room);
+    return json(200, {
+      ok: true,
+      room,
+      meetingId: res.meetingId,
+      openedNew: res.openedNew,
+      roomHost: roomHost ?? null,
+    });
   }
 
   // ---- 会议召集人落库(供 token-service 在 claimHost 首次成功时转调) ----

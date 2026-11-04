@@ -38,6 +38,18 @@ function utcNaive(ms) {
 // 同一个口径, 否则会出现"库里还是同一场会议, 但说话人编号已重排"的割裂。
 export const MEETING_IDLE_GRACE_MS = Number(process.env.MEETING_IDLE_GRACE_MS ?? 10 * 1000);
 
+// 「链路A 归零后重连」的直接证据窗口(lastEmptyAt): 与 LiveKit empty_timeout(300s,
+// 见 infra/livekit/livekit.yaml)对齐。归零后房间在 SFU 里还活着的这段窗口内, 再进
+// 同名房间落的是**同一个 LiveKit 房间**, 网关侧不该把它切成新场次 —— 切场的实际症状:
+// 主持人被后来者 claimHost 顶替、转写/问答/录音被劈成两行。与上面的 IDLE 刻意分成两个旋钮:
+//   - IDLE(10s): 转写/聊天活动宽限(LiveUntil) —— 防串场的闸, 保持 10s 不动;
+//   - REJOIN(300s): 归零重连宽限 —— 显式「结束会议」走 meta.ended -> force 无条件开新轮,
+//     不受此窗影响; 能落进合并的都在 LiveKit 房间存活窗口内, 本就是同一场。
+// recordingFinalize(散会停录)与 asrSessionManager(声纹换场)仍读 IDLE(秒级反应, 录音尽快
+// 可听): 代价是"最后一人断开超 12s 再回"会把本场录音切成多段(同一场次行内多段录音是既有
+// 能力), 但场次行不再被劈开 —— 场次完整比录音不分段重要。
+export const MEETING_REJOIN_GRACE_MS = Number(process.env.MEETING_REJOIN_GRACE_MS ?? 300 * 1000);
+
 // 空壳收编窗: 无任何内容(转写/聊天/录音)的场次行, 在创建后该时长内可被下一次使用
 // 直接复用而非另建(见 _insertMeeting)。与刷新窗刻意不同量级 —— 刷新窗(10s)管
 // "断开重连算不算同一场", 收编窗管"空壳行还要不要占一行"; 入会后过场十几分钟再开口
@@ -1332,7 +1344,7 @@ export class SqlServerTranscriptStore {
     const inProgress =
       peersAlive > 0 ||
       (Number.isFinite(Number(lastEmptyAt)) &&
-        Date.now() - Number(lastEmptyAt) <= MEETING_IDLE_GRACE_MS);
+        Date.now() - Number(lastEmptyAt) <= MEETING_REJOIN_GRACE_MS);
     if (inProgress) {
       const cur = await this._currentMeetingId(pool, room);
       if (cur != null) {
@@ -1980,6 +1992,37 @@ export class SqlServerTranscriptStore {
            WHERE Id = @meetingId AND Host = @host AND HostEmployeeId IS NULL AND @emp IS NOT NULL;`);
       return (r.rowsAffected[0] ?? 0) > 0 || (r.rowsAffected[1] ?? 0) > 0;
     }, false);
+  }
+
+  /**
+   * 房间主持人权威(跨场次): 该房间**最新一条已记录主持人**的 Meeting 行的 Host。
+   *
+   * 为什么不能直接取"最新一场"的 Host: 开轮(probe/force)即建新行, 新行在有人
+   * claimHost 之前 Host 恒为 NULL —— 只看最新一场会把"台账里明明有主"的房间判成
+   * 无主, 冒认防护就失效了。所以这里跳过 NULL 行往前找。消费者是 token-service
+   * 的 /api/room-state(经 /meeting/new-round 响应带回): 台账里记录过主持人而
+   * 声明者不是他, 就拒绝其 claimHost 并把权威值修回房间元数据 —— 主持人身份
+   * 从此落在持久台账上, 不再依赖随房间销毁而丢失的易失元数据。
+   *
+   * @returns {Promise<{host:string, hostEmployeeId:string|null}|null>} null = 该房间从未记录过主持人
+   */
+  async getRoomHost(room) {
+    const key = clip(room, 128);
+    if (!key) return null;
+    return this._run(async (pool) => {
+      const r = await pool
+        .request()
+        .input("room", sql.NVarChar(128), key)
+        .query(`
+          SELECT TOP (1) Host, HostEmployeeId
+          FROM dbo.${this._tbl('Meeting')}
+          WHERE RoomName = @room AND Host IS NOT NULL
+          ORDER BY Id DESC;`);
+      const row = r.recordset[0];
+      return row
+        ? { host: String(row.Host), hostEmployeeId: row.HostEmployeeId ?? null }
+        : null;
+    }, null);
   }
 
   /**
