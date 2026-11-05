@@ -1822,9 +1822,16 @@ async function handleRequest(req, res) {
       //                     单人刷新后需重新点一次开, 换来不再泄漏上一场状态。
       const isJoin = Boolean(payload.seed || payload.claimHost);
       let aloneInRoom = false;
+      // LiveKit 房里的其他活人数(剔除 EG_* 等合成器与自己)。不只用于 aloneInRoom:
+      // 下面把它作为 peersLive 交给开轮裁决 —— 链路A 计数只覆盖"浏览器麦直传"的人,
+      // 没给麦克风权限/静音入会的人在音频链上是隐形的(2026-11-04 实发: 三人在线但
+      // LinkA=0, 安静 6 分钟后第四人入会, 进行中的会被判成新轮, 主持人被入会者顶替),
+      // "房里有人"的权威判据只能是 LiveKit。
+      let peersLive = 0;
       if (isJoin) {
         const peers = await rsc.listParticipants(room);
-        aloneInRoom = peers.filter((p) => isHumanParticipant(p) && p.identity !== auth.identity).length === 0;
+        peersLive = peers.filter((p) => isHumanParticipant(p) && p.identity !== auth.identity).length;
+        aloneInRoom = peersLive === 0;
       }
       // 房间创建时刻(毫秒): LiveKit 侧的权威值, 元数据被抹/写竞态都影响不到它。
       // 进响应给前端做本轮录音分界。
@@ -1852,7 +1859,7 @@ async function handleRequest(req, res) {
           const r = await gwFetch(`${GATEWAY_HTTP}/meeting/new-round`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ room, force: Boolean(meta.ended) }),
+            body: JSON.stringify({ room, force: Boolean(meta.ended), peersLive }),
             signal: AbortSignal.timeout(5000),
           });
           const j = await r.json().catch(() => ({}));

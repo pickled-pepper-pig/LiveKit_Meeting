@@ -1146,13 +1146,18 @@ const httpServer = createServer(async (req, res) => {
     }
     const room = String(body?.room ?? "").trim();
     if (!room) return json(400, { error: "room is required" });
+    // "房内活人"取两个来源的较大值: roomALinks 只数链路A(浏览器麦直传), 没给麦克风
+    // 权限/静音入会的人在那里是隐形的 —— 单靠它, "全员在线但安静"的会会被新入会者
+    // 的探询判成新轮(2026-11-04 实发主持人被顶替)。peersLive 是 token-service 从
+    // LiveKit listParticipants 数出来的人场权威值(它没传的调用方按 0 处理, 行为不变)。
+    const peersLive = Math.max(0, Number(body?.peersLive) || 0);
     // "上一场"必须在 startNewMeeting **之前**取: 之后 getMeeting(room) 返回的就是刚开的
     // 新一轮, 拿它去判定"刚结束的场次"会把生成请求投给一场正在进行的会。
     // 只在触发器开着时才多这一次读 —— 关着的部署(未配 token-service / 内存模式)不该为它付往返。
     const prevId = minuteGenerate.enabled ? ((await transcriptStore.getMeeting?.(room))?.id ?? null) : null;
     const res = await transcriptStore.startNewMeeting(room, {
       force: body?.force === true,
-      peersAlive: roomALinks.get(room) ?? 0,
+      peersAlive: Math.max(roomALinks.get(room) ?? 0, peersLive),
       lastEmptyAt: roomLastEmptyAt.get(room) ?? null,
     });
     if (!res) return json(503, { ok: false, error: "store unavailable" });
