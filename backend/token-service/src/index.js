@@ -599,22 +599,39 @@ function saveQa(e) {
  * (与 transcript-history 高频只读不记审计同一取舍)。
  */
 function saveChat(e) {
-  gwFetch(`${GATEWAY_HTTP}/chat`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(e),
-    signal: AbortSignal.timeout(6000),
-  })
-    .then(async (r) => {
-      if (r.ok) return;
-      console.error(
-        `[chat-persist] 落库失败 room=${e.room} HTTP ${r.status} ${(await r.text()).slice(0, 200)}` +
-          `｜消息: ${String(e.text ?? "").slice(0, 60)}`
-      );
+  // 补人场权威值 peersLive(与入会探询同一口径, 见 room-state 的 listParticipants):
+  // gateway 落聊天也要过"续场还是开新场"的裁决, 此前它只看得到链路A —— 转写关闭的
+  // 纯聊天会里链路A 恒为 0, 两条消息间隔超过 10s 宽限, 第二条就被判成"上一场已散"
+  // 而劈出新场次(内容半截、问答/回看只看到尾巴)。旁路本来就是异步的, 多一次
+  // listParticipants 不压用户感知的消息延迟; 查不到就**不带该字段** → gateway 按 0
+  // 处理, 退化成修复前的保守窗口判定, 不阻断落库。
+  // ⚠ 刻意**不**剔除发信人自己(与入会探询的 peersLive 不同): 能发出这条聊天的人就坐在
+  // 会里, 他本人就是"会还活着"的证据 —— 单人会里"排除自己=0 人"会把唯一在场者判成空房。
+  const fwd = { ...e };
+  const attach = countLiveHumans(e.room)
+    .then((n) => { if (n != null) fwd.peersLive = n; })
+    .catch(() => {});
+  // 给人数查询 1.5s 预算: LiveKit 侧异常时不等它, 直接按"无证据"投递(退化同旧行为),
+  // 存档旁路不该因为一次 listParticipants 慢就积压。
+  const budget = new Promise((r) => setTimeout(r, 1500));
+  Promise.race([attach, budget]).finally(() => {
+    gwFetch(`${GATEWAY_HTTP}/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(fwd),
+      signal: AbortSignal.timeout(6000),
     })
-    .catch((err) => {
-      console.error(`[chat-persist] 投递失败 room=${e.room}: ${err.message}`);
-    });
+      .then(async (r) => {
+        if (r.ok) return;
+        console.error(
+          `[chat-persist] 落库失败 room=${e.room} HTTP ${r.status} ${(await r.text()).slice(0, 200)}` +
+            `｜消息: ${String(e.text ?? "").slice(0, 60)}`
+        );
+      })
+      .catch((err) => {
+        console.error(`[chat-persist] 投递失败 room=${e.room}: ${err.message}`);
+      });
+  });
 }
 
 // ---- Phase 5: 审计日志查看口令 ----
@@ -1254,6 +1271,22 @@ const KIND_BRIDGE = 8;
 const MACHINE_KINDS = new Set([KIND_INGRESS, KIND_EGRESS, KIND_AGENT, KIND_CONNECTOR, KIND_BRIDGE]);
 function isHumanParticipant(p) {
   return !MACHINE_KINDS.has(p?.kind);
+}
+
+/**
+ * 数房间里"在线的真人"(剔除机器合成身份与自己)。
+ * 返回 null 表示 LiveKit 查不到 —— 调用方必须按"未知"处理, **不得**把失败当 0 人:
+ * 这些调用全部站在"要不要把会议判散"的一侧, 把网络抖动读成空房就是误杀进行中的会
+ * (与 confirmHostGone 对 listParticipants 失败同一判据)。
+ */
+async function countLiveHumans(room, excludeIdentity) {
+  if (!room) return null;
+  try {
+    const parts = await new RoomServiceClient(LIVEKIT_API_URL, API_KEY, API_SECRET).listParticipants(room);
+    return parts.filter((p) => isHumanParticipant(p) && p.identity !== excludeIdentity).length;
+  } catch {
+    return null;
+  }
 }
 
 // 签发时决定 roomAdmin: 房间无 host(本次签发者可能是主持人) 或 host 就是本人(主持人重连)
@@ -2046,6 +2079,30 @@ async function handleRequest(req, res) {
     } catch (e) {
       return done({ error: e.message }, 500);
     }
+  }
+
+  // ---- 房内真人头数(gateway 运行期对账用) GET /api/internal/room-presence?room= ----
+  // 运行期对账(见 audio-gateway)靠"最后一条转写时刻"判孤儿场次, 但纯录音/全员静音的
+  // 长会没有转写落库 —— 只看空闲会把正在进行、房里有人的会误判散场。gateway 没有
+  // LiveKit SDK, 只能问本服务(它才是 listParticipants 的持有者)。返回 { humans } 为
+  // 剔除机器身份后的在线人数; LiveKit 不可达时 humans=null 且 ok:false —— gateway
+  // 侧据此**跳过本轮结场**(宁漏勿误杀, 与 countLiveHumans 同一判据)。
+  if (url.pathname === "/api/internal/room-presence" && req.method === "GET") {
+    if (!internalBearerOk(req)) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "internal token required" }));
+      return;
+    }
+    const room = String(url.searchParams.get("room") ?? "").trim();
+    if (!room) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "room is required" }));
+      return;
+    }
+    const humans = await countLiveHumans(room);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: humans != null, room, humans: humans ?? null }));
+    return;
   }
 
   // ---- 主持人管控(验签 join token; 主持人 = grant 带 roomAdmin ∧ identity === meta.host) ----

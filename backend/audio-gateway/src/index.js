@@ -497,6 +497,33 @@ function emitSegment(p) {
   }
 }
 
+/**
+ * 运行期对账的"房内有人"证据: 问 token-service 的 /api/internal/room-presence
+ * (它持有 LiveKit listParticipants, 本服务没有 SDK 也不为对账新增一个)。
+ * 返回 true = 本次跳过结场。三种情形都跳:
+ *   - humans > 0            房内确有真人(静音的在线会, 正是本判据要救的对象);
+ *   - 查询失败/超时/非200    "人场未知"—— 判据不可用时宁可让这一场多挂一轮(下一轮 5min
+ *                            后再问, 真有主的会由 linkA-empty/new-round 正常收尾),
+ *                            也不能把进行中的会结掉还顺手投出一份缺了后半程的纪要;
+ *   - TOKEN_SERVICE_HTTP 未配 同上, 且留空本就等于对账增强关闭(单机开发语义不变)。
+ * humans === 0(确定的空房)才放行结场。
+ */
+async function presenceRoomHasHumans(room) {
+  if (!TOKEN_SERVICE_HTTP || !room) return !TOKEN_SERVICE_HTTP;
+  try {
+    const r = await fetch(`${TOKEN_SERVICE_HTTP}/api/internal/room-presence?room=${encodeURIComponent(room)}`, {
+      headers: INTERNAL_TOKEN ? { [AUTH_HEADER]: INTERNAL_TOKEN } : {},
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!r.ok) return true;
+    const j = await r.json().catch(() => null);
+    if (!j || !Number.isFinite(Number(j.humans))) return true;
+    return Number(j.humans) > 0;
+  } catch {
+    return true;
+  }
+}
+
 // ---------- HTTP + WebSocket ----------
 
 /** 读取请求体(JSON); 超过上限直接拒绝, 避免被超大 body 打爆内存 */
@@ -1102,12 +1129,16 @@ const httpServer = createServer(async (req, res) => {
         return json(e.statusCode ?? 400, { error: e.message });
       }
       // 会议进行中证据: 该房间此刻有活跃链路A(有人正在转写) -> 聊天不得因"静默超宽限"
-      // 把同一场会议劈成两场(见 _meetingForJoin)。纯聊天不开转写的会议 gateway 没有
-      // 房间存活信号, 只能依赖"上一条聊天在宽限内"—— 聊天本身会刷新最后活动时间,
-      // 只有连续静默超宽限后的第一条聊天会被切场, 这是该场景下可接受的残留边界。
+      // 把同一场会议劈成两场(见 _meetingForJoin)。转写关闭的纯聊天会里链路A 恒为 0,
+      // 单靠它会把"两条消息间隔超过 10s"的正常节奏误判成散会重开(2026-11-05 审计:
+      // 同房间聊天被劈进相邻两个 meetingId)。token-service 落库前用 listParticipants
+      // 数出房内真人并随 body.peersLive 带来(v2.26.5 起), 两个来源取较大值;
+      // 它没带的调用方(旧版/直连)按 0 处理, 行为不变。
+      const roomNow = String(body?.room ?? "");
+      const peersLive = Math.max(0, Number(body?.peersLive) || 0);
       const result = await transcriptStore.appendChat(body, {
-        peersAlive: roomALinks.get(String(body?.room ?? "")) ?? 0,
-        lastEmptyAt: roomLastEmptyAt.get(String(body?.room ?? "")) ?? null,
+        peersAlive: Math.max(roomALinks.get(roomNow) ?? 0, peersLive),
+        lastEmptyAt: roomLastEmptyAt.get(roomNow) ?? null,
       });
       if (result.error) return json(400, result);
       if (!result.ok) return json(503, { ...result, error: "store unavailable" });
@@ -2092,14 +2123,21 @@ httpServer.listen(PORT, () => {
   });
 
   // 运行期对账(5min): 兜底"没走 close 钩子的孤儿场次"—— 例如客户端网络直接消失时
-  // TCP 半开、close 事件迟迟不来。候选 = active 且最后活动空闲超 10min;
+  // TCP 半开、close 事件迟迟不来。候选 = active 且最后活动(转写∪聊天)空闲超 10min;
   // 但 roomALinks 里有活跃链路A 的房间是本进程正在服务的会议, 必须跳过
   // (纯录音不开转写的长会议没有转写落库, 只看空闲会误杀)。
+  // v2.26.5 补第二道闸: 问 token-service 房内是否还有真人(presenceRoomHasHumans)。
+  // 链路A 只覆盖"开了转写且给了麦"的人 —— 全员静音/纯聊天的在线会在这里同样是隐形的,
+  // 10 分钟一到就被结掉**并触发纪要生成**(会没散, 纪要先出来了)。
   setInterval(async () => {
     try {
       const stale = await transcriptStore.findStaleActiveMeetings?.(600);
       for (const m of stale ?? []) {
         if (roomALinks.get(m.roomName)) continue;
+        if (await presenceRoomHasHumans(m.roomName)) {
+          console.log(`[persist] 运行期对账: 跳过 #${m.id} room=${m.roomName} (房内有人或人场未知, 宁漏勿误杀)`);
+          continue;
+        }
         if (await transcriptStore.endMeetingById?.(m.id)) {
           console.log(`[persist] 运行期对账: 结束孤儿场次 #${m.id} room=${m.roomName}`);
           // 对账结掉的场次同样是"散会", 不触发就会出现"客户端网络直接消失的那几场永远没有

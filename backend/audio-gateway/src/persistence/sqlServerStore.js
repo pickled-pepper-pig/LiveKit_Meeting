@@ -1754,7 +1754,11 @@ export class SqlServerTranscriptStore {
           SELECT m.Id, m.RoomName FROM dbo.${this._tbl('Meeting')} m
           WHERE m.Status = N'active'
             AND DATEADD(second, @idle, COALESCE(
-                  (SELECT MAX(s.CreatedAt) FROM dbo.${this._tbl('TranscriptSegment')} s WHERE s.MeetingId = m.Id),
+                  (SELECT MAX(t) FROM (
+                     SELECT s.CreatedAt AS t FROM dbo.${this._tbl('TranscriptSegment')} s WHERE s.MeetingId = m.Id
+                     UNION ALL
+                     SELECT c.CreatedAt AS t FROM dbo.${this._tbl('MeetingChat')} c WHERE c.MeetingId = m.Id
+                  ) a),
                   m.StartedAt)) < SYSUTCDATETIME();`);
       return r.recordset.map((row) => ({ id: Number(row.Id), roomName: row.RoomName }));
     }, []);
