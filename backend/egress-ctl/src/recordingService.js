@@ -24,6 +24,7 @@ import {
   PutObjectCommand,
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import { neutralizeXingTag } from "./xingNeutralize.js";
 import sql from "mssql";
 
 const EGRESS_STATUS = {
@@ -487,6 +488,13 @@ export class RecordingService {
     });
     this._expectedKey.delete(info.egressId);
     this.log(`[recording] ENDED #${rec.id} room=${rec.roomName} status=${status} key=${key} size=${fileSize} dur=${durationMs ? Math.round(durationMs / 1000) + "s" : "?"}`);
+    // 修 seek 索引(见 xingNeutralize.js 头注释): egress 写出的 MP3 自带一张坏 Xing TOC,
+    // 浏览器 seek 时信它就跳错位置 —— 转写联动"一拖就对不上"的元凶。收尾即异步修,
+    // 不阻塞 finalize, 失败只留日志(下文中性化幂等, 重跑无害)。
+    if (status === "completed" && key && key.endsWith(".mp3")) {
+      neutralizeXingTag({ s3: this.s3, bucket: this.s3cfg.bucket, key, log: this.log })
+        .catch((e) => this.log(`[recording] xing-neutralize failed key=${key}: ${e.message}`));
+    }
     return status;
   }
 
