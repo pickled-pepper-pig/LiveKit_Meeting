@@ -29,14 +29,27 @@ const toMs = (v) => {
 };
 
 /**
+ * 录音的逐场校准值（egress-ctl finalize 时用能量包络↔转写窗互相关实测, 见后端
+ * skewCalibrate.js）。语义: 转写标注 wallMs 的那句话, 实际落在文件第
+ * ((wallMs - startedAt) + skewMs)/1000 秒 —— 即转写时间戳整体偏早 skewMs 毫秒。
+ * 消费方式一律是"把录音窗口起点平移 -skewMs", 各处换算随之自动跟上。
+ * 没校准过(旧数据/校准被守门拒绝)时为 0, 行为与引入前完全一致。
+ */
+export function recSkewMs(rec) {
+  const n = Number(rec?.skewMs);
+  return Number.isFinite(n) ? n : 0;
+}
+
+/**
  * 录音文件覆盖的墙上时间窗。
- * @param {object} rec 录音（含 startedAt / durationMs）
+ * @param {object} rec 录音（含 startedAt / durationMs / skewMs?）
  * @param {number} [audioDurationSec] 音频元素真实时长（比库里 durationMs 更准，优先用）
  * @returns {{startMs:number,endMs:number|null}|null} endMs 为 null 表示时长未知（只限制左边界）
  */
 export function recWindowMs(rec, audioDurationSec) {
-  const startMs = toMs(rec?.startedAt);
-  if (!Number.isFinite(startMs)) return null;
+  const baseMs = toMs(rec?.startedAt);
+  if (!Number.isFinite(baseMs)) return null;
+  const startMs = baseMs - recSkewMs(rec);
   const durSec = Number(audioDurationSec);
   if (Number.isFinite(durSec) && durSec > 0) return { startMs, endMs: startMs + durSec * 1000 };
   const durMs = Number(rec?.durationMs);
@@ -74,7 +87,9 @@ export function buildPlaybackAxis(recordings, { originMs, totalSec, durations = 
   if (!Number.isFinite(o)) return { spans: [], coveredSec: 0, totalSec: 0, gapSec: 0 };
   const raw = [];
   for (const rec of recordings ?? []) {
-    const startMs = toMs(rec?.startedAt);
+    // 校准平移与 recWindowMs 同源(见 recSkewMs): 轴上的落点与文件内换算必须用同一个起点,
+    // 否则轴摆对了、点句跳转又按裸 StartedAt 算, 两处差出恰好一个 skew。
+    const startMs = toMs(rec?.startedAt) - recSkewMs(rec);
     if (!Number.isFinite(startMs)) continue;
     // 实测时长优先: 库里 durationMs 是 egress 收尾时写的, 与文件真实长度可能差 1~2 秒
     const w = recWindowMs(rec, Number(durations[rec?.id]));

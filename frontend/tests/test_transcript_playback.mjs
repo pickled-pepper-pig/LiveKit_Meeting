@@ -7,6 +7,7 @@
 //      / 会议真实时间轴(多段 + 空洞 + 重叠 + 实测校正)
 import {
   recWindowMs,
+  recSkewMs,
   buildTimeline,
   findActiveIndex,
   findCoveringRecording,
@@ -41,6 +42,24 @@ ok("音频元素真实时长优先于 durationMs",
   JSON.stringify(recWindowMs(rec, 30)));
 ok("无时长时 endMs 为 null(只限制左边界)", recWindowMs({ startedAt: rec.startedAt }).endMs === null);
 ok("StartedAt 无效返回 null", recWindowMs({ startedAt: null }) === null);
+
+console.log("\n== skewMs 逐场校准平移 ==");
+// skewMs>0 = 转写时间戳偏早: 标 wallMs 的那句话要在文件里晚 skewMs 才听得到,
+// 换算上等价于把录音窗口起点平移 -skewMs。2026-11-09 客诉场实测 skew=+800ms。
+const skewed = { ...rec, skewMs: 800 };
+const ws = recWindowMs(skewed);
+ok("recWindowMs 起点平移 -skewMs", ws.startMs === REC_START - 800, `startMs=${ws.startMs}`);
+ok("窗口时长不受平移影响", ws.endMs === REC_START - 800 + 60_000);
+// 转写句标注在 StartedAt+10s, 实际声音在文件里 10.8s 处: 平移后 t0=10.8 而非 10
+const cueSkew = buildTimeline([seg(REC_START - MEET + 10_000)], skewed).cues[0];
+ok("buildTimeline 高亮 t0 跟着平移(+0.8s)", cueSkew.playable && Math.abs(cueSkew.t0 - 10.8) < 1e-6, `t0=${cueSkew.t0}`);
+// 轴落点同步: rawFrom 也用平移后的起点(轴位置与句表必须同一把尺)
+const axis = buildPlaybackAxis([skewed], { originMs: MEET, totalSec: 200 });
+ok("buildPlaybackAxis 轴落点同步平移", Math.abs(axis.spans[0].fromSec - (120 - 0.8)) < 1e-6, `fromSec=${axis.spans[0].fromSec}`);
+ok("无 skewMs 字段回落现状(不平移)", recWindowMs(rec).startMs === REC_START);
+ok("skewMs 非数值回落 0", recWindowMs({ ...rec, skewMs: "abc" }).startMs === REC_START);
+// skew 平移后 fromSec 可能比未校准时更早(客诉场正是如此): 平移 -0.8s 后 rawFrom=119.2
+ok("recSkewMs 导出值正确", recSkewMs(skewed) === 800 && recSkewMs(rec) === 0);
 
 console.log("\n== buildTimeline 基本换算 ==");
 // 转写偏移(相对会议开始): 60s 在录制前 -> 不可播; 120s 正好录制起点; 150s 在录制中; 200s 在录制后
