@@ -589,7 +589,7 @@
 /* fields / doc */
 .plf .flds { display: grid; grid-template-columns: repeat(2, 1fr); gap: 1px; background: var(--line-2); border: 1px solid var(--line-2); border-radius: 8px; overflow: hidden; }
 .plf .fld { background: #fff; padding: 9px 13px; min-width: 0; }
-.plf .fld .k { font-size: 11.5px; color: var(--t3); margin-bottom: 2px; }
+.plf .fld .k { font-size: 11.5px; color: var(--t3); }
 .plf .fld .v { font-size: 13px; color: var(--t1); word-break: break-word; }
 .plf .fld.full { grid-column: 1 / -1; }
 .plf .doc { background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 16px 18px; font-size: 13.4px; line-height: 1.92; color: #26303f; }
@@ -827,3 +827,104 @@
 .plf-pop .ant-picker-cell-inner { min-width: 24px; height: 24px; line-height: 24px; }
 .plf-pop .ant-picker-header { font-size: 13px; }
 .plf-pop .ant-dropdown-menu, .plf-pop .ant-popover-inner { font-size: 12.5px; }
+
+/* ---------- 出席名单编辑(详情页「会议信息 → 出席」) --------------------------------
+ * 见 components/AttendeeEditModal.jsx。名单本身就是阅读权的依据, 所以这个入口的准入门槛
+ * 比"修订正文"更窄(只有超管/主持人), 文案里也必须把"移出名单 = 收回阅读权"说到位。 */
+.plf .fld .k.att-k { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.plf .lnk {
+  background: none; border: none; padding: 0; cursor: pointer;
+  font-size: 11.5px; color: var(--pri); white-space: nowrap;
+  margin-right: 4px;
+}
+.plf .lnk:hover { color: var(--pri-d); text-decoration: underline; }
+/* 卡头右上那颗动作按钮(目前只有「查阅授权 → 授权」在用)。.card-hd 自带 16px 右内边距,
+ * 再叠上 .lnk 的 4px, 按钮离卡片圆角只剩 12px, 看着像顶在边框上。这里额外让出 16px,
+ * 让它与下方 pill 行的右边缘大致同线, 也不会在长标题那侧显得局促。
+ *
+ * 刻意限定在 .card-hd 之下: 「会议信息 → 出席」那行的「编辑」挂在 .fld .k.att-k 里,
+ * 位置已经由那一行的 justify-content:space-between 定好, 不该跟着卡头一起挪。 */
+.plf .card-hd .lnk { margin-right: 12px; }
+/* 标记为"待剔除"的行: 保持原位、划掉 + 变灰。滚出视野或直接从列表里消失是最糟的做法 ——
+   人会以为已经删了, 而实际上还没保存, 于是关掉弹窗才发现名单没变。 */
+.plf .pill.pill-off { opacity: .55; text-decoration: line-through; background: var(--line-2); }
+.plf .pill .pill-x {
+  background: none; border: none; cursor: pointer; color: var(--t3);
+  font-size: 11.5px; line-height: 1; padding: 0 2px; margin-left: 3px;
+  text-decoration: none; /* 不继承 pill 的 line-through */
+}
+.plf .pill .pill-x:hover { color: var(--red); }
+.plf .pill.muted { color: var(--t3); }
+/* 详情页「基本信息 → 出席」那一行。刻意另起一个 .att-row 修饰类而不是直接改 .pill:
+ * 同一棵 .pill 还被页头的 集团/类别/密级/时长/状态 用着(那些是**元信息**, 要的是可读性
+ * 不是密度), 把它们的内边距一起缩掉等于为了一个卡片牺牲五处标签的可读性。
+ *
+ * 紧凑的做法是按"这一行只装人名"这个事实重排: 头像 18→16(和 16 的字高才成比例)、
+ * 上下内边距归零靠 line-height 撑、间距 6→3/4。8 个人从 3 行 ~78px 收成 2 行 ~42px。
+ * 之所以不做等宽网格: 这里最多十几个人, 换行足够, 而网格会把短名字右边拉出一段空白,
+ * 看着像缺了字段。 */
+.plf .att-row {
+  display: flex; flex-wrap: wrap; gap: 3px 4px; margin-top: 2px;
+  /* -7px = pill 自己的 1px 边框 + 6px 左内边距。
+   * 这一行与上面「归属/集团」那些值共用 .fld 的内容盒左边缘(132), 于是 pill 的**盒子**是齐的,
+   * 但 pill 里的**人名**被内边距推到 139 —— 上下比就是名单整块比上面的值往右错了一小截。
+   * 对文字而不是对盒子: 人眼扫这张卡时比的是"中央研究院"和"刘刚"和"魏楚洁"这几个人名/值
+   * 的起点, 没有人会去比药丸的外框。
+   * 不会溢出: .card-bd 的 9 + .fld 的 13 = 22px 左内缩, 借 7px 还剩 15px。 */
+  margin-left: -7px;
+}
+.plf .att-row .pill {
+  gap: 4px; padding: 0 6px; font-size: 11px; line-height: 1.55; border-radius: 5px;
+}
+.plf .att-row .pill svg { width: 11px; height: 11px; flex: 0 0 11px; }
+/* 行尾那颗「×」—— 选择器多带一层 .att-row 是有意的: 下面这些属性必须严格压过
+ * index.css 的全局 `button{background:var(--panel-2);padding:8px 14px;border-radius:6px}`。
+ * 那组默认值落到这里，就成了截图里"姓名旁边一个灰底圆角方块"——它的视觉重量和姓名一样，
+ * 一排扫过去像"张伟伟 × 李昌茂 ×"，× 被读成乘号而不是收回动作。
+ *
+ * 不写死宽高: 「已剔除」那一段复用同一个 .pill-x，但里面是"恢复/取消恢复"两个汉字，
+ * 固定 14px 会把文字切掉。所以只清底色与内边距，让内容自己决定尺寸。 */
+.plf .att-row .pill .pill-x {
+  background: transparent; border: none; border-radius: 4px;
+  padding: 0 3px; margin-left: 1px; font-size: 11px; line-height: 1;
+  color: var(--t3); text-decoration: none; opacity: .5; transition: .12s;
+}
+.plf .att-row .pill:hover .pill-x { opacity: 1; }
+.plf .att-row .pill .pill-x:hover { color: var(--red); background: rgba(217, 78, 78, .1); }
+
+/* ── 复用会中那套「组织架构选人」(core/ui/OrgPicker.jsx, 样式在 index.css) ─────────
+ * 那批 .inv-* 规则走的是深色令牌 --fg/--muted/--border/--accent, 而本文件只重定义了
+ * --bg/--panel/--panel-2/--line/--t1.. —— 那四个变量在平台里仍是深色主题的值, 直接搬进来
+ * 就是白底配近白字。
+ *
+ * 解法**不是**把二十条 .inv-* 重写一遍(那等于同一个控件维护两份, 迟早和会中那份长歪),
+ * 而是给这棵子树补上那四个变量的浅色对应: 一条别名管掉所有颜色与边线, 剩下只补 index.css
+ * 里写死的 rgba 字面量(它们不走变量, 别名管不到)。
+ *
+ * 别名刻意只挂在 .inv-picker 而不是 .plf 全量: --border/--fg 一旦被整个平台重定义, 那些
+ * "从 index.css 漏进来、又被本文件逐条覆盖过"的规则会跟着变, 而那种回归看不出来 —— 作用域
+ * 收到一个类里, 影响面就只有它自己。
+ *
+ * 高度写死同 .inv-modal 的理由(index.css:1752 那段): 列表区随内容伸缩会让弹窗一搜索就跳高。 */
+.plf .inv-picker {
+  --fg: var(--t1); --muted: var(--t2); --border: var(--line); --accent: var(--pri);
+  display: flex; flex-direction: column; gap: 8px;
+  height: 360px;
+}
+.plf .inv-picker .inv-cols { padding: 0; gap: 10px; }
+.plf .inv-picker .inv-picked { padding: 0; min-height: 28px; }
+.plf .inv-picker .modal-body { padding: 0; flex: 1 1 auto; min-height: 0; }
+/* 悬停/选中底色在 index.css 里是写死的 rgba(255,255,255,.05) 与主题青 rgba(0,164,224,.12):
+   白底上"提亮"等于看不见, 而那支青色与平台的 --pri 蓝也不是一套色相。 */
+.plf .inv-picker .inv-dept-row:hover,
+.plf .inv-picker .inv-user-row:hover { background: rgba(21, 27, 43, .045); }
+.plf .inv-picker .inv-dept-row.on,
+.plf .inv-picker .inv-user-row.on { background: var(--pri-s); }
+/* 已在名单里的人: 置灰但仍画出来 —— 让人看见"他已经在名单里, 所以不用再加",
+   比从列表里抹掉他少一次"我是不是搜错部门了"的怀疑。 */
+.plf .inv-picker .inv-user-row.off { color: var(--t3); cursor: default; }
+.plf .inv-picker .inv-user-row.off:hover { background: none; }
+.plf .inv-picker .inv-user-row.off .inv-user-name { color: var(--t3); }
+.plf .inv-picker .inv-chip button:hover { color: var(--red); }
+.plf .inv-picker .inv-tip.inv-err { color: var(--red); }
+.plf .inv-picker .inv-all:disabled:hover { color: var(--fg); }

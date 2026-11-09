@@ -188,6 +188,23 @@ export const updateMinute = (code, patch) =>
 export const regenerateMinute = (code) =>
   req(`${BASE}/minutes/${encodeURIComponent(code)}/regenerate`, { method: "POST", timeout: 60000 });
 
+/**
+ * 编辑出席名单(只增删)。准入比"修订正文"更窄: 只有超管与该场主持人(服务端算好
+ * canEditAttendees 下发, 前端不重算)。
+ *
+ * @param {string|number} code 档案号
+ * @param {{add?:Array<{name:string,employeeId:string,dept?:string,userId?:string}>,
+ *          removeIds?:number[], restoreIds?:number[]}} patch
+ *        **增量**而不是全量覆盖: 这张表没有版本列, 全量等于"后保存的人整片抹掉先保存的"
+ *        且无人能察觉。removeIds/restoreIds 是门单行的主键 Id(不是姓名 —— 同名同事会被钉错人)。
+ * @returns 更新后的 {attendees, attendeeCount, excludedAttendees, added, removed, restored, ...}
+ *
+ * 剔除是 Source='excluded' 而非物理删行: 被剔除的人下次自动合并入会名单时**不会被捞回来**,
+ * 且能在「已剔除」里恢复。副作用是该人在这篇上的显式查阅授权同时被撤销。
+ */
+export const updateMinuteAttendees = (code, patch) =>
+  req(`${BASE}/minutes/${encodeURIComponent(code)}/attendees`, { method: "POST", body: patch, timeout: 20000 });
+
 /** 手工建库(导入外部会议平台的纪要) */
 export const createMinute = (body) => req(`${BASE}/minutes`, { method: "POST", body });
 
@@ -245,14 +262,32 @@ export const decideAccessRequest = (id, body) =>
 export const withdrawAccessRequest = (id) =>
   req(`${BASE}/access-requests/${encodeURIComponent(id)}/withdraw`, { method: "POST" });
 
-/** 撤销已放行的查阅授权 body = { code, grantee } */
+/**
+ * 撤销已放行的查阅授权 body = { code, grantee }
+ * 只有**发放人本人 / 该场主持人 / 超管**撤得动(与列表里的 revocableByMe 同源)。
+ * 撤不动时服务端回 403 并带上原因, 不是"点了没反应"。
+ */
 export const revokeAccessGrant = (body) =>
   req(`${BASE}/access-grants/revoke`, { method: "POST", body });
 
 /**
+ * 直接发放查阅授权(不经申请单)。body = { code, grantees:[{name,employeeId}], accessLevel }
+ *
+ * 谁能发: 超管 / 该场主持人 / 该场出席名单内的人 —— 与「查阅申请」的审批权同一批人。
+ * grantees 只认**工号**: 服务端按工号反查门户目录取真实显示名后落库, 前端传什么名字都不算数
+ * (所以只能从组织架构控件里选人, 手打一个姓名是授不出去的)。
+ * accessLevel: 'read' | 'write', 缺省按 'read' —— 漏传只会少给权利。
+ */
+export const grantMinuteAccess = (body) =>
+  req(`${BASE}/access-grants`, { method: "POST", body });
+
+/**
  * 这篇当前放行的查阅授权名单(纪要详情右栏「查阅授权」卡)。
  * @returns {Promise<{grants:Array<{grantee:string,accessLevel:'read'|'write',
- *   effective:boolean,expiresAt:string|null,grantedBy:string,createdAt:string}>}>}
+ *   effective:boolean,expiresAt:string|null,grantedBy:string,createdAt:string,
+ *   revocableByMe:boolean}>}>}
+ *   revocableByMe = 「我能不能收回这一行」(发放人本人 / 该场主持人 / 超管), 由服务端算好
+ *   下发 —— 别在前端拿 grantedBy 比自己的名字, 主持人那一侧是按工号判的。
  */
 export const listAccessGrants = (code) =>
   req(`${BASE}/access-grants${qs({ code })}`);

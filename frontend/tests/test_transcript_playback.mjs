@@ -13,6 +13,7 @@ import {
   offsetLabel,
   wallOffsetSec,
   buildPlaybackAxis,
+  seekSecAtChar,
 } from "../src/core/transcript/playback.js";
 
 let pass = 0, fail = 0;
@@ -166,6 +167,37 @@ const shortTotal = buildPlaybackAxis([recAt(0, 300, 1)], { originMs: MEET, total
 ok("库里的会议时长短于录音末尾时以轴为准", shortTotal.totalSec === 300, `total=${shortTotal.totalSec}`);
 ok("startedAt 缺失的行不参与排轴",
   buildPlaybackAxis([{ id: 9 }, recAt(0, 60, 1)], { originMs: MEET, totalSec: 300 }).spans.length === 1);
+
+// ------------------------------------------------------------------
+// 点到行内某个字 -> 跳到段内那一刻（spokenFrac 的逆运算）。
+// 这一组钉的是"跳到段首"改成"跳到段内"之后最容易悄悄坏掉的三件事：估算落点越界、
+// 估不出来时不退回段首、以及段首那条老路径被改坏（长行一律回开头仍是可接受的旧行为）。
+// ------------------------------------------------------------------
+console.log("\n== seekSecAtChar(段内定位) ==");
+// 会议第 100s 起的一句，说 10s、共 50 字
+const s50 = { startMs: MEET + 100_000, endMs: MEET + 110_000 };
+ok("点第一个字回到段首", seekSecAtChar(s50, MEET, 0, 50) === 100);
+ok("点中间的字按比例落在段内", Math.abs(seekSecAtChar(s50, MEET, 27, 50) - 105) < 1e-9,
+  `sec=${seekSecAtChar(s50, MEET, 27, 50)}`);
+// 往前多让两个字：否则匀速估算的系统偏差会让被点的字头正好被吃掉
+ok("落点比纯比例早两个字", seekSecAtChar(s50, MEET, 30, 50) === 105.6,
+  `sec=${seekSecAtChar(s50, MEET, 30, 50)}`);
+ok("点最后一个字不越过段尾", seekSecAtChar(s50, MEET, 49, 50) < 110,
+  `sec=${seekSecAtChar(s50, MEET, 49, 50)}`);
+ok("越界的字符下标钳在段尾内", seekSecAtChar(s50, MEET, 900, 50) === 110
+  && seekSecAtChar(s50, MEET, -3, 50) === 100, `越界=${seekSecAtChar(s50, MEET, 900, 50)}`);
+// 估不出就必须退回段首 —— 段首是"对得上"的承诺，乱插值是"对不上"的承诺
+ok("charIdx 为负(点到空白)退回段首", seekSecAtChar(s50, MEET, -1, 50) === 100);
+ok("缺 endMs 退回段首", seekSecAtChar({ startMs: MEET + 100_000 }, MEET, 30, 50) === 100);
+ok("零长段退回段首", seekSecAtChar({ startMs: MEET + 100_000, endMs: MEET + 100_000 }, MEET, 30, 50) === 100);
+ok("textLen 缺失/为 0 退回段首",
+  seekSecAtChar(s50, MEET, 30, 0) === 100 && seekSecAtChar(s50, MEET, 30, undefined) === 100);
+ok("startMs 无效时给 NaN(调用方据此放弃联动)", Number.isNaN(seekSecAtChar({}, MEET, 5, 50)));
+// 与 spokenFrac 必须互逆：同一个 frac 走回去要落在同一时刻，否则"深色进度到哪儿"与
+// "点那儿听到哪儿"是两套估算，用户一眼就能看出自相矛盾。
+const fracBack = 0.4;
+ok("与 spokenFrac 同一把尺(比例位置可逆)",
+  Math.abs(seekSecAtChar(s50, MEET, fracBack * 50 + 2, 50) - (100 + fracBack * 10)) < 1e-9);
 
 console.log(`\n结果: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

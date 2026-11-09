@@ -68,7 +68,7 @@
 /* 主持人/归属 各占一行: platform.css 的 .flds 默认两列, 右栏只有 ~360px 宽, 并排时两个
    标签几乎贴在一起(第一版压缩后就是这里被说"太紧凑")。本页只有这一处 .flds, 直接改列数。 */
 .plf .detail-page .flds { grid-template-columns: 1fr; }
-.plf .detail-page .fld { padding: 14px 13px; }
+.plf .detail-page .fld { padding: 11px 13px; }
 .plf .detail-page .fld .k { margin-bottom: 4px; line-height: 1.35; }
 .plf .detail-page .fld .v { line-height: 1.5; }
 /* 「出席」那排头像药丸: .pill 自己不设高, 行高就是它的高度; 里面头像 18px, 1.5 留得住气口 */

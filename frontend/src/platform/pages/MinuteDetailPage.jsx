@@ -22,7 +22,7 @@ import { useMinutes } from "../MinutesContext.jsx";
 import {
   getMinute, updateMinute, regenerateMinute, createAccessRequest,
   deleteAttachment, attachmentDownloadUrl, requestAttachmentUploadUrl,
-  listAccessGrants,
+  listAccessGrants, revokeAccessGrant,
   fmtDur, fmtYMDHM, fmtMD,
 } from "../api.js";
 import { closePortalTab, openPortalTab, setPortalTabTitle } from "../../core/portalTabs.js";
@@ -34,13 +34,15 @@ import { toast } from "../toast.jsx";
 import { CompanyTag, CategoryTag, Avatar } from "../components/Tags.jsx";
 import { Failed, Loading } from "../components/PageState.jsx";
 import ConfirmModal from "../components/ConfirmModal.jsx";
+import AttendeeEditModal from "../components/AttendeeEditModal.jsx";
+import GrantAccessModal from "../components/GrantAccessModal.jsx";
 import { useTranscript, speakerOf } from "../components/useTranscript.js";
 import { getMeetingQa, getMeetingChat, fmtSize, getRecordingUrl, isPlayable } from "../../core/api/recording.js";
 import { askQaStream } from "../../core/api/qa.js";
 import { QaComposer, QaWelcome, QaCoverageNote } from "../../meeting/QaShared.jsx";
 import { avColor } from "../../meeting/avatarColor.js";
 import { exportTranscript } from "../../core/transcript/export.js";
-import { buildPlaybackAxis, findActiveIndex, wallOffsetSec } from "../../core/transcript/playback.js";
+import { buildPlaybackAxis, findActiveIndex, seekSecAtChar, wallOffsetSec } from "../../core/transcript/playback.js";
 import Markdown from "../../meeting/Markdown.jsx";
 // peripherals.css 不是"别的页面才需要"的样式: 它 §① 那一组 `.plf .qa-*` 浅色化中和正是
 // 本页「提问」页签要复用会中问答组件的前提。曾经这里只靠 routes.jsx 静态 import 了
@@ -849,55 +851,138 @@ const KPI_BOX = { padding: "9px 12px", boxShadow: "none" };
 const SIDE_NOTE = { marginTop: 8 };
 
 /**
- * 右栏「查阅授权」卡: 列出席名单之外被授予本篇只读/读写的人。
+ * 右栏「查阅授权」卡: 列出席名单之外被授予本篇只读/读写的人, 并提供两个动作 ——
+ * 「授权」直接给别人发权限(不必等对方提交申请), 行尾的 × 收回某一行。
+ *
  * 数据源 GET /access-grants?code= —— 服务端只对能看全文的身份放行(vis=full 才透传),
- * 所以这里不需要再判一遍权限。只报生效中的行: 过期行仍在台账里, 但摆在界面上会
+ * 所以这里不需要再判一遍"能不能看"。只报生效中的行: 过期行仍在台账里, 但摆在界面上会
  * 误导成"这人还能看"。
+ *
+ * 弹窗挂在本卡里(而不是页面级): 名单的 useResource 就在这儿, 提级到页面要把它当 props
+ * 传两层, 而"发完授权立刻刷新这一卡"正是它的唯一用途。
  */
-function GrantCard({ code }) {
+function GrantCard({ code, minuteTitle, attendees = [], canGrantAccess }) {
   const res = useResource(
     () => (code ? listAccessGrants(code) : Promise.resolve({ grants: [] })),
     [code],
   );
+  const [grantOpen, setGrantOpen] = useState(false);
+  const [askRevoke, setAskRevoke] = useState(null);
+  const [busy, setBusy] = useState(false);
   const grants = (Array.isArray(res.data?.grants) ? res.data.grants : []).filter((g) => g.effective);
   const by = (lv) => grants.filter((g) => (g.accessLevel === "write" ? "write" : "read") === lv);
   const groups = [
     { lv: "write", k: "读写", n: by("write") },
     { lv: "read", k: "只读", n: by("read") },
   ];
+
+  const doRevoke = async () => {
+    const g = askRevoke;
+    if (!g || busy) return;
+    setBusy(true);
+    try {
+      await revokeAccessGrant({ code, grantee: g.grantee });
+      toast.success(`已收回 ${g.grantee} 的${g.accessLevel === "write" ? "读写" : "只读"}权限`);
+      setAskRevoke(null);
+      res.reload();
+    } catch (e) {
+      toast.error(e?.message || "收回失败");
+      setAskRevoke(null);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="card" style={{ flex: "0 0 auto" }}>
-      <div className="card-hd"><h3>查阅授权</h3></div>
+      <div className="card-hd">
+        <h3>查阅授权</h3>
+        {/* .sp 是本文件既有的撑开约定(卡头本身是 flex), 让动作按钮恒贴最右侧,
+            与「会议信息」卡头的「编辑」入口同位 —— 两个入口一左一右会让人以为是两件事。 */}
+        <span className="sp" />
+        {/* 入口只看服务端下发的 canGrantAccess(超管/主持人/名单内)。不在这里再推一遍规则:
+            谁能发这件事的判据在 SQL 的谓词里(personMatch 的工号优先比对前端拿不到)。 */}
+        {canGrantAccess && (
+          <button type="button" className="lnk" onClick={() => setGrantOpen(true)}>授权</button>
+        )}
+      </div>
       <div className="card-bd" style={{ padding: 9 }}>
         {res.loading && !res.data ? (
           <div className="muted" style={{ fontSize: 12 }}>加载中…</div>
         ) : res.error ? (
           <div className="muted" style={{ fontSize: 12 }}>授权名单加载失败</div>
         ) : !grants.length ? (
-          <div className="muted" style={{ fontSize: 12 }}>未对其他用户额外授权，仅出席者可查看。</div>
+          <div className="muted" style={{ fontSize: 12 }}>
+            {canGrantAccess ? "未对其他用户额外授权，仅出席者可查看。点右上角「授权」可直接发给同事。" : "未对其他用户额外授权，仅出席者可查看。"}
+          </div>
         ) : groups.filter((x) => x.n.length).map((x) => (
-          <div key={x.lv} className="fld" style={{ marginBottom: 6 }}>
+          <div key={x.lv} className="fld" style={{ marginBottom: 2 }}>
             <div className="k">{x.k}（{x.n.length}）</div>
-            <div className="row wrap" style={{ gap: 6, marginTop: 3 }}>
-              {x.n.map((g) => (
-                <span
-                  key={g.id ?? `${g.grantee}-${g.createdAt}`}
-                  className="pill"
-                  style={{ paddingRight: 8 }}
-                  title={g.expiresAt ? `${g.grantedBy ? `${g.grantedBy} 授权 · ` : ""}有效期至 ${fmtYMDHM(g.expiresAt)}` : (g.grantedBy ? `${g.grantedBy} 授权 · 长期有效` : "长期有效")}
-                >
-                  <Avatar name={g.grantee} size={18} />{g.grantee}
-                </span>
-              ))}
+            {/* att-row: 与「会议信息 → 出席」同一套紧凑排版(见 platform.css 那段注释)。
+                这里原本每组各占一圈 26px 高的 pill + 6px 间距, 读写/只读两组一铺开,
+                整张卡比上面「音频与转写资产」还长, 而它多数时候只有几个人。 */}
+            <div className="att-row">
+              {x.n.map((g) => {
+                const tip = [
+                  g.grantedBy ? `${g.grantedBy} 授权` : "",
+                  g.expiresAt ? `有效期至 ${fmtYMDHM(g.expiresAt)}` : "长期有效",
+                  g.reason || "",
+                ].filter(Boolean).join(" · ");
+                return (
+                  <span
+                    key={g.id ?? `${g.grantee}-${g.createdAt}`}
+                    className="pill"
+                    title={g.revocableByMe ? `${tip} · 点 × 收回` : (tip || undefined)}
+                  >
+                    <Avatar name={g.grantee} size={16} />{g.grantee}
+                    {/* revocableByMe 由服务端算(发放人本人 ∨ 该场主持人 ∨ 超管):
+                        别在这儿拿 grantedBy 比自己的名字 —— 主持人那一侧是按工号判的,
+                        比出来的结果会和真正的闸门不一致(按钮显示了、点了吃 403)。 */}
+                    {g.revocableByMe && (
+                      <button type="button" className="pill-x" onClick={() => setAskRevoke(g)}>×</button>
+                    )}
+                  </span>
+                );
+              })}
             </div>
           </div>
         ))}
       </div>
+
+      <GrantAccessModal
+        open={grantOpen}
+        onClose={() => setGrantOpen(false)}
+        code={code}
+        title={minuteTitle}
+        attendees={attendees}
+        grants={grants}
+        onSaved={() => res.reload()}
+      />
+
+      <ConfirmModal
+        open={!!askRevoke}
+        danger
+        title="确认收回这个人的查阅授权？"
+        okText="确认收回"
+        cancelText="返回"
+        confirmLoading={busy}
+        onCancel={() => setAskRevoke(null)}
+        onOk={doRevoke}
+      >
+        <p style={{ fontSize: 13, lineHeight: 1.85 }}>
+          将收回 <b>{askRevoke?.grantee}</b> 对本篇的<b>{askRevoke?.accessLevel === "write" ? "读写" : "只读"}</b>权限。
+        </p>
+        <ul style={{ fontSize: 12.8, lineHeight: 1.9, margin: "8px 0 0", paddingLeft: 18, color: "var(--t2)" }}>
+          <li>他<b>立刻读不到本篇正文</b>，退回到「仅能看到目录」；已经打开的页面刷新后即失效。</li>
+          <li>若他同时在出席名单里，他仍<b>以出席者身份</b>保有阅读权 —— 那一份要靠「编辑出席名单」收回。</li>
+          <li>本人为此收到一条站内通知；这次收回也会留下审计。</li>
+        </ul>
+      </ConfirmModal>
     </div>
   );
 }
 
-function SideCards({ m, companyOf, speakerN, qaMine, audio, audioSec }) {
+function SideCards({ m, companyOf, speakerN, qaMine, audio, audioSec, canEditAttendees, onEditAttendees, canGrantAccess }) {
   const coverPct = audio.totalSec ? Math.round((audio.coveredSec / audio.totalSec) * 100) : 0;
   const shownSec = audio.hasAudio ? audio.coveredSec : audioSec;
   // 会议时长取 audio.totalSec: 它已经是 meetingSpanSec 的结果(页头那三个来源取最大),
@@ -958,12 +1043,30 @@ function SideCards({ m, companyOf, speakerN, qaMine, audio, audioSec }) {
               </div>
             </div>
             <div className="fld full">
-              <div className="k">出席（{m.attendees?.length ?? m.attendeeCount ?? 0}）</div>
-              <div className="row wrap" style={{ gap: 6, marginTop: 3 }}>
+              <div className="k att-k">
+                <span>出席（{m.attendees?.length ?? m.attendeeCount ?? 0}）</span>
+                {/* 入口只看服务端下发的 canEditAttendees: 名单编辑的准入(超管/主持人)与
+                    正文修订的准入(not writable 也算能改稿)不是一条, 复用同一个旗子会让
+                    人点了才吃 403。判据见 token-service 的 attendeeEditPermissionOf。 */}
+                {canEditAttendees && !!onEditAttendees && (
+                  <button type="button" className="lnk" onClick={onEditAttendees}>编辑</button>
+                )}
+              </div>
+              <div className="att-row">
                 {m.attendees?.length
                   ? m.attendees.map((a) => (
-                    <span key={a.id ?? a.name} className="pill" style={{ paddingRight: 8 }} title={a.role === "host" ? "主持人" : undefined}>
-                      <Avatar name={a.name} size={18} />{a.name}
+                    <span
+                      key={a.id ?? a.name}
+                      className="pill"
+                      // 工号与部门此前一直没显示: 名单里出现两个同名的人时, 光看姓名根本
+                      // 分不清是谁(#247 那次"王"塌行就是靠工号才认出来的)。
+                      title={[
+                        a.role === "host" ? "主持人" : "",
+                        a.employeeId ? `工号 ${a.employeeId}` : "无工号：按姓名判定权限",
+                        a.dept,
+                      ].filter(Boolean).join(" · ")}
+                    >
+                      <Avatar name={a.name} size={16} />{a.name}
                     </span>
                   ))
                   : <span className="muted" style={{ fontSize: "11.8px" }}>门单为空</span>}
@@ -973,7 +1076,12 @@ function SideCards({ m, companyOf, speakerN, qaMine, audio, audioSec }) {
         </div>
       </div>
 
-      <GrantCard code={m?.code} />
+      <GrantCard
+        code={m?.code}
+        minuteTitle={m?.title}
+        attendees={m?.attendees ?? []}
+        canGrantAccess={canGrantAccess === true}
+      />
 
       <div className="card" style={{ flex: "0 0 auto" }}>
         <div className="card-hd"><h3>音频与转写资产</h3></div>
@@ -1108,6 +1216,34 @@ function spokenFrac(seg, originMs, sec) {
   return Math.min(1, Math.max(0, (sec - t0) / (t1 - t0)));
 }
 
+/**
+ * 点击处落在这一行正文的第几个字符（0 起）；估不出来返回 -1，调用方据此退回"跳到段首"。
+ *
+ * 为什么用 caret 命中测试而不是"点击 x / 行宽"这种比例：正文会换行，一个 70 字的段落常占
+ * 两三行盒，按比例算会把第二行当成同一行的右半边（于是点第二行行首却跳到整段末尾）；
+ * 深色"已播"那个 span 也会把行内文本切成两个节点，宽度比例更算不准。
+ *
+ * 命中在元素上（点到行末空白、点到标点两侧的行盒缝隙）时同样返回 -1 —— 宁可退回段首，
+ * 也不要拿一个凭空的插值承诺一个对不上的时刻。
+ */
+function charIndexAtPoint(root, x, y) {
+  const range = typeof document.caretRangeFromPoint === "function"
+    ? document.caretRangeFromPoint(x, y) : null;
+  const caret = typeof document.caretPositionFromPoint === "function"
+    ? document.caretPositionFromPoint(x, y) : null;
+  const node = range?.startContainer ?? caret?.offsetNode;
+  const offset = range?.startOffset ?? caret?.offset;
+  if (!node || node.nodeType !== 3 || !Number.isFinite(offset) || !root?.contains(node)) return -1;
+  let n = 0;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  for (;;) {
+    const t = walker.nextNode();
+    if (!t) return -1;
+    if (t === node) return n + offset;
+    n += t.textContent.length;
+  }
+}
+
 function TranscriptTab({ tr, meetingId, minute, spans, axisOriginMs, playT, playing, onJump, canPlay, audioPending }) {
   const [limit, setLimit] = useState(TRANSCRIPT_CHUNK);
   // 自动跟随默认开; 用户往上翻着看时会被"下一句"拽回底部, 所以任何一次用户手动滚动就把它关掉。
@@ -1229,7 +1365,7 @@ function TranscriptTab({ tr, meetingId, minute, spans, axisOriginMs, playT, play
             : undefined}
         >
           {canPlay
-            ? "点击整段跳到录音位置 · 段内深色为估算进度"
+            ? "点到哪个字就从那个位置开始播 · 段内深色为估算进度"
             : audioPending ? "录音处理中，暂不可回听" : "本会议无混音录音，逐句不可回听"}
         </span>
         <Button
@@ -1258,10 +1394,18 @@ function TranscriptTab({ tr, meetingId, minute, spans, axisOriginMs, playT, play
               className={`tr-i${canPlay ? "" : " no-jump"}${isActive ? " on" : ""}`}
               title={
                 canPlay
-                  ? `跳到录音对应位置 · ${wall}${isActive && cut >= 0 ? " · 行内深色为已播部分（按时间比例估算，非逐字对齐）" : ""}`
+                  ? `点到哪个字就从那句话的那个位置开始播 · ${wall}${isActive && cut >= 0 ? " · 行内深色为已播部分（按时间比例估算，非逐字对齐）" : ""}`
                   : `${wall} · 无可回听录音`
               }
-              onClick={canPlay ? () => { setFollow(true); onJump(s); } : undefined}
+              onClick={canPlay
+                ? (e) => {
+                  setFollow(true);
+                  onJump(s, {
+                    charIdx: charIndexAtPoint(e.currentTarget.querySelector(".tr-x"), e.clientX, e.clientY),
+                    textLen: text.length,
+                  });
+                }
+                : undefined}
             >
               <span className="tr-t">{Number.isFinite(wallMs) ? clockOf(wallMs - origin) : "—"}</span>
               <span className="tr-sp"><Avatar name={who} size={20} /></span>
@@ -2090,6 +2234,8 @@ export default function MinuteDetailPage() {
   const [visBusy, setVisBusy] = useState(false);
   const [upgradeAsk, setUpgradeAsk] = useState(false); // 只读被授权人的「申请读写」弹层
   const [regenAsk, setRegenAsk] = useState(false);
+  // 出席名单编辑弹窗: 名单本身就是阅读权的依据, 入口只对超管/主持人开(见 canEditAttendees)
+  const [attEdit, setAttEdit] = useState(false);
   const [regen, setRegen] = useState({ busy: false, tries: 0, exhausted: false });
   const [playT, setPlayT] = useState(null);  // 播放器当前秒(只在转写页签可见时上报)
   const [seek, setSeek] = useState(null);    // { sec, nonce }
@@ -2387,12 +2533,19 @@ export default function MinuteDetailPage() {
    * 点一句转写 -> 播放器跳到那一刻。轴本身就是会议时间, 所以"那一行写着 1:24"与"播放器
    * 显示 1:24"是同一个数, 不再需要任何段内/全局换算(那正是旧压平轴对不上的地方)。
    *
+   * at.charIdx >= 0 时落到**段内**被点的那个字附近(见 seekSecAtChar): 一行动辄十几秒几十个字,
+   * 一律跳到段首等于"看着末尾的字、听着开头的话", 就是被报上来的那句"声音和文字对不上"。
+   * 估不出来(缺 endMs / 点到空白 / 命中在元素上)时照旧跳段首 —— 段首是个对得上的承诺,
+   * 乱插出来的是一个对不上的承诺, 后者更糟。
+   *
    * 没命中段落时分三种说法讲清"为什么没声音": 夹在两段之间(这场中途关过转文字)、早于第一段、
    * 晚于最后一段。只回一句"不在时间区间内"等于让人自己拿计算器对段与段的边界。
    */
-  const jumpToRecording = (seg) => {
+  const jumpToRecording = (seg, at) => {
     if (!hasAudio) return;
-    const g = wallOffsetSec(Number(seg.startMs), axisOriginMs);
+    const g = at
+      ? seekSecAtChar(seg, axisOriginMs, at.charIdx, at.textLen)
+      : wallOffsetSec(Number(seg.startMs), axisOriginMs);
     if (!Number.isFinite(g)) { toast.info("这句话没有时间戳，无法定位到录音"); return; }
     if (spans.some((s) => g >= s.fromSec && g < s.toSec)) {
       setSeek({ sec: g, nonce: Date.now() });
@@ -2669,6 +2822,9 @@ export default function MinuteDetailPage() {
               qaMine={qaMine}
               audio={audioState}
               audioSec={audioSec}
+              canEditAttendees={res.data?.canEditAttendees === true}
+              onEditAttendees={() => setAttEdit(true)}
+              canGrantAccess={res.data?.canGrantAccess === true}
             />
           </div>
         </>
@@ -2692,6 +2848,19 @@ export default function MinuteDetailPage() {
           ContentSource 改回 ai —— 那是产品拍板过的"人工稿不被误覆盖"，界面上没有开关。
         </p>
       </ConfirmModal>
+
+      {/* 出席名单编辑: 基线取当前详情的 attendees/excludedAttendees(两者同源同刻, 见
+          gateway 的 getMinuteDetail), 保存后整页 reload —— 名单变了, "出席(N)"、悬浮名单、
+          以及我自己还有没有阅读权都可能跟着变, 局部补丁式更新一定会漏掉其中一处。 */}
+      <AttendeeEditModal
+        open={attEdit}
+        onClose={() => setAttEdit(false)}
+        code={m?.code ?? code}
+        title={m?.title}
+        attendees={m?.attendees ?? []}
+        excluded={m?.excludedAttendees ?? []}
+        onSaved={() => res.reload()}
+      />
     </div>
   );
 }

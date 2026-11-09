@@ -443,6 +443,26 @@ console.log("\n== 跨层源码契约(改坏时这里立刻红, 端到端看不�
   ok("缺口声明只用白名单标签且不带 class", gapFn.length > 0 && !/class=/.test(gapFn) && /<strong>/.test(gapFn), `${gapFn.length} 字符`);
   ok("缺口写进 GenError 供前端提示",
     /partial-coverage\(segs=/.test(tsIdx) && /@note IS NOT NULL THEN @note/.test(sql));
+
+  // --- 摘要节奏与问答窗口都按**时长**, 不按条数。
+  //     立论: 一段转写有多长由 ASR 的攒段策略决定(asr-service 从 15s 硬切改成按句间静音落刀,
+  //     同一场会的段数翻倍以上), 所以任何"每 N 条 / 最近 N 条"的口径都会被这个改动**悄悄**
+  //     改掉 —— 摘要会变成"每 12 分钟一轮"、问答窗口会从 70 分钟缩成 30 分钟, 两处都不报错,
+  //     症状只是"摘要比以前碎""答案比以前短"。谁都不会为此去查另一个服务里的攒段参数。
+  const rs = read("backend", "audio-gateway", "src", "rollingSummary.js");
+  ok("摘要触发的主口径是时长", /everySec > 0/.test(rs) && /Date\.now\(\) - fromMs >= everySec \* 1000/.test(rs));
+  ok("条数只做成本兜底而不是唯一判据",
+    /if \(everySegs > 0 && pending >= everySegs\) return true;/.test(rs) && !/if \(!force && pending < everySegs\) return;/.test(rs));
+  ok("gateway 不再从条数环境变量推导摘要节奏",
+    !/ROLLING_SUMMARY_EVERY_SEGS/.test(gwIdx) && /everySec: ROLLING_SUMMARY_EVERY_SEC/.test(gwIdx));
+  ok("问答尾巴按时长取窗", /tailFromMs = lastMs - tailSec \* 1000;/.test(gwIdx));
+  // 窗口锚点必须是"本场末条转写的时间", 不能是当前时刻: 历史纪要页的问答发生在散会后几小时,
+  // 按 Date.now() 倒推 45 分钟会把整场全部滤空 —— 症状是"问答只会说没听到", 且会中一切正常。
+  ok("窗口锚点取自尾巴批内的末条时间(不是当前时刻)",
+    /const lastMs = tail\.reduce\(\(m, r\) => Math\.max\(m, Number\(r\.startMs\)/.test(gwIdx));
+  // 「观点总结某人」那条路刻意不套时长窗口: 它从第 1 段起取该人**全部**发言, 套上就等于
+  // 把窗口缩回去 —— 而那正是"总结某人的观点"最容易答得片面的地方。
+  ok("按人取材不套时长窗口", /tailSec=\$\{speaker \? 0 : QA_TAIL_SEC\}/.test(tsIdx));
 }
 
 console.log(`\n结果: ${pass} passed, ${fail} failed`);

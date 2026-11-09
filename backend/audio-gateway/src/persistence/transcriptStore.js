@@ -72,7 +72,7 @@ export function normAiItems(items, { withStatus = false } = {}) {
 /**
  * 纪要项的去重键: 规范化正文(去空白/标点、转小写)。
  *
- * 为什么要有这么一列: 滚动摘要是**周期性重复抽取**(每 150 条一轮), 同一个待办在
+ * 为什么要有这么一列: 滚动摘要是**周期性重复抽取**(每 20 分钟一轮), 同一个待办在
  * "讨论中"和"结论确认"两轮里都会被抽出来一次, 措辞还略有不同。不去重的话, 一场两小时
  * 的会议能攒出几十条近似重复的待办, 用户只会把整个面板当噪声忽略 —— 那比不做还糟。
  *
@@ -562,7 +562,7 @@ class MemoryTranscriptStore {
    * 追加纪要项(决议/待办) —— 与 SqlServerTranscriptStore.appendMeetingAi 同构。
    *
    * 与 saveMeetingAi 的区别是全部的意义所在: 那个是**覆盖式重写**(先删后插), 服务于
-   * "用户点重新生成"这种一次性、全量的动作; 滚动摘要是**周期性重复抽取**(每 150 条一轮),
+   * "用户点重新生成"这种一次性、全量的动作; 滚动摘要是**周期性重复抽取**(每 20 分钟一轮),
    * 若沿用覆盖式, 一场两小时的会议会把用户刚勾掉的待办 Status 清回 open 十几次 ——
    * 那等于告诉用户"别在这个界面上做任何操作"。
    *
@@ -773,7 +773,8 @@ class MemoryTranscriptStore {
 
   /**
    * 与 SqlServerTranscriptStore.listRecentSegmentsAfter 同构: 某场 afterSegId 之后的
-   * **最近** limit 条(按 Id 升序返回)。两个取法的分工见 SQL 侧注释。
+   * **最近** limit 条(按 Id 升序返回)。两个取法的分工见 SQL 侧注释 —— 包括"问答的时长窗口
+   * 由调用方在返回结果上筛"这一条: 返回行必须带 startMs, 否则内存模式下窗口算不出来。
    */
   async listRecentSegmentsAfter(meetingId, afterSegId = 0, limit = 400, speaker = "") {
     const mid = Number(meetingId);

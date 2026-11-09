@@ -190,6 +190,41 @@ export function findCoveringRecording(recordings = [], startMs) {
   return null;
 }
 
+/**
+ * 「点击行内某个字符 -> 该跳到轴上的第几秒」，即 spokenFrac 的逆运算。
+ *
+ * 为什么需要它：一段转写只有一个 StartMs/EndMs（没有词级时间戳），旧行为是点整行一律
+ * 跳到段首。于是一行越长偏得越多 —— 一行 12 秒 70 字，点在末尾却从第 0 秒开始播，
+ * 读到的字和听到的话差一整句，看起来就像"声音和文字对不上"。
+ *
+ * 估算是把点击处折算成段内比例（与深色"已播"进度同一个假设：段内匀速），并且
+ * **往前多让两个字**（LEAD_BACK_CHARS）：中文语速约 4~5 字/秒，一个字在段内只占几十毫秒，
+ * 而匀速假设本身有系统偏差（举例、停顿、被打断都会让真实进度落后于比例）。从被点的
+ * 那个字正好起播，听感上几乎总是"半个字已经被吃掉了"，所以宁可早一点、不要晚。
+ *
+ * 估不出来（缺 endMs、段长为 0、没给字符位置）时返回段首 t0，与引入本函数之前逐字同行为
+ * —— 这是"跳到段首"与"跳到段内"共用一条出口的原因：调用方不必分辨两种失败。
+ *
+ * @param {{startMs?:number|string,endMs?:number|string}} seg 被点的那条转写
+ * @param {number|string} originMs 轴零点（必须与转写时间列同一个零点，否则读数又对不上）
+ * @param {number} [charIdx] 点击处落在行内第几个字符（0 起）；负数/非数 = 不知道
+ * @param {number} [textLen] 该行正文的字符数（必须与 DOM 里渲染的那份同口径）
+ * @returns {number} 轴上秒数（NaN = 连段首都算不出来，调用方据此放弃联动）
+ */
+export function seekSecAtChar(seg, originMs, charIdx, textLen) {
+  const t0 = wallOffsetSec(Number(seg?.startMs), originMs);
+  if (!Number.isFinite(t0)) return NaN;
+  const t1 = wallOffsetSec(Number(seg?.endMs), originMs);
+  const n = Number(textLen);
+  const k = Number(charIdx);
+  if (!Number.isFinite(t1) || t1 <= t0 || !(n > 0) || !Number.isFinite(k) || k < 0) return t0;
+  const LEAD_BACK_CHARS = 2;
+  // 钳进 [0,1]: 正常情况下 charIdx 来自命中测试必然在文本内, 这道钳是给"调用方传错了数"
+  // 兜底的 —— 不钳就会算出段尾之后的时刻, 表现为"点这句却开始播下一句"。
+  const frac = Math.min(1, Math.max(0, (k - LEAD_BACK_CHARS) / n));
+  return t0 + frac * (t1 - t0);
+}
+
 /** 墙上时间戳 -> 相对某录音的 mm:ss 文本（钳掉负数：录制是从会议中途开始的） */
 export function offsetLabel(startMs, rec, totalSec) {
   const w = recWindowMs(rec);

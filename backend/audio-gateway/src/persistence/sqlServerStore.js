@@ -488,6 +488,10 @@ export function buildDDL(pfx) {
   `IF COL_LENGTH(N'dbo.${pfx}AccessRequest', N'AccessLevel') IS NULL
      ALTER TABLE dbo.${pfx}AccessRequest ADD AccessLevel NVARCHAR(8) NOT NULL CONSTRAINT DF_AR_AccessLevel DEFAULT N'read';`,
   // AccessGrant (已放行的查阅权) —— 批准后长期有效, 所以撤销就是删行:
+  //   两个来路共用这张表: 申请单批出来的(decideAccessRequest)与别人直接发的
+  //   (grantAccessDirect), 权利形态完全一样, 区别只在 SourceRequestId 是否为 NULL。
+  //   GrantedBy 因此不只是留痕: 它是「谁能收回这一行」的判据之一(发放人本人), 改它
+  //   等于改收回权归属 —— 别在别的 upsert 里顺手把它覆盖掉。
   //   软删(RevokedAt)要么配合「过滤唯一索引」(Azure SQL Edge 上不值得赌这一下兼容性),
   //   要么放任同一 (MinuteId, Grantee) 多行让「当前有没有权」变成一次聚合查询。
   //   授权/撤销的动作痕迹交给 AuditLog, 这张表只表达「现在谁能读」。
@@ -769,12 +773,40 @@ const personMatch = (nameCol, empCol, v = "@viewer", ve = "@viewerEmployeeId") =
   `((${empCol} IS NOT NULL AND ${ve} IS NOT NULL AND ${empCol} = ${ve})
     OR ((${empCol} IS NULL OR ${ve} IS NULL) AND ${nameCol} = ${v}))`;
 
+/**
+ * 门单行"还算不算数"的唯一口径: 被人工剔除(Source='excluded')的行不再授予任何权利、
+ * 也不再出现在任何名单读数里。
+ *
+ * 为什么必须收成一个函数而不是各处手写 N'excluded': 这条判据要同时落在 6 个地方
+ * (授权 minuteVisExpr、读数 AttendeeCount、role=mine、列表当页名单、申请单可见范围与
+ * 随单名单、审批权 Can)。任何一处漏掉, 症状都不是"报错"而是"主持人删了人, 那人却还
+ * 读得到正文 / 还能自批自己的查阅申请" —— 这类静默的权限残留最难被发现。收成一处,
+ * 漏没漏在 grep 里一眼可见。
+ *
+ * 行不物理删是刻意的: 保留行才带着姓名/工号/部门, "恢复"只需改回 manual, 不必重新查人。
+ */
+const attendeeActive = (a) => `${a}.Source <> N'excluded'`;
+
+/** 门单行 -> 对外 DTO。详情读取与名单写入共用一份, 避免两处字段漂移。 */
+const toAttendeeDto = (a) => ({
+  id: Number(a.Id),
+  name: a.Name,
+  role: a.Role,
+  dept: a.Dept ?? null,
+  companyKey: a.CompanyKey ?? null,
+  userId: a.UserId ?? null,
+  // 工号(唯一键): 建档主持人行随验签身份写入, 其余行靠 scripts/backfill 按姓名回填
+  employeeId: a.EmployeeId ?? null,
+  source: a.Source,
+});
+
 const minuteVisExpr = (pfx) => `CASE
     WHEN @isAdmin = 1 THEN N'full'
     WHEN @viewer IS NOT NULL
          AND (${personMatch("m.Host", "m.HostEmployeeId")}
               OR EXISTS (SELECT 1 FROM dbo.${pfx}MinuteAttendee va
-                          WHERE va.MinuteId = mn.Id AND ${personMatch("va.Name", "va.EmployeeId")})) THEN N'full'
+                          WHERE va.MinuteId = mn.Id AND ${personMatch("va.Name", "va.EmployeeId")}
+                            AND ${attendeeActive("va")})) THEN N'full'
     WHEN mn.Visibility = N'open' THEN N'full'
     WHEN @viewer IS NOT NULL
          AND EXISTS (SELECT 1 FROM dbo.${pfx}AccessGrant vg
@@ -908,7 +940,8 @@ INSERT INTO @rows
     -- "不带 role 参数反而一行都查不出来", 且只在调用方传 null 时复现。
     AND (ISNULL(@role, N'') <> N'host'    OR ${personMatch("m.Host", "m.HostEmployeeId")})
     AND (ISNULL(@role, N'') <> N'mine'    OR ${personMatch("m.Host", "m.HostEmployeeId")}
-         OR EXISTS (SELECT 1 FROM dbo.${pfx}MinuteAttendee ra WHERE ra.MinuteId = mn.Id AND ${personMatch("ra.Name", "ra.EmployeeId")}))
+         OR EXISTS (SELECT 1 FROM dbo.${pfx}MinuteAttendee ra WHERE ra.MinuteId = mn.Id AND ${personMatch("ra.Name", "ra.EmployeeId")}
+                    AND ${attendeeActive("ra")}))
     -- 「待归档」在本文件里只有这一个定义: 没有档案行 / 正文还没生成入库 / 集团组织或类别没确认。
     -- role=pending(列表筛选) 与 @onlyPending(外部按此筛选) 必须逐字共用同一条谓词, 且
     -- platformStats 里的 PendingArchived 也必须同义 —— 之前 role 分支少了 Archived=0,
@@ -1004,7 +1037,7 @@ const minuteDerivedCols = (pfx, a, midExpr, mtgExpr = `${a}.Id`) => {
        (SELECT ISNULL(SUM(x.DurationMs), 0) / 1000${rec})                   AS RecSumSec,
        (SELECT COUNT(*)${rec})                                              AS RecCount,
        (SELECT COUNT(*) FROM dbo.${pfx}MinuteAttendee ta
-         WHERE ta.MinuteId = ${midExpr})                                    AS AttendeeCount`;
+         WHERE ta.MinuteId = ${midExpr} AND ${attendeeActive("ta")})         AS AttendeeCount`;
 };
 
 // 单篇纪要的定位条件: 允许用 Code、Minute.Id 或 Meeting.Id 三种钥匙。
@@ -1094,8 +1127,8 @@ const isAnonymousName = (v) => ANON_PARTICIPANT_RE.test(String(v ?? "").trim());
 /**
  * 入会合并时"这个采集端该以什么名字进名单"。
  *
- * 默认沿用旧口径(显示名优先, 退回采集端标识), 但加了一道**折叠**: 两个候选里若有一个
- * 已经在名单上, 就选它 —— 同一个人不该因为采集端自报了个更短的显示名而多出第二行。
+ * 取值口径: **采集端标识(Participant)优先**, 显示名(DisplayName)只作兜底; 两个候选里
+ * 若有一个已经在名单上, 就选它 —— 同一个人不该因为两种写法而多出第二行。
  *
  * 为什么必须折叠: 名单是权限判定的基准集合, 而工号缺席时 personMatch 按姓名判(见上);
  * 多出来的一行不是无害的重复 —— 它让"出席(N)"读数虚高, 而 scripts/backfill-employee-ids.mjs
@@ -1104,11 +1137,27 @@ const isAnonymousName = (v) => ANON_PARTICIPANT_RE.test(String(v ?? "").trim());
  * {Participant:'过申', DisplayName:'过'}, 门单已有手填 '过申'(host, 工号 SL101234),
  * 合并却按 DisplayName 新增了 '过' 一行 -> 一个人被数成两个人(用户报的现象是"另一路没转写")。
  *
+ * 为什么现在改成标识优先(2026-11-06 取证, 推翻此前"ASR 说话人标签写坏"的归因):
+ * DisplayName **不是本系统维护的列**。网关注册时这一列恒传 NULL(见 index.js 里
+ * markParticipantJoined 的第三参), 唯一的写入是 appendSegment 拿 participantName 覆盖;
+ * 而今天没有任何生产者会让 participantName 与 participant 不同(只有 participantAsrSession
+ * 与 fake_asr 写它, 两处都取会话的采集端标识; 存储层留的 speakerOverride 通道尚未接上)。
+ * 于是"Participant 是全名、DisplayName 是首字"这种组合本系统写不出来: 每条 final 都会把
+ * 这列刷回全名, 而 #247 该行的值偏偏是截断的 —— 说明写它的最后一次发生在该场末条转写
+ * (08:33:44)**之后**, 出自库外(Meet_* 建在公司门户库 Framework_Silan 里, 同库另有门户自己的
+ * 会议/员工表, 而截断值恰为"姓名首字", 与前端头像缩写同一形状)。
+ * 脏值共 7 行: #247(魏楚洁→魏、王婷凤→王、王狄→王)、#170/#49(过申→过)、#26/#24(GS→G)。
+ *
+ * 反过来讲更关键: 这列的语义是"这条转写被算作谁说的"(speakerOverride 一旦接上, 它可以合法地
+ * 不等于入会者), 而本表的主键语义是"**哪个采集端进过这间房**"。拿前者当名单姓名, 等于把
+ * 归属口径与在场口径混成一列 —— Participant 才是后者, 它由本系统鉴权签发, 且转写落库的归属
+ * 也与它对齐。名单跟着在场口径走, 才立得住。
+ *
  * @param {{displayName?:string|null, participant?:string|null, rosterNames?:Iterable<string>}} p
  * @returns {string|null} 要写进名单的姓名; null = 两个候选都不是人名(匿名采集端), 不进名单
  */
 export function pickAttendeeName({ displayName, participant, rosterNames } = {}) {
-  const cands = [clip(displayName, 128), clip(participant, 128)].filter((v) => v && !isAnonymousName(v));
+  const cands = [clip(participant, 128), clip(displayName, 128)].filter((v) => v && !isAnonymousName(v));
   if (!cands.length) return null;
   const roster = rosterNames instanceof Set ? rosterNames : new Set(rosterNames ?? []);
   return cands.find((v) => roster.has(v)) ?? cands[0];
@@ -2239,8 +2288,8 @@ export class SqlServerTranscriptStore {
    * 追加纪要项(决议/待办) —— 与 MemoryTranscriptStore.appendMeetingAi 同构。
    *
    * 为什么不能复用上面的 saveMeetingAi: 它是覆盖式重写(先 DELETE 再 INSERT), 服务的是
-   * "用户点重新生成"这种一次性全量动作; 而滚动摘要是每 150 条一轮的**重复抽取**, 两者
-   * 相撞的后果是用户刚勾掉的待办 Status 被清回 open —— 每十分钟清一次。
+   * "用户点重新生成"这种一次性全量动作; 而滚动摘要是每隔 ROLLING_SUMMARY_EVERY_MIN
+   * 一轮的**重复抽取**, 两者相撞的后果是用户刚勾掉的待办 Status 被清回 open —— 每二十分钟清一次。
    *
    * 三条约束: 只新增、按 TextKey 去重、绝不 UPDATE/DELETE 已有行。人工编辑因此天然安全,
    * 不需要任何"保留人工修改"的特殊分支 —— 这里根本没有会碰到已有行的代码路径。
@@ -2322,6 +2371,8 @@ export class SqlServerTranscriptStore {
    *
    * 为什么按 Id 而不是 EndMs 划区间: EndMs 是墙上时间戳, 多人并发说话会重复、乱序,
    * 用它划界要么漏摘要么重摘同一条; Id 单调且唯一, 划出来的区间正好无缝衔接。
+   *
+   * 刻意不提供 StartMs 下界: 摘要是连续推进的, 给取数加时间下界会把旧内容永久跳过。
    */
   async listSegmentsAfter(meetingId, afterSegId = 0, limit = 2000, speaker = "") {
     const sp = typeof speaker === "string" ? speaker.trim() : "";
@@ -2350,7 +2401,7 @@ export class SqlServerTranscriptStore {
 
   /**
    * 某场在 afterSegId **之后**的**最近** limit 条转写(链路A, 返回时按 Id 升序)。
-   * 问答上下文用它取"摘要还没覆盖到的尾巴": 摘要是 150 条一轮, 尾巴必然不足一轮,
+   * 问答上下文用它取"摘要还没覆盖到的尾巴": 摘要是 20 分钟一轮, 尾巴必然不足一轮,
    * 但一场两小时、摘要失败过几轮的会议, 未覆盖部分可能有上千条 —— 那时不能整段拉回。
    *
    * 与 listSegmentsAfter 的区别不是"方向反一下"这种写法差异, 而是**取哪一端**:
@@ -2362,6 +2413,11 @@ export class SqlServerTranscriptStore {
    *   「观点总结 · Alice」用它把窗口预算
    *   全花在 Alice 的发言上 —— 否则先按全场取满 400 条再在前端过滤, Alice 说的不到
    *   一成时, 真正进上下文的只有最后几十句她自己的话, 而覆盖范围仍然按全场算, 数字是假的。
+   *
+   * 问答的"最近 N 分钟"时长窗口**不在这里筛**, 由调用方(/qa-context)在返回结果上筛: 那条
+   * SQL 已经是"按 Id 倒序取最近 limit 条", 窗口是它的子集, 先截断再筛与先筛再截断取到同一批;
+   * 而窗口的锚点(本场末条时间)恰好就在这批里, 就地就能算出来, 不必为它单加一次 MAX(StartMs)
+   * 查询。段长会变、条数不能当时间用这一点, 见 /qa-context 的 tailSec 注释。
    */
   async listRecentSegmentsAfter(meetingId, afterSegId = 0, limit = 400, speaker = "") {
     const sp = typeof speaker === "string" ? speaker.trim() : "";
@@ -3360,6 +3416,8 @@ export class SqlServerTranscriptStore {
             FROM dbo.${this.pfx}MinuteAttendee a
             JOIN (SELECT r.MinuteId FROM @rows r WHERE r.Vis <> N'none' ${pageSql}) p
               ON p.MinuteId = a.MinuteId
+            -- 被人工剔除的人不再出现在悬浮名单里(与 AttendeeCount 同口径, 两处必须一致)
+            WHERE ${attendeeActive("a")}
             ORDER BY a.MinuteId, CASE a.Role WHEN N'host' THEN 0 ELSE 1 END, a.Name;`)).recordsets;
       const names = new Map();
       // 本批恰好 3 个结果集: [0]总数 [1]当页行 [2]当页名单(按 MinuteId 归堆)
@@ -3460,7 +3518,7 @@ export class SqlServerTranscriptStore {
    *   签进正在进行的新场次 —— 那是提权, 不是降级)。
    *
    * @returns {Promise<{found:false}|{found:true,room,meetingId,code,minuteExists,host,
-   *                    status,active,vis,isHost}>} null = 库不可用
+   *                    status,active,vis,isHost,joined,fullBy,grantLevel}>} null = 库不可用
    */
   async getRoomAccess(room, { viewer = null, viewerEmployeeId = null, isAdmin = false, meetingId = null, atMs = null } = {}) {
     const key = clip(room, 128);
@@ -3499,12 +3557,37 @@ export class SqlServerTranscriptStore {
                  -- "这个人实际进过这间房" —— 入会台账实时写入, 与门单(MinuteAttendee,
                  -- 建档手填 + 会后合并)是两个口径。会中邀请放行以它为准: 中途进会的人
                  -- 散会前不在门单里, 只认门单会让"参会者邀请同事"必然 403(2026-11-04 实发)。
-                 -- 只按 Participant(入会身份全名)对上; DisplayName 可能被 ASR 说话人标签
-                 -- 写成截断值, 不作判据。
+                 -- 只按 Participant(入会身份全名)对上; DisplayName 这列不由本系统维护
+                 -- (网关写入时恒传 NULL, 现存脏值是库外写进来的截断姓名, 见 pickAttendeeName),
+                 -- 不作判据。
                  CASE WHEN @viewer IS NOT NULL AND EXISTS (
                    SELECT 1 FROM dbo.${this._tbl('MeetingParticipant')} mp
                    WHERE mp.MeetingId = m.Id AND mp.Participant = @viewer
-                 ) THEN 1 ELSE 0 END AS Joined
+                 ) THEN 1 ELSE 0 END AS Joined,
+                 -- "vis=full 是**按哪一条**成立的": 分支顺序与 minuteVisExpr 逐字一致, 所以
+                 -- 它恒是那条 CASE 的解释, 不会各说各话。
+                 -- 为什么必须单独透出这一列: 只读授权与本场成员在 vis 上是同一个 'full',
+                 -- 但权利完全不同 —— 删录音这种不可恢复的动作只该认后者。判据只在 token-service
+                 -- 的 mayDeleteRoomMedia 用得上, 但**不能**放到那边用 JS 比姓名: 主持人/名单的
+                 -- 工号优先比对只存在于 SQL(personMatch), 那边比出来的会不一致。
+                 CASE WHEN @isAdmin = 1 THEN N'admin'
+                      WHEN ${personMatch("m.Host", "m.HostEmployeeId")} THEN N'host'
+                      WHEN EXISTS (SELECT 1 FROM dbo.${this._tbl('MinuteAttendee')} va
+                                   WHERE va.MinuteId = mn.Id AND ${personMatch("va.Name", "va.EmployeeId")}
+                                     AND ${attendeeActive("va")}) THEN N'attendee'
+                      WHEN mn.Visibility = N'open' THEN N'open'
+                      WHEN @viewer IS NOT NULL AND EXISTS (
+                                   SELECT 1 FROM dbo.${this._tbl('AccessGrant')} vg
+                                   WHERE vg.MinuteId = mn.Id AND vg.Grantee = @viewer
+                                     AND (vg.ExpiresAt IS NULL OR vg.ExpiresAt > SYSUTCDATETIME())) THEN N'grant'
+                      ELSE N'none' END AS FullBy,
+                 -- 只有 FullBy='grant' 时才被读到(见 GrantLevel 的用法), 但恒返回,
+                 -- 免得上游要为"什么时候该看它"再造一套条件。
+                 (SELECT TOP (1) ag.AccessLevel
+                    FROM dbo.${this._tbl('AccessGrant')} ag
+                   WHERE ag.MinuteId = mn.Id AND ag.Grantee = @viewer
+                     AND (ag.ExpiresAt IS NULL OR ag.ExpiresAt > SYSUTCDATETIME())
+                   ORDER BY ag.Id DESC) AS GrantLevel
           FROM dbo.${this._tbl('Meeting')} m
           LEFT JOIN dbo.${this._tbl('Minute')} mn ON mn.MeetingId = m.Id
           WHERE m.Id = @meetingId OR (@meetingId IS NULL AND m.RoomName = @room)
@@ -3533,6 +3616,11 @@ export class SqlServerTranscriptStore {
         isHost: !!row.IsHost,
         // 「这人实际进过这一场」(入会台账, 实时): 供会中邀请判权兜底, 见 Joined 处注释。
         joined: row.Joined === 1,
+        // 'admin' | 'host' | 'attendee' | 'open' | 'grant' | 'none' —— vis 为何是 full,
+        // 见 SELECT 里 FullBy 处的注释。vis<>'full' 时恒为 'none'。
+        fullBy: String(row.FullBy ?? "none"),
+        // 仅当 fullBy='grant' 时被上游读取: 这个人从授权行上拿到的生效级别。
+        grantLevel: row.GrantLevel == null ? null : accessLevelOf(row.GrantLevel),
       };
     });
   }
@@ -3684,17 +3772,14 @@ export class SqlServerTranscriptStore {
         // 一个数组)迟早会对不上, 而对不上时没人知道该信哪个 —— 详情有真清单就只给真清单,
         // 计数列只服务拿不到清单的列表页。
         attendeeCount: Number(row.AttendeeCount ?? 0),
-        attendees: (rs[0] ?? []).map((a) => ({
-          id: Number(a.Id),
-          name: a.Name,
-          role: a.Role,
-          dept: a.Dept ?? null,
-          companyKey: a.CompanyKey ?? null,
-          userId: a.UserId ?? null,
-          // 工号(唯一键): 建档主持人行随验签身份写入, 其余行靠 scripts/backfill 按姓名回填
-          employeeId: a.EmployeeId ?? null,
-          source: a.Source,
-        })),
+        // 全量一次查回、在内存里分两栏(rs[0] 那条 SQL 刻意不带 Source 过滤):
+        // 分两次查会出现"某人同时在两个列表里"的瞬时不一致, 而名单是权限判定的输入,
+        // 这种不一致在审计里根本查不出来。attendeeCount 走 minuteDerivedCols(已排除
+        // excluded), 与下面 attendees 同口径, 两者恒等。
+        attendees: (rs[0] ?? []).filter((a) => a.Source !== "excluded").map(toAttendeeDto),
+        // 被人工剔除的行: 只服务编辑态的"恢复"入口。前端按 canEditAttendees 决定渲不渲染
+        // —— 对没有编辑权的人广播"谁被从名单里除掉了", 本身就是一种泄露。
+        excludedAttendees: (rs[0] ?? []).filter((a) => a.Source === "excluded").map(toAttendeeDto),
         // 决策/待办是正文的逐条摘录 -> meta 时一并置空(不是"截一小段", 是整段不给)
         decisions: masked ? [] : (rs[1] ?? []).map((d) => ({
           id: Number(d.Id),
@@ -4070,13 +4155,19 @@ export class SqlServerTranscriptStore {
             FROM dbo.${this._tbl('MeetingParticipant')} p
             WHERE p.MeetingId = (SELECT mn.MeetingId FROM dbo.${this._tbl('Minute')} mn WHERE mn.Id = @mid)
             ORDER BY p.Id;`);
-      // 名单上已有的姓名: 用来把"同一个采集端的不同写法"折回既有行, 见 pickAttendeeName
+      // 名单上已有的姓名: 用来把"同一个采集端的不同写法"折回既有行, 见 pickAttendeeName。
+      // **这里绝不能再加 Source<>'excluded' 过滤** —— 被人工剔除的人的名字必须继续留在这个集合里:
+      // 剔除只改 Source、行还在, 名字不在集合中 -> pickAttendeeName 认定"名单里没此人" -> 走
+      // INSERT -> 撞 UQ_MA_Minute_Name -> 本端点 500; 而调用方(token-service 生成正文的收尾)
+      // 对 merge 失败只 console.warn 不回滚, 症状会退化成"每次生成完名单都没并上、新入会者全体
+      // 没有阅读权", 日志里只剩一行 warn。"不复活"靠的是下游所有读数/授权判据都过 attendeeActive,
+      // 不是靠在这里把人藏起来。
       const as = await pool
         .request()
         .input("mid2", sql.BigInt, Number(minute.Id))
         .query(`SELECT Name FROM dbo.${this._tbl('MinuteAttendee')} WHERE MinuteId = @mid2`);
       const rosterNames = new Set(as.recordset.map((r) => String(r.Name ?? "").trim()).filter(Boolean));
-      // 显示名优先, 退回采集端标识; 同名多次入会只留一条(@in 的 Name 是主键, 天然去重)
+      // 采集端标识优先, 退回显示名; 同名多次入会只留一条(@in 的 Name 是主键, 天然去重)
       const byName = new Map();
       let skipped = 0;
       let folded = 0;
@@ -4087,7 +4178,8 @@ export class SqlServerTranscriptStore {
           skipped += 1;
           continue;
         }
-        // 显示名本来会用上, 却因为名单里已有另一个写法而折过去: 这就是"同一个人差点多一行"
+        // 显示名与本行的最终写法不一致: 要么折回名单里的既有姓名, 要么因为它是库外写进来的
+        // 截断值而被标识顶掉(见 pickAttendeeName)。两种都是"同一个人的另一种记法没多出一行"。
         if (dn && name !== dn) folded += 1;
         if (!byName.has(name)) byName.set(name, clip(p.Participant, 64));
       }
@@ -4106,6 +4198,213 @@ export class SqlServerTranscriptStore {
         console.log(`[attendee-merge] ${minute.Code} 折叠 ${folded} 条重名采集端(显示名与名单已有姓名不同, 未新增行)`);
       }
       return { ok: true, code: minute.Code, added, folded, skipped, merged: list.length };
+    }, null);
+  }
+
+  /**
+   * 编辑出席名单: 加入 / 剔除 / 恢复(增量, 超管与主持人可用, 闸门在 token-service)。
+   *
+   * 为什么收**增量**而不是"期望全量名单": MinuteAttendee 没有任何版本列/时间戳能支撑
+   * 乐观锁, 全量覆盖等于"后保存者整片抹掉前者的改动且系统无法察觉"。增量以行主键为单位,
+   * 两个人同时加不同的人互不覆盖、同一个人被删两次第二次影响 0 行 —— 这是无版本列的表上
+   * 唯一能得到的合流语义。diff 由前端算(只有它知道基线), 服务端逐条落库、绝不重算。
+   *
+   * 为什么剔除是 `Source='excluded'` 而不是 DELETE: 见 attendeeActive 的注释。行留着才带着
+   * 姓名/工号/部门, "恢复"只是一条 UPDATE, 不必再去门户查一遍人。
+   *
+   * 剔除按 Id 而不是按姓名: 唯一约束是 (MinuteId, Name), 表结构本身只能表达"同名一人",
+   * 按姓名剔除会把 A 的钉子钉到 B 上(重名同事是真实存在的场景)。
+   *
+   * @param {string|number} code 纪要 code 或 Id
+   * @param {{add?:Array,removeIds?:number[],restoreIds?:number[]}} p
+   * @returns {Promise<object|null>} {ok, added, removed, restored, skippedAdd, hostProtected,
+   *                                  revokedGrants, attendees, attendeeCount}
+   */
+  async setMinuteAttendees(code, { add = [], removeIds = [], restoreIds = [] } = {}) {
+    const { keyS, keyN } = minuteKeyParams(code);
+    if (!keyS && keyN == null) return { error: "code is required", httpStatus: 400 };
+    const toIds = (v) => (Array.isArray(v) ? v.map((x) => Number(x)).filter((n) => Number.isInteger(n) && n > 0) : []);
+    const rms = Array.from(new Set(toIds(removeIds)));
+    const rss = Array.from(new Set(toIds(restoreIds)));
+    // 加入行必须带工号 —— 名单是阅读权的基准集合, 没有工号的行会把权限判定压回"按姓名匹配",
+    // 正是 #247 那次塌行的成因。手输外部人名是刻意不支持的(由 token-service 对着门户目录复验)。
+    const adds = [];
+    const bad = [];
+    for (const raw of Array.isArray(add) ? add.slice(0, 200) : []) {
+      const name = clip(raw?.name, 128);
+      const employeeId = clip(raw?.employeeId, 64);
+      if (!name || !employeeId) { bad.push({ name: name ?? null, reason: "name 与 employeeId 均为必填" }); continue; }
+      adds.push({
+        name,
+        employeeId,
+        dept: clip(raw?.dept, 128),
+        companyKey: clip(raw?.companyKey, 32),
+        userId: clip(raw?.userId, 64),
+      });
+    }
+    if (bad.length) return { error: "add[] 存在缺工号的行(只能从组织架构选人)", httpStatus: 400, invalid: bad };
+
+    return this._run(async (pool) => {
+      const m = await pool.request().input("keyS", sql.NVarChar(32), keyS).input("keyN", sql.BigInt, keyN)
+        .query(`SELECT mn.Id, mn.Code FROM dbo.${this._tbl('Minute')} mn WHERE ${minuteKeyWhere("mn.")};`);
+      const minute = m.recordset[0];
+      if (!minute) return { error: `minute ${code} not found`, httpStatus: 404 };
+      const mid = Number(minute.Id);
+
+      const tx = new sql.Transaction(pool);
+      await tx.begin();
+      try {
+        // 1) 剔除。`Role <> N'host'` 是服务端硬挡: 主持人行是"主办人永远读得到自己那场"
+        //    的最后一道保障, 不能只靠前端不给 × 号。OUTPUT 的 deleted.Source 是**改之前**的值,
+        //    用它区分"这次真被剔除"与"本来就是剔除态"(后者不该重复撤权、也不该计一次删除)。
+        let removed = [];
+        let hostProtected = 0;
+        if (rms.length) {
+          const rr = await new sql.Request(tx)
+            .input("mid", sql.BigInt, mid)
+            .query(`
+              UPDATE dbo.${this._tbl('MinuteAttendee')}
+                 SET Source = N'excluded'
+                OUTPUT deleted.Id, deleted.Name, deleted.EmployeeId, deleted.Source AS WasSource
+                WHERE MinuteId = @mid AND Id IN (${rms.join(",")}) AND Role <> N'host';`);
+          // 受保护的行数只能数"确实是本篇主持人行"的那些。用「请求数 - 实改行数」当它是错的:
+          // 一个早被删掉的 Id、或别人那场里的 Id 也会被算成"主持人行受保护", 然后原样写进
+          // 审计 detail —— 审计里出现一句没发生过的"主持人被保护", 比不记更糟。
+          const asked = await new sql.Request(tx)
+            .input("mid", sql.BigInt, mid)
+            .query(`SELECT Id, Role FROM dbo.${this._tbl('MinuteAttendee')}
+                     WHERE MinuteId = @mid AND Id IN (${rms.join(",")}) AND Role = N'host';`);
+          hostProtected = asked.recordset?.length ?? 0;
+          removed = rr.recordset.filter((x) => x.WasSource !== "excluded");
+        }
+
+        // 2) 剔除即收回"通过显式授权拿到的那条路": 只改门单会留下"嘴上移除、实际还看得见"。
+        //    撤权 = 物理删行(见 revokeAccessGrant 的注释: 这张表只表达"现在谁能读")。
+        //    通知**留到 commit 之后**再写 —— 它失败不该把整个名单编辑回滚掉。
+        const revokedGrants = [];
+        for (const p of removed) {
+          const who = clip(p.Name, 128);
+          if (!who) continue;
+          const g = await new sql.Request(tx)
+            .input("mid", sql.BigInt, mid)
+            .input("who", sql.NVarChar(128), who)
+            .query(`
+              DELETE g OUTPUT deleted.Id, deleted.Grantee
+                FROM dbo.${this._tbl('AccessGrant')} g
+               WHERE g.MinuteId = @mid AND g.Grantee = @who;`);
+          if ((g.recordset?.length ?? 0) > 0) revokedGrants.push({ name: who, count: g.recordset.length });
+        }
+
+        // 3) 恢复: excluded -> manual。只认本次点名且确实是剔除态的行。
+        let restored = 0;
+        if (rss.length) {
+          const r2 = await new sql.Request(tx)
+            .input("mid", sql.BigInt, mid)
+            .query(`
+              UPDATE dbo.${this._tbl('MinuteAttendee')}
+                 SET Source = N'manual'
+                OUTPUT deleted.Id
+                WHERE MinuteId = @mid AND Id IN (${rss.join(",")}) AND Source = N'excluded';`);
+          restored = r2.recordset?.length ?? 0;
+        }
+
+        // 4) 加入。三种落点分开写, 因为它们的语义完全不同:
+        //    同名活跃行 -> 只补 NULL 字段(已在名单里, 不改 Source/Role, 免得把 host 行改成 attendee);
+        //    同名剔除行 -> 回到 manual 并以本次选择刷新工号/部门("重新选入"就是人工决定的新事实);
+        //    无同名行   -> INSERT manual/attendee。
+        //    不复用 _upsertAttendees: 它两支都不碰 Source(那是它作为"机器并入"的正确行为),
+        //    而 curated=true 那支会无条件覆盖 Role, 正好毁掉上面第一条的保护。
+        //    剔除先于加入执行: 同一次保存里对同一个人既删又加, 净结果是"留在名单、但显式授权
+        //    已被撤"。前端按基线算 diff 不会产生这种输入, 不为此加特例。
+        let added = 0;
+        if (adds.length) {
+          const req = new sql.Request(tx).input("mid", sql.BigInt, mid);
+          adds.forEach((a, i) => {
+            req
+              .input(`n${i}`, sql.NVarChar(128), a.name)
+              .input(`e${i}`, sql.NVarChar(64), a.employeeId)
+              .input(`d${i}`, sql.NVarChar(128), a.dept)
+              .input(`c${i}`, sql.NVarChar(32), a.companyKey)
+              .input(`u${i}`, sql.NVarChar(64), a.userId);
+          });
+          const values = adds.map((_, i) => `(@n${i}, @e${i}, @d${i}, @c${i}, @u${i})`).join(",\n       ");
+          const rs2 = (await req.query(`
+            SET NOCOUNT ON;
+            DECLARE @in TABLE (Name NVARCHAR(128) NOT NULL PRIMARY KEY, EmployeeId NVARCHAR(64) NULL,
+                               Dept NVARCHAR(128) NULL, CompanyKey NVARCHAR(32) NULL, UserId NVARCHAR(64) NULL);
+            INSERT INTO @in (Name, EmployeeId, Dept, CompanyKey, UserId) VALUES
+             ${values};
+            -- 计数必须在写之前取: UPDATE 之后再也分不出"新增一行"与"命中已有行"。
+            DECLARE @added INT = (SELECT COUNT(*) FROM @in i
+                                   WHERE NOT EXISTS (SELECT 1 FROM dbo.${this._tbl('MinuteAttendee')} a
+                                                      WHERE a.MinuteId = @mid AND a.Name = i.Name));
+            UPDATE a SET a.Source = N'manual',
+                         a.EmployeeId = ISNULL(i.EmployeeId, a.EmployeeId),
+                         a.Dept = ISNULL(i.Dept, a.Dept),
+                         a.CompanyKey = ISNULL(i.CompanyKey, a.CompanyKey),
+                         a.UserId = ISNULL(i.UserId, a.UserId)
+              FROM dbo.${this._tbl('MinuteAttendee')} a JOIN @in i ON i.Name = a.Name
+             WHERE a.MinuteId = @mid AND a.Source = N'excluded';
+            UPDATE a SET a.EmployeeId = ISNULL(a.EmployeeId, i.EmployeeId),
+                         a.Dept = ISNULL(a.Dept, i.Dept),
+                         a.CompanyKey = ISNULL(a.CompanyKey, i.CompanyKey),
+                         a.UserId = ISNULL(a.UserId, i.UserId)
+              FROM dbo.${this._tbl('MinuteAttendee')} a JOIN @in i ON i.Name = a.Name
+             WHERE a.MinuteId = @mid AND a.Source <> N'excluded';
+            INSERT INTO dbo.${this._tbl('MinuteAttendee')}
+                  (MinuteId, Name, Role, Dept, CompanyKey, UserId, EmployeeId, Source)
+            SELECT @mid, i.Name, N'attendee', i.Dept, i.CompanyKey, i.UserId, i.EmployeeId, N'manual'
+              FROM @in i
+             WHERE NOT EXISTS (SELECT 1 FROM dbo.${this._tbl('MinuteAttendee')} a
+                                WHERE a.MinuteId = @mid AND a.Name = i.Name);
+            SELECT @added AS Added;`)).recordsets;
+          added = Number(rs2[rs2.length - 1]?.[0]?.Added ?? 0);
+        }
+
+        // 5) 回读全量, 与 getMinuteDetail 同一套 DTO / 同一口径(活跃行才是 attendees)
+        const back = await new sql.Request(tx)
+          .input("mid", sql.BigInt, mid)
+          .query(`
+            SELECT Id, Name, Role, Dept, CompanyKey, UserId, EmployeeId, Source
+              FROM dbo.${this._tbl('MinuteAttendee')} WHERE MinuteId = @mid
+             ORDER BY CASE WHEN Role = N'host' THEN 0 ELSE 1 END, Id;`);
+        const all = (back.recordset ?? []).map(toAttendeeDto);
+        await tx.commit();
+
+        // 提交后再补通知: 撤销删的是授权行, 这条收件是被撤销人知道自己被撤的唯一入口。
+        for (const g of revokedGrants) {
+          try {
+            await pool.request()
+              .input("mid", sql.BigInt, mid)
+              .input("recipient", sql.NVarChar(128), g.name)
+              .query(`
+                INSERT INTO dbo.${this._tbl('Notification')}
+                      (Recipient, Type, MinuteId, Code, Title)
+                SELECT @recipient, N'access_revoked', @mid, mn.Code, m.Title
+                  FROM dbo.${this._tbl('Minute')} mn
+                  JOIN dbo.${this._tbl('Meeting')} m ON m.Id = mn.MeetingId
+                 WHERE mn.Id = @mid;`);
+          } catch (e) {
+            console.warn(`[notification] 名单剔除的撤权通知写入失败(${minute.Code} / ${g.name}): ${e.message}`);
+          }
+        }
+
+        return {
+          ok: true,
+          code: minute.Code,
+          added,
+          removed: removed.length,
+          restored,
+          hostProtected,
+          revokedGrants,
+          attendeeCount: all.filter((a) => a.source !== "excluded").length,
+          attendees: all.filter((a) => a.source !== "excluded"),
+          excludedAttendees: all.filter((a) => a.source === "excluded"),
+        };
+      } catch (e) {
+        await tx.rollback().catch(() => {});
+        throw e;
+      }
     }, null);
   }
 
@@ -4194,7 +4493,8 @@ export class SqlServerTranscriptStore {
                    OR ar.Requester = @viewer
                    OR ${personMatch("m.Host", "m.HostEmployeeId")}
                    OR EXISTS (SELECT 1 FROM dbo.${this._tbl('MinuteAttendee')} a
-                               WHERE a.MinuteId = mn.Id AND ${personMatch("a.Name", "a.EmployeeId")}));
+                               WHERE a.MinuteId = mn.Id AND ${personMatch("a.Name", "a.EmployeeId")}
+                                 AND ${attendeeActive("a")}));
           SELECT COUNT(*) AS Total FROM @rows;
           -- 两处都必须给表变量起别名 r: pageSql 里引用的是 r.Status / r.CreatedAt / r.Id,
           -- 写成 FROM @rows 会让整批编译失败("The multi-part identifier r.Id could not be
@@ -4218,6 +4518,9 @@ export class SqlServerTranscriptStore {
           SELECT a.MinuteId, a.Name, a.Role
             FROM dbo.${this._tbl('MinuteAttendee')} a
             JOIN (SELECT r.MinuteId FROM @rows r ${pageSql}) p ON p.MinuteId = a.MinuteId
+            -- 审批人看到的"谁在那场会上"同样不该包含被剔除者: 拿它比姓名判 canDecide 的
+            -- 那条路径(token-service)会因此把已被剔除的人当成"名单里的人"。
+            WHERE ${attendeeActive("a")}
             ORDER BY a.MinuteId, a.Id;`)).recordsets;
       const names = new Map();
       // 本批恰好 3 个结果集(SET NOCOUNT ON 之后只有 SELECT 产生): [0]总数 [1]当页行 [2]名单。
@@ -4374,7 +4677,11 @@ export class SqlServerTranscriptStore {
             SELECT TOP (1) ar.Id, ar.MinuteId, ar.Requester, ar.Status, mn.Code, m.Host, m.Title,
                    CASE WHEN @isAdmin = 1 OR ${personMatch("m.Host", "m.HostEmployeeId", "@approver", "@approverEmployeeId")}
                              OR EXISTS (SELECT 1 FROM dbo.${this._tbl('MinuteAttendee')} a
-                                         WHERE a.MinuteId = mn.Id AND ${personMatch("a.Name", "a.EmployeeId", "@approver", "@approverEmployeeId")})
+                                         WHERE a.MinuteId = mn.Id AND ${personMatch("a.Name", "a.EmployeeId", "@approver", "@approverEmployeeId")}
+                                           -- 不加这条, 被主持人剔除的人仍能自批自己的查阅申请
+                                           -- (= 删人的动作反过来给了他一条提权路径)
+                                           AND ${attendeeActive("a")}
+                                        )
                         THEN 1 ELSE 0 END AS Can
               FROM dbo.${this._tbl('AccessRequest')} ar
               JOIN dbo.${this._tbl('Minute')} mn ON mn.Id = ar.MinuteId
@@ -4537,32 +4844,207 @@ export class SqlServerTranscriptStore {
   }
 
   /**
+   * **直接发放**查阅权(不经申请单)。与 decideAccessRequest 的差别只有"没有那张单子",
+   * 落库的权利形态完全一样, 所以 upsert、级别归一、旁路通知三处都照抄那条的写法。
+   *
+   * 谁能发: 超管 ∨ 该场主持人 ∨ 该场**活跃**出席名单内的人 —— 与审批权(decide 的 Can)
+   * 同一批人。沿用它是为了不留"能批别人申请的人却不能直接发"这种解释不通的缝隙; 而把
+   * "名单内的人"算进来是产品口径: 参会者把同事拉进来看这段讨论, 不该必须绕主持人一次。
+   * 判据必须是**活跃**名单(attendeeActive): 被主持人剔除的人若还在这一支里, 删人这个动作
+   * 就漏了一条自留权的路(与 decide 里那条注释同一个坑)。
+   *
+   * `grantees` 只取姓名: 真正落库的是 Grantee 列, 而读侧 minuteVisExpr 的授权那一支是
+   * **纯姓名等值**(`vg.Grantee = @viewer`, 不认工号 —— 那里放宽过一次, 见 getMinuteDetail
+   * 的 GrantLevel 注释)。所以写进去的必须与 @viewer 同口径, 即门户显示名 nickName。
+   * 工号的核验在 token-service 做(按工号反查目录, 姓名以目录为准), 本层不再判重名。
+   *
+   * 有效期一律 NULL: 产品口径是"直接授权与审批授权一样长期有效, 收回是人工动作",
+   * 所以这张表的撤销仍是物理删行(见 buildDDL 的表注释)。
+   *
+   * @returns {Promise<{ok,code,title,accessLevel,grantees,granted:number}|{error,httpStatus}|null>}
+   */
+  async grantAccessDirect({
+    code, grantees, operator, operatorEmployeeId, isAdmin = false, accessLevel, reason,
+  } = {}) {
+    const { keyS, keyN } = minuteKeyParams(code);
+    if (!keyS && keyN == null) return { error: "code is required", httpStatus: 400 };
+    const by = clip(operator, 128);
+    if (!by) return { error: "operator is required", httpStatus: 400 };
+    const lvl = accessLevelOf(accessLevel);
+    // 去重: 同一批里选了两次同一个人, 第二次会走 UPDATE 分支把第一次的 Reason 改掉,
+    // 而调用方拿到 granted=2 与实际只有一行不符。
+    const list = Array.from(new Set(
+      (Array.isArray(grantees) ? grantees : [])
+        .map((g) => clip(typeof g === "string" ? g : g?.name, 128))
+        .filter(Boolean),
+    ));
+    if (!list.length) return { error: "grantees is required", httpStatus: 400 };
+    // 上限与选人控件一致。每行一次 upsert + 一次通知, 没有这个数就会让一次点击变成
+    // 一个长事务(而它整个持有期间都占着这条 Minute 上的锁)。
+    if (list.length > 50) return { error: "一次最多授权 50 人", httpStatus: 400 };
+    const why = clip(reason, 500) ?? "直接发放查阅权";
+    return this._run(async (pool) => {
+      const tx = new sql.Transaction(pool);
+      await tx.begin();
+      try {
+        const gate = await new sql.Request(tx)
+          .input("keyS", sql.NVarChar(32), keyS)
+          .input("keyN", sql.BigInt, keyN)
+          .input("viewer", sql.NVarChar(128), by)
+          .input("viewerEmployeeId", sql.NVarChar(64), clip(operatorEmployeeId, 64))
+          .input("isAdmin", sql.Int, isAdmin ? 1 : 0)
+          .query(`
+            SELECT TOP (1) mn.Id AS MinuteId, mn.Code, m.Title,
+                   CASE WHEN @isAdmin = 1
+                             OR ${personMatch("m.Host", "m.HostEmployeeId", "@viewer", "@viewerEmployeeId")}
+                             OR EXISTS (SELECT 1 FROM dbo.${this._tbl('MinuteAttendee')} a
+                                         WHERE a.MinuteId = mn.Id
+                                           AND ${personMatch("a.Name", "a.EmployeeId", "@viewer", "@viewerEmployeeId")}
+                                           AND ${attendeeActive("a")})
+                        THEN 1 ELSE 0 END AS Can
+              FROM dbo.${this._tbl('Minute')} mn
+              JOIN dbo.${this._tbl('Meeting')} m ON m.Id = mn.MeetingId
+             WHERE ${minuteKeyWhere("mn.")};`);
+        const row = gate.recordset[0];
+        // 未建档的场次在这里就是"不存在": 直接授权的对象必须是一篇纪要(Grantee 挂在
+        // MinuteId 上), 没有纪要行就没有可读的东西, 不必为它编一个"先建档"的错误分支。
+        if (!row) { await tx.rollback(); return { error: `minute ${clip(code, 64)} not found`, httpStatus: 404 }; }
+        if (!Number(row.Can)) {
+          await tx.rollback();
+          return { error: "not authorized to grant access to this minute", httpStatus: 403 };
+        }
+        const mid = Number(row.MinuteId);
+        for (const who of list) {
+          // 形态与 decideAccessRequest 的 upsert 逐字一致(先 UPDATE 再 INSERT、不用 MERGE、
+          // OUTPUT 汇进 @x 后统一 SELECT), 那里的注释解释了为什么必须汇成一个结果集。
+          // 唯一差别: UPDATE 分支**不改** SourceRequestId —— 一行授权先由申请单开出、
+          // 后来被直接提级/降级时, 那张单子仍是它最初的出处, 抹掉它等于销毁审计线索。
+          const g = await new sql.Request(tx)
+            .input("mid", sql.BigInt, mid)
+            .input("who", sql.NVarChar(128), who)
+            .input("by", sql.NVarChar(128), by)
+            .input("reason", sql.NVarChar(500), why)
+            .input("lvl", sql.NVarChar(8), lvl)
+            .query(`
+              SET NOCOUNT ON;
+              DECLARE @x TABLE (N INT);
+              UPDATE dbo.${this._tbl('AccessGrant')}
+                 SET GrantedBy = @by, Reason = @reason, AccessLevel = @lvl, ExpiresAt = NULL
+               OUTPUT 1 INTO @x
+               WHERE MinuteId = @mid AND Grantee = @who;
+              IF NOT EXISTS (SELECT 1 FROM @x)
+                INSERT INTO dbo.${this._tbl('AccessGrant')} (MinuteId, Grantee, GrantedBy, Reason, SourceRequestId, AccessLevel)
+                OUTPUT 1 INTO @x
+                VALUES (@mid, @who, @by, @reason, NULL, @lvl);
+              SELECT CASE WHEN EXISTS (SELECT 1 FROM @x) THEN 1 ELSE 0 END AS Granted;`);
+          if (!Number(g.recordset?.[0]?.Granted ?? 0)) {
+            await tx.rollback();
+            return { error: `授权给「${who}」未落库`, httpStatus: 500 };
+          }
+        }
+        await tx.commit();
+        // 旁路通知(见 ensureSchema 的 Notification 表注释): 事务已落定, 写失败只留日志。
+        // 被授权的人不看收件箱其实也能立刻读到正文, 但"我是被谁开的权限"必须有个地方可查
+        // —— 授权页只列当前生效的行, 撤过再发一次就看不出历史了。
+        for (const who of list) {
+          try {
+            await pool.request()
+              .input("mid", sql.BigInt, mid)
+              .input("recipient", sql.NVarChar(128), who)
+              .input("actor", sql.NVarChar(128), by)
+              .input("detail", sql.NVarChar(500), `直接授权，授予${lvl === "write" ? "可修订" : "查阅"}权限`)
+              .query(`
+                INSERT INTO dbo.${this._tbl('Notification')}
+                      (Recipient, Type, MinuteId, Code, Title, Actor, Detail)
+                SELECT @recipient, N'access_granted', @mid, mn.Code, m.Title, @actor, @detail
+                  FROM dbo.${this._tbl('Minute')} mn
+                  JOIN dbo.${this._tbl('Meeting')} m ON m.Id = mn.MeetingId
+                 WHERE mn.Id = @mid;`);
+          } catch (e) {
+            console.warn(`[notification] 直接授权通知写入失败(${who}): ${e.message}`);
+          }
+        }
+        return {
+          ok: true, code: row.Code, title: row.Title ?? null,
+          accessLevel: lvl, grantees: list, granted: list.length,
+        };
+      } catch (e) {
+        await tx.rollback().catch(() => {});
+        throw e;
+      }
+    }, null);
+  }
+
+  /**
    * 撤销一笔授权 = 删行。
    *
    * 为什么是物理删除而不是 RevokedAt 软删: AccessGrant 只表达"现在谁能读"
    * (见 buildDDL 的表注释) —— 软删要么配一个 Azure SQL Edge 上不值得赌兼容性的
    * 过滤唯一索引, 要么放任同一 (MinuteId,Grantee) 多行, 让"当前有没有权"变成一次聚合查询。
    * 撤销动作的痕迹交给 AuditLog(由调用方写), 这张表不承担历史。
-   * @returns {Promise<{ok,deleted}|{error,httpStatus}|null>}
+   *
+   * 谁能撤: **发放人本人 ∨ 该场主持人 ∨ 超管**。
+   * 这一判据刻意不交给 token-service 的 editPermissionOf —— 那个函数还放行 creator、
+   * recorder 与"名单里任意一个人", 用在"撤别人发的授权"上就成了: 任何参会者都能把同事
+   * 手里的查阅权收走(而他自己的那份可能正是别人发的)。收回一份授权只有两种正当来路:
+   * 是**我给的**(发放人), 或者我对这场有**处置权**(主持人/超管)。
+   * 名单里的普通参会者能发不能撤别人的, 是这个口径的必然结果 —— 他要收回别人发的那份,
+   * 找主持人或超管, 界面把这条写在按钮的 tooltip 里。
+   *
+   * deleted:false 仍是 200(幂等): 对已经不存在的授权再点一次撤销不是错误。
+   * 但"这一行还在而你撤不动"必须回 403 而不是 200+deleted:false —— 后者会让界面显示
+   * "已收回"而权利照旧, 那是权限体系里最坏的一类失败。
+   *
+   * @returns {Promise<{ok,deleted,grant}|{error,httpStatus}|null>}
    */
-  async revokeAccessGrant({ code, grantee, operator } = {}) {
+  async revokeAccessGrant({ code, grantee, operator, operatorEmployeeId, isAdmin = false } = {}) {
     const who = clip(grantee, 128);
     if (!who) return { error: "grantee is required", httpStatus: 400 };
+    const by = clip(operator, 128);
+    if (!by) return { error: "operator is required", httpStatus: 400 };
     const { keyS, keyN } = minuteKeyParams(code);
     if (!keyS && keyN == null) return { error: "code is required", httpStatus: 400 };
     return this._run(async (pool) => {
-      const r = await pool
+      const req = () => pool
         .request()
         .input("keyS", sql.NVarChar(32), keyS)
         .input("keyN", sql.BigInt, keyN)
         .input("who", sql.NVarChar(128), who)
-        .input("by", sql.NVarChar(128), clip(operator, 128))
+        .input("by", sql.NVarChar(128), by)
+        .input("viewerEmployeeId", sql.NVarChar(64), clip(operatorEmployeeId, 64))
+        .input("isAdmin", sql.Int, isAdmin ? 1 : 0);
+      // 先探一次: 撤不动与没得撤是两件事, 必须分开答(见函数头的取舍)。
+      // Grantee 无唯一约束之外的身份(UQ 保证一场一人一行), 所以取 TOP (1) 足够。
+      const cur = await req()
+        .query(`
+          SELECT TOP (1) g.Id, g.GrantedBy,
+                 CASE WHEN @isAdmin = 1 OR g.GrantedBy = @by
+                           OR ${personMatch("m.Host", "m.HostEmployeeId", "@by", "@viewerEmployeeId")}
+                      THEN 1 ELSE 0 END AS Can
+            FROM dbo.${this._tbl('AccessGrant')} g
+            JOIN dbo.${this._tbl('Minute')} mn ON mn.Id = g.MinuteId
+            JOIN dbo.${this._tbl('Meeting')} m ON m.Id = mn.MeetingId
+           WHERE g.Grantee = @who AND ${minuteKeyWhere("mn.")};`);
+      const hit = cur.recordset?.[0];
+      if (hit && !Number(hit.Can)) {
+        return {
+          error: `该授权由「${hit.GrantedBy ?? "他人"}」发放，只有发放人本人、该场主持人或管理员可收回`,
+          httpStatus: 403,
+        };
+      }
+      const r = await req()
         .query(`
           DELETE g
             OUTPUT deleted.Id, deleted.MinuteId, deleted.Grantee, deleted.GrantedBy, deleted.Reason
             FROM dbo.${this._tbl('AccessGrant')} g
             JOIN dbo.${this._tbl('Minute')} mn ON mn.Id = g.MinuteId
-           WHERE g.Grantee = @who AND ${minuteKeyWhere("mn.")};`);
+            JOIN dbo.${this._tbl('Meeting')} m ON m.Id = mn.MeetingId
+           WHERE g.Grantee = @who AND ${minuteKeyWhere("mn.")}
+             -- 闸门在 DELETE 的 WHERE 里**再判一次**: 上面那次 SELECT 与这条语句之间,
+             -- 主持人可能刚被改、授权行可能刚被重发(GrantedBy 变了)。两行分开写看着清晰,
+             -- 但它不是一个原子判断, 权限的收口必须在真正删行的那一步。
+             AND (@isAdmin = 1 OR g.GrantedBy = @by
+                  OR ${personMatch("m.Host", "m.HostEmployeeId", "@by", "@viewerEmployeeId")});`);
       const gone = r.recordset?.[0];
       // 旁路通知(见 ensureSchema 的 Notification 表注释): 撤销删的是授权行, 删完必须
       // 立刻按 OUTPUT 的行补一条"被撤销"收件 —— 这是被撤销人能收到通知的唯一数据源。
@@ -4704,8 +5186,16 @@ export class SqlServerTranscriptStore {
     }, null);
   }
 
-  /** 已放行的查阅权列表(授权管理页/排障用) */
-  async listAccessGrants({ code, grantee } = {}) {
+  /**
+   * 已放行的查阅权列表(授权管理页/排障用)。
+   *
+   * `revocableByMe` 与 revokeAccessGrant 的闸门**同源**(发放人本人 ∨ 该场主持人 ∨ 超管),
+   * 写在 SQL 里而不是让前端拿 grantedBy 去比自己的名字: 前端只有 viewer, 主持人那一侧的
+   * 工号优先比对只存在于 SQL(personMatch)。两处不同源的话, 就会出现"按钮显示能撤、
+   * 点了吃 403", 而更坏的是反过来 —— 界面说不行, 接口其实行。
+   * viewer 不传时恒为 false: 这一列只回答"你点这一下会不会生效", 没有身份就没有"你的"。
+   */
+  async listAccessGrants({ code, grantee, viewer = null, viewerEmployeeId = null, isAdmin = false } = {}) {
     const { keyS, keyN } = minuteKeyParams(code);
     return this._run(async (pool) => {
       const r = await pool
@@ -4713,10 +5203,17 @@ export class SqlServerTranscriptStore {
         .input("keyS", sql.NVarChar(32), keyS)
         .input("keyN", sql.BigInt, keyN)
         .input("who", sql.NVarChar(128), clip(grantee, 128))
+        .input("viewer", sql.NVarChar(128), clip(viewer, 128))
+        .input("viewerEmployeeId", sql.NVarChar(64), clip(viewerEmployeeId, 64))
+        .input("isAdmin", sql.Int, isAdmin ? 1 : 0)
         .query(`
           SELECT g.Id, g.MinuteId, mn.Code, m.Title, m.RoomName, g.Grantee, g.GrantedBy,
                  g.Reason, g.SourceRequestId, g.AccessLevel, g.ExpiresAt, g.CreatedAt,
-                 CASE WHEN g.ExpiresAt IS NULL OR g.ExpiresAt > SYSUTCDATETIME() THEN 1 ELSE 0 END AS Effective
+                 CASE WHEN g.ExpiresAt IS NULL OR g.ExpiresAt > SYSUTCDATETIME() THEN 1 ELSE 0 END AS Effective,
+                 CASE WHEN @viewer IS NULL THEN 0
+                      WHEN @isAdmin = 1 OR g.GrantedBy = @viewer
+                           OR ${personMatch("m.Host", "m.HostEmployeeId")}
+                      THEN 1 ELSE 0 END AS RevocableByMe
             FROM dbo.${this._tbl('AccessGrant')} g
             JOIN dbo.${this._tbl('Minute')} mn ON mn.Id = g.MinuteId
             JOIN dbo.${this._tbl('Meeting')} m ON m.Id = mn.MeetingId
@@ -4738,6 +5235,8 @@ export class SqlServerTranscriptStore {
           // 过期行不会被删(撤销是人工动作), 所以要单独报"现在还不生效",
           // 否则授权页显示"已授权"而当事人读不到 —— 那是最容易查不下去的一种不一致。
           effective: !!Number(g.Effective),
+          // 「我能不能收回这一行」—— 见函数头: 与 revoke 的闸门同源, 由服务端算好下发
+          revocableByMe: !!Number(g.RevocableByMe),
           createdAt: g.CreatedAt,
         })),
       };

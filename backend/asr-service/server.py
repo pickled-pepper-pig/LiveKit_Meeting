@@ -255,9 +255,51 @@ SV_SILENCE_THRESHOLD = float(os.getenv("SV_SILENCE_THRESHOLD", "0.025"))
 #   代价: 短条(<8字) 3%->15%, 但逐条人工核查多为自然句尾断句, 可接受
 SV_SILENCE_DURATION = float(os.getenv("SV_SILENCE_DURATION", "0.8"))
 SV_MAX_BUFFER = float(os.getenv("SV_MAX_BUFFER", "15.0"))
-SV_MIN_SEGMENT_DURATION = 0.5
+SV_MIN_SEGMENT_DURATION = float(os.getenv("SV_MIN_SEGMENT_DURATION", "0.5"))
 SV_MIN_TEXT_LENGTH = 4
 SV_SPEECH_THRESHOLD = float(os.getenv("SV_SPEECH_THRESHOLD", "0.010"))
+
+# ---- 帧级攒段(SV_FRAME_VAD): 把"判句尾"从整块 chunk 下推到帧 ----
+# 为什么需要这一组: 上面的 SV_SILENCE_THRESHOLD 是**绝对**阈值, 而判定对象是**一整个
+# 600ms chunk 的平均 RMS**(网关按 ASR_CHUNK_SAMPLES=9600 喂)。平均会把"半块停顿 +
+# 半块旁音"抹成"有语音", 句间停顿常常根本检测不出来; 叠加上面注释里那个 2.1dB 的余量,
+# 结果就是攒段大面积退化成 SV_MAX_BUFFER 的 15 秒硬切。实测某场 421 段里 **127 个相邻
+# 段间隔恰好等于 15.0 秒**(占 30.2%), 且有段落文本被从词中间劈断("…他会告诉你怎么操"),
+# 这是纪要页"点某一行跳到录音、声音却对不上"的直接成因 —— 一行的 StartMs 此时代表的是
+# 时间窗边界, 不是那句话开始出口的时刻。改成帧级 + 噪声底自适应后, 句子边界才真正生效。
+SV_FRAME_VAD = os.getenv("SV_FRAME_VAD", "1") == "1"
+SV_FRAME_MS = int(os.getenv("SV_FRAME_MS", "30"))
+# 阈值口径: 在"噪声底 -> 语音电平"这条区间内取两个位置(停说在下、起说在上), 两者都由最近
+# SV_NOISE_WINDOW_SEC 的帧 RMS 分位现场估出, 因此轻语设备与响设备用同一套参数都能切开,
+# 不必再逐台校准绝对阈值(上面那条"按设备校准"的历史负担就是它带来的)。
+SV_NOISE_WINDOW_SEC = float(os.getenv("SV_NOISE_WINDOW_SEC", "30"))
+SV_NOISE_PERCENTILE = float(os.getenv("SV_NOISE_PERCENTILE", "15"))   # 噪声底分位
+SV_LOUD_PERCENTILE = float(os.getenv("SV_LOUD_PERCENTILE", "70"))     # 语音电平分位
+SV_NOISE_MIN_SEC = float(os.getenv("SV_NOISE_MIN_SEC", "3"))   # 攒够这么久才敢用自适应值
+SV_SILENCE_FLOOR = float(os.getenv("SV_SILENCE_FLOOR", "0.012"))
+SV_DYNAMIC_MIN = float(os.getenv("SV_DYNAMIC_MIN", "3.0"))     # 语音/噪声不足 3 倍视为无动态, 退回绝对阈值
+SV_SILENCE_POS = float(os.getenv("SV_SILENCE_POS", "0.35"))    # 停说阈值在区间内的位置
+SV_SPEECH_POS = float(os.getenv("SV_SPEECH_POS", "0.55"))      # 起说阈值在区间内的位置
+SV_SPEECH_CAP = float(os.getenv("SV_SPEECH_CAP", "0.9"))       # 起说阈值不得高于语音电平的 9 成
+# 落刀点 = 句尾第一个静音帧再往后留这么多秒: 把句尾的气音/轻辅音留在本段里, 不然每一段
+# 都会以"半个字"收尾(听起来像被抢话)。
+SV_TAIL_MARGIN_SEC = float(os.getenv("SV_TAIL_MARGIN_SEC", "0.12"))
+# 开口点往前多留这么多秒当段头: 帧级判定天然**晚于**真正的第一个音头(要等整帧能量越过起说线),
+# 正好对齐到判定那一帧会把字头削掉, 听起来像每句都少半个字。
+SV_SPEECH_LEAD_IN_SEC = float(os.getenv("SV_SPEECH_LEAD_IN_SEC", "0.3"))
+# 未开口期间在缓冲区里最多保留最近这么多秒(pre-roll)。有了这圈余量, 就算起说判定被噪声/轻语
+# 拖后好几秒, 丢掉的也只是"这圈之外"的部分, 不会像无界丢弃那样把整句话消掉。
+SV_LEAD_RING_SEC = float(os.getenv("SV_LEAD_RING_SEC", "2.0"))
+# 切出来的候选段短于这个值就**先不切**(继续攒到下一句一起出), 避免把"嗯/对"这类短应答
+# 切成一堆独立段。刻意与 SV_MIN_SEGMENT_DURATION 同值: 低于它的段会被 sv_recognize_filter
+# 整段丢掉 —— 攒段侧比识别侧宽松, 就等于把用户说过的话静默删掉。
+SV_MIN_EMIT_DURATION = float(os.getenv("SV_MIN_EMIT_DURATION", "0.5"))
+# 但静音也不能一直攒着不出: 超过这个时长还因为"太短"不切, 就照常切出去(内容优先,
+# 代价只是这一段可能短于 SPK_MIN_DUR 而拿不到声纹)。不这么做的话, 一句 1 秒的应答后面
+# 跟 10 秒静默会攒成 11 秒的段, 里面语音占比不到 0.3 -> 正好撞上 SV_MIN_SPEECH_RATIO
+# 的丢弃线, 那句话就没了。
+SV_MAX_TRAILING_SILENCE = float(os.getenv("SV_MAX_TRAILING_SILENCE", "2.0"))
+SV_FRAME_SAMPLES = max(1, int(SR * SV_FRAME_MS / 1000))
 # ---- 质量/幻觉过滤的"音量"两道门限: 可用环境变量调, 默认值即推荐值 ----
 #   SV_MIN_SEGMENT_ENERGY: 整段 RMS 低于此值直接丢弃(视为噪声/远场轻语);
 #   SV_MIN_SPEECH_RATIO:   帧能量 >= SV_SPEECH_THRESHOLD 的帧占比低于此值也丢弃。
@@ -1039,47 +1081,219 @@ class ParaSession:
 
 
 class SvSession:
-    """SenseVoiceSmall: 能量 VAD 段批累积 -> 整段 API 识别"""
+    """SenseVoiceSmall: 能量 VAD 段批累积 -> 整段 API 识别
+
+    攒段有两套判定, 由 SV_FRAME_VAD 切换(置 0 即回到历史行为, 供线上出问题时不改代码回退):
+
+      * 关闭(历史行为): 能量按**整个 chunk(600ms)的平均 RMS** 判, 落刀点 = 当前 chunk 末尾,
+        切完清空缓冲。
+      * 打开(默认): 能量下推到 SV_FRAME_MS 的**帧**粒度, 停说阈值按最近若干秒的噪声底自适应,
+        起说/停走双阈值迟滞; 落刀点 = 句尾静音的起始帧(+SV_TAIL_MARGIN_SEC 的气音余量),
+        且切点之后**未消费的样本留在缓冲里给下一段**(而不是被丢掉或并进上一段)。
+
+    不变式(两条路共用): self.pcm 恰好覆盖绝对样本区间 [self.seg_start_sample, self.samples)。
+    self.samples 是累计送入量、只前进, 所以段内游标一律用绝对样本位置换算, 不要拿它当段内偏移。
+    """
 
     def __init__(self):
         self.pcm = np.array([], dtype=np.float32)
         self.samples = 0
         self.seg_start_sample = 0
         self.last_speech_wall = time.time()
+        # 以下仅帧级路径使用; SV_FRAME_VAD=0 时全部为空, 不改变历史行为也不占内存
+        self.seg_has_speech = False          # 本段是否已经开过口(起始静音不缓存)
+        self.speaking = False                # 双阈值迟滞的当前态
+        self.silence_start = None            # 本轮"低于停说阈值"的第一帧的绝对位置
+        self._carry = np.array([], dtype=np.float32)   # 不足一帧的余数样本
+        self._carry_abs0 = 0                 # _carry[0] 的绝对样本位置
+        self._noise = deque(maxlen=max(8, int(SV_NOISE_WINDOW_SEC * SR / SV_FRAME_SAMPLES)))
+
+    def _frames(self, audio, start_abs):
+        """把新到样本切成整帧, 返回 [(帧绝对起点, rms)]; 余数留到下一次。
+
+        刻意维护 _carry 而不是对每块音频独立分帧: chunk 长度若不是帧长的整数倍, 逐块独立
+        分帧会让帧网格来回错位, 判出的"静音起始点"就不是同一个时间点。
+        """
+        if self._carry.size:
+            buf = np.concatenate([self._carry, audio])
+            base = self._carry_abs0
+        else:
+            buf, base = audio, start_abs
+        n = len(buf) // SV_FRAME_SAMPLES
+        if n <= 0:
+            self._carry, self._carry_abs0 = buf, base
+            return []
+        rms = np.sqrt(np.mean(buf[: n * SV_FRAME_SAMPLES].reshape(n, SV_FRAME_SAMPLES) ** 2, axis=1))
+        self._carry = np.array(buf[n * SV_FRAME_SAMPLES:], copy=True)
+        self._carry_abs0 = base + n * SV_FRAME_SAMPLES
+        return [(base + k * SV_FRAME_SAMPLES, float(r)) for k, r in enumerate(rms)]
+
+    def _thresholds(self):
+        """返回 (停说阈值, 起说阈值), 都落在"噪声底 -> 语音电平"这条区间内取位。
+
+        刻意**不是**"噪声底 × 倍数"那种形式。倍数式在连续说话的窗口里会失效: 那时低分位本身
+        就是语音电平, 乘出来的阈值高于语音 -> 下一句永远越不过起说线, 而越不过起说线的音频会被
+        当作"起始静音"丢弃(见 feed 里 seg_has_speech 那条分支), 症状是字幕整段整段地消失。
+        改成在两个分位之间插值, 从构造上保证 起说阈值 < 语音电平 < 停说阈值之上的噪声不会误触发。
+
+        实测两份会议室录音的语音帧 p50 分别是 0.0319 与 0.0674(相差 2.1 倍), 历史那个绝对阈值
+        0.025 在前者上只剩 2.1dB 余量 —— 这正是它必须按设备校准的原因。插值口径下同一组参数
+        对两份录音都落在各自区间的中段, 不再需要逐台调。
+        """
+        # 证据不足(还没攒够历史 / 窗口内几乎无动态)时, 一律退回**历史那一对照常工作的一对阈值**:
+        # 起说用宽松的 SV_SPEECH_THRESHOLD, 停说用 SV_SILENCE_THRESHOLD。这里刻意不给
+        # base*SV_SPEECH_HYST —— 那样算出的起说线可能**高于**实际语音电平(轻语设备、
+        # 或整窗都是同一电平的连续发言), 于是永远触发不了开口, 而那一段音频会被当作
+        # 起始静音丢弃, 症状是"字幕整段整段地消失"。宁可少切(顶多退化成 15s 硬切),
+        # 也不能把用户说过的话丢掉 —— 少切可读, 丢字不可恢复。
+        fallback = (max(SV_SILENCE_FLOOR, SV_SILENCE_THRESHOLD), SV_SPEECH_THRESHOLD)
+        if len(self._noise) < max(8, int(SV_NOISE_MIN_SEC * SR / SV_FRAME_SAMPLES)):
+            return fallback
+        a = float(np.percentile(self._noise, SV_NOISE_PERCENTILE))            # 噪声底
+        b = float(np.percentile(self._noise, SV_LOUD_PERCENTILE))             # 语音电平
+        if b < a * SV_DYNAMIC_MIN:
+            return fallback          # 分不清噪声与语音: 无自适应依据
+        # 两阈值都取自 (a, b) 区间内: 停说在 35% 处、起说在 55% 处, 且起说再被 b*CAP 封顶,
+        # 保证"真实语音一定越得过起说线"。因入口已有 b >= a*SV_DYNAMIC_MIN 这道门,
+        # 0.55 分位点必然高于 0.35 分位点(最坏 a=b/3 时 base<=0.68b < 0.9b), 迟滞方向不会反。
+        base = max(SV_SILENCE_FLOOR, a + (b - a) * SV_SILENCE_POS)
+        hi = min(a + (b - a) * SV_SPEECH_POS, b * SV_SPEECH_CAP)
+        return base, hi
+
+    def _align_start(self, abs0):
+        """把段起点(与 pcm 头)一起推进到绝对样本位置 abs0; 不回退, 越界自动夹住。"""
+        drop = max(0, min(abs0 - self.seg_start_sample, self.pcm.size))
+        if drop:
+            self.pcm = self.pcm[drop:]
+            self.seg_start_sample += drop
 
     def feed(self, audio: np.ndarray):
         """返回 (processing, (segment, start_sec, end_sec) 或 None)"""
         now = time.time()
-        energy = float(np.sqrt(np.mean(audio**2))) if audio.size else 0.0
-        is_silence = energy < SV_SILENCE_THRESHOLD
-        has_speech = energy >= SV_SPEECH_THRESHOLD
 
-        if self.pcm.size == 0:
-            if not has_speech:
-                self.samples += len(audio)
-                return False, None   # 起始静音不缓存
-            self.seg_start_sample = self.samples
-            self.last_speech_wall = now
+        if not SV_FRAME_VAD:
+            energy = float(np.sqrt(np.mean(audio**2))) if audio.size else 0.0
+            is_silence = energy < SV_SILENCE_THRESHOLD
+            has_speech = energy >= SV_SPEECH_THRESHOLD
+            if self.pcm.size == 0:
+                if not has_speech:
+                    self.samples += len(audio)
+                    return False, None   # 起始静音不缓存
+                self.seg_start_sample = self.samples
+                self.last_speech_wall = now
+            self.pcm = np.concatenate([self.pcm, audio])
+            self.samples += len(audio)
+            if not is_silence:
+                self.last_speech_wall = now
+            buf_dur = len(self.pcm) / SR
+            silence_elapsed = now - self.last_speech_wall
+            should_emit = (
+                is_silence and silence_elapsed >= SV_SILENCE_DURATION and buf_dur > 0.5
+            ) or buf_dur >= SV_MAX_BUFFER
+            if not should_emit:
+                return (has_speech and buf_dur > 0.5), None
+            segment = self.pcm
+            self.pcm = np.array([], dtype=np.float32)
+            return False, (segment, self.seg_start_sample / SR, self.samples / SR)
 
+        frames = self._frames(audio, self.samples)
         self.pcm = np.concatenate([self.pcm, audio])
         self.samples += len(audio)
-        if not is_silence:
-            self.last_speech_wall = now
 
-        buf_dur = len(self.pcm) / SR
-        silence_elapsed = now - self.last_speech_wall
-        should_emit = (
-            is_silence and silence_elapsed >= SV_SILENCE_DURATION and buf_dur > 0.5
-        ) or buf_dur >= SV_MAX_BUFFER
+        base, hi = self._thresholds()
+        # 句尾已被下一句语音"追认"的位置(见 else 分支的注释)。必须在帧循环里认, 不能等到
+        # 循环结束后再看"当前静音累计了多久": 网关按 600ms 一块喂, 而达标线是 0.8s ——
+        # 一段 0.8~0.9s 的停顿在停顿所在的那一块结束时只累计到 ~0.6s, 下一块开头的语音帧
+        # 会先把 silence_start 清空, 于是这刀永远落不下去。历史上"攒段几乎只能靠 15s 硬切"
+        # 的真正原因就在这里, 光把判定粒度降到帧级并不足以修好它。
+        pending = None
+        for abs0, r in frames:
+            self._noise.append(r)
+            if not self.speaking:
+                if r >= hi:
+                    self.speaking = True
+                    self.silence_start = None
+                    self.last_speech_wall = now
+                    if not self.seg_has_speech:
+                        self._align_start(max(self.seg_start_sample,
+                                              abs0 - int(SV_SPEECH_LEAD_IN_SEC * SR)))
+                        self.seg_has_speech = True
+            elif r < base:
+                if self.silence_start is None:
+                    self.silence_start = abs0
+            else:
+                if self.silence_start is not None and pending is None \
+                        and (abs0 - self.silence_start) / SR >= SV_SILENCE_DURATION:
+                    pending = self.silence_start
+                    # 刻意不把 speaking 置回 False: 一旦置回, 本块里后面的语音帧会走起说分支,
+                    # 那里的 _align_start 会把段起点推到 pending 之后, 这一刀就白认了。
+                self.silence_start = None
+                self.last_speech_wall = now
 
-        if not should_emit:
-            return (has_speech and buf_dur > 0.5), None
+        if pending is not None:
+            # 追认到的句尾属于**上一段**, 而本段起点得从下一句重新算: 先把起点推到句尾之后,
+            # 再按正常流程切出上一段(否则 _align_start 会把下一句的字头当起始静音裁掉)。
+            start_of_next = pending
+            cut = min(self.samples, start_of_next + int(SV_TAIL_MARGIN_SEC * SR))
+            i = max(0, min(cut - self.seg_start_sample, self.pcm.size))
+            s0 = self.seg_start_sample
+            if i >= 1 and (cut - s0) / SR >= SV_MIN_EMIT_DURATION:
+                segment = self.pcm[:i]
+                self.pcm = np.array(self.pcm[i:], copy=True)
+                self.seg_start_sample = s0 + i
+                # 切点之后已经说过的那句仍在缓冲里, 状态保持"在说话", 不再重新等起说线
+                self.seg_has_speech = True
+                self.speaking = True
+                self.silence_start = None
+                self.last_speech_wall = now
+                return False, (segment, s0 / SR, (s0 + i) / SR)
+            # 太短不值得单独成段: 把下一句并进来(静音已被 pending 认定过, 这里继续攒)
+            self.seg_has_speech = True
+            self.speaking = True
+            self.silence_start = None
 
-        segment = self.pcm
-        self.pcm = np.array([], dtype=np.float32)
-        return False, (segment, self.seg_start_sample / SR, self.samples / SR)
+        if not self.seg_has_speech:
+            # 还没开口: 只保留最近 SV_LEAD_RING_SEC 当 pre-roll, **不是**整块丢弃。
+            # 丢得多有害(丢字不可恢复), 留得多无害(段首那点静音在开口那一帧会被 _align_start
+            # 裁到只剩 SV_SPEECH_LEAD_IN_SEC, 而从未开口的缓冲里也不会切出段来)。
+            keep = int(SV_LEAD_RING_SEC * SR)
+            if self.pcm.size > keep:
+                self._align_start(self.samples - keep)
+            return False, None
+
+        cut = None
+        if self.silence_start is not None:
+            silence_run = (self.samples - self.silence_start) / SR
+            if silence_run >= SV_SILENCE_DURATION:
+                cand = min(self.samples, self.silence_start + int(SV_TAIL_MARGIN_SEC * SR))
+                # 候选段太短就先不切, 等下一句并进来; 但静音已经攒太久则照常切出去(内容优先)
+                if (cand - self.seg_start_sample) / SR >= SV_MIN_EMIT_DURATION \
+                        or silence_run >= SV_MAX_TRAILING_SILENCE:
+                    cut = cand
+
+        buf_dur = (self.samples - self.seg_start_sample) / SR
+        if cut is None:
+            if buf_dur < SV_MAX_BUFFER:
+                return (buf_dur > 0.5), None
+            cut = self.samples   # 顶到上限的长发言: 切在当前位置(与历史行为一致)
+
+        i = max(0, min(cut - self.seg_start_sample, self.pcm.size))
+        if i < 1:
+            return (buf_dur > 0.5), None
+        segment = self.pcm[:i]
+        # 切点之后的样本(那段句尾静音)留给下一段, 下一句开口那一帧再把它裁掉
+        self.pcm = np.array(self.pcm[i:], copy=True)
+        s0 = self.seg_start_sample
+        self.seg_start_sample = s0 + i
+        self.seg_has_speech = False
+        self.speaking = False        # 句尾即停说态, 等下一次越过起说阈值
+        self.silence_start = None
+        self.last_speech_wall = now
+        return False, (segment, s0 / SR, (s0 + i) / SR)
 
     def tail(self):
+        if SV_FRAME_VAD and not self.seg_has_speech:
+            return None   # 缓冲里只剩句尾静音, 送过去只会被 speech_ratio 判成噪声片段
         segment, s, e = self.pcm, self.seg_start_sample / SR, self.samples / SR
         self.pcm = np.array([], dtype=np.float32)
         if len(segment) < SR * 0.3:

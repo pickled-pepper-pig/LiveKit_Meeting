@@ -167,7 +167,11 @@ services:
       # 散会(链路A 归零)时由 gateway 通知 egress-ctl 停掉进行中的录制, 否则那路
       # RoomCompositeEgress 会一直录到房间被 empty_timeout 销毁、文件不落盘(录音丢失)。
       EGRESS_CTL_HTTP: http://egress-ctl:18889
-      ROLLING_SUMMARY_EVERY_SEGS: ${ROLLING_SUMMARY_EVERY_SEGS:-150}
+      # 摘要节奏按**时长**(未覆盖转写跨满多少分钟摘一轮)。刻意不按条数: 一段转写多长由 ASR 的
+      # 攒段策略决定, 段一变短, "每 N 条"就会悄悄变成"每 M 分钟", 摘要节奏被无关改动改掉。
+      ROLLING_SUMMARY_EVERY_MIN: ${ROLLING_SUMMARY_EVERY_MIN:-20}
+      # 条数退为成本硬兜底(单位时间段数异常高时拦一道), 不是主口径。
+      ROLLING_SUMMARY_MAX_SEGS: ${ROLLING_SUMMARY_MAX_SEGS:-600}
       # 摘要**补偿扫描**: 散会后把摘失败的轮次捞回来。实时触发只挂在"新转写落库"上, 会一散
       # 那个动作就永远停了 —— 最后那轮要是失败(LLM 抖/429/进程重启), 游标卡死, 症状却在别处:
       # 那场会的问答安静地退化成"只有滚动摘要 + 最近 400 条", 答案照样给、措辞照样自信。

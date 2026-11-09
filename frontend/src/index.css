@@ -1795,6 +1795,10 @@ input:focus { border-color: var(--accent); }
   flex: none; width: 18px; height: 18px;
   background: none; border: none; color: var(--muted); cursor: pointer;
   font-size: 10px; line-height: 1;
+  /* padding 必须自己清掉: 全局 button 是 8px 14px, 而这里 box-sizing:border-box 下整只盒子
+     才 18x18 —— 不清掉就等于给内容框只剩 2px 高, 那颗 ▾/▸ 只能从 y=8px 起画、吊在行底。
+     再叠一层 flex 居中, 让字形按盒子中线对齐而不是按基线, ▸ 与 ▾ 两种字形高度不同也不错位。 */
+  padding: 0; display: inline-flex; align-items: center; justify-content: center;
 }
 .inv-dept-name {
   flex: 1; text-align: left; background: none; border: none; cursor: pointer;

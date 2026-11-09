@@ -101,8 +101,15 @@ const llmFetch = (url, init) =>
 const LLM_CHUNK_CHARS = Number(process.env.LLM_CHUNK_CHARS ?? 30000);
 // 问答上下文里"最近原文"的占比上限, 其余预算给此前各轮的摘要(见 planQaBudget)
 const QA_TAIL_RATIO = Number(process.env.QA_TAIL_RATIO ?? 0.7);
-// 向 gateway 一次最多要多少条尾巴。与预算解耦: 预算决定实际用多少, 这个值只封顶传输量。
+// 向 gateway 一次最多要多少条尾巴。**只是传输量封顶**, 不决定覆盖范围(那交给 QA_TAIL_SEC)。
 const QA_TAIL_SEGS = Number(process.env.QA_TAIL_SEGS ?? 400);
+// 尾巴的**时长**窗口(秒, 默认 45 分钟), 由 gateway 按转写的 StartMs 筛。
+// 为什么窗口要落在时长上而不是条数: 一段转写有多长由 ASR 的攒段策略决定, 不是会议的性质
+// 决定的 —— 攒段改成按句间静音落刀后同一场会的段数翻倍以上, "最近 400 条"会从大约 70 分钟
+// 悄悄缩成 30 分钟, 而症状只是"答案变短", 不报错。45 分钟的依据: 滚动摘要一轮 20 分钟,
+// 尾巴 = "最后一轮摘要之后还没摘的部分", 正常只需覆盖一轮多; 留到 45 分钟是为了摘要连着
+// 失败两轮时原文仍能直接进上下文(再长就该靠摘要覆盖, 而不是靠把原文塞进一次调用)。
+const QA_TAIL_SEC = Number(process.env.QA_TAIL_SEC ?? 2700);
 // 按发言人过滤时向 gateway 索取的尾巴上限(=gateway 的硬上限): 单人条数远小于全场,
 // 放宽它才能让"观点总结某人"基于其**全部**发言(而非最后 400 条), 从 0 起取时尤其需要。
 const QA_SPEAKER_TAIL_SEGS = Number(process.env.QA_SPEAKER_TAIL_SEGS ?? 2000);
@@ -487,6 +494,7 @@ const ENDPOINT_OF = {
   "/api/platform/qa": "platform_qa",
   "/api/platform/qa-history": "platform_qa_history",
   "/api/platform/access-requests": "platform_access_requests",
+  "/api/platform/access-grants": "platform_access_grants",
   "/api/platform/access-grants/revoke": "platform_grant_revoke",
   "/api/platform/notifications": "platform_notifications",
   "/api/platform/notifications/seen": "platform_notifications_seen",
@@ -1142,11 +1150,13 @@ async function recordingOwnerOf(id) {
 }
 
 /**
- * 「这个调用方能不能**删**这条录音」。门槛与 mayReadRoomMedia **同为 vis=full**
- * (该场主持人 / 参会名单内 / 公开会 / 被授权者 / 门户超管), 差异只剩两处, 都是刻意的:
+ * 「这个调用方能不能**删**这条录音」。门槛以 mayReadRoomMedia 的 vis=full 为底
+ * (该场主持人 / 参会名单内 / 公开会 / 被授权者 / 门户超管), 差异有三处, 都是刻意的:
  *   1) 台账不可用时**拒绝并回 503**, 不像读路径那样降级放行。读路径降级是为了"别把本场
  *      成员锁在自己刚开的会外面"; 删除不可恢复, 拿"库查不到"当放行理由两边都站不住。
  *   2) 台账答不出归属时回落到录音行自己的 Operator(见下), 而不是直接拒。
+ *   3) **认授权的等级**: vis=full 若只是靠一份只读授权成立, 这里拒绝(见下面 FullBy 那段)。
+ *      读路径不分级是合理的(给了读就能读), 删除分的是"外人能毁掉这份档案吗"。
  *
  * ⚠ vis=full 比 /api/meetings/delete 的"仅该场主持人"**宽**, 这是一条已知的不对称:
  *   同场成员现在能删走本场录音, 却删不掉那场会议。是用户明确拍的口径(2026-10), 不是漏改。
@@ -1171,9 +1181,21 @@ async function mayDeleteRoomMedia(req, owner, actor) {
     console.error(`[recording] room-access 返回异常 room=${owner.room}: HTTP ${acc.status} ${acc.error}`);
     return { ok: false, status: 502, error: "权限校验失败，本次删除未执行" };
   }
-  if (acc.access?.found) return acc.access.vis === "full"
-    ? { ok: true }
-    : { ok: false, status: 403, error: "只有本场成员(主持人或参会名单内)可以删除本场录音" };
+  if (acc.access?.found) {
+    if (acc.access.vis !== "full") {
+      return { ok: false, status: 403, error: "只有本场成员(主持人或参会名单内)可以删除本场录音" };
+    }
+    // vis=full 有五条来路(见 gateway 的 FullBy), 其中**只有 'grant' 这一条是外人**:
+    // 拿一份只读查阅权的人能读正文、能下载附件, 却绝不该能删掉那场录音 —— 删除不可恢复,
+    // 而"我只被给了读"与"我能毁掉这份档案"之间的距离, 比 vis 这一列看起来大得多。
+    // 此前判据只看 vis, 所以给同事开一份只读, 同事就把整场录音删了(本次一并收口)。
+    // 'write' 授权放行删除是既定口径的边界: 读写=能改这份稿子, 与毁掉它仍是两件事,
+    // 但它是申请单/授权页上明确写着的"可修订", 且发放人随时能收回, 故维持现状不额外收紧。
+    if (acc.access.fullBy === "grant" && acc.access.grantLevel !== "write") {
+      return { ok: false, status: 403, error: "你拿到的是本篇的只读查阅权，不能删除本场录音" };
+    }
+    return { ok: true };
+  }
   // 台账里查不到这一场 —— 两种真实来源: 走运维口子手工起的录音从未注册 Meeting 场次,
   // 或场次已被删。这时唯一还能指向某个具体人的可信数据就是 Operator(服务端写的),
   // 拿它兜一层, 否则"没开 AI 转写的会"就永远删不掉自己的录音(只剩等保留策略清理)。
@@ -2991,8 +3013,12 @@ async function handleRequest(req, res) {
       const qs = meetingId
         ? `meetingId=${encodeURIComponent(meetingId)}`
         : `room=${encodeURIComponent(room)}`;
+      // 时长窗口只加在全场口径上。「观点总结 · Alice」刻意不带 tailSec: 那条路从第 1 段起取
+      // 该人**全部**发言(见 gateway 的 tailFrom 注释), 给它套一个"最近 45 分钟"等于把窗口
+      // 又缩回去 —— 那正是"总结某人"最容易答得片面的地方。
+      const tailParam = speaker ? QA_SPEAKER_TAIL_SEGS : QA_TAIL_SEGS;
       const r = await gwFetch(
-        `${GATEWAY_HTTP}/qa-context?${qs}&tail=${speaker ? QA_SPEAKER_TAIL_SEGS : QA_TAIL_SEGS}` +
+        `${GATEWAY_HTTP}/qa-context?${qs}&tail=${tailParam}&tailSec=${speaker ? 0 : QA_TAIL_SEC}` +
           (speaker ? `&speaker=${encodeURIComponent(speaker)}` : ""),
         { signal: AbortSignal.timeout(10_000) }
       );
@@ -6134,11 +6160,21 @@ async function handlePlatform(req, res, url) {
       // 点了保存才吃 403 —— 两层皮的界面比报错更让人糊涂。meta 行恒 false。
       const perm = editPermissionOf(d, actor);
       const canEditContent = !masked && (perm.can || accessLevelWord(d.grantAccessLevel) === "write");
+      // 名单编辑的旗子与 canEditContent **不是一回事**: 后者还认"读写"授权与 recorder,
+      // 而改名单只有超管/主持人(见 attendeeEditPermissionOf)。前端拿这两个位分别挂
+      // 「修改正文」和「编辑出席」两个按钮, 合并成一个就会让人点了才吃 403。
+      const canEditAttendees = attendeeEditPermissionOf(d, actor).can;
+      // 发放权又是另一批人(超管/主持人/名单内 —— 不含 recorder 与建档人, 也不认"读写"
+      // 授权: 被授权进来的外人拿到 read 就已经能再往下发一份 read, 那是链条而不是权利)。
+      // 三个位分开下发、前端分开挂按钮, 合并任何一个都会让人点了才吃 403。
+      const canGrantAccess = !masked && grantPermissionOf(d, actor).can;
       return send(200, {
         minute,
         vis: d.vis ?? "meta",
         contentMasked: masked,
         canEditContent,
+        canEditAttendees,
+        canGrantAccess,
       });
     }
     if (method === "PUT") {
@@ -6199,6 +6235,88 @@ async function handlePlatform(req, res, url) {
       return replyUpstream(send, r);
     }
     return send(405, { error: "method not allowed" });
+  }
+
+  // ---- 编辑出席名单(只增删) ----
+  // 用 POST 到 /:code/attendees: 与本层其它"带动作段的写"同形(/:code/regenerate、
+  // /access-grants/revoke 都是 POST)，浏览器侧只有一种发法、也免去给"改名单"这种
+  // 非幂等动作去猜 PUT/PATCH 语义。minuteMatch 那条是 $ 全锚定, 不会与本路冲突。
+  const attMatch = p.match(/^\/api\/platform\/minutes\/([^/]+)\/attendees$/);
+  if (attMatch && method === "POST") {
+    if (!needActor()) return;
+    const code = decodeURIComponent(attMatch[1]).replace(/[^\w.\-]/g, "").slice(0, 64);
+    if (!code) return send(400, { error: "invalid minute code" });
+    const body = await readPlatformBody(req, send);
+    if (!body) return;
+    const qs = platformQs(actor, sp, {}).toString();
+    const mine = await gwPlatform(`/minute/${encodeURIComponent(code)}?${qs}`, { timeout: 8000 });
+    if (!isOk(mine.status)) return replyUpstream(send, mine);
+    if (mine.data?.vis === "none") return send(404, { error: `minute ${code} not found` });
+    // 闸门排在 vis 之前(与 regenerate/PUT 那两条的顺序不同, 那里先挡 vis 是有理由的: 它们
+    // 面向"所有名单内的人", 上锁提示对他们是有效信息)。这条只有超管/主持人能通过, 把
+    // "有没有资格"先答清楚更有用, 也不会向外人泄露"这篇存在且上锁" —— 他们本来就 404 了。
+    const perm = attendeeEditPermissionOf(mine.data, actor);
+    if (!perm.can) return send(403, { error: perm.reason });
+    if (mine.data?.vis !== "full") return send(403, { error: "该篇正文对你上锁，请先申请查阅权限后再修改名单" });
+
+    // 新增的人必须能在门户目录里按工号对上, 且**姓名以目录为准**: 门单是授权基准集合,
+    // 不核验就等于"自报一个姓名 + 编一个工号"就能给别人发正文阅读权。目录口径与邀请一致
+    // (nickName 优先, 见 platformActor 的注释 —— 门单存的是显示名, 不是登录号)。
+    const add = Array.isArray(body.add) ? body.add.slice(0, 200) : [];
+    if (add.length) {
+      const dir = await fetchPortalDirectory();
+      if (!isOk(dir.status)) {
+        // fail-closed: 目录拿不到就拒这次写。读侧不受任何影响, 而放宽这里等于把唯一的
+        // 防伪校验关掉 —— "改不了名单"是可恢复的不便,"给错人发了正文权"不是。
+        return send(503, { error: `组织架构目录暂不可用，无法核验新增的出席人：${dir.data?.error ?? dir.status}` });
+      }
+      const byEmp = new Map();
+      for (const u of (dir.data?.users) ?? []) {
+        const k = String(u?.employeeId ?? "").trim();
+        if (k) byEmp.set(k, u);
+      }
+      for (const a of add) {
+        const emp = String(a?.employeeId ?? "").trim();
+        const u = byEmp.get(emp);
+        if (!u) return send(400, { error: `工号「${emp || "(空)"}」不在组织架构目录里：出席人只能从组织架构中选` });
+        const real = String(u.nickName ?? u.userName ?? "").trim();
+        const want = String(a?.name ?? "").trim();
+        if (want && real && want !== real) {
+          return send(400, { error: `工号 ${emp} 在组织架构里的姓名是「${real}」，与提交的「${want}」不一致` });
+        }
+      }
+    }
+    // 只透传白名单字段: 前端多传的 role/source/meetingId 一律作废 —— Role 由服务端定
+    // (加入者恒为 attendee), Source 是三态状态机的输出, 都不是调用方说了算的东西。
+    const patch = {
+      add: add.map((a) => ({
+        name: String(a?.name ?? "").trim(),
+        employeeId: String(a?.employeeId ?? "").trim(),
+        dept: a?.dept ?? null,
+        companyKey: a?.companyKey ?? null,
+        userId: a?.userId ?? null,
+      })),
+      removeIds: Array.isArray(body.removeIds) ? body.removeIds.slice(0, 500) : [],
+      restoreIds: Array.isArray(body.restoreIds) ? body.restoreIds.slice(0, 500) : [],
+    };
+    const r = await gwPlatform(`/minute/${encodeURIComponent(code)}/attendees`, {
+      method: "PUT", body: patch, timeout: 15_000,
+    });
+    if (isOk(r.status) && r.data?.ok) {
+      // 审计必须记"改动了谁": 名单是权限判定的输入, 事后要能回答"这个人是什么时候被谁
+      // 从名单里拿掉的、他的阅读权跟着没了吗"。撤权人数就在 revokedGrants 里。
+      const rv = Array.isArray(r.data.revokedGrants) ? r.data.revokedGrants.length : 0;
+      audit(req, {
+        action: "minute.attendees.update",
+        room: mine.data?.roomName ?? null,
+        target: mine.data?.code ?? code,
+        detail: `出席名单: 新增${r.data.added ?? 0} 剔除${r.data.removed ?? 0} 恢复${r.data.restored ?? 0}`
+          + ` 撤权${rv}人` + (r.data.hostProtected ? ` 主持人行受保护${r.data.hostProtected}` : ""),
+        actor: actor.viewer,
+        actorKnown: true,
+      });
+    }
+    return replyUpstream(send, r);
   }
 
   // ---- 重新生成正文 ----
@@ -6509,7 +6627,87 @@ async function handlePlatform(req, res, url) {
     const mine = await gwPlatform(`/minute/${encodeURIComponent(code)}?${platformQs(actor, sp, {}).toString()}`, { timeout: 8000 });
     if (!isOk(mine.status)) return replyUpstream(send, mine);
     if (mine.data?.vis !== "full") return send(403, { error: "无权查看该篇的授权名单" });
-    const r = await gwPlatform(`/access-grants?${new URLSearchParams({ code }).toString()}`, { timeout: 8000 });
+    // 身份一并下推: 每行的 revocableByMe 要认"该场主持人", 而工号优先的比对只存在于 SQL。
+    // 不带身份也能拿到名单本身(上面那道 vis 已放行), 只是那列恒为 false。
+    const r = await gwPlatform(`/access-grants?${platformQs(actor, sp, { code }).toString()}`, { timeout: 8000 });
+    return replyUpstream(send, r);
+  }
+
+  // ---- 直接发放查阅授权(不经申请单) ----
+  // 为什么允许"没有申请单也能给人开权限": 申请那条路要求**被授权人自己知道这篇存在、
+  // 且找得到一个会批的人**。而真实需求常常反过来 —— 参会者想把这段讨论给某个同事看,
+  // 同事既不知道档案号也不该去猜。少这个入口, 人们就把档案号粘进微信里发过去,
+  // 那等于把鉴权变成一个谁都能转发的字符串。
+  if (p === "/api/platform/access-grants" && method === "POST") {
+    if (!needActor()) return;
+    const body = await readPlatformBody(req, send);
+    if (!body) return;
+    const code = String(body.code ?? "").trim().replace(/[^\w.\-]/g, "").slice(0, 64);
+    if (!code) return send(400, { error: "code 必填" });
+    const raw = Array.isArray(body.grantees) ? body.grantees.slice(0, 50) : [];
+    if (!raw.length) return send(400, { error: "请先选择要授权的人" });
+    const lvl = accessLevelWord(body.accessLevel);
+    const qs = platformQs(actor, sp, {}).toString();
+    const mine = await gwPlatform(`/minute/${encodeURIComponent(code)}?${qs}`, { timeout: 8000 });
+    if (!isOk(mine.status)) return replyUpstream(send, mine);
+    if (mine.data?.vis === "none") return send(404, { error: `minute ${code} not found` });
+    const perm = grantPermissionOf(mine.data, actor);
+    if (!perm.can) return send(403, { error: perm.reason });
+
+    // 与"改名单"同一条防伪校验(见那条的注释): 按工号反查门户目录, **姓名以目录为准**。
+    // 授权落库的 Grantee 直接参与读侧判定(minuteVisExpr 按姓名等值放行正文), 不核验就等于
+    // "自报一个姓名"就能把正文阅读权发给任意一个人 —— 包括发给一个不存在的同事或一个
+    // 同名的人。目录不可用一律 503 fail-closed: "授不了权"是可恢复的不便, "给错人开了权"不是。
+    const dir = await fetchPortalDirectory();
+    if (!isOk(dir.status)) {
+      return send(503, { error: `组织架构目录暂不可用，无法核验被授权人：${dir.data?.error ?? dir.status}` });
+    }
+    const byEmp = new Map();
+    for (const u of (dir.data?.users) ?? []) {
+      const k = String(u?.employeeId ?? "").trim();
+      if (k) byEmp.set(k, u);
+    }
+    const grantees = [];
+    for (const g of raw) {
+      const emp = String(g?.employeeId ?? "").trim();
+      const u = byEmp.get(emp);
+      if (!u) return send(400, { error: `工号「${emp || "(空)"}」不在组织架构目录里：被授权人只能从组织架构中选` });
+      const real = String(u.nickName ?? u.userName ?? "").trim();
+      const want = String(g?.name ?? "").trim();
+      if (want && real && want !== real) {
+        return send(400, { error: `工号 ${emp} 在组织架构里的姓名是「${real}」，与提交的「${want}」不一致` });
+      }
+      if (!real) return send(400, { error: `工号 ${emp} 在组织架构里没有可用姓名，无法授权` });
+      // 落库的是**目录里的显示名**: Grantee 与 @viewer 必须是同一个值才判得出权限,
+      // 而 @viewer 来自门户快照的 nickName(见 platformActor)。前端传什么都不算数。
+      if (!grantees.includes(real)) grantees.push(real);
+    }
+
+    // 只透传白名单字段: grantedBy 由服务端按验签身份写, 调用方无权指定"这行是谁发的" ——
+    // 那一列现在是收回权的判据之一, 能自报就等于能把授权做成别人撤不掉的样子。
+    const r = await gwPlatform("/access-grants", {
+      method: "POST",
+      body: {
+        code,
+        grantees,
+        operator: actor.viewer,
+        operatorEmployeeId: actor.employeeId,
+        isAdmin: actor.isAdmin,
+        accessLevel: lvl,
+        reason: String(body.reason ?? "").trim().slice(0, 500) || null,
+      },
+      timeout: 15_000,
+    });
+    if (isOk(r.status)) {
+      audit(req, {
+        action: "access.grant.direct",
+        room: mine.data?.roomName ?? null,
+        target: mine.data?.code ?? code,
+        detail: `直接授权 ${grantees.length} 人(${grantees.join("、")})：${lvl === "write" ? "读写" : "只读"}`,
+        actor: actor.viewer,
+        actorKnown: true,
+      });
+    }
     return replyUpstream(send, r);
   }
 
@@ -6518,6 +6716,13 @@ async function handlePlatform(req, res, url) {
   // 资源删除, 且要带审计与操作者。更要紧的是浏览器侧 —— fetch 的 DELETE 带 body 在
   // 部分代理上会被静默丢掉, 那正是权限体系里最坏的一类失败(点了没反应而界面显示成功)。
   // 用 POST + JSON 就把这条路堵死。
+  //
+  // 闸门在 gateway 的 SQL 里(发放人本人 ∨ 该场主持人 ∨ 超管), 本层**不再自己判**。
+  // 原来这里用的是 editPermissionOf —— 它放行 recorder、建档人和名单里任意一个人, 于是
+  // "任何参会者都能收回同事手里的查阅权", 而他自己的那份可能正是别人发的。谁能撤一行
+  // 取决于那行是**谁发的**, 而 GrantedBy 只有 store 读得到, 在 JS 侧再算一遍必然不同源。
+  // 本层只留两条与身份无关的前置: 这篇存在(否则 404, 不给探测档案号留侧信道)、
+  // 且调用方至少看得见正文(连名单都看不到的人不该有撤的入口)。
   if (p === "/api/platform/access-grants/revoke" && method === "POST") {
     if (!needActor()) return;
     const body = await readPlatformBody(req, send);
@@ -6527,14 +6732,16 @@ async function handlePlatform(req, res, url) {
     if (!code || !grantee) return send(400, { error: "code 与 grantee 必填" });
     const mine = await gwPlatform(`/minute/${encodeURIComponent(code)}?${platformQs(actor, sp, {}).toString()}`, { timeout: 8000 });
     if (!isOk(mine.status)) return replyUpstream(send, mine);
-    const perm = editPermissionOf(mine.data, actor);
-    if (!perm.can) return send(403, { error: `无权撤销该篇的查阅权(${perm.reason})` });
-    const q = platformQs(actor, sp, {}).toString();
-    void q; // 撤销走 query(见 gateway 该端点注释), 身份另经 operator 传
-    const r = await gwPlatform(
-      `/access-grants?code=${encodeURIComponent(code)}&grantee=${encodeURIComponent(grantee)}&operator=${encodeURIComponent(actor.viewer ?? "")}`,
-      { method: "DELETE", timeout: 8000 }
-    );
+    if (mine.data?.vis === "none") return send(404, { error: `minute ${code} not found` });
+    if (mine.data?.vis !== "full") return send(403, { error: "该篇正文对你上锁，无权管理它的查阅授权" });
+    const q = new URLSearchParams({
+      code,
+      grantee,
+      operator: actor.viewer ?? "",
+      ...(actor.employeeId ? { operatorEmployeeId: actor.employeeId } : {}),
+      ...(actor.isAdmin ? { isAdmin: "1" } : {}),
+    }).toString();
+    const r = await gwPlatform(`/access-grants?${q}`, { method: "DELETE", timeout: 8000 });
     if (isOk(r.status)) {
       audit(req, {
         action: "access.grant.revoke",
@@ -6763,6 +6970,74 @@ function editPermissionOf(detail, actor) {
   const names = Array.isArray(detail.attendees) ? detail.attendees.map((a) => a?.name) : [];
   if (names.includes(viewer)) return { can: true };
   return { can: false, reason: "仅管理员、该场主持人或参会成员可修订该纪要" };
+}
+
+/**
+ * **名单编辑**的准入: 只有超管与该场主持人。与上面的 editPermissionOf 刻意不共用。
+ *
+ * 为什么必须比"修订正文"更窄: 门单本身就是阅读权的基准集合(gateway 的 minuteVisExpr 认它)。
+ * editPermissionOf 还放行 creator / recorder / 名单里任意一个人 —— 让"名单里的人"改名单,
+ * 等于让任何一个参会者给别人发正文阅读权、或把同事从名单里剔掉收回其权利。那是提权面,
+ * 不是编辑便利。修订稿子可以宽, 定"谁算在场"必须窄。
+ *
+ * 主持人按**工号优先**比对: editPermissionOf 用的是 `detail.host === viewer` 的纯姓名等值,
+ * 改名即失位; 而 #247 那次事故已经证明"姓名"这一列在库里会被写成半截(魏楚洁→魏)。
+ * 两侧都有工号才敢按工号比, 任一侧缺席才回落姓名 —— 与 gateway 的 personMatch 同一口径。
+ */
+function attendeeEditPermissionOf(detail, actor) {
+  if (actor.isAdmin) return { can: true };
+  const viewer = actor.viewer;
+  if (!viewer) return { can: false, reason: "需要可识别的身份" };
+  const reason = "仅超管或该场主持人可修改出席名单";
+  const emp = String(actor.employeeId ?? "").trim();
+  const hostEmp = String(detail?.hostEmployeeId ?? "").trim();
+  if (emp && hostEmp) return emp === hostEmp ? { can: true } : { can: false, reason };
+  // 任一侧没有工号 -> 回落姓名比对, 与 gateway 的 personMatch 同口径。
+  // 这一支不是"退而求其次"的兜底, 而是**生产上的主路径**: employeeId 只在门户验签快照里
+  // 才有(见 platformActor), 而从会议室带出来的入会令牌身份不带它。少这一支的表现是
+  // "我是主持人、正文也能改, 却看不到改名单的入口", 而且界面不给任何原因。
+  if (detail?.host && detail.host === viewer) return { can: true };
+  return { can: false, reason };
+}
+
+/**
+ * 一个人的两种标识都齐了才敢按工号比 —— 与 gateway 的 personMatch 逐字同语义:
+ * 两侧都有工号就**只**比工号, 任一侧缺席就**只**比姓名。
+ *
+ * 为什么不是"任一命中即可": 那是放宽。工号既然存在且不等于我的, 姓名恰好撞上了
+ * 也只说明重名, 而这一列判的是"谁能读这篇纪要的正文"。
+ */
+function samePerson(row, actor) {
+  const emp = String(row?.employeeId ?? "").trim();
+  const mine = String(actor?.employeeId ?? "").trim();
+  if (emp && mine) return emp === mine;
+  const name = String(row?.name ?? "").trim();
+  return !!name && name === String(actor?.viewer ?? "").trim();
+}
+
+/**
+ * **直接发放查阅授权**的准入: 超管 ∨ 该场主持人 ∨ 该场**活跃**出席名单内的人。
+ *
+ * 为什么与名单编辑(attendeeEditPermissionOf)不是一批人: 改名单是在动"谁算在场"这个
+ * 事实本身, 只能主持人做; 而发一份查阅授权不改任何归属, 只是把已经参加过的这场的内容
+ * 给同事看一眼 —— 产品口径是参会者自己就该有这个便利, 否则每拉一个人看都要去敲主持人。
+ * 这一批人与 gateway 的**审批权**(decideAccessRequest 的 Can)同源, 于是不会出现
+ * "能批别人申请的却不能直接发"这种解释不通的缝隙。
+ *
+ * 发出去的级别只有 read / write 两档, 与申请单批下来的一样 —— 不给"主持人能给读写、
+ * 参会者只能给只读"这种分级: 参会者能把人加进名单的那场会, 给他只读没有任何保密增量。
+ *
+ * 真正的闸门在 SQL 里(grantAccessDirect), 这里只为界面算旗子 + 提前给一句人话的 403。
+ * 名单已被 gateway 滤掉 Source='excluded', 所以被剔除的人不会从这一支拿到发放权。
+ */
+function grantPermissionOf(detail, actor) {
+  const reason = "仅超管、该场主持人或参会成员可直接发放该纪要的查阅授权";
+  if (actor.isAdmin) return { can: true };
+  if (!actor.viewer) return { can: false, reason: "需要可识别的身份" };
+  if (samePerson({ name: detail?.host, employeeId: detail?.hostEmployeeId }, actor)) return { can: true };
+  const list = Array.isArray(detail?.attendees) ? detail.attendees : [];
+  if (list.some((a) => samePerson(a, actor))) return { can: true };
+  return { can: false, reason };
 }
 
 /**

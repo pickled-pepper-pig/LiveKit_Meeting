@@ -202,7 +202,14 @@ const envNum = (v, dflt, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) => {
 // 触发在这里、抽取在 token-service: 本服务知道"哪场会议正在本机进行", 那边才持有 LLM。
 // TOKEN_SERVICE_HTTP 留空即整体关闭(单机开发/未部署 token-service 时不必改代码)。
 const TOKEN_SERVICE_HTTP = (process.env.TOKEN_SERVICE_HTTP ?? "").trim().replace(/\/$/, "");
-const ROLLING_SUMMARY_EVERY = Number(process.env.ROLLING_SUMMARY_EVERY_SEGS ?? 150);
+// 摘要节奏按**时长**: 游标之后那批未覆盖转写, 从第一条到最后一条的时间跨度满了这么多分钟
+// 就摘一轮。为什么不再是"每 150 条" —— 一段转写有多长由 ASR 的攒段策略决定, 不是会议的性质
+// 决定的: 攒段从 15s 硬切改成按句间静音落刀之后, 同一场会的段数会翻倍以上, 于是"每 150 条"
+// 会**悄悄**变成"每 12 分钟一轮", 摘要频率被一个毫不相关的改动改掉, 而且不报任何错。
+const ROLLING_SUMMARY_EVERY_SEC = envNum(process.env.ROLLING_SUMMARY_EVERY_MIN, 20, { min: 0, max: 720 }) * 60;
+// 条数退为**成本硬兜底**: 单位时间段数异常高(满屏"嗯""对")时它也拦一道, 不是主口径。
+// 给到 600 是因为上面那段话 —— 段变短后按条数封顶等于变相缩短摘要窗口。
+const ROLLING_SUMMARY_MAX_SEGS = envNum(process.env.ROLLING_SUMMARY_MAX_SEGS, 600, { min: 0, max: 5000 });
 // ---- 摘要补偿扫描(见 rollingSummary.scanOnce: 散会后把摘失败的那几轮捞回来) ----
 // 调度周期跟着下面正文兜底扫描那个 tick 走(理由见 listen 里的 scanBoth), 这里只配额度。
 // 摘要一轮要跑几十秒且很重, 并发默认 1(串行)。
@@ -221,9 +228,12 @@ const rollingSummary = createRollingSummary({
   store: transcriptStore,
   tokenServiceHttp: TOKEN_SERVICE_HTTP,
   internalToken: INTERNAL_TOKEN,
-  everySegs: ROLLING_SUMMARY_EVERY,
-  // 粗筛步长取阈值的 1/3: 触发点最多比阈值晚 1/3 个周期, 而问库的次数降到 1/50 条一次
-  checkStride: Math.max(1, Math.round(ROLLING_SUMMARY_EVERY / 3)),
+  everySec: ROLLING_SUMMARY_EVERY_SEC,
+  everySegs: ROLLING_SUMMARY_MAX_SEGS,
+  // 粗筛步长现在**只决定"每多少条问一次库"**, 不再决定触发点(触发点交给 everySec)。
+  // 取 30 而不是继续按阈值的 1/3 推: 静默会上 20 分钟可能只出几十条转写, 步长太大就会
+  // 出现"时间早到了、但还没攒够问库的条数" —— 摘要无声地落后于字幕。
+  checkStride: 30,
   scanLimit: SUMMARY_SCAN_LIMIT,
   scanConcurrency: SUMMARY_SCAN_CONCURRENCY,
   scanOlderThanSec: SUMMARY_SCAN_OLDER_THAN_SEC,
@@ -910,7 +920,7 @@ const httpServer = createServer(async (req, res) => {
   // ---- 纪要**追加**(供 token-service 的滚动摘要转调) ----
   // 与上面 POST /meeting/:id/ai 的区别不是"另一个写法", 而是语义对立:
   //   那个覆盖式重写(先删后插), 服务"用户点重新生成"这种一次性全量动作;
-  //   这个只新增、按 TextKey 去重、绝不改动已有行, 服务每 150 条一轮的周期性抽取。
+  //   这个只新增、按 TextKey 去重、绝不改动已有行, 服务每 20 分钟一轮的周期性抽取。
   // 两者必须并存: 滚动摘要若走覆盖式, 一场两小时的会议会把用户刚勾掉的待办清回
   // open 十几次(见 sqlServerStore.appendMeetingAi)。
   const aiAppendMatch = url.pathname.match(/^\/meeting\/(\d+)\/ai\/append$/);
@@ -1001,9 +1011,9 @@ const httpServer = createServer(async (req, res) => {
   }
 
   // ---- 问答上下文(一次取全): 供 token-service 的 /api/qa 服务端组装 ----
-  //   GET /qa-context?meetingId=N[&tail=K][&speaker=X]   或   ?room=X
-  //   -> { meetingId, room, totalSegs, coveredToSegId, summaries[], tailTotal,
-  //        tailDropped, firstSegMs, tail[] }
+  //   GET /qa-context?meetingId=N[&tail=K][&tailSec=S][&speaker=X]   或   ?room=X
+  //   -> { meetingId, room, totalSegs, coveredToSegId, summaries[], tailTotal, tailSec,
+  //        tailFromMs, tailDropped, firstSegMs, tail[] }
   //
   // 为什么要一个聚合端点，而不是让 token-service 串三次调用:
   // 那三次是**链式依赖** —— /transcript?room 拿 meetingId → /summary 拿 coveredToSegId
@@ -1021,6 +1031,11 @@ const httpServer = createServer(async (req, res) => {
     const speaker = (url.searchParams.get("speaker") ?? "").trim();
     const midParam = Number(url.searchParams.get("meetingId"));
     const tailWant = Math.min(2000, Number(url.searchParams.get("tail")) || 400);
+    // tailSec: 尾巴的**时长**窗口(秒), 0/缺省 = 不设窗口(与引入本参数之前逐字同行为)。
+    // 为什么窗口要按时长: "最近 400 条"覆盖的**时间**随段长变化 —— 攒段从 15s 硬切改成按
+    // 句间静音落刀后段数翻倍以上, 同一个 400 条会从"最近 70 分钟"悄悄缩成"最近 30 分钟",
+    // 而问答只是答案变短, 不报任何错。时长才是与攒段口径无关的稳定单位; 条数退为传输上限。
+    const tailSec = Math.max(0, Number(url.searchParams.get("tailSec")) || 0);
     let meeting = null;
     if (Number.isFinite(midParam) && midParam > 0) meeting = await transcriptStore.getMeetingById(midParam);
     else if (room) meeting = await transcriptStore.getMeeting(room);
@@ -1035,7 +1050,18 @@ const httpServer = createServer(async (req, res) => {
     // 游标就前移一次, 该人的早期发言会被永久挡在窗口外 —— "总结 X 的观点"就只剩他
     // 最后几句话(片面)。压缩兜底的下界同样是 0(fetchDroppedSegments 带 speaker)。
     const tailFrom = speaker ? 0 : view.coveredToSegId;
-    const tail = await transcriptStore.listRecentSegmentsAfter(mid, tailFrom, tailWant, speaker);
+    let tail = await transcriptStore.listRecentSegmentsAfter(mid, tailFrom, tailWant, speaker);
+    let tailFromMs = 0;
+    if (tailSec > 0 && tail.length) {
+      // 窗口锚在**本场最后一条转写的时间**上, 不是 Date.now(): 历史页的问答发生在散会后几小时,
+      // 按当前时刻倒推会把整场全部滤掉(症状是"问答只会说没听到"), 而会中两种时刻又几乎重合。
+      // 锚点就地取, 不加一次 MAX(StartMs) 查询: tail 是"游标之后按 Id 倒序截出的最近一批",
+      // 批内必然含本场末条, 所以批内最大 StartMs 就是它。同理, 先截满 tailWant 条再按时长筛,
+      // 与"库内按时长筛完再截断"取的是同一批(两条都是"最新的 ≤tailWant 条 ∩ 时长窗口")。
+      const lastMs = tail.reduce((m, r) => Math.max(m, Number(r.startMs) || 0), 0);
+      tailFromMs = lastMs - tailSec * 1000;
+      if (tailFromMs > 0) tail = tail.filter((r) => (Number(r.startMs) || 0) >= tailFromMs);
+    }
     const tailTotal = await transcriptStore.countSegmentsAfter(mid, tailFrom, speaker);
     const totalSegs = await transcriptStore.countSegmentsAfter(mid, 0, speaker);
     return json(200, {
@@ -1058,8 +1084,13 @@ const httpServer = createServer(async (req, res) => {
       // 全场首条时间(不按 speaker 过滤): 摘要覆盖区间的左端点。
       firstSegMs: await transcriptStore.firstSegmentMs(mid),
       tailTotal,
+      // 请求带来的时长窗口与它换算出的实际下界(墙上毫秒, 0=未设窗口): 调用方据此在答案里
+      // 如实写"本次只依据最近 N 分钟的原文", 而不是让用户以为看的是整场。
+      tailSec: tailSec || 0,
+      tailFromMs,
       // 未覆盖部分被 tail 截掉时如实报告: token-service 据此在答案里写明范围(见 §11 4.4)。
       // 沉默地少给, 就是这一整套改动要消灭的那个"悄悄失忆"。
+      // 时长窗口生效后这里的口径是"游标之后、没进本次上下文", 包含被窗口切掉的更早部分。
       tailDropped: Math.max(0, tailTotal - tail.length),
       tail,
     });
@@ -1588,6 +1619,27 @@ const httpServer = createServer(async (req, res) => {
     return reply(await transcriptStore.finishMinuteGen(code, body));
   }
 
+  //   PUT /minute/:code/attendees  body {add[], removeIds[], restoreIds[]}
+  //        -> 200 {ok,code,added,removed,restored,hostProtected,revokedGrants,attendees,
+  //                attendeeCount,excludedAttendees} | 400(加入行缺工号) | 404
+  //        编辑出席名单(只增删)。"剔除"是把 Source 置成 excluded 而不是删行, 同时收回该人
+  //        在这篇上的显式授权 —— 语义见 store 的 setMinuteAttendees / attendeeActive。
+  //        **这里不做权限判定**: 本层只认内部 token, "谁能改"由 token-service 的
+  //        attendeeEditPermissionOf 决定后转白名单进来。网关若自己放宽判据, 等于任何拿到
+  //        内部 token 的服务都能改别人的名单; 反过来把判据写在这里也不会让调用方更诚实。
+  const minuteAttMatch = url.pathname.match(/^\/minute\/([^/]+)\/attendees$/);
+  if (minuteAttMatch && req.method === "PUT") {
+    const code = pathSeg(minuteAttMatch[1], 64);
+    if (!code) return json(400, { error: "invalid minute code" });
+    const body = await readBody();
+    if (!body) return;
+    return reply(await transcriptStore.setMinuteAttendees(code, {
+      add: Array.isArray(body.add) ? body.add : [],
+      removeIds: Array.isArray(body.removeIds) ? body.removeIds : [],
+      restoreIds: Array.isArray(body.restoreIds) ? body.restoreIds : [],
+    }));
+  }
+
   // ---- 7. 查阅申请: 列表 / 提交 / 审批 ----
   //   GET  /access-requests?status=pending|approved|rejected|cancelled&requester=&page&pageSize&viewer&isAdmin=1
   //          -> 200 {total,page,pageSize,items[](含 attendees: 审批判断要用的当场名单)}
@@ -1646,11 +1698,19 @@ const httpServer = createServer(async (req, res) => {
     }));
   }
 
-  // ---- 8. 已放行的查阅权: 查询 / 撤销 ----
+  // ---- 8. 已放行的查阅权: 查询 / 直接发放 / 撤销 ----
   //   GET    /access-grants?code=SL-20261015-874d95e1   或   ?grantee=张三
-  //            -> 200 {grants[](含 effective: 授权行是否仍在有效期内)}
-  //   DELETE /access-grants?code=&grantee=&operator=
-  //            -> 200 {ok,deleted,grant} | 400 | 503
+  //            [&viewer=&viewerEmployeeId=&isAdmin=1] -> 200 {grants[](含 effective 与
+  //            revocableByMe: 后者要认主持人, 所以必须把身份传进来)}
+  //   POST   /access-grants  body {code,grantees[],operator,operatorEmployeeId,isAdmin,
+  //            accessLevel,reason} -> 200 {ok,granted,grantees,accessLevel} | 403 | 404
+  //   DELETE /access-grants?code=&grantee=&operator=[&operatorEmployeeId=&isAdmin=]
+  //            -> 200 {ok,deleted,grant} | 403(撤不动) | 400 | 503
+  // 谁能发/谁能撤两条**不是一样的集合**, 所以两处都把身份交给 store 自己判:
+  //   发: 超管 ∨ 主持人 ∨ 活跃名单内(与审批权同批人)
+  //   撤: 超管 ∨ 主持人 ∨ **这一行的发放人**(名单里的人不能撤别人发的)
+  // 权限的收口在 SQL 的谓词里而不是本层, 与 /access-requests 那条 decide 同一取舍:
+  // 内网服务谁都能直连, 本层的判断只是"给个说法", store 才是闸门。
   // GET 必须带一个过滤条件: 无条件的全量授权名单等于把"谁能读什么"整张地图交出去,
   // 而带 code / 带 grantee 这两种查询已经覆盖授权管理页与排障的全部真实用法。
   // 撤销用 query 而不是 body: DELETE 带 body 会被一部分代理/客户端静默丢掉, 届时
@@ -1660,13 +1720,28 @@ const httpServer = createServer(async (req, res) => {
     const code = qpStr(url, "code", 64);
     const grantee = qpStr(url, "grantee", 128);
     if (!code && !grantee) return json(400, { error: "code or grantee is required" });
-    return reply(await transcriptStore.listAccessGrants({ code, grantee }));
+    return reply(await transcriptStore.listAccessGrants({
+      code,
+      grantee,
+      viewer: qpStr(url, "viewer", 128),
+      viewerEmployeeId: qpStr(url, "viewerEmployeeId", 64),
+      isAdmin: qpBool(url, "isAdmin"),
+    }));
+  }
+  // 直接发放(不经申请单)。用 POST 而非 PUT: 它可能新建行也可能提级现有行, 而幂等地
+  // 重放同一次点击的语义("这批人现在都有 read")由 upsert 保证, 不必让调用方先查一次。
+  if (url.pathname === "/access-grants" && req.method === "POST") {
+    const body = await readBody();
+    if (!body) return;
+    return reply(await transcriptStore.grantAccessDirect(body));
   }
   if (url.pathname === "/access-grants" && req.method === "DELETE") {
     return reply(await transcriptStore.revokeAccessGrant({
       code: qpStr(url, "code", 64),
       grantee: qpStr(url, "grantee", 128),
       operator: qpStr(url, "operator", 128),
+      operatorEmployeeId: qpStr(url, "operatorEmployeeId", 64),
+      isAdmin: qpBool(url, "isAdmin"),
     }));
   }
 

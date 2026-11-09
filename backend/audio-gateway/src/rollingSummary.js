@@ -14,10 +14,11 @@
 
 /**
  * @param {object} opts
- * @param {{getRollingSummary:Function,countSegmentsAfter:Function,appendRollingSummary:Function}} opts.store
+ * @param {{getRollingSummary:Function,countSegmentsAfter:Function,listSegmentsAfter:Function,appendRollingSummary:Function}} opts.store
  * @param {string} opts.tokenServiceHttp token-service 基址; 留空 = 整个功能关闭
  * @param {string} [opts.internalToken]
- * @param {number} opts.everySegs 每多少条转写摘一轮
+ * @param {number} [opts.everySec] 未覆盖转写的**时间跨度**满多少秒摘一轮(主口径; 0 或负数 = 关闭摘要)
+ * @param {number} [opts.everySegs] 未覆盖**条数**的硬兜底(成本上限, 时长未到也可能先触发; 0 = 不设兜底)
  * @param {number} [opts.checkStride] 粗筛步长(纯内存, 决定"多久问一次库")
  * @param {number} [opts.timeoutMs] 单次抽取超时(LLM 生成整段摘要, 需要比内部调用宽松)
  * @param {number} [opts.scanLimit] 补偿扫描每轮最多看几场
@@ -33,7 +34,8 @@ export function createRollingSummary({
   store,
   tokenServiceHttp = "",
   internalToken = "",
-  everySegs = 150,
+  everySec = 1200,
+  everySegs = 600,
   checkStride = 50,
   timeoutMs = 120_000,
   scanLimit = 10,
@@ -45,7 +47,7 @@ export function createRollingSummary({
   capReleaseMs = 24 * 3600_000,
   isRoomActive = () => false,
 }) {
-  const enabled = !!tokenServiceHttp && everySegs > 0;
+  const enabled = !!tokenServiceHttp && everySec > 0;
 
   // 每场同一时刻最多一轮在飞。没有这道闸: 一条转写的落库回调是 fire-and-forget,
   // 摘要一轮要跑几十秒, 期间新转写还会进来若干条, 于是同一区间会被并发摘好几次 ——
@@ -55,7 +57,7 @@ export function createRollingSummary({
   // 换场时 Id 跳变会让粗筛提前通过, 由随后的精确计数纠正, 无害)。
   const lastCheckAt = new Map();
   // 补偿扫描的退避: meetingId -> {n, nextAt}。只在扫描路径里用, 实时路径不写它 ——
-  // 会中每 150 条本来就会再撞一次, 给它加退避只会让摘要更落后于字幕。
+  // 会中每 everySec 秒本来就会再撞一次, 给它加退避只会让摘要更落后于字幕。
   const attempts = new Map();
   // 熔断表: meetingId -> 熔断时刻。**到期自动解除**(见 capReleaseMs): 摘要这件事没有
   // 任何人工入口(页面上没有"重新摘要"按钮), 永久封等于"这场会的早期内容从此不可恢复",
@@ -100,6 +102,27 @@ export function createRollingSummary({
   }
 
   /**
+   * 该不该摘一轮: **时长优先, 条数兜底**。
+   *
+   * 为什么不再按条数: 转写的"一段"多长由 ASR 的攒段策略决定, 不是会议的性质决定的 ——
+   * 攒段口径一改(SenseVoice 从 15s 硬切改成按句间静音落刀), 同样一场会的段数就翻倍以上,
+   * 于是"每 150 条一轮"会悄悄变成"每 12 分钟一轮", 而会议本身没有任何变化。时长量的是
+   * 墙上毫秒(StartMs), 与段长无关, 摘要节奏因此稳定。
+   * everySegs 退为**成本硬兜底**: 单位时间的段数异常高(满屏"嗯""对")时它也拦一道。
+   *
+   * 跨度 = "游标后第一条未覆盖转写的 StartMs" 到此刻。取不到时间戳(store 不支持
+   * listSegmentsAfter、或该场没有链路A 时间)时退回按条数判定, 与改动前逐字同行为。
+   */
+  async function reachedCadence(meetingId, covered, pending) {
+    if (everySegs > 0 && pending >= everySegs) return true;
+    if (typeof store.listSegmentsAfter !== "function") return pending >= everySegs;
+    const first = await store.listSegmentsAfter(meetingId, covered, 1);
+    const fromMs = Number(Array.isArray(first) ? first[0]?.startMs : NaN);
+    if (!Number.isFinite(fromMs) || fromMs <= 0) return pending >= everySegs;
+    return Date.now() - fromMs >= everySec * 1000;
+  }
+
+  /**
    * 一条转写落库后调用。全程吞异常: 摘要失败绝不能反过来影响字幕链路
    * (调用点本身就在 transcript 的 fire-and-forget 回调里)。
    * @param {{id:number,meetingId:number,room:string}} row appendSegment 的返回
@@ -112,8 +135,9 @@ export function createRollingSummary({
     if (!Number.isFinite(meetingId) || !Number.isFinite(segId) || segId < 0) return;
     if (inflight.has(meetingId)) { stats.busy += 1; return; }
 
-    // 粗筛放在问库之前: 转写是每条一个回调, 每条都去查库纯属浪费(阈值是 150 条一轮,
-    // 犯不着每 2 秒问一次)。步长取阈值的约 1/3, 让实际触发点最多比 everySegs 晚一个步长。
+    // 粗筛放在问库之前: 转写是每条一个回调, 每条都去查库纯属浪费(一轮是 everySec 秒的
+    // 话, 问一次库的间隔本就该以分钟计)。步长按条数取, 它只决定"多久问一次", 不决定
+    // "何时触发", 所以段长变短时问库会变勤, 而触发点最多比 everySec 晚一个步长的时间。
     if (!force) {
       const last = lastCheckAt.get(meetingId);
       if (last != null && segId - last < checkStride) return;
@@ -128,7 +152,7 @@ export function createRollingSummary({
       // 为什么不能用 segId - covered 当"新增条数": TranscriptionSegment.Id 是跨会议
       // 共享的 IDENTITY, 一个房间开新场时 Id 会跳过别的会议的号段, 差值远大于本场条数。
       if (pending <= 0) return;
-      if (!force && pending < everySegs) return;
+      if (!force && !(await reachedCadence(meetingId, covered, pending))) return;
       inflight.add(meetingId);
       try {
         await runRound(meetingId, row.room, covered);
@@ -149,9 +173,9 @@ export function createRollingSummary({
   }
 
   /**
-   * 会议收尾时把"不足一个阈值的尾巴"也摘掉。
+   * 会议收尾时把"不足一个周期的尾巴"也摘掉。
    *
-   * 不做这一步的话, 每场会议的最后 <everySegs 条永远进不了摘要 —— 而那往往正是会议
+   * 不做这一步的话, 每场会议最后那不满 everySec 秒的段落永远进不了摘要 —— 而那往往正是会议
    * 尾声敲定决议和分工的段落, 是纪要里最值钱的部分。
    *
    * 这里**只尽力一次**, 失败不在这条路径上重试(收尾回调里挂定时器是最难查的一种写法)。
@@ -176,7 +200,7 @@ export function createRollingSummary({
    *
    * 为什么必须有这一条路: 实时触发只挂在"新转写落库"上, 而会一散这个动作就永远停了。
    * 于是最后那轮摘要要是失败(LLM 抖、网关 429、进程正好重启), 游标就卡在那里没人再碰,
-   * 症状却出现在别处 —— 问答会**安静地**退化成"只有滚动摘要 + 最近 400 条": 答案照样给,
+   * 症状却出现在别处 —— 问答会**安静地**退化成"只有滚动摘要 + 最近一段尾巴": 答案照样给,
    * 措辞照样自信, 只是早半场会的讨论再也不在里面。这是全套长会逻辑里最难被发现的一种失败。
    *
    * 只处理已结束的场次(判据在 store.listMeetingsPendingSummary 的 SQL 里, 含四道省钱护栏):
@@ -264,6 +288,7 @@ export function createRollingSummary({
     flushMeeting,
     scanOnce,
     stats,
+    everySec,
     everySegs,
     checkStride,
     // 补偿扫描的几个额度: 只为启动日志与 /metrics 能如实说出"现在配成了什么"而暴露 ——
