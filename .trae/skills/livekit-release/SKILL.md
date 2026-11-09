@@ -155,7 +155,9 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 
 | v2.27.0 | MINOR | 查阅授权可直接发放（超管/主持人/名单内，`grantPermissionOf` 与审批权同源）+ 出席名单自助编辑（仅超管/主持人，工号优先比对，`attendeeEditPermissionOf`）；asr 帧级攒段；摘要节奏改按时长 | ✓（`feat`；**部署 2026-11-09 补齐，分两次**：tag/version 当日已就位但 .86 未上代码。第一轮只发了 token-service+plain-frontend，结果「发放授权」POST 依旧 404——v2.27.0 同时给 **gateway** 加了 `POST /access-grants` 路由与 573 行存储层，旧 gateway 原样 404 回传；教训：**token-service 的平台接口多是转发 gateway 的薄壳，改了 token-service 必须查 gateway 是否也有配套路由**，发版 stat 里 gateway/sqlServerStore 占大头时两个镜像都得发。第二轮补齐 gateway（回滚位 `:rollback-20261109` / `:rollback-20261109b`），现网 bundle `index-BIeNYSNG.js`=2.27.0、token/gateway 容器内新符号均命中。⚠ 服务器 `ADMIN_IDENTITIES` 未配，超管判定只认登录号 `admin`，名单/主持人路径照常）。同日第三轮（v2.27.0 伞下 hotfix，无新版本号）：**egress 写出的 MP3 自带坏 Xing TOC**（实测 10% 处偏差 +3320s、25% 处 -326s），浏览器顺序播不查它、seek 才查 → 「拖了就对不上转写」；修法 `xingNeutralize.js`（清零首帧魔数 4 字节，帧流一字节不动，幂等）挂进 `_finalizeFromInfo`，存量 42 个对象用 `backend/egress-ctl/scripts/fix-mp3-xing.mjs` 在 .86 回填完毕（dry-run 复扫 0 待修）。排障方法论：**别信文件头声明，逐帧走查对照真实帧位**——同样的手法下次直接抄 `python3` 帧解析（本会话有现成脚本）。 |
 
-> **最新已发布 = v2.27.0（部署完成 2026-11-09）**，下次从它往后推。
+| v2.27.1 | PATCH | Xing 中性化正式发版（即上行的第三轮 hotfix 转正：`xingNeutralize.js` + finalize 挂钩 + `scripts/fix-mp3-xing.mjs` 回填脚本 + 单测；存量 42 个对象已在 .86 回填） | ✓（`fix`；egress-ctl 镜像当日上午已随 hotfix 部署、内容与本次提交一致无需重建，本次仅重建 plain-frontend 烧 2.27.1（回滚位 `:rollback-20261109c`），现网 bundle `index-DsgfxA06.js`=2.27.1） |
+
+> **最新已发布 = v2.27.1（2026-11-09）**，下次从它往后推。
 >
 > ⚠ **v2.24.0 是纯前端发版，`.86` 上没有走"rsync dist + up -d"** —— plain-frontend 镜像里
 > `dist` 是 `COPY --from=web-build` 烧进去的，compose **没有给它挂任何 volume**（`docker inspect -f
