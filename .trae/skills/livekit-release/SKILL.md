@@ -157,7 +157,9 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 
 | v2.27.1 | PATCH | Xing 中性化正式发版（即上行的第三轮 hotfix 转正：`xingNeutralize.js` + finalize 挂钩 + `scripts/fix-mp3-xing.mjs` 回填脚本 + 单测；存量 42 个对象已在 .86 回填） | ✓（`fix`；egress-ctl 镜像当日上午已随 hotfix 部署、内容与本次提交一致无需重建，本次仅重建 plain-frontend 烧 2.27.1（回滚位 `:rollback-20261109c`），现网 bundle `index-DsgfxA06.js`=2.27.1） |
 
-> **最新已发布 = v2.27.1（2026-11-09）**，下次从它往后推。
+| v2.27.2 | PATCH | 播放联动消费逐场校准 SkewMs：`recWindowMs`/`buildPlaybackAxis` 把录音窗口起点统一平移 `-skewMs`（后端链路 v2.27.1 已带字段，前端单点改动全链路跟上）；未校准回落原行为。存量 4 场校准落库（+800/+300/-2600/-1000ms，各场不同），客诉场 +800ms 与 python 包络取证 +0.9s 互证 | ✓（`fix`；纯前端走 docker cp 热更新（回滚位 `:rollback-20261109e`），热换文件后 `unhealthy` 一闪自愈——skill 已有此条警告，再次证实；bundle `index-CEgHzWs-.js`=2.27.2，`skewMs` 属性访问可作 minify 后的验证指纹） |
+
+> **最新已发布 = v2.27.2（2026-11-09）**，下次从它往后推。
 >
 > ⚠ **v2.24.0 是纯前端发版，`.86` 上没有走"rsync dist + up -d"** —— plain-frontend 镜像里
 > `dist` 是 `COPY --from=web-build` 烧进去的，compose **没有给它挂任何 volume**（`docker inspect -f
