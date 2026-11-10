@@ -8,6 +8,11 @@
 import {
   recWindowMs,
   recSkewMs,
+  recRate,
+  fileToWallSec,
+  wallToFileSec,
+  gsecFor,
+  localSecFor,
   buildTimeline,
   findActiveIndex,
   findCoveringRecording,
@@ -217,6 +222,44 @@ ok("startMs 无效时给 NaN(调用方据此放弃联动)", Number.isNaN(seekSec
 const fracBack = 0.4;
 ok("与 spokenFrac 同一把尺(比例位置可逆)",
   Math.abs(seekSecAtChar(s50, MEET, fracBack * 50 + 2, 50) - (100 + fracBack * 10)) < 1e-9);
+
+// ------------------------------------------------------------------
+// 线性漂移校准（2026-11-09 客诉场 #117：78 分钟偏差 0→+2.4s，常量校准钉不住全场）。
+// 模型: w = f·rate - b/1000，rate = 1 - skewRatePpm/1e6。
+// ------------------------------------------------------------------
+console.log("\n== skewRatePpm 线性漂移 ==");
+// 录音在会议起点开始，b=0、漂移 +100000ppm(=0.1，故意放大便于断言)
+const driftRec = { id: 7, startedAt: new Date(MEET).toISOString(), durationMs: 600_000, skewMs: 0, skewRatePpm: 100000 };
+ok("rate=0.9", Math.abs(recRate(driftRec) - 0.9) < 1e-12);
+ok("rate 缺省回落 1", recRate({ skewMs: 800 }) === 1);
+ok("rate 异常(|ppm|>100000)回落 1", recRate({ skewRatePpm: 150000 }) === 1 && recRate({ skewRatePpm: -150000 }) === 1);
+// 文件第 100s -> 墙上第 90s；墙上第 90s -> 文件第 100s
+ok("fileToWallSec 乘速率", Math.abs(fileToWallSec(driftRec, 100) - 90) < 1e-9);
+ok("wallToFileSec 除速率", Math.abs(wallToFileSec(driftRec, 90) - 100) < 1e-9);
+ok("b 与 rate 叠加: skewMs=900, 文件100s -> 墙89.1s",
+  Math.abs(fileToWallSec({ ...driftRec, skewMs: 900 }, 100) - 89.1) < 1e-9);
+// 轴换算: 文件从 0 播到 100s, 轴上应走到 90s
+const driftAxis = buildPlaybackAxis([driftRec], { originMs: MEET, totalSec: 700 });
+const ds0 = driftAxis.spans[0];
+ok("漂移段轴长 = 文件长×rate(540s)", Math.abs(ds0.toSec - 540) < 1e-9, `to=${ds0.toSec}`);
+ok("gsecFor: 文件100s → 轴90s", Math.abs(gsecFor(ds0, 100) - 90) < 1e-9);
+ok("localSecFor: 轴90s → 文件100s", Math.abs(localSecFor(ds0, 90) - 100) < 1e-9);
+// seek 往返一致: 任意轴位置换算成文件位置再回来必须落在原处
+let roundtrip = true;
+for (const a of [0, 50.5, 300, 539.9]) {
+  const back = gsecFor(ds0, localSecFor(ds0, a));
+  if (Math.abs(back - a) > 1e-6) roundtrip = false;
+}
+ok("轴→文件→轴 往返一致", roundtrip);
+// buildTimeline 也按速率: 墙上第 90s 的句子在文件第 100s
+const driftCue = buildTimeline([seg(90_000, 2000)], driftRec).cues[0];
+ok("buildTimeline t0 除速率(100s)", Math.abs(driftCue.t0 - 100) < 1e-9, `t0=${driftCue.t0}`);
+// offsetLabel 与 seek 同口径: 墙上 90s 标成文件 01:40
+ok("offsetLabel 按文件秒(01:40)", offsetLabel(MEET + 90_000, driftRec) === "01:40", offsetLabel(MEET + 90_000, driftRec));
+// 无漂移时所有换算与旧模型逐字节一致(回归保护)
+const plain = buildPlaybackAxis([{ ...driftRec, skewMs: 0, skewRatePpm: 0 }], { originMs: MEET, totalSec: 700 }).spans[0];
+ok("ppm=0 退化: 轴长=文件长", plain.toSec === 600 && plain.rate === 1);
+ok("ppm=0 退化: gsec/local 恒等", gsecFor(plain, 123) === 123 && localSecFor(plain, 123) === 123);
 
 console.log(`\n结果: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

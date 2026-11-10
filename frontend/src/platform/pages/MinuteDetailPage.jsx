@@ -42,7 +42,7 @@ import { askQaStream } from "../../core/api/qa.js";
 import { QaComposer, QaWelcome, QaCoverageNote } from "../../meeting/QaShared.jsx";
 import { avColor } from "../../meeting/avatarColor.js";
 import { exportTranscript } from "../../core/transcript/export.js";
-import { buildPlaybackAxis, findActiveIndex, seekSecAtChar, wallOffsetSec } from "../../core/transcript/playback.js";
+import { buildPlaybackAxis, gsecFor, localSecFor, findActiveIndex, seekSecAtChar, wallOffsetSec } from "../../core/transcript/playback.js";
 import Markdown from "../../meeting/Markdown.jsx";
 // peripherals.css 不是"别的页面才需要"的样式: 它 §① 那一组 `.plf .qa-*` 浅色化中和正是
 // 本页「提问」页签要复用会中问答组件的前提。曾经这里只靠 routes.jsx 静态 import 了
@@ -366,12 +366,8 @@ function PlayerCard({ spans, tot, coveredSec, gapSec, seek, onProgress, onMeasur
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [idKey]);
 
-  /** 轴上位置(秒) = 该段在轴上的起点 + 文件内已播掉的部分(被削掉的重叠头部不算) */
-  const gsec = (i, local) => {
-    const s = spans[i];
-    if (!s) return 0;
-    return Math.min(s.toSec, s.fromSec + Math.max(0, local - s.localFromSec));
-  };
+  /** 轴上位置(秒) = 该段在轴上的起点 + 文件内已播部分×漂移斜率(gsecFor 处理校准) */
+  const gsec = (i, local) => gsecFor(spans[i], local);
   const pctOf = (sec) => (tot > 0 ? Math.max(0, Math.min(100, (sec / tot) * 100)) : 0);
   const cur = gsec(ui.idx, ui.cur);
   // 视觉位置的单一口径: 拖拽中跟指针; 播放中跟 railPos(RAF 逐帧推进, 比 timeupdate 写的
@@ -495,7 +491,7 @@ function PlayerCard({ spans, tot, coveredSec, gapSec, seek, onProgress, onMeasur
       i = next >= 0 ? next : spans.length - 1;
     }
     spans.forEach((_, k) => { if (k !== i) els.current[k]?.pause(); });
-    playAt(i, spans[i].localFromSec + Math.max(0, t - spans[i].fromSec), opts);
+    playAt(i, localSecFor(spans[i], t), opts);
   };
 
   // 链接自愈的下半场: 新签名地址到位后, 把被拦下的那次 seek 补回去(拖到哪就回到哪,
@@ -1261,7 +1257,14 @@ function TranscriptTab({ tr, meetingId, minute, spans, axisOriginMs, playT, play
     if (!wantCues) return null;
     return segs.map((s) => {
       const t0 = wallOffsetSec(Number(s.startMs), origin);
-      return Number.isFinite(t0) && coveredAt(t0) ? { t0, playable: true } : { t0: NaN, playable: false };
+      const t1 = wallOffsetSec(Number(s.endMs), origin);
+      // 与录音段求**区间交**(而不是只查起点): 仿射校准会把录音窗口整体后移几十~几百毫秒,
+      // 首句的墙钟起点因此可能落在窗口起点之前一点点 —— 只查起点会把这句误判成不可播,
+      // 于是永远不高亮(2026-11-09 客诉场首句现象, 差 40ms)。句尾落在段里就该可播。
+      const playable = Number.isFinite(t0) && Number.isFinite(t1)
+        ? spans.some((sp) => t0 < sp.toSec && t1 > sp.fromSec)
+        : coveredAt(t0);
+      return Number.isFinite(t0) && playable ? { t0, playable: true } : { t0: NaN, playable: false };
     });
   }, [wantCues, segs, origin, coveredAt]);
   const activeIdx = cues ? findActiveIndex(cues, playT) : -1;

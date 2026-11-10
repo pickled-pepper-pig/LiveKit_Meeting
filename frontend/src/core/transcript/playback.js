@@ -29,20 +29,40 @@ const toMs = (v) => {
 };
 
 /**
- * 录音的逐场校准值（egress-ctl finalize 时用能量包络↔转写窗互相关实测, 见后端
- * skewCalibrate.js）。语义: 转写标注 wallMs 的那句话, 实际落在文件第
- * ((wallMs - startedAt) + skewMs)/1000 秒 —— 即转写时间戳整体偏早 skewMs 毫秒。
- * 消费方式一律是"把录音窗口起点平移 -skewMs", 各处换算随之自动跟上。
- * 没校准过(旧数据/校准被守门拒绝)时为 0, 行为与引入前完全一致。
+ * 录音的逐场校准值（egress-ctl finalize 时用能量包络↔转写窗实测, 见后端
+ * skewCalibrate.js）。校准是**仿射**而不只是平移：同一场 78 分钟实测偏差从开场 0ms
+ * 漂到结尾 +2.4s（egress 写文件时钟与 ASR 墙钟的速率差），单个常量钉不住全场。
+ *
+ * 令 f=文件内秒, w=相对录音 StartedAt 的墙上秒, b=skewMs/1000, α=skewRatePpm/1e6：
+ *     w = f·(1-α) - b        f = (w + b)/(1-α)
+ * skewRatePpm 缺省/为 0 时退化为纯平移（2026-11-09 之前的模型）。
+ * 没校准过(旧数据/校准被守门拒绝)时 b=0、α=0，行为与引入前完全一致。
  */
 export function recSkewMs(rec) {
   const n = Number(rec?.skewMs);
   return Number.isFinite(n) ? n : 0;
 }
 
+/** (1-α)：文件秒推进 1, 墙上秒推进多少。|α| 异常(>=10%)时按 0 处理, 宁可退化成常量 */
+export function recRate(rec) {
+  const ppm = Number(rec?.skewRatePpm);
+  if (!Number.isFinite(ppm) || Math.abs(ppm) > 100000) return 1;
+  return 1 - ppm / 1e6;
+}
+
+/** 文件内秒 -> 相对 StartedAt 的墙上秒 */
+export function fileToWallSec(rec, fileSec) {
+  return fileSec * recRate(rec) - recSkewMs(rec) / 1000;
+}
+
+/** 相对 StartedAt 的墙上秒 -> 文件内秒（seek 换算用） */
+export function wallToFileSec(rec, wallSec) {
+  return (wallSec + recSkewMs(rec) / 1000) / recRate(rec);
+}
+
 /**
  * 录音文件覆盖的墙上时间窗。
- * @param {object} rec 录音（含 startedAt / durationMs / skewMs?）
+ * @param {object} rec 录音（含 startedAt / durationMs / skewMs? / skewRatePpm?）
  * @param {number} [audioDurationSec] 音频元素真实时长（比库里 durationMs 更准，优先用）
  * @returns {{startMs:number,endMs:number|null}|null} endMs 为 null 表示时长未知（只限制左边界）
  */
@@ -50,10 +70,11 @@ export function recWindowMs(rec, audioDurationSec) {
   const baseMs = toMs(rec?.startedAt);
   if (!Number.isFinite(baseMs)) return null;
   const startMs = baseMs - recSkewMs(rec);
+  const rate = recRate(rec);
   const durSec = Number(audioDurationSec);
-  if (Number.isFinite(durSec) && durSec > 0) return { startMs, endMs: startMs + durSec * 1000 };
+  if (Number.isFinite(durSec) && durSec > 0) return { startMs, endMs: startMs + durSec * rate * 1000 };
   const durMs = Number(rec?.durationMs);
-  return { startMs, endMs: Number.isFinite(durMs) && durMs > 0 ? startMs + durMs : null };
+  return { startMs, endMs: Number.isFinite(durMs) && durMs > 0 ? startMs + durMs * rate : null };
 }
 
 /** 墙上时间戳 -> 相对轴零点的秒数（钳负为零：早于会议开始的时刻轴上没有负刻度） */
@@ -79,8 +100,9 @@ export function wallOffsetSec(ms, originMs) {
  *   originMs  轴零点（墙上毫秒）, 必须与转写时间列同一个零点, 否则读数又对不上
  *   totalSec  轴的总长（会议时长）; 取不到时退到最后一段终点
  *   durations recId -> <audio> 实测秒数（比库里 durationMs 准, 拿到后回传重算）
- * @returns {{spans: Array<{rec,fromSec,toSec,localFromSec,durSec,gapBeforeSec}>, coveredSec:number, totalSec:number, gapSec:number}}
+ * @returns {{spans: Array<{rec,fromSec,toSec,localFromSec,durSec,rate,gapBeforeSec}>, coveredSec:number, totalSec:number, gapSec:number}}
  *   localFromSec: 该段音频文件里应当从第几秒开始播（轴上被削掉的开头, 主要用于前段重叠钳制）
+ *   rate: 文件秒→轴上秒的斜率（漂移校准, 1=无漂移）；轴上换算见 gsecFor
  */
 export function buildPlaybackAxis(recordings, { originMs, totalSec, durations = {} } = {}) {
   const o = toMs(originMs);
@@ -91,30 +113,34 @@ export function buildPlaybackAxis(recordings, { originMs, totalSec, durations = 
     // 否则轴摆对了、点句跳转又按裸 StartedAt 算, 两处差出恰好一个 skew。
     const startMs = toMs(rec?.startedAt) - recSkewMs(rec);
     if (!Number.isFinite(startMs)) continue;
-    // 实测时长优先: 库里 durationMs 是 egress 收尾时写的, 与文件真实长度可能差 1~2 秒
+    const rate = recRate(rec);
+    // 文件真实秒数(不是墙上秒): recWindowMs 的 endMs 已乘 rate, 这里要除回来,
+    // 否则漂移场的文件时长会被系统性算短/算长, 末段轴长与 <audio> 实际长度对不上。
     const w = recWindowMs(rec, Number(durations[rec?.id]));
-    const fileSec = w?.endMs != null
-      ? Math.max(0, (w.endMs - w.startMs) / 1000)
+    const wallDur = w?.endMs != null ? (w.endMs - w.startMs) / 1000 : NaN;
+    const fileSec = Number.isFinite(wallDur)
+      ? wallDur / rate
       : Number(rec?.durationMs) > 0 ? Number(rec.durationMs) / 1000 : 0;
-    // 这里**不能**钳负: 录音早于零点(转写比录音晚开始)时, 那几分钟要靠 localFromSec
-    // 从文件里跳过, 钳成 0 就等于把整段音频往右平移 —— 轴与转写又对不上了。
-    raw.push({ rec, startMs, rawFrom: (startMs - o) / 1000, fileSec });
+    // A0 = 文件第 0 秒落在轴上的位置。这里**不能**钳负: 录音早于零点(转写比录音晚开始)
+    // 时那几分钟要靠 localFromSec 从文件里跳过, 钳成 0 就等于把整段音频往右平移。
+    raw.push({ rec, rate, A0: (startMs - o) / 1000, fileSec });
   }
-  raw.sort((a, b) => a.startMs - b.startMs);
+  raw.sort((a, b) => a.A0 - b.A0);
 
   const spans = [];
-  let cursor = 0;   // 从零点起算, 所以 rawFrom<0 的段自然被截到零点
+  let cursor = 0;   // 从零点起算, 所以 A0<0 的段自然被截到零点
   for (const s of raw) {
-    const rawTo = s.rawFrom + s.fileSec;
-    const fromSec = Math.max(s.rawFrom, cursor);
-    const toSec = Math.max(fromSec, rawTo);
+    // 轴上起点被会议零点/前段重叠削掉后, 等价的文件内起点(漂移场两者不再是简单相减)
+    const fromSec = Math.max(s.A0, cursor);
+    const localFromSec = Math.max(0, (fromSec - s.A0) / s.rate);
+    const toSec = Math.max(fromSec, s.A0 + s.rate * s.fileSec);
     spans.push({
       rec: s.rec,
       fromSec,
       toSec,
-      // 文件内起点 = 轴起点 - 文件真实起点（与前段重叠被削掉时这才是正数, 从削后的那一秒接着听）
-      localFromSec: fromSec - s.rawFrom,
+      localFromSec,
       durSec: s.fileSec,
+      rate: s.rate,
       gapBeforeSec: Math.max(0, fromSec - cursor),
     });
     cursor = toSec;
@@ -124,6 +150,18 @@ export function buildPlaybackAxis(recordings, { originMs, totalSec, durations = 
   const lastTo = spans.length ? spans[spans.length - 1].toSec : 0;
   const tot = Math.max(Number(totalSec) || 0, lastTo);
   return { spans, coveredSec, totalSec: tot, gapSec: Math.max(0, tot - coveredSec) };
+}
+
+/** 文件内已播秒(相对 localFromSec 的 audio.currentTime 换算入口): 文件秒 -> 轴上秒 */
+export function gsecFor(span, fileCur) {
+  if (!span) return 0;
+  return Math.min(span.toSec, span.fromSec + Math.max(0, fileCur - span.localFromSec) * span.rate);
+}
+
+/** 轴上秒 -> 该段文件内应拨到的秒（seek 换算） */
+export function localSecFor(span, axisSec) {
+  if (!span) return 0;
+  return span.localFromSec + Math.max(0, axisSec - span.fromSec) / span.rate;
 }
 
 /**
@@ -158,11 +196,14 @@ export function buildTimeline(segments = [], rec = null, audioDurationSec) {
       cues.push({ t0: NaN, t1: NaN, playable: false });
       continue;
     }
-    // 跨边界的句子钳进窗口：录音是从会议中途开始的，前半句本就不在文件里
-    const t0 = Math.max(0, (startMs - w.startMs) / 1000);
+    // 跨边界的句子钳进窗口：录音是从会议中途开始的，前半句本就不在文件里。
+    // 窗口起点已平移 -b，这里只剩速率换算：相对平移后起点的墙上秒 /rate = 文件秒。
+    const rate = recRate(rec);
+    const t0 = Math.max(0, (startMs - w.startMs) / 1000 / rate);
+    const winFile = (w.endMs - w.startMs) / 1000 / rate;
     const t1 = w.endMs != null
-      ? Math.min((effEnd - w.startMs) / 1000, (w.endMs - w.startMs) / 1000)
-      : (effEnd - w.startMs) / 1000;
+      ? Math.min((effEnd - w.startMs) / 1000 / rate, winFile)
+      : (effEnd - w.startMs) / 1000 / rate;
     if (!(t1 > 0)) {
       cues.push({ t0: NaN, t1: NaN, playable: false });
       continue;
@@ -240,12 +281,12 @@ export function seekSecAtChar(seg, originMs, charIdx, textLen) {
   return t0 + frac * (t1 - t0);
 }
 
-/** 墙上时间戳 -> 相对某录音的 mm:ss 文本（钳掉负数：录制是从会议中途开始的） */
+/** 墙上时间戳 -> 相对某录音的 mm:ss 文本（文件内秒口径, 与点句 seek 一致; 钳掉负数） */
 export function offsetLabel(startMs, rec, totalSec) {
-  const w = recWindowMs(rec);
+  const baseMs = toMs(rec?.startedAt);
   const ms = toMs(startMs);
-  if (!w || !Number.isFinite(ms)) return "";
-  let sec = Math.max(0, (ms - w.startMs) / 1000);
+  if (!Number.isFinite(baseMs) || !Number.isFinite(ms)) return "";
+  let sec = Math.max(0, wallToFileSec(rec, (ms - baseMs) / 1000));
   const max = Number(totalSec);
   if (Number.isFinite(max) && max > 0) sec = Math.min(sec, max);
   const m = Math.floor(sec / 60);
