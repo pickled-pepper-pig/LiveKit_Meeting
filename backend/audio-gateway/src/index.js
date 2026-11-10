@@ -1566,6 +1566,17 @@ const httpServer = createServer(async (req, res) => {
     return json(405, { error: "method not allowed" });
   }
 
+  // ---- 5.0b 纪要内容修订历史(「修改记录」页签) ----
+  //   GET /minute/:code/revisions -> 200 {revisions:[{id,field,action,oldValue,newValue,actor,createdAt}]}
+  //   可见性与内容修改同权由调用方(token-service requireReadable)把关, 这里只认 code。
+  //   只读不改, 不挂 viewer 参数 —— 留痕行里的 Actor 已经是"当时是谁改的"。
+  const minuteRevMatch = url.pathname.match(/^\/minute\/([^/]+)\/revisions$/);
+  if (minuteRevMatch && req.method === "GET") {
+    const code = pathSeg(minuteRevMatch[1], 64);
+    if (!code) return json(400, { error: "invalid minute code" });
+    return reply(await transcriptStore.listMinuteRevisions(code));
+  }
+
   // ---- 5.1 房间准入裁决(入会签发令牌前问的一句"这人能进吗") ----
   //   GET /room-access?room=&viewer=&viewerEmployeeId=&isAdmin=1
   //         -> 200 {found:false} (那间房从未开过) | 200 {found:true,vis,isHost,...} | 400 | 503
@@ -1637,6 +1648,8 @@ const httpServer = createServer(async (req, res) => {
       add: Array.isArray(body.add) ? body.add : [],
       removeIds: Array.isArray(body.removeIds) ? body.removeIds : [],
       restoreIds: Array.isArray(body.restoreIds) ? body.restoreIds : [],
+      // 留痕的 Actor: token-service 已按会话验明操作人, 透传给 store 写进 MinuteRevision
+      operator: typeof body.operator === "string" ? body.operator.slice(0, 128) : null,
     }));
   }
 
@@ -1807,7 +1820,8 @@ const httpServer = createServer(async (req, res) => {
   }
   const attMatch = url.pathname.match(/^\/attachments\/(\d+)$/);
   if (attMatch && req.method === "DELETE") {
-    const r = await transcriptStore.deleteAttachment(Number(attMatch[1]));
+    // by=发起删除者(token-service 传 actor.viewer), 进修订留痕; 旧调用方不带它时留 NULL
+    const r = await transcriptStore.deleteAttachment(Number(attMatch[1]), qpStr(url, "by", 128));
     if (r && r.ok && r.deleted === false) return json(404, { ...r, error: "attachment not found" });
     return reply(r);
   }

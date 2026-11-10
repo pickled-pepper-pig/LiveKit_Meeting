@@ -928,3 +928,18 @@
 .plf .inv-picker .inv-chip button:hover { color: var(--red); }
 .plf .inv-picker .inv-tip.inv-err { color: var(--red); }
 .plf .inv-picker .inv-all:disabled:hover { color: var(--fg); }
+
+/* ---------- 「修改记录」时间线(rev-*) ----------
+   头像即节点: 竖线从容器顶贯到尾, 头像用面板底色的描边盖住线, 取 GitHub commit
+   timeline 的形态 —— 审计流天然是"一条线上的先后事实", 比卡片列表更能传达时序。 */
+.plf .rev-tl { position: relative; }
+.plf .rev-tl::before {
+  content: ""; position: absolute; left: 15px; top: 12px; bottom: 6px;
+  width: 2px; border-radius: 1px; background: var(--line-2);
+}
+.plf .rev-it { position: relative; padding: 0 0 18px 42px; }
+.plf .rev-it:last-child { padding-bottom: 4px; }
+.plf .rev-ava {
+  position: absolute; left: 0; top: 0; border-radius: 50%;
+  box-shadow: 0 0 0 3px var(--panel);   /* 描边与卡片同底色, 视觉上"打孔"穿过竖线 */
+}

@@ -340,6 +340,9 @@ export function listMyQa(query = {}) {
 /** 某篇纪要的附件清单 @returns {Promise<{attachments:Array}>} */
 export const listAttachments = (code) => req(`${BASE}/minutes/${encodeURIComponent(code)}/attachments`);
 
+/** 纪要内容修订历史(「修改记录」页签): 背景/正文/关键词/附件的 from→to */
+export const getMinuteRevisions = (code) => req(`${BASE}/minutes/${encodeURIComponent(code)}/revisions`);
+
 /**
  * 删附件。`code` 必传: 附件归属只能按「档案号 → 清单」定位, 而那是 gateway 唯一的查询能力
  * (它没有 id→归属 的反查)。后端一度用进程内 Map 记这个映射, 于是"重启后按 id 删除必坏"——

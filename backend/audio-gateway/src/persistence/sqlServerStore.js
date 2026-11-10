@@ -574,6 +574,23 @@ export function buildDDL(pfx) {
      );
      CREATE INDEX IX_MQ_Created ON dbo.${pfx}MinuteQa (CreatedAt);
    END`,
+  // 纪要内容修订留痕: 背景/正文/关键词/附件每次"谁、何时、从什么改成什么"。
+  // 不进 Meet_AuditLog(Detail 仅 1024 装不下 from→to, 且生命周期不同 —— 内容修订与
+  // 会议同源, 不随审计 365 天清理)。OldValue/NewValue 入库前由调用方截断。
+  `IF OBJECT_ID(N'dbo.${pfx}MinuteRevision', N'U') IS NULL
+   BEGIN
+     CREATE TABLE dbo.${pfx}MinuteRevision (
+       Id        BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_MinuteRevision PRIMARY KEY,
+       MinuteId  BIGINT       NOT NULL CONSTRAINT FK_MRev_Minute REFERENCES dbo.${pfx}Minute(Id),
+       Field     NVARCHAR(32) NOT NULL,                     -- background|content|keywords|attachment|visibility|attendees|access_grant
+       [Action]  NVARCHAR(16) NOT NULL,                     -- update|add|remove|restore
+       OldValue  NVARCHAR(MAX) NULL,
+       NewValue  NVARCHAR(MAX) NULL,
+       Actor     NVARCHAR(128) NULL,
+       CreatedAt DATETIME2(3)  NOT NULL CONSTRAINT DF_MRev_Created DEFAULT SYSUTCDATETIME()
+     );
+     CREATE INDEX IX_MRev_Minute_Created ON dbo.${pfx}MinuteRevision (MinuteId, CreatedAt DESC);
+   END`,
   // 「谁读过这篇纪要」是平台的管理诉求, 按 Code 查(Target 存 Code)。
   // AuditLog 现在只有 CreatedAt/RoomName/Action 三个索引, 缺 Target 会让这个查询全表扫。
   `IF OBJECT_ID(N'dbo.${pfx}AuditLog', N'U') IS NOT NULL
@@ -2184,12 +2201,12 @@ export class SqlServerTranscriptStore {
           await new sql.Request(tx)
             .query(`DELETE FROM dbo.${this._tbl(tbl)} WHERE MeetingId IN (${inList});`);
         }
-        // 3b) 平台侧子表(会议纪要管理平台): Minute 挂在 Meeting 上, 另外四张挂在 Minute 上。
+        // 3b) 平台侧子表(会议纪要管理平台): Minute 挂在 Meeting 上, 另外五张挂在 Minute 上。
         // 必须**先删孙、再删子、最后删主** —— 漏掉任何一张, FK 会让整个事务回滚, 症状是
         // "历史页删不掉已经归档过的那几场", 而报错只有一句"与 FK_AG_Minute 发生冲突",
         // 看不出是级联清单少了一行。(这组表是后加的, 上面的清单写得比它早。)
         const minuteIdsSql = `SELECT Id FROM dbo.${this._tbl('Minute')} WHERE MeetingId IN (${inList})`;
-        for (const tbl of ["AccessGrant", "AccessRequest", "Attachment", "MinuteAttendee"]) {
+        for (const tbl of ["AccessGrant", "AccessRequest", "Attachment", "MinuteAttendee", "MinuteRevision"]) {
           await new sql.Request(tx)
             .query(`DELETE FROM dbo.${this._tbl(tbl)} WHERE MinuteId IN (${minuteIdsSql});`);
         }
@@ -3901,10 +3918,48 @@ export class SqlServerTranscriptStore {
         sets.push("ContentSource = @src", "ContentRev = ContentRev + 1");
       }
       const r = await req.query(`
+        DECLARE @rev TABLE (
+          Id BIGINT, Code NVARCHAR(32), ContentRev INT,
+          OldBg NVARCHAR(1024), NewBg NVARCHAR(1024),
+          OldCt NVARCHAR(MAX),  NewCt NVARCHAR(MAX),
+          OldKw NVARCHAR(512),  NewKw NVARCHAR(512),
+          OldVis NVARCHAR(16),  NewVis NVARCHAR(16));
         UPDATE dbo.${this._tbl('Minute')}
            SET ${sets.join(",\n             ")}
-         OUTPUT inserted.Code, inserted.ContentRev
-         WHERE ${minuteKeyWhere()};`);
+         OUTPUT inserted.Id,
+                inserted.Code, inserted.ContentRev,
+                deleted.Background, inserted.Background,
+                deleted.Content,    inserted.Content,
+                deleted.Keywords,   inserted.Keywords,
+                deleted.Visibility, inserted.Visibility
+         INTO @rev
+         WHERE ${minuteKeyWhere()};
+        -- 修订留痕: 与 UPDATE 同 batch(行锁内原子拿到旧值, 无 TOCTOU), 只记真变化了的字段。
+        -- 超长截断: 正文可达数 MB, 留痕表存整份旧稿没有意义, 5 万字符足够辨认"当时写了什么"。
+        INSERT INTO dbo.${this._tbl('MinuteRevision')} (MinuteId, Field, [Action], OldValue, NewValue, Actor)
+        SELECT Id, N'background', N'update',
+               CASE WHEN LEN(OldBg) > 50000 THEN LEFT(OldBg, 50000) + N'…(超长截断)' ELSE OldBg END,
+               CASE WHEN LEN(NewBg) > 50000 THEN LEFT(NewBg, 50000) + N'…(超长截断)' ELSE NewBg END,
+               NULLIF(@by, N'')
+          FROM @rev WHERE Id IS NOT NULL AND ISNULL(OldBg, N'') <> ISNULL(NewBg, N'');
+        INSERT INTO dbo.${this._tbl('MinuteRevision')} (MinuteId, Field, [Action], OldValue, NewValue, Actor)
+        SELECT Id, N'content', N'update',
+               CASE WHEN LEN(OldCt) > 50000 THEN LEFT(OldCt, 50000) + N'…(超长截断)' ELSE OldCt END,
+               CASE WHEN LEN(NewCt) > 50000 THEN LEFT(NewCt, 50000) + N'…(超长截断)' ELSE NewCt END,
+               NULLIF(@by, N'')
+          FROM @rev WHERE Id IS NOT NULL AND ISNULL(OldCt, N'') <> ISNULL(NewCt, N'');
+        INSERT INTO dbo.${this._tbl('MinuteRevision')} (MinuteId, Field, [Action], OldValue, NewValue, Actor)
+        SELECT Id, N'keywords', N'update',
+               CASE WHEN LEN(OldKw) > 50000 THEN LEFT(OldKw, 50000) + N'…(超长截断)' ELSE OldKw END,
+               CASE WHEN LEN(NewKw) > 50000 THEN LEFT(NewKw, 50000) + N'…(超长截断)' ELSE NewKw END,
+               NULLIF(@by, N'')
+          FROM @rev WHERE Id IS NOT NULL AND ISNULL(OldKw, N'') <> ISNULL(NewKw, N'');
+        -- 密级变更留痕: 值存 normal/open/restricted 枚举原文(与 Keywords 存 JSON 同理 --
+        -- 留痕表只存原始事实, 中文标签由前端按展示语境翻译), 前端按新旧值推出"设为/取消涉密"。
+        INSERT INTO dbo.${this._tbl('MinuteRevision')} (MinuteId, Field, [Action], OldValue, NewValue, Actor)
+        SELECT Id, N'visibility', N'update', OldVis, NewVis, NULLIF(@by, N'')
+          FROM @rev WHERE Id IS NOT NULL AND ISNULL(OldVis, N'') <> ISNULL(NewVis, N'');
+        SELECT Code, ContentRev FROM @rev;`);
       const row = r.recordset?.[0];
       if (!row) return { error: `minute ${code} not found`, httpStatus: 404 };
       return { ok: true, code: row.Code, contentRev: Number(row.ContentRev) };
@@ -4002,6 +4057,9 @@ export class SqlServerTranscriptStore {
         // 排在人工稿保护之后 —— 那种情况下落不下去的根本不是这次的稿子, 报"覆盖不全"是错的。
         .input("note", sql.NVarChar(500), ok ? clip(r.note, 500) : null)
         .query(`
+          DECLARE @rev TABLE (
+            Id BIGINT, Code NVARCHAR(32), GenStatus NVARCHAR(16), ContentSource NVARCHAR(16),
+            OldCt NVARCHAR(MAX), NewCt NVARCHAR(MAX), OldKw NVARCHAR(512), NewKw NVARCHAR(512));
           UPDATE dbo.${this._tbl('Minute')}
              SET GenStatus   = CASE WHEN @ok = 1 THEN N'ready' ELSE N'failed' END,
                  Archived    = CASE WHEN @ok = 1 THEN 1 ELSE Archived END,
@@ -4014,8 +4072,22 @@ export class SqlServerTranscriptStore {
                                       WHEN ContentSource = N'manual' THEN N'kept-manual-content(人工稿未覆盖)'
                                       WHEN @note IS NOT NULL THEN @note
                                       ELSE NULL END
-           OUTPUT inserted.Code, inserted.GenStatus, inserted.ContentSource
-           WHERE ${minuteKeyWhere()};`);
+           OUTPUT inserted.Id, inserted.Code, inserted.GenStatus, inserted.ContentSource,
+                  deleted.Content, inserted.Content, deleted.Keywords, inserted.Keywords
+             INTO @rev
+           WHERE ${minuteKeyWhere()};
+          -- AI 回写同样留痕(Actor=AI 自动生成): 人工稿保护命中(deleted.ContentSource='manual')
+          -- 或失败(@ok=0)时新旧值相等, WHERE 条件天然过滤, 不会落行。
+          INSERT INTO dbo.${this._tbl('MinuteRevision')} (MinuteId, Field, [Action], OldValue, NewValue, Actor)
+          SELECT Id, N'content', N'update',
+                 CASE WHEN LEN(OldCt) > 50000 THEN LEFT(OldCt, 50000) + N'…(超长截断)' ELSE OldCt END,
+                 CASE WHEN LEN(NewCt) > 50000 THEN LEFT(NewCt, 50000) + N'…(超长截断)' ELSE NewCt END,
+                 N'AI 自动生成'
+            FROM @rev WHERE Id IS NOT NULL AND ISNULL(OldCt, N'') <> ISNULL(NewCt, N'');
+          INSERT INTO dbo.${this._tbl('MinuteRevision')} (MinuteId, Field, [Action], OldValue, NewValue, Actor)
+          SELECT Id, N'keywords', N'update', OldKw, NewKw, N'AI 自动生成'
+            FROM @rev WHERE Id IS NOT NULL AND ISNULL(OldKw, N'') <> ISNULL(NewKw, N'');
+          SELECT Code, GenStatus, ContentSource FROM @rev;`);
       const row = res.recordset?.[0];
       if (!row) return { error: `minute ${code} not found`, httpStatus: 404 };
       return {
@@ -4239,7 +4311,7 @@ export class SqlServerTranscriptStore {
    * @returns {Promise<object|null>} {ok, added, removed, restored, skippedAdd, hostProtected,
    *                                  revokedGrants, attendees, attendeeCount}
    */
-  async setMinuteAttendees(code, { add = [], removeIds = [], restoreIds = [] } = {}) {
+  async setMinuteAttendees(code, { add = [], removeIds = [], restoreIds = [], operator = null } = {}) {
     const { keyS, keyN } = minuteKeyParams(code);
     if (!keyS && keyN == null) return { error: "code is required", httpStatus: 400 };
     const toIds = (v) => (Array.isArray(v) ? v.map((x) => Number(x)).filter((n) => Number.isInteger(n) && n > 0) : []);
@@ -4295,6 +4367,15 @@ export class SqlServerTranscriptStore {
                      WHERE MinuteId = @mid AND Id IN (${rms.join(",")}) AND Role = N'host';`);
           hostProtected = asked.recordset?.length ?? 0;
           removed = rr.recordset.filter((x) => x.WasSource !== "excluded");
+          // 剔除留痕: 每个真被剔除的人一行, OldValue=姓名(NewValue 留空表达"从有到无")。
+          for (const p of removed) {
+            await new sql.Request(tx)
+              .input("mid", sql.BigInt, mid)
+              .input("nm", sql.NVarChar(128), clip(p.Name, 128))
+              .input("op", sql.NVarChar(128), clip(operator, 128))
+              .query(`INSERT INTO dbo.${this._tbl('MinuteRevision')} (MinuteId, Field, [Action], OldValue, NewValue, Actor)
+                      VALUES (@mid, N'attendees', N'remove', @nm, NULL, NULLIF(@op, N''));`);
+          }
         }
 
         // 2) 剔除即收回"通过显式授权拿到的那条路": 只改门单会留下"嘴上移除、实际还看得见"。
@@ -4311,7 +4392,17 @@ export class SqlServerTranscriptStore {
               DELETE g OUTPUT deleted.Id, deleted.Grantee
                 FROM dbo.${this._tbl('AccessGrant')} g
                WHERE g.MinuteId = @mid AND g.Grantee = @who;`);
-          if ((g.recordset?.length ?? 0) > 0) revokedGrants.push({ name: who, count: g.recordset.length });
+          if ((g.recordset?.length ?? 0) > 0) {
+            revokedGrants.push({ name: who, count: g.recordset.length });
+            // 剔除联动撤权也是授权变更, 同样留痕 —— 否则修改记录里只见"移出名单",
+            // 看不出"他那份显式授权也跟着没了", 权限审计就断在这一环。
+            await new sql.Request(tx)
+              .input("mid", sql.BigInt, mid)
+              .input("who", sql.NVarChar(128), who)
+              .input("op", sql.NVarChar(128), clip(operator, 128))
+              .query(`INSERT INTO dbo.${this._tbl('MinuteRevision')} (MinuteId, Field, [Action], OldValue, NewValue, Actor)
+                      VALUES (@mid, N'access_grant', N'remove', @who, NULL, NULLIF(@op, N''));`);
+          }
         }
 
         // 3) 恢复: excluded -> manual。只认本次点名且确实是剔除态的行。
@@ -4322,9 +4413,18 @@ export class SqlServerTranscriptStore {
             .query(`
               UPDATE dbo.${this._tbl('MinuteAttendee')}
                  SET Source = N'manual'
-                OUTPUT deleted.Id
+                OUTPUT deleted.Name
                 WHERE MinuteId = @mid AND Id IN (${rss.join(",")}) AND Source = N'excluded';`);
           restored = r2.recordset?.length ?? 0;
+          // 恢复留痕: 与"移出名单"对偶, NewValue=姓名(Action=restore, 前端译作"重新加入")。
+          for (const p of r2.recordset ?? []) {
+            await new sql.Request(tx)
+              .input("mid", sql.BigInt, mid)
+              .input("nm", sql.NVarChar(128), clip(p.Name, 128))
+              .input("op", sql.NVarChar(128), clip(operator, 128))
+              .query(`INSERT INTO dbo.${this._tbl('MinuteRevision')} (MinuteId, Field, [Action], OldValue, NewValue, Actor)
+                      VALUES (@mid, N'attendees', N'restore', NULL, @nm, NULLIF(@op, N''));`);
+          }
         }
 
         // 4) 加入。三种落点分开写, 因为它们的语义完全不同:
@@ -4337,7 +4437,9 @@ export class SqlServerTranscriptStore {
         //    已被撤"。前端按基线算 diff 不会产生这种输入, 不为此加特例。
         let added = 0;
         if (adds.length) {
-          const req = new sql.Request(tx).input("mid", sql.BigInt, mid);
+          const req = new sql.Request(tx)
+            .input("mid", sql.BigInt, mid)
+            .input("op", sql.NVarChar(128), clip(operator, 128));
           adds.forEach((a, i) => {
             req
               .input(`n${i}`, sql.NVarChar(128), a.name)
@@ -4351,6 +4453,7 @@ export class SqlServerTranscriptStore {
             SET NOCOUNT ON;
             DECLARE @in TABLE (Name NVARCHAR(128) NOT NULL PRIMARY KEY, EmployeeId NVARCHAR(64) NULL,
                                Dept NVARCHAR(128) NULL, CompanyKey NVARCHAR(32) NULL, UserId NVARCHAR(64) NULL);
+            DECLARE @revAdd TABLE (Name NVARCHAR(128), Kind NVARCHAR(8));
             INSERT INTO @in (Name, EmployeeId, Dept, CompanyKey, UserId) VALUES
              ${values};
             -- 计数必须在写之前取: UPDATE 之后再也分不出"新增一行"与"命中已有行"。
@@ -4362,6 +4465,7 @@ export class SqlServerTranscriptStore {
                          a.Dept = ISNULL(i.Dept, a.Dept),
                          a.CompanyKey = ISNULL(i.CompanyKey, a.CompanyKey),
                          a.UserId = ISNULL(i.UserId, a.UserId)
+              OUTPUT inserted.Name, N'restore' INTO @revAdd (Name, Kind)
               FROM dbo.${this._tbl('MinuteAttendee')} a JOIN @in i ON i.Name = a.Name
              WHERE a.MinuteId = @mid AND a.Source = N'excluded';
             UPDATE a SET a.EmployeeId = ISNULL(a.EmployeeId, i.EmployeeId),
@@ -4372,10 +4476,15 @@ export class SqlServerTranscriptStore {
              WHERE a.MinuteId = @mid AND a.Source <> N'excluded';
             INSERT INTO dbo.${this._tbl('MinuteAttendee')}
                   (MinuteId, Name, Role, Dept, CompanyKey, UserId, EmployeeId, Source)
+            OUTPUT inserted.Name, N'add' INTO @revAdd (Name, Kind)
             SELECT @mid, i.Name, N'attendee', i.Dept, i.CompanyKey, i.UserId, i.EmployeeId, N'manual'
               FROM @in i
              WHERE NOT EXISTS (SELECT 1 FROM dbo.${this._tbl('MinuteAttendee')} a
                                 WHERE a.MinuteId = @mid AND a.Name = i.Name);
+            -- 出席变更留痕: 只记真改了名单成员资格的两支(真新增/重新选入);
+            -- 同名活跃行只补字段的那支不记 —— 名单里"他本来就在", 不算变更。
+            INSERT INTO dbo.${this._tbl('MinuteRevision')} (MinuteId, Field, [Action], OldValue, NewValue, Actor)
+            SELECT @mid, N'attendees', Kind, NULL, Name, NULLIF(@op, N'') FROM @revAdd;
             SELECT @added AS Added;`)).recordsets;
           added = Number(rs2[rs2.length - 1]?.[0]?.Added ?? 0);
         }
@@ -4947,15 +5056,26 @@ export class SqlServerTranscriptStore {
             .query(`
               SET NOCOUNT ON;
               DECLARE @x TABLE (N INT);
+              DECLARE @upd TABLE (G NVARCHAR(128));
               UPDATE dbo.${this._tbl('AccessGrant')}
                  SET GrantedBy = @by, Reason = @reason, AccessLevel = @lvl, ExpiresAt = NULL
-               OUTPUT 1 INTO @x
+               OUTPUT deleted.Grantee INTO @upd
                WHERE MinuteId = @mid AND Grantee = @who;
-              IF NOT EXISTS (SELECT 1 FROM @x)
-                INSERT INTO dbo.${this._tbl('AccessGrant')} (MinuteId, Grantee, GrantedBy, Reason, SourceRequestId, AccessLevel)
-                OUTPUT 1 INTO @x
-                VALUES (@mid, @who, @by, @reason, NULL, @lvl);
-              SELECT CASE WHEN EXISTS (SELECT 1 FROM @x) THEN 1 ELSE 0 END AS Granted;`);
+              DECLARE @act NVARCHAR(16) = N'update';
+              IF NOT EXISTS (SELECT 1 FROM @upd)
+                BEGIN
+                  INSERT INTO dbo.${this._tbl('AccessGrant')} (MinuteId, Grantee, GrantedBy, Reason, SourceRequestId, AccessLevel)
+                  OUTPUT 1 INTO @x
+                  VALUES (@mid, @who, @by, @reason, NULL, @lvl);
+                  SET @act = N'add';
+                END
+              -- 授权留痕(与 upsert 同事务, 要么都成要么都不算): add=新开授权,
+              -- update=重发/提降级。可修订标记拼进值里, 留痕表没有级别列, 姓名本身要说清"给了什么"。
+              INSERT INTO dbo.${this._tbl('MinuteRevision')} (MinuteId, Field, [Action], OldValue, NewValue, Actor)
+              VALUES (@mid, N'access_grant', @act, NULL,
+                      CASE WHEN @lvl = N'write' THEN @who + N'（可修订）' ELSE @who END, NULLIF(@by, N''));
+              SELECT CASE WHEN EXISTS (SELECT 1 FROM @x) OR EXISTS (SELECT 1 FROM @upd)
+                          THEN 1 ELSE 0 END AS Granted;`);
           if (!Number(g.recordset?.[0]?.Granted ?? 0)) {
             await tx.rollback();
             return { error: `授权给「${who}」未落库`, httpStatus: 500 };
@@ -5065,6 +5185,20 @@ export class SqlServerTranscriptStore {
              AND (@isAdmin = 1 OR g.GrantedBy = @by
                   OR ${personMatch("m.Host", "m.HostEmployeeId", "@by", "@viewerEmployeeId")});`);
       const gone = r.recordset?.[0];
+      // 撤销留痕(口径同 grantAccessDirect; 与撤权 DELETE 不在同一事务, 但通知本就按
+      // "尽力而为"写 —— 留痕失败只留日志, 不让一次成功的撤销回滚成 500)。
+      for (const g of r.recordset ?? []) {
+        try {
+          await pool.request()
+            .input("mid", sql.BigInt, Number(g.MinuteId))
+            .input("who", sql.NVarChar(128), g.Grantee)
+            .input("by", sql.NVarChar(128), by)
+            .query(`INSERT INTO dbo.${this._tbl('MinuteRevision')} (MinuteId, Field, [Action], OldValue, NewValue, Actor)
+                    VALUES (@mid, N'access_grant', N'remove', @who, NULL, NULLIF(@by, N''));`);
+        } catch (e) {
+          console.warn(`[revision] 撤权留痕写入失败(${g.Grantee}): ${e.message}`);
+        }
+      }
       // 旁路通知(见 ensureSchema 的 Notification 表注释): 撤销删的是授权行, 删完必须
       // 立刻按 OUTPUT 的行补一条"被撤销"收件 —— 这是被撤销人能收到通知的唯一数据源。
       for (const g of r.recordset ?? []) {
@@ -5292,9 +5426,14 @@ export class SqlServerTranscriptStore {
         .input("ct", sql.NVarChar(128), clip(contentType, 128))
         .input("up", sql.NVarChar(128), clip(uploader, 128))
         .query(`
+          DECLARE @att TABLE (Id BIGINT, CreatedAt DATETIME2(3));
           INSERT INTO dbo.${this._tbl('Attachment')} (MinuteId, FileName, ObjectKey, FileSize, ContentType, Uploader)
-          OUTPUT inserted.Id, inserted.CreatedAt
-          VALUES (@mid, @fn, @key, @size, @ct, @up);`);
+          OUTPUT inserted.Id, inserted.CreatedAt INTO @att
+          VALUES (@mid, @fn, @key, @size, @ct, @up);
+          -- 附件登记留痕(与登记同 batch, 失败一起回滚)
+          INSERT INTO dbo.${this._tbl('MinuteRevision')} (MinuteId, Field, [Action], OldValue, NewValue, Actor)
+          VALUES (@mid, N'attachment', N'add', NULL, @fn, NULLIF(@up, N''));
+          SELECT Id, CreatedAt FROM @att;`);
       return {
         ok: true,
         id: Number(r.recordset[0].Id),
@@ -5341,17 +5480,23 @@ export class SqlServerTranscriptStore {
    * 删附件元数据行(对象本体由调用方经 egress-ctl 删)。
    * 先删行再删对象的顺序由调用方负责: 反过来会让"对象删了、行还在"变成一条点不开的坏链接。
    */
-  async deleteAttachment(id) {
+  async deleteAttachment(id, by = null) {
     const n = Number(id);
     if (!Number.isInteger(n) || n <= 0) return { error: "id is required", httpStatus: 400 };
     return this._run(async (pool) => {
       const r = await pool
         .request()
         .input("id", sql.BigInt, n)
+        .input("by", sql.NVarChar(128), clip(by, 128))
         .query(`
+          DECLARE @gone TABLE (MinuteId BIGINT, ObjectKey NVARCHAR(512), FileName NVARCHAR(256));
           DELETE FROM dbo.${this._tbl('Attachment')}
-          OUTPUT deleted.Id, deleted.MinuteId, deleted.ObjectKey, deleted.FileName
-          WHERE Id = @id;`);
+          OUTPUT deleted.MinuteId, deleted.ObjectKey, deleted.FileName INTO @gone
+          WHERE Id = @id;
+          -- 删除留痕: 行删了才知道删了谁(FileName 从 @gone 来), Actor 缺 NULL 由路由层兜底
+          INSERT INTO dbo.${this._tbl('MinuteRevision')} (MinuteId, Field, [Action], OldValue, NewValue, Actor)
+          SELECT MinuteId, N'attachment', N'remove', FileName, NULL, NULLIF(@by, N'') FROM @gone;
+          SELECT MinuteId, ObjectKey, FileName FROM @gone;`);
       const gone = r.recordset?.[0];
       return {
         ok: true,
@@ -5359,6 +5504,39 @@ export class SqlServerTranscriptStore {
         // objectKey 原样回传: 调用方拿它去 MinIO 删本体, 删了行就再没地方查这个键了
         objectKey: gone?.ObjectKey ?? null,
         fileName: gone?.FileName ?? null,
+      };
+    }, null);
+  }
+
+  /**
+   * 纪要内容修订历史(「修改记录」页签)。
+   * 与详情同权由路由层把关; 这里只按 Code 倒序吐最近 200 条 —— 单场的修订频率
+   * 远到不了 200, 限行数是防"正文被人脚本级连改"时把页面拉爆。
+   */
+  async listMinuteRevisions(code) {
+    const { keyS, keyN } = minuteKeyParams(code);
+    if (!keyS && keyN == null) return { error: "code is required", httpStatus: 400 };
+    return this._run(async (pool) => {
+      const r = await pool
+        .request()
+        .input("keyS", sql.NVarChar(32), keyS)
+        .input("keyN", sql.BigInt, keyN)
+        .query(`
+          SELECT TOP (200) r.Id, r.Field, r.[Action], r.OldValue, r.NewValue, r.Actor, r.CreatedAt
+            FROM dbo.${this._tbl('MinuteRevision')} r
+            JOIN dbo.${this._tbl('Minute')} mn ON mn.Id = r.MinuteId
+            WHERE ${minuteKeyWhere("mn.")}
+            ORDER BY r.Id DESC;`);
+      return {
+        revisions: r.recordset.map((x) => ({
+          id: Number(x.Id),
+          field: x.Field,
+          action: x.Action,
+          oldValue: x.OldValue ?? null,
+          newValue: x.NewValue ?? null,
+          actor: x.Actor ?? null,
+          createdAt: x.CreatedAt,
+        })),
       };
     }, null);
   }

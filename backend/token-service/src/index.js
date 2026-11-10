@@ -6288,6 +6288,8 @@ async function handlePlatform(req, res, url) {
     }
     // 只透传白名单字段: 前端多传的 role/source/meetingId 一律作废 —— Role 由服务端定
     // (加入者恒为 attendee), Source 是三态状态机的输出, 都不是调用方说了算的东西。
+    // operator 是例外里的例外: 它不是调用方自报的, 是本层按会话验出来的操作人,
+    // 透传给 gateway 写进留痕的 Actor(与下方 audit 的 actor 同源)。
     const patch = {
       add: add.map((a) => ({
         name: String(a?.name ?? "").trim(),
@@ -6298,6 +6300,7 @@ async function handlePlatform(req, res, url) {
       })),
       removeIds: Array.isArray(body.removeIds) ? body.removeIds.slice(0, 500) : [],
       restoreIds: Array.isArray(body.restoreIds) ? body.restoreIds.slice(0, 500) : [],
+      operator: actor.viewer,
     };
     const r = await gwPlatform(`/minute/${encodeURIComponent(code)}/attendees`, {
       method: "PUT", body: patch, timeout: 15_000,
@@ -6373,6 +6376,18 @@ async function handlePlatform(req, res, url) {
     const gate = await requireReadable(code, actor, sp, send);
     if (!gate) return;
     return replyUpstream(send, await gwPlatform(`/attachments?code=${encodeURIComponent(code)}`, { timeout: 8000 }));
+  }
+
+  // ---- 纪要内容修订历史(「修改记录」页签): 背景/正文/关键词/附件的 from→to ----
+  //   GET /api/platform/minutes/:code/revisions -> 200 {revisions:[{id,field,action,oldValue,newValue,actor,createdAt}]}
+  // 可见性与详情同权(requireReadable): 能看正文的人才看得到"正文被谁改成过什么"。
+  // 只读接口, 不需要 needActor —— 匿名但页面可见(公共纪要)同样能看历史。
+  const revMatch = p.match(/^\/api\/platform\/minutes\/([^/]+)\/revisions$/);
+  if (revMatch && method === "GET") {
+    const code = decodeURIComponent(revMatch[1]).replace(/[^\w.\-]/g, "").slice(0, 64);
+    const gate = await requireReadable(code, actor, sp, send);
+    if (!gate) return;
+    return replyUpstream(send, await gwPlatform(`/minute/${encodeURIComponent(code)}/revisions`, { timeout: 8000 }));
   }
 
   // ---- 附件: 直传签名(先签后登: 登记元数据在签名这一步一起做) ----
@@ -6485,7 +6500,11 @@ async function handlePlatform(req, res, url) {
     if (!(actor.isAdmin || (actor.viewer && found.att.uploader === actor.viewer))) {
       return send(403, { error: "仅管理员或上传者本人可删除该附件" });
     }
-    const r = await gwPlatform(`/attachments/${id}`, { method: "DELETE", timeout: 8000 });
+    // by= 一并转发给 gateway 进修订留痕(谁删的); gateway 侧旧调用方不带它时留 NULL
+    const r = await gwPlatform(`/attachments/${id}?by=${encodeURIComponent(actor.viewer ?? "")}`, {
+      method: "DELETE",
+      timeout: 8000,
+    });
     if (isOk(r.status)) {
       audit(req, {
         action: "attachment.delete",

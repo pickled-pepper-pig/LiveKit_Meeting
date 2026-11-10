@@ -17,12 +17,12 @@
 //    在附件块里显示"尚未建档", 上锁块里也不给「申请查阅」按钮。
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { Button, Input, Modal, Popover, Radio, Select, Tabs } from "antd";
+import { Button, Input, Modal, Popover, Radio, Segmented, Select, Tabs } from "antd";
 import { useMinutes } from "../MinutesContext.jsx";
 import {
   getMinute, updateMinute, regenerateMinute, createAccessRequest,
   deleteAttachment, attachmentDownloadUrl, requestAttachmentUploadUrl,
-  listAccessGrants, revokeAccessGrant,
+  getMinuteRevisions, listAccessGrants, revokeAccessGrant,
   fmtDur, fmtYMDHM, fmtMD,
 } from "../api.js";
 import { closePortalTab, openPortalTab, setPortalTabTitle } from "../../core/portalTabs.js";
@@ -64,6 +64,7 @@ const TABS = [
   { k: "ask", n: "提问" },
   { k: "qa", n: "问答记录" },
   { k: "chat", n: "聊天" },
+  { k: "revisions", n: "修改记录" },
 ];
 /** 内容区是 flex 列(列表在上、输入卡在下)的那两个页签: 需要 .pane-fill 把高度链续到底 */
 const FILL_PANES = new Set(["qa", "ask"]);
@@ -1599,6 +1600,201 @@ function ChatTab({ items, loading, error, onRetry, me }) {
   );
 }
 
+/** 修订留痕的枚举中文名(与后端 Meet_MinuteRevision.Field / Action 一一对应) */
+const REV_FIELD_LABEL = {
+  background: "会议背景", content: "纪要正文", keywords: "关键词", attachment: "附件",
+  visibility: "密级", attendees: "出席名单", access_grant: "查阅授权",
+};
+/** 密级三态的短标签: 留痕里存的是枚举原文, pill 里放短词 */
+const VIS_SHORT = { normal: "常规", open: "公开", restricted: "涉密" };
+/** 动作徽标的配色(密级/授权/出席共用, 语义恒定: 绿=变宽 红=收紧 蓝=中性) */
+const REV_TONE = {
+  red: { color: "var(--red)", borderColor: "#f3c8cb", background: "var(--red-s)" },
+  green: { color: "var(--green)", borderColor: "#bfe3cd", background: "var(--green-s)" },
+  blue: { color: "var(--pri)", borderColor: "var(--pri-b)", background: "var(--pri-s)" },
+};
+/** 「修改记录」的三个子页签: 未识别的 field 一律落进内容修订组兜底 */
+const REV_GROUPS = [
+  {
+    k: "content", n: "内容修订", fields: ["background", "content", "keywords", "attachment"],
+    empty: "尚无内容修订 —— 背景、正文、关键词或附件被改动后会记在这里",
+  },
+  {
+    k: "access", n: "出席与授权", fields: ["attendees", "access_grant"],
+    empty: "尚无权限变更 —— 出席名单调整、查阅授权的发放与收回会记在这里",
+  },
+  {
+    k: "visibility", n: "密级变更", fields: ["visibility"],
+    empty: "尚无密级变更 —— 「设为涉密 / 取消涉密」会记在这里",
+  },
+];
+
+/**
+ * 留痕值按字段类型渲染, 用料与「AI纪要」页签同源:
+ *   keywords  → JSON 数组解析成 chip(解析失败退回纯文本, 老数据可能是任意形状)
+ *   content   → .doc 排版渲染。信任边界与正文页签同一条: 落库前已过服务端
+ *               sanitizeMinuteHtml 白名单, 前端不做二次清洗(两套口径会漂移)
+ *   background→ 纯文本
+ */
+function revisionValueView(field, value) {
+  if (field === "keywords") {
+    let list = null;
+    try {
+      const parsed = JSON.parse(value);
+      if (Array.isArray(parsed)) list = parsed.map(String);
+    } catch { /* 非 JSON 老数据走纯文本 */ }
+    if (list) {
+      return list.length ? (
+        <div className="row wrap" style={{ gap: 7 }}>
+          {list.map((k) => <span key={k} className="chip" style={{ cursor: "default" }}>{k}</span>)}
+        </div>
+      ) : <span className="muted">（空）</span>;
+    }
+  }
+  if (field === "content") {
+    return <div className="doc" style={{ background: "transparent", border: "none", padding: 0 }} dangerouslySetInnerHTML={{ __html: value }} />;
+  }
+  return <div style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{value}</div>;
+}
+
+/** 着色 diff 面板: 「原内容/新内容」小标签 + 上下两块(旧=中性灰 / 新=主题蓝, GitHub diff 惯例) */
+function RevisionValue({ field, label, tone, value }) {
+  const empty = value == null || value === "";
+  const panel = tone === "old"
+    ? { background: "#f7f8fa", borderLeft: "3px solid #c9cdd4" }
+    : { background: "var(--pri-s)", borderLeft: "3px solid var(--pri-b)" };
+  return (
+    <div style={{ minWidth: 0 }}>
+      <div className="muted" style={{ fontSize: 11, letterSpacing: "0.4px", marginBottom: 4 }}>{label}</div>
+      <div style={{ ...panel, borderRadius: 6, padding: "9px 12px", maxHeight: 280, overflow: "auto" }}>
+        {empty ? <span className="muted" style={{ fontSize: 12 }}>（空）</span> : revisionValueView(field, value)}
+      </div>
+    </div>
+  );
+}
+
+/** 动作徽标。内容类的 update 不给词 —— 新旧内容并陈本身就是答案, 再写"修改"是废话 */
+function revisionAction(r) {
+  if (r.field === "visibility") {
+    if (r.newValue === "restricted") return { t: "设为涉密", tone: "red" };
+    if (r.oldValue === "restricted") return { t: "取消涉密", tone: "green" };
+    return { t: "调整", tone: "blue" };
+  }
+  if (r.field === "access_grant") {
+    return { add: { t: "授予", tone: "green" }, update: { t: "调整", tone: "blue" }, remove: { t: "收回", tone: "red" } }[r.action] ?? null;
+  }
+  if (r.field === "attendees") {
+    return { add: { t: "加入", tone: "green" }, restore: { t: "重新加入", tone: "green" }, remove: { t: "移出", tone: "red" } }[r.action] ?? null;
+  }
+  if (r.action === "add") return { t: "新增", tone: "green" };
+  if (r.action === "remove") return { t: "删除", tone: "red" };
+  return null;
+}
+
+/** 行内的变更主体: 密级用 pill→pill, 人事类一行加减, 内容类直接并陈原/新两块(不再藏进 hover) */
+function RevisionBody({ r }) {
+  if (r.field === "visibility") {
+    const visPill = (v, fallback) => (
+      <span className="pill" style={v === "restricted" ? REV_TONE.red : v === "open" ? REV_TONE.blue : undefined}>
+        {VIS_SHORT[v] ?? fallback}
+      </span>
+    );
+    return (
+      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+        {visPill(r.oldValue, "（无）")}
+        <span className="muted">→</span>
+        {visPill(r.newValue, "（无）")}
+      </div>
+    );
+  }
+  if (r.field === "attendees" || r.field === "access_grant") {
+    const gone = r.action === "remove";
+    const who = String((gone ? r.oldValue : r.newValue) ?? "").trim();
+    return (
+      <div style={{ fontSize: 13, wordBreak: "break-word" }}>
+        <span style={{ color: gone ? "var(--red)" : "var(--green)", fontWeight: 600, marginRight: 6 }}>
+          {gone ? "−" : "+"}
+        </span>
+        {who || "（无）"}
+      </div>
+    );
+  }
+  const empty = (r.oldValue == null || r.oldValue === "") && (r.newValue == null || r.newValue === "");
+  if (empty) return <span className="muted" style={{ fontSize: 12 }}>无内容变更</span>;
+  return (
+    <div style={{ display: "grid", gap: 8 }}>
+      <RevisionValue field={r.field} label="原内容" tone="old" value={r.oldValue} />
+      <RevisionValue field={r.field} label="新内容" tone="new" value={r.newValue} />
+    </div>
+  );
+}
+
+/** 时间线上的一条: 头像即节点(白色描边盖住竖线), 头部是人/时/字段/动作, 主体行内直出变更 */
+function RevisionItem({ r }) {
+  const who = r.actor || "未知操作者";
+  const when = fmtYMDHM(r.createdAt);
+  const act = revisionAction(r);
+  // 附件行本身只增删了文件, 行文案直接把文件名说清; 内容字段才是"从什么改成什么"
+  const summary = r.field === "attachment"
+    ? (r.action === "remove" ? `删除附件「${r.oldValue ?? "?"}」` : `上传附件「${r.newValue ?? "?"}」`)
+    : null;
+  return (
+    <div className="rev-it">
+      <span className="rev-ava"><Avatar name={who} size={24} title={who} /></span>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minHeight: 24 }}>
+        <span style={{ fontWeight: 600, fontSize: 13 }}>{who}</span>
+        <span className="muted" style={{ fontSize: 11.5 }}>{when}</span>
+        <span className="pill">{REV_FIELD_LABEL[r.field] ?? r.field}</span>
+        {act ? <span className="pill" style={REV_TONE[act.tone]}>{act.t}</span> : null}
+      </div>
+      <div style={{ marginTop: 8 }}>
+        {summary ?? <RevisionBody r={r} />}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * 「修改记录」页签 —— 背景/正文/关键词/附件/密级/出席/授权的留痕, 按三个子页签分组。
+ * 数据在挂载时才拉(antd Tabs 未点过的页签不渲染); 挂载后靠 tick 信号重取 —— 详情页
+ * 任何会产生留痕的写操作保存成功都会让它 +1, 已打开的列表随即拿到新记录。
+ * 展示与正文同权(页面级 masked/denied 已挡), 组件内不再判权。
+ */
+function RevisionsTab({ code, tick }) {
+  const res = useResource(() => getMinuteRevisions(code), [code, tick]);
+  const items = Array.isArray(res.data?.revisions) ? res.data.revisions : [];
+  const [grp, setGrp] = useState("content");
+  if (res.loading && !items.length) return <Loading text="读取修改记录…" />;
+  if (res.error) return <Failed error={res.error} onRetry={res.reload} text="修改记录加载失败" />;
+  const group = REV_GROUPS.find((g) => g.k === grp) ?? REV_GROUPS[0];
+  const countOf = (g) => items.filter(
+    (r) => g.fields.includes(r.field)
+      || (g.k === "content" && !REV_GROUPS.some((x) => x.fields.includes(r.field))),
+  ).length;
+  const rows = items.filter(
+    (r) => group.fields.includes(r.field)
+      || (group.k === "content" && !REV_GROUPS.some((x) => x.fields.includes(r.field))),
+  );
+  return (
+    <div>
+      <div style={{ marginBottom: 16 }}>
+        <Segmented
+          value={group.k}
+          onChange={setGrp}
+          options={REV_GROUPS.map((g) => ({ value: g.k, label: `${g.n} ${countOf(g)}` }))}
+        />
+      </div>
+      {rows.length ? (
+        <div className="rev-tl">
+          {rows.map((r, i) => <RevisionItem key={r.id ?? `${r.createdAt}-${i}`} r={r} />)}
+        </div>
+      ) : (
+        <div className="empty">{group.empty}</div>
+      )}
+    </div>
+  );
+}
+
 /**
  * 「提问」页签 —— 就着**这一场**当场提问、流式看答案。
  *
@@ -2191,7 +2387,7 @@ export default function MinuteDetailPage() {
   const { code: codeParam } = useParams();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { companyOf, categoryOf, companies, categories, identity } = useMinutes();
+  const { companyOf, categoryOf, companies, categories, identity, isAdmin } = useMinutes();
 
   const res = useResource(async () => {
     try {
@@ -2242,6 +2438,14 @@ export default function MinuteDetailPage() {
   const [regen, setRegen] = useState({ busy: false, tries: 0, exhausted: false });
   const [playT, setPlayT] = useState(null);  // 播放器当前秒(只在转写页签可见时上报)
   const [seek, setSeek] = useState(null);    // { sec, nonce }
+  // 「修改记录」页签的刷新信号: 页签容器"切走只藏不卸", RevisionsTab 只靠 [code] 依赖的话,
+  // 看过一眼之后就再也不取新数据。凡是会产生留痕的写操作(改背景/正文/关键词、重出纪要、
+  // 传删附件)成功后都经 reloadDetail +1, 已挂载的页签据此重取。
+  const [revTick, setRevTick] = useState(0);
+  const reloadDetail = useCallback(() => {
+    setRevTick((t) => t + 1);
+    res.reload();
+  }, [res.reload]);
   // 最后一次听到的播放位置。切走转写页签时 playT 会清成 null 少一半重渲染(每 ~250ms 一次
   // setState 会重绘两三百行转写), 但位置本身得留着 —— 在别的页签里按下播放时靠它补回,
   // 切回转写那一屏高亮才是立刻在的, 不用等下一次 timeupdate。
@@ -2391,7 +2595,7 @@ export default function MinuteDetailPage() {
       }
       await updateMinute(editableKey, { content: html });
       toast.success("已保存修订");
-      res.reload();
+      reloadDetail();
       return true;
     } catch (e) {
       handleWriteError(e, "保存失败");
@@ -2407,7 +2611,7 @@ export default function MinuteDetailPage() {
     try {
       await updateMinute(editableKey, { keywords: list });
       toast.success("关键词已更新");
-      res.reload();
+      reloadDetail();
       return true;
     } catch (e) {
       handleWriteError(e, "关键词保存失败");
@@ -2423,7 +2627,7 @@ export default function MinuteDetailPage() {
     try {
       await updateMinute(editableKey, { background: text.trim() || null });
       toast.success("会议背景已更新");
-      res.reload();
+      reloadDetail();
       return true;
     } catch (e) {
       handleWriteError(e, "背景保存失败");
@@ -2447,7 +2651,7 @@ export default function MinuteDetailPage() {
       toast.success("已保存修订");
       setEditing(false);
       setDraft(null);
-      res.reload();
+      reloadDetail();
     } catch (e) {
       handleWriteError(e, "保存失败");
     } finally {
@@ -2456,12 +2660,15 @@ export default function MinuteDetailPage() {
   };
 
   /**
-   * 涉密开关(原型 toggleRestricted, 只有主持人那一支渲染)。
-   * "是不是主持人"这里只决定按钮显不显示, 真正的裁决在 token-service 的
-   * editPermissionOf + PUT 白名单里 —— 与本页其它写入口同一套口径, 不自建第二套。
+   * 涉密开关(原型 toggleRestricted, 主持人或管理员那一支渲染, 见 canManageVis)。
+   * 显不显示只管入口, 真正的裁决在 token-service 的 editPermissionOf + PUT 白名单里
+   * —— 与本页其它写入口同一套口径, 不自建第二套。
    */
   const restricted = m?.visibility === "restricted";
   const isHost = !!identity && !!m?.hostName && m.hostName === identity;
+  // 密级管理的准入与后端 editPermissionOf 同口径: 主持人 ∨ 管理员。只写 isHost 会出现
+  // "管理员看别人的会时按钮消失、但接口其实允许他改"的前后端口径错位。
+  const canManageVis = isHost || isAdmin;
   const toggleRestricted = async () => {
     setVisBusy(true);
     try {
@@ -2486,7 +2693,7 @@ export default function MinuteDetailPage() {
         const d = await getMinute(key);
         const g = d?.minute?.genStatus;
         if (g && g !== "running" && g !== "pending") {
-          if (aliveRef.current) res.reload();
+          if (aliveRef.current) reloadDetail();
           return true;
         }
       } catch {
@@ -2495,7 +2702,7 @@ export default function MinuteDetailPage() {
     }
     if (aliveRef.current) {
       setRegen((s) => ({ ...s, exhausted: true }));
-      res.reload();
+      reloadDetail();
     }
     return false;
   };
@@ -2512,10 +2719,10 @@ export default function MinuteDetailPage() {
         await waitGen(editableKey);
       } else if (r?.ok && r.applied === false) {
         toast.warn("生成完成，但这篇是人工稿：后端按保护规则没有覆盖正文");
-        res.reload();
+        reloadDetail();
       } else {
         toast.success("正文已按当前转写重出");
-        res.reload();
+        reloadDetail();
       }
     } catch (e) {
       handleWriteError(e, "重新生成失败");
@@ -2640,7 +2847,7 @@ export default function MinuteDetailPage() {
         code={m.code}
         minuteExists={m.minuteExists}
         attachments={m.attachments}
-        onChanged={res.reload}
+        onChanged={reloadDetail}
         conflict={conflict}
         onSaveContent={saveContent}
         onSaveKeywords={saveKeywords}
@@ -2696,6 +2903,7 @@ export default function MinuteDetailPage() {
         me={identity}
       />
     ),
+    revisions: <RevisionsTab code={m.code} tick={revTick} />,
   };
 
   /** 页签条与内容区都交给 antd Tabs; activeKey/onChange 仍只认 URL 里的 ?tab=(见 useTabs) */
@@ -2739,7 +2947,7 @@ export default function MinuteDetailPage() {
         onBack={backToLibrary}
       >
         {masked ? null : (
-          isHost ? (
+          canManageVis ? (
             <Button size="small" onClick={toggleRestricted} disabled={visBusy}>
               <Icon name="lock" />{restricted ? "取消涉密" : "设为涉密"}
             </Button>
@@ -2815,7 +3023,16 @@ export default function MinuteDetailPage() {
             <div className="card card-flex">
               {/* 页签条与内容区都交给 antd Tabs: 未访问过不挂载, 访问过的切走只藏不卸 ——
                   播放器在页签外面, 转写列表卸掉再装回来要重取一次全量、高亮位置也会丢。 */}
-              <Tabs activeKey={tab} onChange={goTab} items={tabItems} />
+              <Tabs
+                activeKey={tab}
+                onChange={(k) => {
+                  // 修改记录是审计信息, 每次点进来都要"现在还成立吗"的新鲜度: 切进来时
+                  // bump revTick 让已挂载的 RevisionsTab 重取(页签只藏不卸, 靠它自己不会刷新)。
+                  if (k === "revisions") setRevTick((t) => t + 1);
+                  goTab(k);
+                }}
+                items={tabItems}
+              />
             </div>
 
             <SideCards
@@ -2862,7 +3079,9 @@ export default function MinuteDetailPage() {
         title={m?.title}
         attendees={m?.attendees ?? []}
         excluded={m?.excludedAttendees ?? []}
-        onSaved={() => res.reload()}
+        // reloadDetail = res.reload() + revTick+1: 名单变了要整页刷新, 修改记录页签
+        // 也得跟着重取 —— 只 res.reload() 的话留痕列表停在旧数据(留痕是独立 useResource)。
+        onSaved={() => reloadDetail()}
       />
     </div>
   );
