@@ -723,7 +723,7 @@ ORDER BY r.StartedAt DESC OFFSET @off ROWS FETCH NEXT @size ROWS ONLY;
 -- 3) 当页各行名下的录音(点开抽屉即可用, 历史页无需再拉全量录音)
 --    RecOperator: 触发录音的那个人(本场录音全员可见, 该列只作展示与审计)
 SELECT p.RowKey, r.Id, r.RoomName, r.MeetingId, r.Status, r.FilePath, r.FileSize,
-       r.DurationMs, r.Title, r.Error, r.Operator AS RecOperator,
+       r.DurationMs, r.Title, r.Error, r.Operator AS RecOperator, r.SkewMs, r.SkewRatePpm,
        r.StartedAt AS RecStartedAt, r.EndedAt AS RecEndedAt
 FROM (SELECT * FROM @rows ORDER BY StartedAt DESC OFFSET @off ROWS FETCH NEXT @size ROWS ONLY) p
 JOIN dbo.${pfx}Recording r ON ${buildBelongsSql(pfx)}
@@ -1347,7 +1347,19 @@ export class SqlServerTranscriptStore {
         WHERE RoomName = @room ORDER BY StartedAt DESC, Id DESC;`);
     if (!r.recordset.length) return this._insertMeeting(pool, room);
     const m = r.recordset[0];
-    if (!forceNew) return Number(m.Id);
+    if (!forceNew) {
+      // 会中场次已 ended 却仍有转写写入 = "会议还在进行"的直接证据(典型: gateway 重启,
+      // 启动对账把 active 收成 ended(EndedAt=最后一条转写时刻), 客户端自动重连后续写)。
+      // 不复活的话 EndedAt/Status 冻结在重启那刻, 页面"起止"与"时长"互相矛盾
+      // (实测: 起止 6 分钟 vs 时长 51 分钟)。与 _meetingForJoin 的复活语义对齐。
+      if (m.Status !== "active") {
+        await pool
+          .request()
+          .input("id", sql.BigInt, Number(m.Id))
+          .query(`UPDATE dbo.${this._tbl('Meeting')} SET Status = N'active', EndedAt = NULL WHERE Id = @id;`);
+      }
+      return Number(m.Id);
+    }
     const live = await pool
       .request()
       .input("room", sql.NVarChar, room)
@@ -1978,6 +1990,10 @@ export class SqlServerTranscriptStore {
           durationMs: r.DurationMs != null ? Number(r.DurationMs) : null,
           title: r.Title,
           error: r.Error,
+          // 逐场音文校准(egress-ctl finalize 时互相关实测, 见 skewCalibrate.js);
+          // 前端 recWindowMs/buildPlaybackAxis 按它平移录音窗口, 缺列/NULL 回落未校准
+          skewMs: r.SkewMs != null ? Number(r.SkewMs) : null,
+          skewRatePpm: r.SkewRatePpm != null ? Number(r.SkewRatePpm) : null,
           // 录制发起人: 历史页据此只显示本人发起的录音(旧数据 NULL 时保留展示)
           operator: r.RecOperator ?? null,
           startedAt: r.RecStartedAt,
@@ -3709,7 +3725,7 @@ export class SqlServerTranscriptStore {
           -- 录音归属条件与 minuteDerivedCols 里的 audioSec **完全一致**(精确 MeetingId,
           -- 或早期 MeetingId 为 NULL 时按同房间 + 场次时间窗 ±60s 反推):
           -- 两处口径不同的话就会出现"时长显示 1 小时, 点开却一个文件都没有"。
-          SELECT Id, RoomName, Status, FilePath, FileSize, DurationMs, Operator, StartedAt, EndedAt
+          SELECT Id, RoomName, Status, FilePath, FileSize, DurationMs, Operator, SkewMs, SkewRatePpm, StartedAt, EndedAt
             FROM dbo.${this._tbl('Recording')}
             WHERE Status = N'completed'
               AND (MeetingId = @mid
@@ -3814,6 +3830,9 @@ export class SqlServerTranscriptStore {
           filePath: masked ? null : r.FilePath ?? null,
           fileSize: r.FileSize != null ? Number(r.FileSize) : null,
           durationMs: r.DurationMs != null ? Number(r.DurationMs) : null,
+          // 逐场音文校准, 与列表接口同字段(见 buildListHistorySql 的 SkewMs/SkewRatePpm)
+          skewMs: r.SkewMs != null ? Number(r.SkewMs) : null,
+          skewRatePpm: r.SkewRatePpm != null ? Number(r.SkewRatePpm) : null,
           operator: r.Operator ?? null,
           startedAt: r.StartedAt,
           endedAt: r.EndedAt ?? null,
