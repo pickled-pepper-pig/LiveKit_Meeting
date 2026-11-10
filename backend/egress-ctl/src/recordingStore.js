@@ -57,7 +57,14 @@ function buildDDL(pfx) {
   //   旧数据该列为 NULL, 历史页/面板标注时回退"未知录制人"。
   `IF COL_LENGTH(N'dbo.${pfx}Recording', N'Operator') IS NULL
      ALTER TABLE dbo.${pfx}Recording ADD Operator NVARCHAR(128) NULL;`,
- ];
+  // 幂等迁移: 逐场音文校准(见 src/skewCalibrate.js 头注释)。语义: 转写标注 wallMs 的
+  // 那句话实际落在文件第 f = ((wallMs-StartedAt)/1000 + SkewMs/1000)/(1-SkewRatePpm/1e6) 秒。
+  // SkewMs=起点偏移, SkewRatePpm=线性漂移率(0=纯常量)。NULL = 未校准(前端回落现状)。
+  `IF COL_LENGTH(N'dbo.${pfx}Recording', N'SkewMs') IS NULL
+     ALTER TABLE dbo.${pfx}Recording ADD SkewMs INT NULL;`,
+  `IF COL_LENGTH(N'dbo.${pfx}Recording', N'SkewRatePpm') IS NULL
+     ALTER TABLE dbo.${pfx}Recording ADD SkewRatePpm INT NULL;`,
+];
 }
 
 
@@ -148,6 +155,8 @@ export class RecordingStore {
       error: row.Error,
       // 录制发起人(token-service 验签 join token 后的 identity; 旧数据 NULL)
       operator: row.Operator ?? null,
+      skewMs: row.SkewMs != null ? Number(row.SkewMs) : null,
+      skewRatePpm: row.SkewRatePpm != null ? Number(row.SkewRatePpm) : null,
       startedAt: row.StartedAt,
       endedAt: row.EndedAt,
       updatedAt: row.UpdatedAt ?? null,
@@ -243,6 +252,35 @@ export class RecordingStore {
         OUTPUT deleted.Id
         WHERE Id = @id AND Status NOT IN (N'completed', N'failed', N'aborted');`);
     return r.recordset.length > 0;
+  }
+
+  /**
+   * 写入逐场音文校准值(语义见 skewCalibrate.js 头注释)。
+   * skewMs/skewRatePpm 为 null 表示清掉校准。
+   */
+  async setSkew(id, skewMs, skewRatePpm = null) {
+    const pool = await this._getPool();
+    await pool
+      .request()
+      .input("id", sql.BigInt, Number(id))
+      .input("skewMs", sql.Int, skewMs != null && Number.isFinite(skewMs) ? Math.round(skewMs) : null)
+      .input("skewRatePpm", sql.Int, skewRatePpm != null && Number.isFinite(skewRatePpm) ? Math.round(skewRatePpm) : null)
+      .query(`UPDATE dbo.${this._tbl('Recording')} SET SkewMs = @skewMs, SkewRatePpm = @skewRatePpm WHERE Id = @id;`);
+  }
+
+  /**
+   * 某场会议的全部转写窗(墙钟毫秒, 逐场音文校准的输入)。
+   * 与 Recording 同库不同前缀属同一套 Meet_*, 语音转写本来就只有本库这一份。
+   */
+  async transcriptWindows(meetingId) {
+    const pool = await this._getPool();
+    const r = await pool
+      .request()
+      .input("meetingId", sql.BigInt, Number(meetingId))
+      .query(`SELECT StartMs, EndMs FROM dbo.${this._tbl('TranscriptSegment')} WHERE MeetingId = @meetingId;`);
+    return r.recordset
+      .map((row) => ({ startMs: Number(row.StartMs), endMs: Number(row.EndMs) }))
+      .filter((w) => Number.isFinite(w.startMs) && Number.isFinite(w.endMs) && w.endMs > w.startMs);
   }
 
   /**

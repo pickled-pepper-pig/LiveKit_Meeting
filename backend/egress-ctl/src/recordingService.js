@@ -25,6 +25,7 @@ import {
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { neutralizeXingTag } from "./xingNeutralize.js";
+import { calibrateSkew, MIN_SEGMENTS as MIN_CALIBRATION_SEGMENTS } from "./skewCalibrate.js";
 import sql from "mssql";
 
 const EGRESS_STATUS = {
@@ -489,13 +490,46 @@ export class RecordingService {
     this._expectedKey.delete(info.egressId);
     this.log(`[recording] ENDED #${rec.id} room=${rec.roomName} status=${status} key=${key} size=${fileSize} dur=${durationMs ? Math.round(durationMs / 1000) + "s" : "?"}`);
     // 修 seek 索引(见 xingNeutralize.js 头注释): egress 写出的 MP3 自带一张坏 Xing TOC,
-    // 浏览器 seek 时信它就跳错位置 —— 转写联动"一拖就对不上"的元凶。收尾即异步修,
-    // 不阻塞 finalize, 失败只留日志(下文中性化幂等, 重跑无害)。
+    // 浏览器 seek 时信它就跳错位置 —— 转写联动"一拖就对不上"的元凶。收尾即就地重建正确
+    // TOC(不重编码), 不阻塞 finalize, 失败只留日志(修复幂等, 重跑无害)。
+    // 修完接着做逐场音文校准(顺读同一对象, 也给校准保证读到的是确定性字节)。
     if (status === "completed" && key && key.endsWith(".mp3")) {
       neutralizeXingTag({ s3: this.s3, bucket: this.s3cfg.bucket, key, log: this.log })
-        .catch((e) => this.log(`[recording] xing-neutralize failed key=${key}: ${e.message}`));
+        .catch((e) => this.log(`[recording] xing-repair failed key=${key}: ${e.message}`))
+        .finally(() => {
+          this.calibrateSkew(rec, key).catch((e) =>
+            this.log(`[recording] skew-calibrate failed key=${key}: ${e.message}`));
+        });
     }
     return status;
+  }
+
+  /**
+   * 逐场音文校准: 解码录音算 10Hz 能量包络, 与本场转写窗互相关, 求出残余的恒定
+   * 偏差(SkewMs)落库。前端 recWindowMs 消费后, 播放轴/高亮/seek 全链路自动跟上。
+   * 失败与"不可信"都不写库 —— 校准是锦上添花, 绝不能比不校准更差。
+   */
+  async calibrateSkew(rec, key) {
+    if (!rec?.meetingId || !rec?.id) return;
+    const windows = await this.store.transcriptWindows(rec.meetingId);
+    if (windows.length < MIN_CALIBRATION_SEGMENTS) {
+      this.log(`[recording] skew-calibrate skip #${rec.id}: 转写窗不足(${windows.length})`);
+      return;
+    }
+    const obj = await this.s3.send(new GetObjectCommand({ Bucket: this.s3cfg.bucket, Key: key }));
+    const buf = Buffer.from(await obj.Body.transformToByteArray());
+    const r = await calibrateSkew({
+      mp3Buffer: buf,
+      windows,
+      recStartMs: new Date(rec.startedAt).getTime(),
+      log: this.log,
+    });
+    if (r.skewMs == null) {
+      this.log(`[recording] skew-calibrate #${rec.id} 不可信不落库: ${r.reason}`);
+      return;
+    }
+    await this.store.setSkew(rec.id, r.skewMs, r.skewRatePpm ?? 0);
+    this.log(`[recording] skew-calibrate #${rec.id} room=${rec.roomName} skewMs=${r.skewMs} ratePpm=${r.skewRatePpm ?? 0} corr=${r.corr.toFixed(3)}`);
   }
 
   /** webhook egress_started / egress_ended 处理 */
