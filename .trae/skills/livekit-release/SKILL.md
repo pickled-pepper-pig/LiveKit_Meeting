@@ -159,7 +159,9 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 
 | v2.27.2 | PATCH | 播放联动消费逐场校准 SkewMs：`recWindowMs`/`buildPlaybackAxis` 把录音窗口起点统一平移 `-skewMs`（后端链路 v2.27.1 已带字段，前端单点改动全链路跟上）；未校准回落原行为。存量 4 场校准落库（+800/+300/-2600/-1000ms，各场不同），客诉场 +800ms 与 python 包络取证 +0.9s 互证 | ✓（`fix`；纯前端走 docker cp 热更新（回滚位 `:rollback-20261109e`），热换文件后 `unhealthy` 一闪自愈——skill 已有此条警告，再次证实；bundle `index-CEgHzWs-.js`=2.27.2，`skewMs` 属性访问可作 minify 后的验证指纹） |
 
-> **最新已发布 = v2.27.2（2026-11-09）**，下次从它往后推。
+| v2.27.3 | PATCH | 音文对齐终局三件套：① `xingNeutralize` 终版修法——8-bit TOC 对长文件天生 ±9s 起步（78min 每刻度≈18.4s），CBR 改写 LAME 标准 `Info`+flags=0x3（无 TOC）形态让浏览器退回线性估算+帧头重同步（精确到一帧），VBR 才按帧走查重建 TOC；② skew 校准升级仿射（`skewMs`+`skewRatePpm`，实测 78min 从 0ms 漂到 +2.4s 的速率差），前端 `recWindowMs`/`wallToFileSec` 消费；③ gateway 重启后转写续写复活已 ended 场次（`_meetingForAppend` 补 Status/EndedAt 复位，修「起止 6 分钟 vs 时长 50分54秒」的冻结矛盾）+ 纪要页首句高亮改句子区间求交 | ✓（三条 `fix`；gateway+egress-ctl+plain-frontend 三镜像链（回滚位 `:rollback-20261110`），本机 NODE_BASE 的 docker.1ms.run 缓存仍是 arm64，照例 `NODE_BASE=node:22-alpine` 覆盖；bundle 含 2.27.3、两容器源码指纹均命中。**发版实证泛化**：.86 存量 42 个 mp3 用终版修法全部重跑，100% 判 CBR、0 error 0 no-tag——修法与具体文件无关的承诺有了数据。会中部署实证了 ③：重启冻结 EndedAt 后，等下一条转写落库即自动复活 | 
+
+> **最新已发布 = v2.27.3（2026-11-10）**，下次从它往后推。
 >
 > ⚠ **v2.24.0 是纯前端发版，`.86` 上没有走"rsync dist + up -d"** —— plain-frontend 镜像里
 > `dist` 是 `COPY --from=web-build` 烧进去的，compose **没有给它挂任何 volume**（`docker inspect -f
