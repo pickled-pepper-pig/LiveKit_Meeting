@@ -163,7 +163,9 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 
 | v2.28.0 | MINOR | 修改记录留痕扩到密级/出席/授权（MinuteRevision 新增 visibility/attendees/access_grant 三类：密级存枚举原文、出席记加入/移出/重新加入且同名补资料不留痕、授权记授予/调整/收回含剔除联动撤权；操作人 token-service→gateway 透传为 Actor）；**deleteMeetings 级联清单补 MinuteRevision**（漏了删场必因 FK 回滚）；前端修改记录页签改版（Segmented 三组带计数 + timeline 头像节点 + 新旧值行内直出不再藏 hover）；涉密按钮口径对齐后端 editPermissionOf（主持人 ∨ 管理员）；切进页签/保存后强制重取 | ✓（`feat`，新用户可感能力无疑；gateway+token-service+plain-frontend 三镜像链（回滚位 `:rollback-20261110b`），NODE_BASE 照例覆盖 amd64；真库回归 test_minute_revision_trace 24/24；容器镜像 ID 与本机构建逐一对上、源码指纹（visibility 留痕 SQL / operator 透传）命中、bundle `index-Bd1vJpYY.js` 含 2.28.0。坑：.86 上 compose 服务名是 `gateway` 不是 `audio-gateway`，`config --services` 先认一眼） |
 
-> **最新已发布 = v2.28.0（2026-11-10）**，下次从它往后推。
+| v2.28.1 | PATCH | 多人会议回归网（`test_multiplayer_invite_flow` 25 用例真入会真库，钉住实发四类怪象：会中续场/超宽限劈场/跨场聊天隔离/主持人顶替）钉出真缺口：**召集人落库改 claimHost 收尾统一幂等投递**——顶替被拒（权威值修回 meta）与主人重连（meta 已定）两条路径原先不投 `/meeting/host`，开新轮后本轮 `Meeting.Host` 永远 NULL、历史页"召集人"空列；幂等由 gateway `WHERE Host IS NULL` 承担 | ✓（`fix`；仅 token-service 镜像链（回滚位 `:rollback-20261111`）+ 前端 docker cp 热更新显 2.28.1（bundle `index-HpnRvQ2z.js`）；容器源码指纹 `payload.claimHost && meta.host && newMeetingId` 命中；gateway 未动不用发——`/meeting/host` 端点早已存在，本修只是把调用点挪出首次 claim 分支） |
+
+> **最新已发布 = v2.28.1（2026-11-11）**，下次从它往后推。
 >
 > ⚠ **v2.24.0 是纯前端发版，`.86` 上没有走"rsync dist + up -d"** —— plain-frontend 镜像里
 > `dist` 是 `COPY --from=web-build` 烧进去的，compose **没有给它挂任何 volume**（`docker inspect -f
