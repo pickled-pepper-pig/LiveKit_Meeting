@@ -1972,19 +1972,23 @@ async function handleRequest(req, res) {
           meta.host = ledgerHost;
         } else {
           meta.host = claim;
-          // 召集人落库: meta.host 随房间销毁即消失, 历史会议页要永久展示"谁召开的"
-          // 只能在这里(裁决发生的现场)抄一份进 Meeting.Host。幂等在 gateway 侧
-          // (WHERE Host IS NULL), 重复 claimHost 覆盖不了第一次; 失败只记日志 ——
-          // 历史页少一列信息, 不能代价是入会链路多一个失败点。
-          if (newMeetingId != null) {
-            gwFetch(`${GATEWAY_HTTP}/meeting/host`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ meetingId: newMeetingId, host: meta.host }),
-              signal: AbortSignal.timeout(5000),
-            }).catch((e) => console.error(`[room-state] 召集人落库投递失败 room=${room}: ${e.message}`));
-          }
         }
+      }
+      // 召集人落库: meta.host 随房间销毁即消失, 历史会议页要永久展示"谁召开的"
+      // 只能抄一份进 Meeting.Host。放在 claimHost 请求收尾**统一**投递, 而不是只在
+      // "首次 claim 成功"分支里 —— 顶替被拒(权威值修回 meta)与主人重连(meta 已定)
+      // 这两条路径若不投, 开新轮后本轮行的 Host 会永远是 NULL, 历史页"召集人"空列
+      // (2026-11-11 多人回归 test_multiplayer_invite_flow D3b 钉住的缺口)。
+      // 幂等在 gateway 侧(WHERE Host IS NULL), 重复投递/重复 claimHost 都覆盖不了
+      // 第一次, 只填空行; 失败只记日志 —— 历史页少一列信息, 不能代价是入会链路
+      // 多一个失败点。
+      if (payload.claimHost && meta.host && newMeetingId != null) {
+        gwFetch(`${GATEWAY_HTTP}/meeting/host`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ meetingId: newMeetingId, host: meta.host }),
+          signal: AbortSignal.timeout(5000),
+        }).catch((e) => console.error(`[room-state] 召集人落库投递失败 room=${room}: ${e.message}`));
       }
       // 本轮会话起点: 仅在"新一轮会议"开始时写(房间新建 / 上一场已结束后重开)。
       // 注意不能每次入会都刷新 —— 中途入会者会把分界推到当前时间, 反而把本场
