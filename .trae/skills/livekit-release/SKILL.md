@@ -161,7 +161,9 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 
 | v2.27.3 | PATCH | 音文对齐终局三件套：① `xingNeutralize` 终版修法——8-bit TOC 对长文件天生 ±9s 起步（78min 每刻度≈18.4s），CBR 改写 LAME 标准 `Info`+flags=0x3（无 TOC）形态让浏览器退回线性估算+帧头重同步（精确到一帧），VBR 才按帧走查重建 TOC；② skew 校准升级仿射（`skewMs`+`skewRatePpm`，实测 78min 从 0ms 漂到 +2.4s 的速率差），前端 `recWindowMs`/`wallToFileSec` 消费；③ gateway 重启后转写续写复活已 ended 场次（`_meetingForAppend` 补 Status/EndedAt 复位，修「起止 6 分钟 vs 时长 50分54秒」的冻结矛盾）+ 纪要页首句高亮改句子区间求交 | ✓（三条 `fix`；gateway+egress-ctl+plain-frontend 三镜像链（回滚位 `:rollback-20261110`），本机 NODE_BASE 的 docker.1ms.run 缓存仍是 arm64，照例 `NODE_BASE=node:22-alpine` 覆盖；bundle 含 2.27.3、两容器源码指纹均命中。**发版实证泛化**：.86 存量 42 个 mp3 用终版修法全部重跑，100% 判 CBR、0 error 0 no-tag——修法与具体文件无关的承诺有了数据。会中部署实证了 ③：重启冻结 EndedAt 后，等下一条转写落库即自动复活 | 
 
-> **最新已发布 = v2.27.3（2026-11-10）**，下次从它往后推。
+| v2.28.0 | MINOR | 修改记录留痕扩到密级/出席/授权（MinuteRevision 新增 visibility/attendees/access_grant 三类：密级存枚举原文、出席记加入/移出/重新加入且同名补资料不留痕、授权记授予/调整/收回含剔除联动撤权；操作人 token-service→gateway 透传为 Actor）；**deleteMeetings 级联清单补 MinuteRevision**（漏了删场必因 FK 回滚）；前端修改记录页签改版（Segmented 三组带计数 + timeline 头像节点 + 新旧值行内直出不再藏 hover）；涉密按钮口径对齐后端 editPermissionOf（主持人 ∨ 管理员）；切进页签/保存后强制重取 | ✓（`feat`，新用户可感能力无疑；gateway+token-service+plain-frontend 三镜像链（回滚位 `:rollback-20261110b`），NODE_BASE 照例覆盖 amd64；真库回归 test_minute_revision_trace 24/24；容器镜像 ID 与本机构建逐一对上、源码指纹（visibility 留痕 SQL / operator 透传）命中、bundle `index-Bd1vJpYY.js` 含 2.28.0。坑：.86 上 compose 服务名是 `gateway` 不是 `audio-gateway`，`config --services` 先认一眼） |
+
+> **最新已发布 = v2.28.0（2026-11-10）**，下次从它往后推。
 >
 > ⚠ **v2.24.0 是纯前端发版，`.86` 上没有走"rsync dist + up -d"** —— plain-frontend 镜像里
 > `dist` 是 `COPY --from=web-build` 烧进去的，compose **没有给它挂任何 volume**（`docker inspect -f
