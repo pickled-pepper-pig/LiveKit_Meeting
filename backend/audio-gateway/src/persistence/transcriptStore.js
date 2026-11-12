@@ -290,6 +290,11 @@ class MemoryTranscriptStore {
     return meeting.id;
   }
 
+  /** 出席台账幂等 upsert(与 SqlServerStore 同构): 进会即出席, 见其方法注释 */
+  async upsertParticipant(meetingId, participant, displayName) {
+    this._upsertParticipant(meetingId, participant, displayName);
+  }
+
   /**
    * 新一轮会议的开轮/续场裁决(供 gateway POST /meeting/new-round 调用)。
    *

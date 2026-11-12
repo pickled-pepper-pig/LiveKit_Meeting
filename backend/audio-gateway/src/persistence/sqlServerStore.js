@@ -1740,6 +1740,21 @@ export class SqlServerTranscriptStore {
   }
 
   /**
+   * 出席台账幂等 upsert(供 gateway /meeting/participant-upsert 转调)。
+   *
+   * 出席口径 = "进了会的人", 不是"开了转写的人": 链路A REGISTER 只在麦克风上行时
+   * 发出, 闭麦/不开转写的人在台账里整行缺失(2026-11-11 实发: 5 人入会只记 3 人)。
+   * token-service 在 room-state 的 isJoin(带 seed/claimHost, 每个客户端入会必经且已
+   * 验签)上转调本方法, 按场次直接落行。幂等由 UNIQUE(MeetingId, Participant) +
+   * _ensureParticipant 的 ISNULL 更新承担: 重入只清 LeftAt、DisplayName 只补不降。
+   */
+  async upsertParticipant(meetingId, participant, displayName) {
+    await this._run(async (pool) => {
+      await this._ensureParticipant(pool, meetingId, participant, displayName ?? null);
+    });
+  }
+
+  /**
    * 会议结束(房间内无活跃链路A 连接时); 只结束该房间的场次。
    *
    * EndedAt 与 StartedAt 成对相减就是前端侧栏那个"会议时长", 也是播放轴总长的候选

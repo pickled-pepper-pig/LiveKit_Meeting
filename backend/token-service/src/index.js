@@ -1926,6 +1926,18 @@ async function handleRequest(req, res) {
             if (j.roomHost && typeof j.roomHost.host === "string" && j.roomHost.host) {
               roomHost = { host: String(j.roomHost.host).slice(0, 128) };
             }
+            // 出席台账: 进会即出席(2026-11-11 实发 5 人入会只记 3 人 —— 台账原本只记
+            // 发链路A REGISTER 的"开了转写的人", 闭麦/不开转写的人整行缺失)。isJoin
+            // 是每个客户端入会必经点且身份已验签, 在这里把人补进台账。
+            // fire-and-forget: 台账缺失有 REGISTER/转写兜底, 不该拖住入会响应。
+            if (newMeetingId != null) {
+              gwFetch(`${GATEWAY_HTTP}/meeting/participant-upsert`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ meetingId: newMeetingId, participant: auth.identity, displayName: auth.identity }),
+                signal: AbortSignal.timeout(5000),
+              }).catch((e) => console.error(`[room-state] 出席台账投递失败 room=${room}: ${e.message}`));
+            }
           } else {
             console.error(`[room-state] 开轮探询失败 room=${room}: HTTP ${r.status} ${JSON.stringify(j).slice(0, 120)}`);
           }
@@ -5062,8 +5074,18 @@ function sanitizeMinuteHtml(raw) {
       continue;
     }
     const selfClosed = /\/\s*$/.test(m[2] ?? "");
+    if (name === "p" || name === "h4" || name === "ul" || name === "li") {
+      // 块级开标签先把还开着的 p/h4 就地闭合(规则与浏览器 HTML 解析一致)。只认同标签
+      // 隐式闭合不够: 编辑器 docHtml 的 div→p 会产出 <p><h4>…<ul>… 的形状, ul 不闭合
+      // 开着的 h4 就被吞进标题里(2026-11-11 实发: 保存后整篇变成 <h4><ul>, 页面小节
+      // 样式全丢)。嵌套列表(li 里再开 ul)合法, 不受影响 —— 这里只闭合 p/h4。
+      while (stack[stack.length - 1] === "p" || stack[stack.length - 1] === "h4") {
+        closeTop(stack[stack.length - 1]);
+      }
+    }
     if (name === "p" || name === "h4") {
-      if (stack[stack.length - 1] === name) closeTop(name); // 隐式闭合
+      // 同标签相邻(<p><p>)沿用旧的隐式闭合语义 —— while 已覆盖, 保留分支只为可读
+      if (stack[stack.length - 1] === name) closeTop(name);
     } else if (name === "li") {
       if (stack[stack.length - 1] === "li") closeTop("li");
       // 裸 <li>(模型偶尔漏掉 <ul>): 补一个 ul 包起来, 比丢弃结构更好读

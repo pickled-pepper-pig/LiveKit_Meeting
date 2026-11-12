@@ -1261,6 +1261,32 @@ const httpServer = createServer(async (req, res) => {
     return json(200, { ok: true, written });
   }
 
+  // ---- 出席台账幂等 upsert(供 token-service 在 room-state 入会时转调) ----
+  // 出席口径 = "进了会的人", 不是"开了转写的人": 链路A REGISTER 只在麦克风上行时发出,
+  // 闭麦/不开转写的人在台账里整行缺失(2026-11-11 实发: 5 人入会只记 3 人)。room-state
+  // 的 isJoin(带 seed/claimHost)是每个客户端入会必经点且已验签, token-service 在那里
+  // 拿到场次 id 后转调本端点补齐台账。幂等由 UNIQUE(MeetingId, Participant) 承担。
+  //   POST /meeting/participant-upsert  body { meetingId, participant, displayName? }
+  if (url.pathname === "/meeting/participant-upsert" && req.method === "POST") {
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (e) {
+      return json(e.statusCode ?? 400, { error: e.message });
+    }
+    const meetingId = Number(body?.meetingId);
+    const participant = String(body?.participant ?? "").trim().slice(0, 128);
+    if (!Number.isFinite(meetingId) || meetingId <= 0 || !participant) {
+      return json(400, { error: "meetingId and participant are required" });
+    }
+    if (typeof transcriptStore.upsertParticipant !== "function") {
+      return json(503, { ok: false, error: "store unavailable" });
+    }
+    const displayName = String(body?.displayName ?? "").trim().slice(0, 128) || participant;
+    await transcriptStore.upsertParticipant(meetingId, participant, displayName);
+    return json(200, { ok: true });
+  }
+
   // ---- 历史页/管理库删除会议场次 ----
   // 由 token-service 转发(认身份与审计在那边)。本端点只做持久层的级联删除:
   //   body { meetingIds: number[], actor: string, actorEmployeeId?: string }
