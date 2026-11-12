@@ -165,7 +165,22 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 
 | v2.28.1 | PATCH | 多人会议回归网（`test_multiplayer_invite_flow` 25 用例真入会真库，钉住实发四类怪象：会中续场/超宽限劈场/跨场聊天隔离/主持人顶替）钉出真缺口：**召集人落库改 claimHost 收尾统一幂等投递**——顶替被拒（权威值修回 meta）与主人重连（meta 已定）两条路径原先不投 `/meeting/host`，开新轮后本轮 `Meeting.Host` 永远 NULL、历史页"召集人"空列；幂等由 gateway `WHERE Host IS NULL` 承担 | ✓（`fix`；仅 token-service 镜像链（回滚位 `:rollback-20261111`）+ 前端 docker cp 热更新显 2.28.1（bundle `index-HpnRvQ2z.js`）；容器源码指纹 `payload.claimHost && meta.host && newMeetingId` 命中；gateway 未动不用发——`/meeting/host` 端点早已存在，本修只是把调用点挪出首次 claim 分支） |
 
-> **最新已发布 = v2.28.1（2026-11-11）**，下次从它往后推。
+| v2.29.0 | MINOR | **进了会的人一律计入出席**：出席此前只由链路A（浏览器麦直传）决定，而链路A 只在「转写开着且麦克风未静音」时才连，闭麦入会者整行不进 `MeetingParticipant`、散会 merge 出的门单跟着少人（实发 5 人显 3 人）——改以 room-state 的 `isJoin` 为入会事件源（每客户端必经、身份已验签），命中后幂等补一行台账（新内部端点 `POST /meeting/participant-upsert`，`ISNULL` 只补不降、重入清 `LeftAt`）并补 `DisplayName`；**详情页改整页滚**（页签吸顶 + 正文卡内滚 + 工具条吸顶/输入框钉底）；AI 回答一键复制；正文清洗器补块级隐式闭合 + `.doc h4` 小节蓝条（治「保存后小节样式丢失」） | ✓（`feat`×2 + `fix`×2；gateway+token-service+plain-frontend 三镜像链（回滚位 `:rollback-20261112`），`NODE_BASE=node:22-alpine` 覆盖 amd64。现网 bundle `index-DznV1QmK.js` 含 2.29.0、CSS `index-Bj-B2AdO.css` **与本地 dist 同 hash**、容器源码指纹 `participant-upsert`/`closeTop` 命中、新端点不带令牌返 **401**（旧镜像是 404）即路由已上；egress-ctl 只被 health 等待未重建（`Up 2 days`）；三容器近 1 分钟零 error）
+
+> ⚠ **详情页这套布局的坑记下来，别再往回改**：「限高」与「吸顶」是两件事，必须两条途径并存。
+> 只靠 `.pin`（滚到吸顶线才定高）会在**大视口 + 短内容**下彻底失效——整页压根滚不动，卡片按内容高
+> 缩在半路（实发：952px 视口 / 283px 空提问屏 / 输入框停在屏幕中间，而 683px 视口一切正常，
+> 于是"我这边是好的"来回绕了三圈）。修法是 JS 另量「卡片未滚动时距视口顶的距离」写成
+> `--detail-fill-h` 做 `min-height` 兜底（该值不随 scrollTop 变，故不会"撑满→多出跑道→再撑满"）。
+> 另外两条 CSS 铁律：① `min-height:100%` 遇到 `flex` 算出来的父高（`basis:auto`）**不解析**，
+> 长期空转，要靠 flex 链撑；② 撑满用的 `card-bd-fill`/`pane-fill`/`ask-log` 三条**不能挂 `.pin`**，
+> 只有 sticky 才需要那个前提。
+>
+> **验证口径**：这类布局只能拿 DOM 数值说话，别读截图小字（本次两次把原型稿/旧包的文案读错，
+> 白绕一圈）。一行足够定位：`.view.clientHeight` / 卡片 `class` 有无 `pin` / `--detail-view-h`
+> / 卡片 rect.top·bottom / 输入区 rect.bottom 与卡片 bottom 的差（期望 17px = 16 内边距 + 1 边框）。
+
+> **最新已发布 = v2.29.0（2026-11-12）**，下次从它往后推。
 >
 > ⚠ **v2.24.0 是纯前端发版，`.86` 上没有走"rsync dist + up -d"** —— plain-frontend 镜像里
 > `dist` 是 `COPY --from=web-build` 烧进去的，compose **没有给它挂任何 volume**（`docker inspect -f
