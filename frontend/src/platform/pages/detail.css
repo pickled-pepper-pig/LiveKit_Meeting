@@ -12,40 +12,38 @@
  * 本页只补布局(见文末 .ask-*), 不再重复配色。
  */
 
-/* ---------- 左栏页签卡: 定高 = 页面剩余高度, 内容在卡内滚 ----------
- * 诉求: 三个页签切来切去, 左侧这块卡片的高度都要一样, 并把当前页面剩下的高度吃满;
- * 右栏两张卡按内容自然高度排(它们各自带行内 flex:0 0 auto, 不受这里的拉伸影响)。
+/* ---------- 布局口径: 先整页滚, 滚到页签处起「页签吸顶 + 卡内滚」(2026-11-12 起) ----------
+ * 诉求(实发: 转写原文 389 句, 整页滚要滚很久): 页头卡与播放器随页面上移, 滚到页签那一行时
+ * **页签条吸在视口顶**, 其下的正文正好占满剩下那一屏, 超出的部分在卡内用滚轮上下翻;
+ * 转写工具条吸顶、问答输入卡钉底这两条 fixed 一并回来 —— 它们本来就只在"卡内滚"这个参照系
+ * 里才成立(2026-11-11 撤掉它们, 撤的是"整页滚却还留着 sticky"这个错误组合, 不是控件本身)。
  *
- * ⚠ 这里必须是"定高 + 卡内滚", 不能是 min-height: 纪要正文动辄好几屏, 用 min-height
- * 撑的话卡片高度就等于内容高度 —— 实测正文那一屏把 .page 顶到 918px(视口只给 822),
- * 卡片底边被顶出视口, 切到问答屏又缩回去, 三个页签高度照样不一样。只有把卡片钉死在
- * 视口剩余高度上、让正文自己在卡体里滚, 三个页签才会等高。
- * 问答留档的悬停浮层曾经是这里的主要顾虑(absolute 往下弹会被裁在容器下沿),
- * 现在它由 antd Popover portal 到 body、弹在行的右侧, 不再受这层滚动容器约束。
+ * 实现分两半, 少一半就坏:
+ *   1) JS(MinuteDetailPage 的 pin): 量 .view 的可视高写进 --detail-view-h, 并判定页签卡的
+ *      顶边有没有滚到吸顶线, 到了才给卡片挂 .pin;
+ *   2) CSS(本文件): .pin 是"定高 + 卡内滚 + 页内 sticky"这一整组规则的唯一开关。
  *
- * 高度链: .view(PlatformShell 的滚动容器, 定高) > .page > .grid > .card > Tabs > 卡体(滚动)。
- * .page 的定高与"收掉底部 60px 死区"都由 platform.css 的 .page-fit 骨架负责(本页根类名上
- * 同时挂了它), 这里不再重复声明 —— 那份骨架实测过: 底部内边距只能从 .view 收, 往页面
- * 尺寸上加回去反而会让每页都恒定多出 42px 的页面级滚动条。
- * .grid 必须显式写 flex —— platform.css 给 .grid 的是 flex:0 0 auto(原型那些看板页靠它
- * 不拉伸), 而那份文件有并行任务在改, 这里只在本页范围内覆盖。
- * min-height:0 在这条链上每一环都要写: flex 项默认 min-height:auto 会被内容顶开, 于是
- * "定高"失效、又变回内容多高卡片就多高。
+ * ⚠ 为什么不能纯 CSS 常驻定高: 卡片一挂载就是定高内滚, 滚轮落在正文上就被卡体吃掉、不再
+ *   冒泡给 .view, 上面那张页头卡和播放器永远滚不动 —— 用户看到的就是"页面滚不下去"。
+ * ⚠ 反过来, 挂上 .pin 之后整页只剩 18px 余量(下面那条高度里的 -18px 与文件末尾收 .view
+ *   下内边距的 :has 配对), 所以不会出现"吸了顶还能继续往下滚一大截、卡片底边被顶出视口"。
  */
-/* 页面根的定高与 flex 列: 见 platform.css 的 `.plf .view > .page.page-fit`(本页根挂的是
-   `page detail-page page-fit`), 不在这里抄第二份。 */
-/* 页头卡、密级/重生成提示条、播放器都不参与拉伸, 剩余高度整块留给页签那一行 */
-.plf .detail-page > .card { flex: 0 0 auto; }
-/* ⚠ align-content 管的是"行在容器内", align-items 管的是"项在行内" —— 两者都会把
- * 撑满的动作掐死在各自的轴上。platform.css 给 .grid 写的是 align-content:start,
- * 它把唯一那条 auto 行按内容高钉在容器顶部, 行下方全是自由空间, 卡片 flex 再对也没用。 */
-.plf .detail-page > .grid.g-2-1 { flex: 1 1 auto; min-height: 0; align-content: stretch; }
-/* 行轨还必须收成 minmax(0,1fr) —— 只写 align-content 不够: 唯一那条 auto 行会按**右栏的内容
- * 自然高**长(1440×860 实测 692px), 而 .grid 自己分到的只有 649px, 多出的 43px 顶穿 .view,
- * 就是用户看到的"窗口右侧那条页面级滚动条"(嵌进门户时可视高更矮, 顶得更多)。
- * platform.css 给 .grid.fit 写过同一招, 但本页这行刻意不挂 .fit —— 它要的是"左卡吃剩余高度、
- * 右栏按内容排", 与 .fit 的"整行吃剩余"不是一回事, 所以那份规则照不到这里, 只能页内补齐。 */
-.plf .detail-page > .grid.g-2-1 { grid-template-rows: minmax(0, 1fr); grid-auto-rows: minmax(0, 1fr); }
+/* 兜底撑满: 卡片高度至少到"视口下沿 - 18px", 起点是它**未滚动时**的顶边(JB 把该值算成
+ * --detail-fill-h 写进来)。这条专治"内容太短、整页压根滚不动"的大窗口: 那时吸顶线够不着,
+ * 只靠 .pin 那一组规则, 卡片就按内容高缩在半路(2026-11-12 实发: 952px 高的视口 + 283px 高
+ * 的空提问屏, 页面最大滚动量是负数, 于是 .pin 永不出现, 输入框停在屏幕中间)。
+ * 用 min-height 而不是 height: 内容本身更高时(389 句转写)它完全不生效, 页面照常能滚、
+ * 照常滚到吸顶线换 .pin; 而 --detail-fill-h 是按未滚动位置算的常量, 不随 scrollTop 变,
+ * 所以不会形成"撑满→多出跑道→再撑满"的无限滚。 */
+.plf .detail-page .card-flex { min-height: var(--detail-fill-h, 0px); }
+/* 吸顶态的页签卡: 定高 = .view 可视高 - 18px(与 .view 上下内边距同一口气), 顶边贴住吸顶线
+ * 时底边正好落在视口下沿上方 18px, 页面也就此滚完。滚动参照系仍是 .view, 而 --detail-view-h
+ * 量的就是它的 clientHeight, 两者同源, 不会差出一个滚动条宽度。
+ * align-self: start —— 右栏比这一屏更高时, 别被 grid 上那条 inline align-items:stretch 拉走。 */
+.plf .detail-page .card-flex.pin {
+  position: sticky; top: 0; z-index: 6; align-self: start;
+  height: calc(var(--detail-view-h, 100vh) - 18px);
+}
 
 /* ---------- 右栏(会议信息 / 音频与转写资产): 行距的取舍 ----------
  * 诉求两条, 是有冲突的: (a) 别把页面顶出滚动条; (b) 别挤得太紧(2026-10-19 用户看完第一版
@@ -58,13 +56,43 @@
  * 说"太紧凑", 于是纵向再放宽到 14px(横向不动, 免得标签与值看着散)。上面那组实测数字是**放宽前**
  * 那一版的, 现在整列约再高 ~36px(4 个字段 × 上下各 4px + 标签间距 1px) —— 这部分**刻意不再回收**:
  * 这一格只有 4 行, 省出来的高度换不来什么, 挤掉的却是可读性。
- * 安全网仍在下面的 .stack overflow-y: 门户 iframe 有多高不是我们决定的, 矮下来时右栏滚在
- * 自己这一列里, 绝不许再顶出页面级滚动条。
+ * 整页滚后旧口径里的"安全网 .stack overflow-y"已一并撤掉 —— 右栏随页面滚, 不再自滚。
  * ⚠ 一律只在 .detail-page 作用域内收, 不改 platform.css 的 .fld/.card-hd 基线: 归档弹窗、
  *   集团概览这些也用同一批类, 别处要的是原来那份疏朗。
  */
-.plf .detail-page > .grid.g-2-1 > .stack { min-height: 0; gap: 10px; overflow-y: auto; }
+.plf .detail-page > .grid.g-2-1 > .stack { gap: 10px; }
 .plf .detail-page > .grid.g-2-1 > .stack > .card > .card-hd { padding: 9px 14px; }
+
+/* 窄屏(<1180, 与 platform.css 里 g-2-1 塌成单列同一个断点)的整页滚回退已随 2026-11-11
+ * 的"全断点整页滚"并进上面的主规则, 不再需要单独一组。 */
+
+/* 卡片定高后, 高度还要穿过 antd Tabs 的四层壳才落到页签卡体上:
+ *   .ant-tabs > .ant-tabs-body-holder > .ant-tabs-body > .ant-tabs-content > .card-bd
+ * 这一串无条件铺着(flex 语义在两种态下都要): 未吸顶时卡体按内容高、滚的是 .view;
+ * 吸顶后同一串把卡片的高度一路送到卡体, 由下面那条 overflow-y 落地成"卡内滚"。
+ * ⚠ content 必须排除 -hidden: 切走的页签靠 .ant-tabs-content-hidden{display:none} 隐藏,
+ * 下面这些的优先级更高, 漏了排除会让三个页签同时显示出来。 */
+.plf .detail-page .card-flex { display: flex; flex-direction: column; }
+.plf .detail-page .card-flex > .ant-tabs { flex: 1 1 auto; min-height: 0; }
+.plf .detail-page .card-flex .ant-tabs-body-holder,
+.plf .detail-page .card-flex .ant-tabs-body { display: flex; flex-direction: column; }
+/* holder 也必须 flex:1 1 auto —— antd 只给它 flex:auto 的那份样式是 CSS-in-JS 运行时注入的,
+ * 构建产物里没有, 单靠"默认 flex-shrink:1"只能在内容**超高**时把它压回去(卡内滚那条路就此走通),
+ * 内容**不足一屏**时它按内容高、不跟着长 → 卡片下方留一大片空白, 输入卡停在内容末尾
+ * (2026-11-12 用户截图正是这个形态: 会话还空着, 输入框停在中间)。补上 grow 才两头都对。 */
+.plf .detail-page .card-flex .ant-tabs-body-holder,
+.plf .detail-page .card-flex .ant-tabs-body { flex: 1 1 auto; min-height: 0; }
+.plf .detail-page .card-flex .ant-tabs-content:not(.ant-tabs-content-hidden) {
+  flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column;
+}
+.plf .detail-page .card-flex .ant-tabs-content:not(.ant-tabs-content-hidden) > .card-bd {
+  flex: 1 1 auto; min-height: 0;
+}
+/* 整条链上唯一真正出滚动条的一层, 且只在吸顶态出。
+ * 未吸顶时它必须保持 visible: 一旦给它 overflow, 它就立刻接管滚轮(见文件头那条 ⚠)。 */
+.plf .detail-page .card-flex.pin .ant-tabs-content:not(.ant-tabs-content-hidden) > .card-bd {
+  overflow-y: auto;
+}
 /* 主持人/归属 各占一行: platform.css 的 .flds 默认两列, 右栏只有 ~360px 宽, 并排时两个
    标签几乎贴在一起(第一版压缩后就是这里被说"太紧凑")。本页只有这一处 .flds, 直接改列数。 */
 .plf .detail-page .flds { grid-template-columns: 1fr; }
@@ -80,50 +108,36 @@
 .plf .detail-page > .grid > .stack .snote { line-height: 1.6; }
 /* 窄屏(<1180, 与 platform.css 里 g-2-1 塌成单列同一个断点)不再追求"一屏装下": 两列变一行一列后,
  * 硬把每块压成半屏高只会变成两个各自滚的小窗。这里退回整页滚(.view 的 overflow-y 一直留着)。 */
-@media (max-width: 1180px) {
-  .plf .detail-page > .grid.g-2-1 { grid-template-rows: auto; grid-auto-rows: auto; }
-  /* min-height 一并退回 auto: 上面那条 min-height:0 是给"栏内滚"用的, 整页滚时留着它,
-     这一列会被行轨压成比内容矮的一小截(实测 98px vs 内容 503), 只能靠溢出绘制兜着。 */
-  .plf .detail-page > .grid.g-2-1 > .stack { min-height: auto; overflow-y: visible; }
-}
 
-/* 卡片拉成 flex 列后, 高度还要穿过 antd Tabs 的四层壳才落到页签卡体上:
- *   .ant-tabs > .ant-tabs-body-holder > .ant-tabs-body > .ant-tabs-content > .card-bd
- * antd 只给 holder 写了 flex:auto/min-height:0(body、content 都没高度), 而 body-holder
- * 连语义化 styles 入口都没有 → 这一串只能按类名选。
- * ⚠ content 必须排除 -hidden: 切走的页签靠 .ant-tabs-content-hidden{display:none} 隐藏,
- * 下面这些的优先级更高, 漏了排除会让三个页签同时显示出来。
- * 链只铺到页签的卡体(.card-bd)为止, 不再往里铺 .tab-pane: 正文各段之间靠相邻 margin
- * 合并出间距, 把它们的容器改成 flex 列会让上下 margin 各自生效、间距凭空变大。
- * 300px 是矮屏兜底: 页头 + 播放器把视口吃满时, 卡片不该塌成一条, 宁可让 .view 整页滚。 */
-.plf .detail-page .card-flex { display: flex; flex-direction: column; min-height: 300px; }
-.plf .detail-page .card-flex > .ant-tabs { flex: 1 1 auto; min-height: 0; }
-.plf .detail-page .card-flex .ant-tabs-body-holder,
-.plf .detail-page .card-flex .ant-tabs-body { display: flex; flex-direction: column; }
-.plf .detail-page .card-flex .ant-tabs-body { flex: 1 1 auto; min-height: 0; }
-.plf .detail-page .card-flex .ant-tabs-content:not(.ant-tabs-content-hidden) {
-  flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column;
-}
-/* 整条链上唯一真正出滚动条的一层 */
-.plf .detail-page .card-flex .ant-tabs-content:not(.ant-tabs-content-hidden) > .card-bd {
-  flex: 1 1 auto; min-height: 0; overflow-y: auto;
-}
-/* 问答屏是个 flex 列(留档列表在上、提问入口在下): 内容不足一屏时也要占满卡体,
- * 输入条才贴得到卡片下沿。写 100% 而不是 flex:1 —— 它上面的 .card-bd 是滚动容器,
- * 直接 flex 会让它缩到内容高。 */
-.plf .detail-page .card-flex .pane-fill {
-  display: flex; flex-direction: column; min-height: 100%;
-}
-/* platform.css 给 .tr-list 写了 max-height:520 + 自滚(那是没有卡内滚动时的办法)。
- * 现在卡体本身就是滚动层, 再套一层滚动条就是"鼠标停在列表上滚哪一层"这种破事,
- * 而且屏幕比 520 高时列表下方还会空出一截。所以在本页放开高度, 统一由卡体滚。 */
+/* 问答屏是个 flex 列(会话列表在上、提问入口在下) */
+.plf .detail-page .card-flex .pane-fill { display: flex; flex-direction: column; }
+/* "输入框贴在卡片下沿"靠这条 flex 撑，**不能**用 min-height:100%：百分比要父级有确定高度
+ * 才解析得动，而卡体的长度是 flex/min-height 算出来的（指定值是 auto），那条 100% 直接作废。
+ * 实发表现：会话空着时输入框停在内容末尾、卡片下面空一大片（2026-11-12 用户截图 952px 视口）。
+ * 这里把卡体本身铺成 flex 列、.pane-fill 吃剩余、.ask-log 再吃一次剩余（见下面那条），两级贯通。
+ * 卡片被限高有两条途径（吸顶定高 / 文件头那条 min-height 兜底撑满），两种都要生效，
+ * 所以这几条一律**不挂 .pin** —— 只有 sticky 才需要 .pin 这个前提。
+ * ⚠ 只挂给 .card-bd-fill（JSX 里按 FILL_PANES 给的标记）：正文/转写两屏的卡体是里外两层
+ *   .card-bd，它们之间靠相邻 margin 合并出间距，把容器改成 flex 列会让上下 margin 各自生效、
+ *   段间距凭空变大。 */
+.plf .detail-page .card-bd-fill { display: flex; flex-direction: column; }
+.plf .detail-page .card-bd-fill > .pane-fill { flex: 1 0 auto; }
+/* platform.css 给 .tr-list 写了 max-height:520 + 自滚(那是"卡体不出滚动条"时代的办法)。
+ * 现在吸顶态由卡体滚、未吸顶态由 .view 滚, 两层都不该再自己套一根 520 的条。 */
 .plf .detail-page .tr-list { max-height: none; overflow-y: visible; }
-/* 转写屏的工具条(双模型/声纹/导出) 在卡体滚动容器内置顶悬浮。
-   这里的"上下左右各扩 16px"针对的是**内层** .tab-pane.card-bd 的 padding(见 JSX 那段 DOM 说明)。
-   ⚠ 外层滚动卡体的 16px 上内边距是这条缝的另一半, 而 CSS 补不了: sticky 元素爬不出自己包含块
-   (内层卡体)的 padding box, 外层那 16px 就是它的天花板 —— 滚起来时正文会在那 16px 里露出半行。
-   所以那一半由 JSX 侧的 BD_STYLE_TRANS 把外层上内边距归零解决(两边必须一起看, 少一边就还是漏)。 */
+/* 转写屏的工具条(模型口径/导出/跟随开关): 未吸顶时就是普通流内的一行, 与下面的转写行左右
+ * 对齐, 只留一条下分隔线把"控件"与"正文"分开。 */
 .plf .detail-page .tr-bar {
+  margin: 0 0 9px; padding-bottom: 9px; border-bottom: 1px solid var(--line-2);
+}
+/* 吸顶态: 这条工具条在卡体滚动容器内置顶悬浮, 长转写滚到中部也能随时导出/切筛选。
+ *   上下左右各扩 16px 抵消的是**内层** .tab-pane.card-bd 的 padding; 外层滚动卡体的那 16px
+ *   上内边距 CSS 补不了(sticky 元素爬不出自己包含块的 padding box, 外层那 16px 就是它的
+ *   天花板, 滚起来会在那条缝里露出半行正文), 所以那一半由 JSX 侧的 BD_STYLE_TRANS 归零 ——
+ *   两边必须一起看, 少一边就还是漏。
+ * ⚠ 只在 .pin 下生效: 未吸顶时卡体不是滚动容器, 这条 sticky 就会变成一条悬在视口顶沿、
+ *   盖住正在播的那句话的横条(2026-11-11 实发截图)。 */
+.plf .detail-page .card-flex.pin .tr-bar {
   position: sticky; top: 0; z-index: 4;
   margin: -16px -16px 9px; padding: 10px 16px;
   background: var(--panel); border-bottom: 1px solid var(--line-2);
@@ -137,9 +151,11 @@
  * 和 :hover 的底色只差一档, 鼠标划过哪句都像"正在播哪句"。这里补三样不依赖颜色的信号:
  * 左侧实心条、时间列转主色加粗、正文压深。播放中/暂停用同一套高亮(暂停时停在哪句仍然要说清),
  * 区别只在 .tr-eq 那三根竖条动不动。
- * 滚动定位: .tr-i 上的 scroll-margin 是给顶部那条 sticky 工具栏(约 44px)让位, 否则自动跟随
- * 滚过去时当前句正好被工具栏盖掉半行 —— 它是吸顶的, 不会跟着内容滚走。 */
-.plf .detail-page .tr-i { position: relative; scroll-margin: 46px 0 24px; }
+ * 滚动定位: 跟随播放走 scrollIntoView({block:'nearest'}), 未吸顶时滚 .view、吸顶后滚卡体,
+ * 两种都由它自己找最近的滚动层。顶部只留 12px 呼吸; 吸顶后那 46px 是给上方 sticky 工具条
+ * 让位的(约 44px 高), 否则自动跟随滚过去时当前句正好被工具条盖掉半行。 */
+.plf .detail-page .tr-i { position: relative; scroll-margin: 12px 0 24px; }
+.plf .detail-page .card-flex.pin .tr-i { scroll-margin: 46px 0 24px; }
 .plf .detail-page .tr-i.on {
   background: rgba(42, 107, 255, .09);
   box-shadow: inset 0 0 0 1px var(--pri-b);
@@ -196,25 +212,34 @@
 }
 
 /* ---------- 「问答」页签(当场提问)的布局 ----------
- * 配色一律沿用 peripherals.css §① 与 index.css 的 .qa-*, 这里只解决两件事:
- * 1) 会话列表吃掉 pane-fill 剩下的全部高度, 输入卡才贴到卡片下沿(与「我的问答」同一条链);
- *    滚动条仍只在 .card-bd 那一层, 列表自己不滚(见文件头那段"定高 + 卡内滚")。
- * 2) 轮次之间加分隔线。历史抽屉用的是 .hist-qa 那条规则, 但它是"历史抽屉"的命名空间,
+ * 配色一律沿用 peripherals.css §① 与 index.css 的 .qa-*, 这里只做两件事:
+ * 1) 轮次之间加分隔线。历史抽屉用的是 .hist-qa 那条规则, 但它是"历史抽屉"的命名空间,
  *    平台这边借过来就会让人以为本页依赖抽屉的样式 —— 照同一意图在页内写一条。
- *    首轮不画: 它上面就是页签条的下边框, 再叠一条就成了双线。 */
-.plf .detail-page .ask-log { flex: 1 1 auto; min-height: 0; padding-bottom: 12px; }
+ *    首轮不画: 它上面就是页签条的下边框, 再叠一条就成了双线。
+ * 2) 会话列表吃掉 pane-fill 剩下的全部高度, 输入卡才贴得到卡片下沿(见上面 .card-bd-fill 那条)。 */
+.plf .detail-page .ask-log { padding-bottom: 12px; }
+/* 同样是"只长不缩"(flex-shrink:0): 缩了就会把列表压成容器给的那点高, 轮次溢出到盒子外
+ * 而卡体量不到超出量 —— 于是既不滚也看不见, 表现是"会话一长就凭空少几轮"。 */
+.plf .detail-page .ask-log { flex: 1 0 auto; }
 .plf .detail-page .ask-log .qa-turn + .qa-turn {
   margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line-2);
 }
-/* 输入卡钉底: .card-bd 是本页唯一的滚动层, 内容长于视口时输入卡会跟着滚走。
-   把 composer+说明文字包进 .qa-dock 做 sticky, 始终贴在滚动视口下沿。
-   负 margin 抵消 .card-bd 的 16px 内边距(自然位置与卡底齐平, sticky 前后不跳),
-   再用自己的 padding 补回间距; 不透明背景让消息从输入卡下方"钻过"时不可见。 */
-.plf .detail-page .qa-dock {
-  position: sticky; bottom: 0; z-index: 5; flex: none;
+/* 回答气泡底部的复制钮: .copy-btn 基线是 18×18 纯图标钮(platform.css), 这里放宽成带字小钮 */
+.plf .detail-page .qa-copy-row { display: flex; justify-content: flex-end; margin-top: 6px; }
+.plf .detail-page .qa-copy-btn { width: auto; height: auto; gap: 3px; padding: 2px 7px; font-size: 11px; }
+.plf .detail-page .qa-copy-btn svg { width: 11px; height: 11px; }
+
+/* 输入卡: 未吸顶时随内容排在会话末尾(提问后 toBottom() 会把 .view 滚到底, 本就看得见)。 */
+.plf .detail-page .qa-dock { flex: none; }
+/* 吸顶态: 卡体成了本页唯一的滚动层, 消息一多输入卡就跟着滚走 —— 把它钉在滚动视口下沿。
+ * 负 margin 抵消 .card-bd 的 16px 内边距(自然位置与卡底齐平, sticky 前后不跳), 再用自己的
+ * padding 补回间距; 不透明背景让消息从输入卡下方"钻过"时不可见。
+ * ⚠ 与 .tr-bar 同一个道理: 少了 .pin 这个前提, 它就是一条悬在视口底部、盖住最后一行答案、
+ *   还越出卡片左边界的横条(2026-11-11 实发截图)。 */
+.plf .detail-page .card-flex.pin .qa-dock {
+  position: sticky; bottom: 0; z-index: 5;
   margin: 0 -16px -16px; padding: 10px 16px 16px;
-  background: var(--panel);
-  border-radius: 0 0 var(--r) var(--r);
+  background: var(--panel); border-radius: 0 0 var(--r) var(--r);
 }
 /* 每轮开头那行灰字(时间 · 仅某人 · 基于 N 条转写): index.css 里对应的是抽屉的
    .hist-qa-meta, 本页不引那个类名, 用 .muted + 这里三个尺寸。 */
@@ -319,4 +344,16 @@
   margin-left: 8px;
   background: repeating-linear-gradient(135deg, #e6ebf4 0 3px, #f4f7fc 3px 6px);
   box-shadow: inset 0 0 0 1px rgba(21, 27, 43, .07);
+}
+
+/* ---------- 吸顶态收尾: 把 .view 那 60px 下内边距收掉 ----------
+ * 上面那条定高给卡片留的 18px 呼吸, 正对上 .view 的上下内边距; 但 .view 的底是 60px
+ * (platform.css 里给"整页会滚"收尾用的), 不收掉就会多出 42px 余量: 吸顶之后还能再往下滚
+ * 一截, 滚出来的是卡片底下一条灰底, 而页签条看着还"吸"在那儿 —— 像是吸错了。
+ * 口径与 platform.css 给 .page-fit 写的同一条一致(那里收的也是这段死区), 同样包在
+ * @supports 里: 不认 :has 的浏览器退回"底下多 42px 空白", 不影响吸顶本身。
+ * ⚠ 不会来回抖: 挂上 .pin 的那一刻 scrollTop 离新的滚动上限还差 ≥18px, 浏览器不会把位置
+ *   夹回来, 所以不存在"定高→夹位→脱吸→恢复原高→再定高"的振荡。 */
+@supports selector(:has(*)) {
+  .plf .view:has(> .page.detail-page) { padding-bottom: 18px; }
 }

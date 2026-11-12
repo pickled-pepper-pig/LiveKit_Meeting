@@ -71,15 +71,15 @@ const FILL_PANES = new Set(["qa", "ask"]);
 /** 页签卡体的内边距(与右侧各卡一致) */
 const BD_STYLE = { padding: "16px 18px" };
 /**
- * 转写屏例外: 上内边距必须是 0。
+ * 转写屏例外(只在卡片吸顶时生效): 上内边距必须是 0。
  * 卡体是两层 .card-bd 嵌套(外层 16/18 + 内层 16), 而 sticky 的悬浮条爬不出自己包含块的
  * padding box —— .tr-bar 的 margin-top:-16 只顶掉了内层那 16px, 外层这 16px 成了它的天花板。
  * 留着就会在页签条下方露出 16px 高的缝, 滚过的正文从缝里切成半行(实测现象)。
- * 详见 detail.css 的 .tr-bar。
+ * 详见 detail.css 的 .tr-bar; 未吸顶时工具条不悬浮, 这个例外也就不需要, 两边都要按 pin 判。
  */
 const BD_STYLE_TRANS = { padding: "0 18px 16px" };
 /**
- * 页签的高度链全在 detail.css 的「左栏页签卡撑满页面剩余高度」一段: 三个页签共用同一条,
+ * 页签的高度链全在 detail.css 开头那组 .card-flex.pin 规则里: 三个页签共用同一条,
  * 卡片高度与当前停在哪个页签无关。原先这里有一组只给问答页签用的 QA_* 行内 flex, 是因为
  * 换 antd Tabs 后 CSS 的直系子选择器够不到 .ant-tabs-body-holder 等中间层 —— 现在那几层
  * 已按类名在 CSS 里补齐, JSX 侧只留内边距这类真正的"内容样式"。
@@ -1297,8 +1297,9 @@ function TranscriptTab({ tr, meetingId, minute, spans, axisOriginMs, playT, play
   }, [follow, activeIdx, limit]);
 
   // 用户手动滚动 = 他要看别处, 别再拽他回来(点某一句或点「跟随播放」即恢复跟随)。
-  // 依赖用 segs.length 而不是 activeShown: 滚动容器是稳定的那层 .card-bd, 没必要每换一句就
-  // 摘挂一次监听; 但它必须等列表真的渲染出来(loading 期 .tr-list 还不存在)才挂得上。
+  // 依赖用 segs.length 而不是 activeShown: 监听挂在稳定的 .card-bd 上(卡片吸顶时滚的是这一层,
+  // 没吸顶时滚 .view, 但 wheel/touchmove/keydown 都会冒泡经过这里, 不必再往上挂); 它必须等
+  // 列表真的渲染出来(loading 期 .tr-list 还不存在)才挂得上。
   useEffect(() => {
     if (!follow) return undefined;
     const scroller = listRef.current?.closest(".card-bd");
@@ -1333,8 +1334,8 @@ function TranscriptTab({ tr, meetingId, minute, spans, axisOriginMs, playT, play
   const shown = segs.slice(0, limit);
   return (
     <>
-      {/* tr-bar: 卡体滚动时这条工具栏置顶悬浮(样式见 detail.css), 长转写里滚到中部也能
-          随时导出/切筛选, 不用先滚回顶部 */}
+      {/* tr-bar: 卡片吸顶后这条工具栏在卡体内置顶悬浮(样式见 detail.css 的 .pin .tr-bar),
+          长转写滚到中部也能随时导出/切筛选; 没吸顶时它就是随正文一起滚的一行。 */}
       <div className="row tr-bar" style={{ gap: 9, flexWrap: "wrap" }}>
         {/* 模型这条从前写死「双模型转写 · paraformer / SenseVoice 热切换」—— 那是平台能力,
             不是这篇的事实(详见 asrModelNote)。现在按段级 AsrModel 统计, 整场没落过这一列的
@@ -1818,7 +1819,7 @@ function RevisionsTab({ code, tick }) {
  * "两套问答入口会让同一句话有两种答法"(见 QaTab 的注释), 那个前提在 /ai 关闭后已不成立
  * —— 现在这是唯一的当场提问入口, 收掉它就等于本篇只能读、不能问。
  */
-function AskTab({ meetingId, speakers, onPersisted }) {
+function AskTab({ meetingId, speakers, onPersisted, pinned }) {
   // 本次会话问出的轮次。列表本身只活在本页签里(切页签不丢, 离开本页即弃),
   // 但每一轮都已落库 —— 「问答记录」那边靠 onPersisted 重取一遍才看得到。
   const [asked, setAsked] = useState([]);
@@ -1835,9 +1836,10 @@ function AskTab({ meetingId, speakers, onPersisted }) {
   }, [meetingId]);
 
   /**
-   * 滚到最新一条。滚动层不是本屏的某个 div, 而是页签卡体 .card-bd —— detail.css 把整条
-   * 高度链上"唯一真正出滚动条的一层"就定在那里, 这里再开一个滚动容器就会变成"鼠标停在
-   * 列表上究竟滚哪一层"那种破事, 所以直接问最近的那一层要 scrollTop。
+   * 滚到最新一条。滚动层随卡片是否吸顶而变(见 detail.css 文件头): 吸顶后是页签卡体
+   * .card-bd(卡内滚, 输入卡同时钉在卡底), 未吸顶时是 PlatformShell 的 .view(整页滚)。
+   * 本组件在页签里, 够不到那个 state, 由外面把 pinned 递进来 —— 比"挑一个真能滚的祖先"
+   * 那种猜测可靠: 列表短时卡体不滚, 猜法会错判到 .view 上去。
    *
    * 一律过一层 rAF: setState 之后 DOM 还没长出来, 同帧读 scrollHeight 量到的是旧高度,
    * 于是"刚发出去的那条问题"停在视口外、要等下一个 token 才被顶进来看见。
@@ -1849,10 +1851,10 @@ function AskTab({ meetingId, speakers, onPersisted }) {
     scrollPending.current = true;
     requestAnimationFrame(() => {
       scrollPending.current = false;
-      const el = logRef.current?.closest(".card-bd");
+      const el = logRef.current?.closest(pinned ? ".card-bd" : ".view");
       if (el) el.scrollTop = el.scrollHeight;
     });
-  }, []);
+  }, [pinned]);
 
   const finish = useCallback((turn) => {
     setAsked((prev) => [...prev, turn]);
@@ -1935,6 +1937,18 @@ function AskTab({ meetingId, speakers, onPersisted }) {
             <>
               <Markdown md={it.answer || (it.pending ? "思考中…" : "（空）")} />
               {isLive && it.pending && <span className="qa-cursor" />}
+              {/* 回答完成后在气泡底部给一枚复制按钮: 拿走的是原始 markdown 流(it.answer),
+                  与渲染正文同源。失败轮没有可复制的价值, 不出按钮。 */}
+              {!it.pending && it.answer && !it.failed ? (
+                <div className="qa-copy-row">
+                  <button type="button" className="copy-btn qa-copy-btn" aria-label="复制回答内容"
+                    onClick={() => navigator.clipboard.writeText(it.answer)
+                      .then(() => toast.success("回答已复制"))
+                      .catch(() => toast.error("复制失败，请手动选取"))}>
+                    <Icon name="copy" />复制
+                  </button>
+                </div>
+              ) : null}
             </>
           )}
         </div>
@@ -2773,6 +2787,56 @@ export default function MinuteDetailPage() {
     setSeek({ sec: g, nonce: Date.now() });
   };
 
+  /**
+   * 页签卡「吸顶 + 卡内滚」的开关(口径见 detail.css 文件头): 整页滚到卡片顶边贴上吸顶线
+   * 之后才挂 .pin, 由 CSS 那组 .card-flex.pin 规则接管定高、卡体内滚、工具条吸顶、输入卡钉底。
+   *
+   * 节点刻意用 state 交接而不是 ref: 本页有三个提前 return(加载中/出错/不在可见范围),
+   * 那些渲染里卡片根本不存在, 直接读 ref 的 effect 会空跑一次且卡片出现后再也不回来。
+   */
+  const [pinCard, setPinCard] = useState(null);
+  const [pin, setPin] = useState(false);
+  useEffect(() => {
+    const view = pinCard?.closest(".view");
+    if (!pinCard || !view) return undefined;
+    // 矮屏保底: 视口剩余高不够一屏正文就别吸顶(旧口径 .card-flex 上 min-height:300 的同一
+    // 层顾虑), 退回整页滚 —— 把正文挤成一条比让人多滚两下更糟。
+    const MIN_H = 480;
+    let raf = 0;
+    // 卡片顶边在"整页没滚"时距滚动视口顶的距离(= 上内边距 + 页头卡 + 播放器 + 间距)。
+    // 只在未吸顶时刷新: 吸顶后 rect 被 sticky 夹在吸顶线上, 量出来是 0 而不是这个偏移。
+    let topAtRest = 0;
+    const sync = () => {
+      raf = 0;
+      const h = view.clientHeight;
+      const rect = pinCard.getBoundingClientRect();
+      const line = view.getBoundingClientRect().top
+        + (parseFloat(getComputedStyle(view).paddingTop) || 0) + 1;
+      const stuck = h >= MIN_H && rect.top <= line;
+      if (!stuck) topAtRest = rect.top - view.getBoundingClientRect().top + view.scrollTop;
+      // 定高/兜底高要的数都写在卡片自己身上, 与上面判定的 rect 同一个 .view 量出来, 同源不打折
+      pinCard.style.setProperty("--detail-view-h", `${h}px`);
+      // 兜底撑满: 让卡片至少从"它本来的位置"铺到视口下沿留 18px。整页滚不动的大窗口全靠这条
+      // 才有"输入框置底"的效果(口径见 detail.css 里 min-height 那条); 300 是地板: 页头就把
+      // 视口占满时宁可留一点真实跑道, 让吸顶还能靠滚动触发。
+      pinCard.style.setProperty("--detail-fill-h", `${Math.max(300, h - 18 - topAtRest)}px`);
+      setPin(stuck);
+    };
+    // 一次滚动事件里量一回就够: rAF 合帧, 免得每 tick 两次强制重排
+    const schedule = () => { if (!raf) raf = requestAnimationFrame(sync); };
+    sync();
+    const ro = new ResizeObserver(schedule);
+    ro.observe(view);
+    view.addEventListener("scroll", schedule, { passive: true });
+    window.addEventListener("resize", schedule);
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      ro.disconnect();
+      view.removeEventListener("scroll", schedule);
+      window.removeEventListener("resize", schedule);
+    };
+  }, [pinCard]);
+
   if (res.loading && !res.data) {
     return <div className="page detail-page"><Loading text="读取纪要…" /></div>;
   }
@@ -2889,6 +2953,8 @@ export default function MinuteDetailPage() {
       <AskTab
         meetingId={m.meetingId}
         speakers={tr.speakers}
+        // 卡片吸顶后滚动层换成了页签卡体, 问完一轮"滚到最新一条"要知道该滚哪一层
+        pinned={pin}
         // 问完一轮就把「问答记录」的清单重取一遍: 页签徽标与右侧「我的问答」都数这个,
         // 不刷就成了"明明问了, 数字还是 0"。reload 保留旧数据只翻 loading, 不会闪空态。
         onPersisted={qaHist.reload}
@@ -2922,7 +2988,8 @@ export default function MinuteDetailPage() {
       // 刻意不给页签节点写行内 display: antd 靠 `.ant-tabs-content-hidden{display:none}`
       // 藏切走的面板, 行内样式会把它顶掉、让三个页签同时可见
       children: (
-        <div className="card-bd" style={t.k === "trans" ? BD_STYLE_TRANS : BD_STYLE}>
+        <div className={FILL_PANES.has(t.k) ? "card-bd card-bd-fill" : "card-bd"}
+          style={t.k === "trans" && pin ? BD_STYLE_TRANS : BD_STYLE}>
           {/* 保持原有 DOM 层级: 卡体 .card-bd 包着页签容器 .tab-pane, 再是各页签内容。
               正文/转写两屏的 .tab-pane 额外挂一个 .card-bd —— 原型这两个 panel 的根节点本身就是
               `<div class="card-bd">`(1495 / 1518 行), 于是内容离卡片左边是 18+16=34px。
@@ -2938,7 +3005,9 @@ export default function MinuteDetailPage() {
   });
 
   return (
-    <div className="page detail-page page-fit">
+    // 页面根不挂 page-fit(那会把整页钉死、页头一上来就滚不动): 起手随 .view 整页滚,
+    // 滚到页签那一行后由下面那张卡片的 .pin 接管"页签吸顶 + 卡内滚"。口径见 detail.css 文件头。
+    <div className="page detail-page">
       <HeadCard
         m={m}
         masked={masked}
@@ -3019,8 +3088,9 @@ export default function MinuteDetailPage() {
           ) : null}
 
           <div className="grid g-2-1" style={{ alignItems: "stretch" }}>
-            {/* card-flex = 本页卡片撑满剩余高度的开关, 三个页签一律挂上(样式见 detail.css) */}
-            <div className="card card-flex">
+            {/* card-flex = detail.css 里 Tabs 高度链的挂点; .pin 是"定高 + 卡内滚 + 页内
+                sticky"那一整组规则的唯一开关(判据与口径见上方 pin 那段与 detail.css 文件头) */}
+            <div className={`card card-flex${pin ? " pin" : ""}`} ref={setPinCard}>
               {/* 页签条与内容区都交给 antd Tabs: 未访问过不挂载, 访问过的切走只藏不卸 ——
                   播放器在页签外面, 转写列表卸掉再装回来要重取一次全量、高亮位置也会丢。 */}
               <Tabs
