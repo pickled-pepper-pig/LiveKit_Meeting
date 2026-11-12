@@ -596,7 +596,14 @@
 .plf .doc p { margin-bottom: 10px; }
 .plf .doc p:last-child { margin-bottom: 0; }
 .plf .doc .hl { background: transparent; padding: 0; }
-.plf .doc h4 { font-size: 13px; margin: 14px 0 7px; color: var(--t1); }
+.plf .doc h4 {
+  font-size: 13px; margin: 14px 0 7px; color: var(--t1);
+  /* 小节标题带 3px 左条(与 .sec-t::before 同款视觉) —— 编辑器「小标题」按钮与粘贴进来的
+     富文本标题在保存后被白名单剥成裸 <h4>, 没有这条就是一截普通粗体, 与编辑态所见不一致
+     (2026-11-11 实发: 填的时候有小节蓝条, 保存后样式消失)。 */
+  padding-left: 8px; border-left: 3px solid var(--pri); border-radius: 2px;
+}
+.plf .doc h4:empty { display: none; } /* 历史脏数据里被解析器顶空的 <h4></h4> 不画条 */
 .plf .doc ul, .plf .doc ol { margin: 0 0 10px 20px; }
 .plf .doc[contenteditable="true"] { border-color: var(--pri-b); box-shadow: 0 0 0 3px var(--pri-s); }
 .plf .doc[contenteditable="true"]:focus { outline: none; }
