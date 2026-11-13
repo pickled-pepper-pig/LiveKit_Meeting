@@ -192,6 +192,10 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
   // (入会 effect 依赖为空且声明在前, 直接引用后面的函数会踩 TDZ, 故走 ref)
   const selfCheckMicRef = useRef(null);
   const micCheckTimersRef = useRef([]);
+  // 本次会中"静音"是不是**用户/主持人明确要的**: 入会时选了闭麦之外, 会中主动点静音同样是意图
+  // 而不是故障。selfCheckMic 靠它决定要不要自动解麦 —— 没有这一位, 自检会把用户刚按下的静音
+  // 当成"麦克风坏了"给解开来(还会顺手重启链路A), 于是"我明明静音了却又有我的转写"。
+  const explicitMuteRef = useRef(false);
   const camPubRef = useRef(null);        // 摄像头 publication(开=发布, 关=unpublish+stop 释放设备)
   const screenPubRef = useRef(null);     // 屏幕共享 publication
   const [localVideo, setLocalVideo] = useState(null);
@@ -767,8 +771,11 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
               if (pub?.track) {
                 (c.muted ? pub.track.mute() : pub.track.unmute()).catch(() => {});
                 setMuted(!!c.muted);
-                // 静音期间不再产出转写, 但采集图保留(轨道 enabled=false 自然输出静音)
-                if (c.muted) linkARef.current?.stopTranscribe();
+                // 主持人管控同样是"明确的静音意图", 与用户自己按静音同等对待 ——
+                // 否则自检会在管控后 1.5~8s 内把麦解回来, 主持人说停结果没停。
+                explicitMuteRef.current = !!c.muted;
+                // 静音暂停: WS 保留、只停 PCM 上行(不散会), 采集图保留出电平
+                if (c.muted) linkARef.current?.pauseFeed();
                 else if (aiOnRef.current) linkARef.current?.start().catch(() => {});
               }
             } else if (c.kind === "video") {
@@ -1474,10 +1481,14 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
     //  且 stopTranscribe 落在错误分支上 —— 静音后链路A 仍在产出转写)
     if (pub.track.isMuted) {
       await pub.track.unmute();
+      explicitMuteRef.current = false; // 明确开了麦: 恢复正常自检
       if (aiOnRef.current) linkA?.start().catch((e) => console.error("[linkA] restart failed", e));
     } else {
       await pub.track.mute();
-      linkA?.stopTranscribe(); // 静音者不应再产出 transcript(采集图保留, 本端描边仍需电平)
+      explicitMuteRef.current = true;  // 明确静音: 这是意图, 不许自检替用户解麦
+      // 静音暂停而非断链: 静音者不产出转写(采集图保留, 本端描边仍需电平), 但 WS 保留 ——
+      // 真关 /ws/audio 会把"最后一个开转写的人静音"误判成散会(停录制/结场/正文定稿全误触)
+      linkA?.pauseFeed();
     }
     setMuted(pub.track.isMuted);
     // 记住入会习惯: 创建页麦克风开关按最近一次状态展示
@@ -1625,8 +1636,11 @@ export default function MeetingRoom({ roomName, identity, invite: inviteToken = 
     // worklet 约 10Hz 上报电平: 2.5s 一条都没有 = 采集图根本没跑(与"没人说话"是两回事,
     // 安静时电平照样来, 只是数值小)
     const producing = Date.now() - linkA.lastLevelAt < 2500;
-    // 入会前明确选了「闭麦」的人不该被算成故障 —— 那是意图, 不是坏了
-    const mutedUnexpectedly = pub.track.isMuted && micOnInit;
+    // 入会前明确选了「闭麦」的人不该被算成故障 —— 那是意图, 不是坏了。
+    // 会中**主动点静音**(或被主持人管控静音)同理: 意图不因为发生在会中就变成故障。
+    // (自检曾在入会后 1.5/4/8s 与各次点击时把这类静音"自动纠正"回来并重启链路A,
+    //  症状是"我明明静音了, 怎么又有我的转写" —— 见 explicitMuteRef)
+    const mutedUnexpectedly = pub.track.isMuted && micOnInit && !explicitMuteRef.current;
     if (!mutedUnexpectedly && readyState === "live" && producing) {
       setMicBlocked(false);
       return;

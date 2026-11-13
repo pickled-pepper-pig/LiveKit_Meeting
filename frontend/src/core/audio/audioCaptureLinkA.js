@@ -102,6 +102,15 @@ export class AudioCaptureLinkA {
     this._RECONNECT_DELAYS = [1000, 2000, 4000, 8000];
     this._reconnectAttempt = 0;
     this._reconnectTimer = null;
+    // 静音暂停位(见 pauseFeed): 与 _transcribing 分立 —— _transcribing 表示"推流链路
+    // 存在"(WS 该在, 断了要重连), _paused 表示"当前不该送帧"(用户在静音中)。
+    this._paused = false;
+    // 暂停期间的连接心跳: 链路活性原本全靠音频帧本身证明, 停帧后须经此让代理/NAT/
+    // 中间盒认定连接未死, 否则 TCP 半开会让 gateway 的 roomALinks 永远 >0, 散会判定
+    // (停录制/结场/定稿正文)全部失灵。25s 远低于常见空闲超时; 网关对未知 type 的
+    // 文本控制帧本就静默忽略, 该帧零成本。
+    this._HB_MS = 25_000;
+    this._hbTimer = null;
     this._headers = {
       link: "A",
       room: this.room,
@@ -203,15 +212,21 @@ export class AudioCaptureLinkA {
     // 开转写 = 一次自愈时机: 采图层若已被系统挂起/弄死(偶现失效的头号来头),
     // 这里原地 resume 或整套重建, 而不是让 _running 短路后推一路永远没数据的 WS
     await this._ensureCaptureLive();
-    if (this._transcribing) return;
+    if (this._transcribing) {
+      // 链路已在(解除静音/主持人解麦走这条): 只需从暂停态恢复送帧
+      this._resumeFeed();
+      return;
+    }
     if (this._startingWs) return this._startingWs;
     const wsGen = this._wsGen;
     const starting = (async () => {
       await this._connect(true);
       if (wsGen !== this._wsGen) return; // 连接期间被 stopTranscribe(): _connect 已 reject, 此路防御
       this._transcribing = true;
-      // 先连上 WS 再放行 PCM: 反过来会让前几帧在有连接前被 _sendFrame 丢弃
-      this._node?.port.postMessage({ type: "mode", levelOnly: false });
+      // 先连上 WS 再放行 PCM: 反过来会让前几帧在有连接前被 _sendFrame 丢弃。
+      // 连接完成前用户已按了静音(pauseFeed 先行置位)则保持 level-only, 不放行 PCM。
+      this._node?.port.postMessage({ type: "mode", levelOnly: this._paused });
+      if (this._paused) this._sendHeartbeat();
       console.log("[linkA] transcribe streaming started");
     })();
     this._startingWs = starting;
@@ -280,6 +295,9 @@ export class AudioCaptureLinkA {
   stopTranscribe() {
     this._wsGen++;
     this._transcribing = false;
+    this._paused = false;
+    clearTimeout(this._hbTimer);
+    this._hbTimer = null;
     if (this._reconnectTimer) {
       clearTimeout(this._reconnectTimer);
       this._reconnectTimer = null;
@@ -299,6 +317,48 @@ export class AudioCaptureLinkA {
     this._pendingConnectFail = null;
     if (wake) wake();
     this.onStatus("connected"); // 非推流态: 不再提示断线
+  }
+
+  /**
+   * 静音暂停: 保留 WS 连接, 只停 PCM 上行(采集图切 level-only, 本端描边电平照常)。
+   *
+   * 为什么不是 stopTranscribe(): 静音曾直接真关 /ws/audio —— 房间里最后一个开转写的
+   * 人一静音, gateway 的 roomALinks 归零就被当成散会, 一次性触发结场/停录制/摘要收尾/
+   * 正文定稿四件坏事(2026-11-13 实发: 32 分钟的会只录到 1 分半)。改后"归零"重新只代表
+   * "人真的走了"(关页面/离会), 静音只是"在场但不送帧"。
+   *
+   * 可在 start() 连接进行中调用: 此处只置位, 连接完成的那一步会读到 _paused 保持
+   * level-only(见 start 内的 postMessage)。反之, 推流会话根本不存在时(AI 转写关着)
+   * 不置位 —— 否则这个悬空的暂停位会让之后开的转写永远不出帧。
+   */
+  pauseFeed() {
+    if (this._paused || !(this._transcribing || this._startingWs)) return;
+    this._paused = true;
+    if (this._transcribing) {
+      this._node?.port.postMessage({ type: "mode", levelOnly: true });
+      this._sendHeartbeat();
+    }
+  }
+
+  /** 解除暂停: 恢复 PCM 上行并停掉心跳(链路活性重新由音频帧本身证明)。幂等。 */
+  _resumeFeed() {
+    if (!this._paused) return;
+    this._paused = false;
+    clearTimeout(this._hbTimer);
+    this._hbTimer = null;
+    this._node?.port.postMessage({ type: "mode", levelOnly: false });
+  }
+
+  /** 暂停期心跳: 周期发一帧控制文本, 证明这条 WS 还活着(网关静默忽略其内容) */
+  _sendHeartbeat() {
+    if (this._ws?.readyState === WebSocket.OPEN) {
+      try { this._ws.send(JSON.stringify({ type: "hb" })); } catch {}
+    }
+    clearTimeout(this._hbTimer);
+    this._hbTimer = setTimeout(() => {
+      if (!this._transcribing || !this._paused) { this._hbTimer = null; return; }
+      this._sendHeartbeat();
+    }, this._HB_MS);
   }
 
   /**
@@ -581,15 +641,21 @@ export class AudioCaptureLinkA {
     if (this._startingWs) await this._startingWs.catch(() => {});
     const wasRunning = this._running;
     const wasTranscribing = this._transcribing;
+    const wasPaused = this._paused;
     this.stop();
     this.track = newTrack;
     if (!wasRunning) return; // 未在采集: 只更新轨道引用, 待后续 startCapture() 以新轨道启动
     await this.startCapture();
-    if (wasTranscribing) await this.start();
+    if (wasTranscribing) {
+      // stop() 清掉了暂停位: 按原样恢复 —— 静音中换轨(设备切换/自愈)不得恢复送帧
+      this._paused = wasPaused;
+      await this.start();
+    }
   }
 
   _sendFrame(int16, sampleRate) {
-    if (!this._ws || this._ws.readyState !== WebSocket.OPEN) return;
+    // _paused 的第二道闸: worklet 已切 level-only, 这里拦的是切换瞬间还在途的帧
+    if (!this._ws || this._ws.readyState !== WebSocket.OPEN || this._paused) return;
     const header = JSON.stringify({
       link: "A",
       room: this.room,
@@ -618,6 +684,9 @@ export class AudioCaptureLinkA {
   stop() {
     this._running = false;
     this._transcribing = false;
+    this._paused = false;
+    clearTimeout(this._hbTimer);
+    this._hbTimer = null;
     this._lastLevelAt = 0; // 整套拆掉后"最近电平"必须归零: 留着旧值会让上层把死图读成活图
     this._gen++;    // 作废进行中的 startCapture()(await 回来后比对代际自行退出)
     this._wsGen++;  // 作废进行中的 start()(其 _connect 由下面唤醒并 reject)
