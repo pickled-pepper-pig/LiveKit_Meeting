@@ -1614,6 +1614,22 @@ const REV_TONE = {
   green: { color: "var(--green)", borderColor: "#bfe3cd", background: "var(--green-s)" },
   blue: { color: "var(--pri)", borderColor: "var(--pri-b)", background: "var(--pri-s)" },
 };
+/**
+ * AI 自己写的那几条留痕不在「修改记录」里展示（2026-11-12 用户口径：这一页只看**人**对
+ * 背景 / 正文 / 关键词 / 附件改了什么，AI 自动生成初稿那几条不算"修订"）。
+ *
+ * 它们与人工记录同表同行形状，唯一的区分就是 Actor 用了下面这两个常量：
+ *   · `AI 自动生成` —— gateway `sqlServerStore` 回写正文 / 关键词时写死；
+ *   · `ai-generate` —— token-service 自动补写会议背景（`updatedBy` 透传进 Actor 列）。
+ * 真库实测（2026-11-12）除此之外的 Actor 全是人名，故按 Actor 判就够，不再去比内容文本
+ * （"新旧正文去掉标签后一致"那种判据会把"只调了排版"的人工保存也判成 AI，误伤真修订）。
+ *
+ * ⚠ 只是**不显示**，数据一行不动：留痕是审计台账，藏掉等于改历史。分组计数与空态都跟着
+ * 这份过滤走（三组统一，AI 目前只写背景/正文/关键词，也不会写到出席与密级上去）。
+ */
+const AI_REV_ACTORS = new Set(["ai 自动生成", "ai-generate", "ai自动生成", "ai_generate"]);
+const isAiRevision = (r) => AI_REV_ACTORS.has(String(r?.actor ?? "").trim().toLowerCase());
+
 /** 「修改记录」的三个子页签: 未识别的 field 一律落进内容修订组兜底 */
 const REV_GROUPS = [
   {
@@ -1763,7 +1779,8 @@ function RevisionItem({ r }) {
  */
 function RevisionsTab({ code, tick }) {
   const res = useResource(() => getMinuteRevisions(code), [code, tick]);
-  const items = Array.isArray(res.data?.revisions) ? res.data.revisions : [];
+  // AI 自动生成的那几条在这里不露面（判据与理由见 isAiRevision）
+  const items = (Array.isArray(res.data?.revisions) ? res.data.revisions : []).filter((r) => !isAiRevision(r));
   const [grp, setGrp] = useState("content");
   if (res.loading && !items.length) return <Loading text="读取修改记录…" />;
   if (res.error) return <Failed error={res.error} onRetry={res.reload} text="修改记录加载失败" />;
