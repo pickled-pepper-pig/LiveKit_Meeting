@@ -1524,7 +1524,9 @@ async function driveRecording({ action, room, operator }) {
     const d = await r.json().catch(() => ({}));
     // 关转写时本场从没起过录音(egress-ctl 回 404 "没有进行中的录制"): 目标状态本就达成
     if (r.ok || (action === "stop" && r.status === 404)) {
-      return { action, ok: true, status: d.status };
+      // reused: egress-ctl 发现房间已有在跑的一路而复用返回(没真起第二路)。
+      // 调用方(离会重进补开)据此区分"真起了一路"与"本来就录着", 只给前者写审计。
+      return { action, ok: true, status: d.status, reused: d.reused === true };
     }
     return { action, ok: false, error: d?.error || `egress-ctl HTTP ${r.status}` };
   } catch (e) {
@@ -2042,6 +2044,55 @@ async function handleRequest(req, res) {
         });
         if (!recordingOut.ok) {
           console.error(`[room-state] 录音自动${payload.aiTranscribe ? "开启" : "停止"}失败 room=${room}: ${recordingOut.error}`);
+        }
+      }
+      // ---- 离会重进自动补开录制(2026-11-13 实发 SL-20261113-1f083a24) ----
+      // 场景: 最后一个开转写的人真离场(关页面/断网超过 gateway 的归零宽限) -> 录制被
+      // recordingFinalize 停掉; 其后回来转写续上(场次在重join宽限内), 但 egress 已
+      // completed 是终态, 录音不会自己复活 —— 表现为"转写在转、录音没录"(32 分钟的
+      // 会只录到 1 分半)。
+      // 修法: 入会请求(isJoin 是每个客户端入会必经点)发现"会议级转写开关仍开着"
+      // 就驱动一次 start。幂等由 egress-ctl 的 reuseActive 承担: 房间已有
+      // starting/recording 的一路时复用返回(reused:true)不起第二路, stopping 才另起
+      // —— 多人同时重连并发到这里也不会出两路重复录音。
+      // 刻意 fire-and-forget: egress 起一路要 1~2s, await 会把这段加到每次入会的关键
+      // 路径上; 前端本就轮询录音列表, 晚两秒可见无妨。也正因此, 只在"真的新起了一路"
+      // 或失败时才写审计 —— 否则每次刷新都会多一条对账噪音。
+      // 主持人当次显式带了 aiTranscribe 的请求不走这里: 上面那个联动分支已经驱动过
+      // start, 再来一次只是对 egress-ctl 白打一跳。
+      if (isJoin && meta.aiTranscribe === true) {
+        const hostDriving = typeof payload.aiTranscribe === "boolean" && auth.admin && meta.host === auth.identity;
+        if (!hostDriving) {
+          driveRecording({ action: "start", room, operator: auth.identity })
+            .then((out) => {
+              if (!out.ok) {
+                console.error(`[room-state] 离会重进补开录制失败 room=${room}: ${out.error}`);
+                audit(req, {
+                  action: "recording.start",
+                  room,
+                  target: `meeting:${room}`,
+                  detail: `离会重进补开录制失败: ${out.error}`,
+                  result: "fail",
+                  actor: auth.identity,
+                  actorKnown: true,
+                });
+                return;
+              }
+              if (out.reused) {
+                console.log(`[room-state] 补开跳过 room=${room}: 已有进行中录制`);
+                return;
+              }
+              console.log(`[room-state] 离会重进补开录制 room=${room} status=${out.status ?? "recording"}`);
+              audit(req, {
+                action: "recording.start",
+                room,
+                target: `meeting:${room}`,
+                detail: "离会重进自动补开(会议转写开关仍开启且无进行中录制)",
+                actor: auth.identity,
+                actorKnown: true,
+              });
+            })
+            .catch((e) => console.error(`[room-state] 补开录制投递异常 room=${room}: ${e.message}`));
         }
       }
       // roomCreatedAt: 房间创建时刻(ISO)。房间因 empty_timeout 销毁后重建即刷新,
