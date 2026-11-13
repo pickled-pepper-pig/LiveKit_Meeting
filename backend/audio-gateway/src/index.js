@@ -264,6 +264,18 @@ const MINUTE_GEN_MAX_ATTEMPTS = envNum(process.env.MINUTE_GEN_MAX_ATTEMPTS, 3, {
 // 并发 2: 生成正文是本服务里最重的出站调用, 而 llm-proxy 单点在宿主机 —— 一次打十几个
 // 并发长请求会把同一条链路上的会中问答一起拖死。
 const MINUTE_GEN_CONCURRENCY = envNum(process.env.MINUTE_GEN_CONCURRENCY, 2, { min: 1 });
+// 「链路A 归零」后等多久才允许定稿。归零**不等于**散会: 刷新、网络抖动、以及历史上最要命的
+// 一种 —— 房间里最后一个开转写的人按了静音(旧客户端静音真关 /ws/audio; 新前端已改为保连
+// 不送帧)。在那一刻定稿, 症状就是
+// "正文拿会前寒暄出稿、会开到一半就 ready、后面整半场讨论再也进不去"(实例 SL-20261113-1f083a24:
+// 定稿后还落了 276/283 段)。比 recordingFinalize 的 12s 宽限更长, 是因为代价不对称:
+// 录音切成两段用户能接受, 正文错着用户看不出来。0 = 关掉宽限期(回到归零即定稿)。
+const MINUTE_GEN_GRACE_MS = envNum(process.env.MINUTE_GEN_GRACE_MS, 60_000, { min: 0, max: 600_000 });
+// 正文定稿后又新增多少条链路A 转写才自动重生成。这是宽限期挡不住的那一类(静音九分钟才回来)
+// 的唯一兜底, 也是"进程重启/别处收尾动作把会判早了"的统一补救。阈值取 20 段: 按句间静音落刀
+// 后一段约 10~20s, 20 段 ≈ 三五分钟的真实发言 —— 会后寒暄几句不该重烧一轮 LLM, 半场真讨论
+// 绝不能不进正文。0 = 关掉自动重生成(只剩纪要详情页的人工「重新生成」)。
+const MINUTE_GEN_REGEN_MIN_SEGS = envNum(process.env.MINUTE_GEN_REGEN_MIN_SEGS, 20, { min: 0, max: 2000 });
 const minuteGenerate = createMinuteGenerate({
   store: transcriptStore,
   tokenServiceHttp: TOKEN_SERVICE_HTTP,
@@ -274,6 +286,11 @@ const minuteGenerate = createMinuteGenerate({
   scanOlderThanSec: MINUTE_GEN_SCAN_OLDER_THAN_SEC,
   maxAttempts: MINUTE_GEN_MAX_ATTEMPTS,
   concurrency: MINUTE_GEN_CONCURRENCY,
+  // 归零后宽限期结束时复核"会是不是真散了": 本进程又有该房间的链路A 就让路(与
+  // recordingFinalize 同一个判据)。
+  isRoomActive: (room) => roomALinks.has(room),
+  graceMs: MINUTE_GEN_GRACE_MS,
+  regenMinSegs: MINUTE_GEN_REGEN_MIN_SEGS,
 });
 
 // ---- 散会收尾音频资产(见 recordingFinalize.js) ----
@@ -2097,7 +2114,9 @@ wss.on("connection", (ws, req) => {
           rollingSummary.flushMeeting(identity.room);
           // 正文生成与收尾摘要同挂此处(同一时刻"这场会真的说完了")。两者互不依赖:
           // 摘要摘的是会中增量、正文读的是一次性转写全量, 谁失败都不影响对方重试。
-          minuteGenerate.onMeetingEnded(identity.room, null, "linkA-empty");
+          // 但正文比录音更怕"判早了": 归零只说明"没人开着转写且没静音了", 而静音也会让它归零
+          // —— 故这一路走宽限期(grace), 真散会会再走一次归零重新排单, 让路不丢东西。
+          minuteGenerate.onMeetingEnded(identity.room, null, "linkA-empty", { grace: true });
         } else {
           roomALinks.set(identity.room, left);
         }
@@ -2314,6 +2333,9 @@ httpServer.listen(PORT, () => {
           `${Math.round(MINUTE_GEN_SCAN_INTERVAL_MS / 1000)}s 一轮, 每轮最多 ${minuteGenerate.scanLimit} 篇、` +
           `并发 ${minuteGenerate.concurrency}、散会 ${minuteGenerate.scanOlderThanSec}s 内让给即时触发; ` +
           `熔断 GenAttempts>=${minuteGenerate.maxAttempts}; ` +
+          `归零后等 ${minuteGenerate.graceMs}ms 复核会是否真散; ` +
+          `定稿后新增 >=${minuteGenerate.regenMinSegs} 段则自动重生成` +
+          `${minuteGenerate.regenMinSegs > 0 ? "" : "(已关闭)"}; ` +
           `归属判定 ${minuteGenerate.ownerId ? `开(本部署=${minuteGenerate.ownerId})` : "关(未配 GATEWAY_ID, 不过滤)"})`
       : "[minute-gen] ⚠ 正文生成触发器: 关 (需同时配 TOKEN_SERVICE_HTTP 与 DB_ENABLED=true; " +
           "关着则散会后不会自动生成正文, 只能靠平台上的「重新生成」按钮)"

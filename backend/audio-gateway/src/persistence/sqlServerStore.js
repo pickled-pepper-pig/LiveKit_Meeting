@@ -4124,9 +4124,16 @@ export class SqlServerTranscriptStore {
    * "待归档"的行), 而两张表各自 IDENTITY 计号 —— 传 meetingId 有可能命中**别人**的 Minute 行,
    * 于是给一场根本不该生成的会打 LLM。这里只按 MeetingId 精确匹配(UQ_Minute_Meeting 保证 1:1)。
    *
-   * 为什么不复用 listMinutesPendingGen: 它把 running/ready 与 Archived=1 的行都滤掉了,
-   * 而调用方要能说出"这一场为什么没触发"。日志里区分不开, 线上排障就只能靠猜。
-   * @returns {Promise<{exists:false}|{exists:true,code:string,genStatus:string,archived:boolean,attempts:number}|null>} null = 库不可用
+   * 为什么不复用 listMinutesPendingGen: 它把 running 与 Archived=1 的行都滤掉了, 而 ready 的行
+   * 只在"定稿后又落了足量新增转写"时才放行(见其 regenMinSegs)。调用方要能说出"这一场为什么
+   * 没触发", 那些行正是被它挡掉的那批。日志里区分不开, 线上排障就只能靠猜。
+   *
+   * `newSegs` = 该场在 **GeneratedAt(正文生成完成时刻)** 之后又落库的链路A 转写条数, 是
+   * "已定稿的正文是否已经过期"的唯一判据(见 minuteGenerate 的 regenMinSegs)。水位线取完成
+   * 时刻而不是开始时刻很要紧: 生成要跑几十秒到几分钟, 期间陆续落库的迟到转写**已经**在这篇
+   * 正文的素材里了, 按开始时刻算会把它们全看成新增, 于是每场长会都会自己触发一次重生成打转。
+   * 未定稿(GeneratedAt IS NULL)时该列为 0 —— 没有正文可过期。
+   * @returns {Promise<{exists:false}|{exists:true,code:string,genStatus:string,archived:boolean,attempts:number,generatedAt:Date|null,contentSource:string|null,newSegs:number}|null>} null = 库不可用
    */
   async getMinuteGenStateByMeeting(meetingId) {
     const mid = Number(meetingId);
@@ -4136,7 +4143,11 @@ export class SqlServerTranscriptStore {
         .request()
         .input("mid", sql.BigInt, mid)
         .query(`
-          SELECT TOP (1) mn.Code, mn.GenStatus, mn.Archived, mn.GenAttempts, m.ServedBy
+          SELECT TOP (1) mn.Code, mn.GenStatus, mn.Archived, mn.GenAttempts, m.ServedBy, mn.GeneratedAt, mn.ContentSource,
+                 CASE WHEN mn.GeneratedAt IS NULL THEN 0 ELSE (
+                   SELECT COUNT(*) FROM dbo.${this._tbl('TranscriptSegment')} ts
+                    WHERE ts.MeetingId = mn.MeetingId AND ts.Link = N'A' AND ts.CreatedAt > mn.GeneratedAt
+                 ) END AS NewSegs
             FROM dbo.${this._tbl('Minute')} mn
             JOIN dbo.${this._tbl('Meeting')} m ON m.Id = mn.MeetingId
             WHERE mn.MeetingId = @mid;`);
@@ -4149,6 +4160,9 @@ export class SqlServerTranscriptStore {
         archived: !!row.Archived,
         attempts: Number(row.GenAttempts ?? 0),
         servedBy: row.ServedBy ?? null,
+        generatedAt: row.GeneratedAt ?? null,
+        contentSource: row.ContentSource ?? null,
+        newSegs: Number(row.NewSegs ?? 0),
       };
     }, null);
   }
@@ -4191,22 +4205,47 @@ export class SqlServerTranscriptStore {
    * 一次 GenAttempts —— 正是"无转写不投递"护栏在扫描侧的落点。转写 final 落库天然滞后
    * (迟到的 final 在散会后还会陆续进来), 留在库外等下轮, 转写一落地自然被捞起。
    *
-   * @returns {Promise<Array<{code,meetingId,room,attempts}>|null>}
+   * 第二个 OR 分支是"**已定稿但正文已过期**"的重生通道(regenMinSegs): 一篇 ready 的正文,
+   * 如果定稿之后该场又落了 regenMinSegs 条以上的链路A 转写, 说明这场会当时被**判早了**(典型是
+   * 最后一个开转写的人按了静音 → 链路A 归零 → 拿会前寒暄定稿), 而正文错着比正文空着更坏 ——
+   * 它看起来是好的, 没人会去点重新生成。水位线同样取 GeneratedAt(生成**完成**时刻), 所以生成
+   * 过程中迟到的转写不会被算成新增; 重生成功后水位前移、条件自清, 不会每 5 分钟打一次转。
+   * regenMinSegs<=0 时该分支整体关闭(只保留人工「重新生成」)。
+   *
+   * ⚠ Archived=0 只约束第一个分支: Archived 不是用户动作, 它由 finishMinuteGen 与 GenStatus=ready
+   * 同时写入, 所以"已定稿"的行必然 Archived=1 —— 把它留在顶层会把整条重生通道焊死。
+   *
+   * @param {number} [opt.regenMinSegs] 重生命题的段数阈值; <=0 = 不捞已定稿的行
+   * @returns {Promise<Array<{code,meetingId,room,attempts,genStatus}>|null>}
    */
-  async listMinutesPendingGen({ limit = 20, olderThanSec = 60, owner = null } = {}) {
+  async listMinutesPendingGen({ limit = 20, olderThanSec = 60, owner = null, regenMinSegs = 0 } = {}) {
+    const regen = Math.max(0, Math.trunc(Number(regenMinSegs) || 0));
     return this._run(async (pool) => {
       const r = await pool
         .request()
         .input("limit", sql.Int, Math.min(200, Math.max(1, Math.trunc(Number(limit) || 20))))
         .input("olderSec", sql.Int, Math.max(0, Math.trunc(Number(olderThanSec) || 0)))
         .input("owner", sql.NVarChar(64), owner || null)
+        .input("regenSegs", sql.Int, regen)
         .query(`
-          SELECT TOP (@limit) mn.Code, mn.MeetingId, m.RoomName, mn.GenAttempts
+          SELECT TOP (@limit) mn.Code, mn.MeetingId, m.RoomName, mn.GenAttempts, mn.GenStatus
             FROM dbo.${this._tbl('Minute')} mn
             JOIN dbo.${this._tbl('Meeting')} m ON m.Id = mn.MeetingId
             WHERE m.Status = N'ended'
-              AND mn.GenStatus IN (N'pending', N'failed')
-              AND mn.Archived = 0
+              AND mn.GenStatus <> N'running'
+              AND (
+                    (mn.Archived = 0 AND mn.GenStatus IN (N'pending', N'failed'))
+                 OR (   @regenSegs > 0
+                    AND mn.GenStatus = N'ready'
+                    AND mn.GeneratedAt IS NOT NULL
+                    -- 人工稿不参与自动重生成: finishMinuteGen 刻意不覆盖 ContentSource='manual'
+                    -- 的正文, 投下去只会白烧一次 LLM、白加一次 GenAttempts, 然后原样留着人工稿。
+                    -- (纪要详情页的人工「重新生成」不经这条 SQL, 想重生成的人照样能点)
+                    AND ISNULL(mn.ContentSource, N'') <> N'manual'
+                    AND (SELECT COUNT(*) FROM dbo.${this._tbl('TranscriptSegment')} tn
+                          WHERE tn.MeetingId = m.Id AND tn.Link = N'A' AND tn.CreatedAt > mn.GeneratedAt) >= @regenSegs
+                   )
+                  )
               AND m.EndedAt < DATEADD(second, -@olderSec, SYSUTCDATETIME())
               AND EXISTS (SELECT 1 FROM dbo.${this._tbl('TranscriptSegment')} ts
                            WHERE ts.MeetingId = m.Id AND ts.Link = N'A')
@@ -4217,6 +4256,7 @@ export class SqlServerTranscriptStore {
         meetingId: Number(x.MeetingId),
         room: x.RoomName,
         attempts: Number(x.GenAttempts ?? 0),
+        genStatus: x.GenStatus,
       }));
     }, null);
   }
