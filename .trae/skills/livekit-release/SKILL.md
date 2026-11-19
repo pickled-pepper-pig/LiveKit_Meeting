@@ -168,6 +168,7 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 | v2.29.0 | MINOR | **进了会的人一律计入出席**：出席此前只由链路A（浏览器麦直传）决定，而链路A 只在「转写开着且麦克风未静音」时才连，闭麦入会者整行不进 `MeetingParticipant`、散会 merge 出的门单跟着少人（实发 5 人显 3 人）——改以 room-state 的 `isJoin` 为入会事件源（每客户端必经、身份已验签），命中后幂等补一行台账（新内部端点 `POST /meeting/participant-upsert`，`ISNULL` 只补不降、重入清 `LeftAt`）并补 `DisplayName`；**详情页改整页滚**（页签吸顶 + 正文卡内滚 + 工具条吸顶/输入框钉底）；AI 回答一键复制；正文清洗器补块级隐式闭合 + `.doc h4` 小节蓝条（治「保存后小节样式丢失」） | ✓（`feat`×2 + `fix`×2；gateway+token-service+plain-frontend 三镜像链（回滚位 `:rollback-20261112`），`NODE_BASE=node:22-alpine` 覆盖 amd64。现网 bundle `index-DznV1QmK.js` 含 2.29.0、CSS `index-Bj-B2AdO.css` **与本地 dist 同 hash**、容器源码指纹 `participant-upsert`/`closeTop` 命中、新端点不带令牌返 **401**（旧镜像是 404）即路由已上；egress-ctl 只被 health 等待未重建（`Up 2 days`）；三容器近 1 分钟零 error）
 
 | v2.30.0 | MINOR | **静音不再误判散会 + 录音自愈双保险**（治 2026-11-13 实发「转写 32 分钟、录音 1 分半」SL-20261113-1f083a24）：① 前端静音改 `pauseFeed` 保连不送帧（WS 保留、采集图 level-only、静默期 25s 心跳帧 `{type:"hb"}` 防代理/NAT 掐死半开连接——链路活性原本全靠音频帧本身证明，gateway 对未知 type 文本帧本就静默忽略故主体零改动；AI 转写总开关仍真断，它同时是录制开关）；② gateway 定稿宽限期 `MINUTE_GEN_GRACE_MS`（默认 60s，`Archived` 与 `GenStatus=ready` 合并判「定稿态」）+ 定稿后新增 `MINUTE_GEN_REGEN_MIN_SEGS`（默认 20 段）自动重生成、人工稿豁免；③ token-service room-state 的 `isJoin` 发现「转写开关仍开 + 无进行中录制」就 fire-and-forget 补开录制（幂等由 egress-ctl `reuseActive` 承担，只真新起一路才写审计）；④ 修改记录页签过滤 AI 自动留痕（按 Actor 判，数据不动） | ✓（`feat`×2 + `fix`×2 混批按大升位；gateway+token-service+plain-frontend 三镜像链（回滚位 `:rollback-20261113`，gateway 容器名是 `livikit-app-gateway-1` 不带 audio 前缀）；真机栈测试全绿：test_minute_generate 40、test_rolling_summary 64、test_recording_resume_rejoin 13（补录归属同场次/幂等复用/关转写不补开）；现网 bundle `index-CYYQXUNx.js` 含 2.30.0、容器指纹 token-service「离会重进补开」×4 / gateway `scheduleGrace`×2 命中、镜像 ID 与本机构建逐一相同、三容器零 error。**残留缺口**：最后一个开转写的人真离场超 12s 宽限录音照停（egress 终态），靠 ③ 在有人重进时补出第二段；离场期间转写者永不回来则补不开（无入会信号），第一版刻意不做对账侧补开） |
+| v2.30.1 | PATCH | 复制会议链接改回能用：门户 2026-11 把 frame 路由改成 `/frame/<应用标识>/<入口标识>/<页面>` 并迁移了测试库 75 条 `portal_menu.path`，而会议应用拼邀请链接时硬编码的落点仍是旧格式 `/frame/meeting_summary_v1/…` → 受邀人点开是「模块 meeting_summary_v1 未配置嵌入地址」整面白屏；新版门户虽有兜底搬家，但那次 `replace` 只换路径，挂在旧地址上的 `?room=&invite=` 跟着丢（门户侧那处一并改了，**属 silan-portal 仓、未随本版发**） | ✓（`fix`，PATCH 无疑；**纯前端 docker cp 热更新、零重建**（回滚位 `:rollback-20261119` = `981616dcb4cc`），bundle `index-DjV8XM27.js` 含 2.30.1 与新路径、`room-bookings`/`RoomCalendar` 各 0 命中（预约三页那批未夹带，用 `git worktree` 从 tag 单独构建取净产物）；18180/10010/9444 三口同 hash、三容器 `Up 5 days` 未重建、换文件瞬间在跑的 `SL-20261119-40cd1f1c` 链路未断、网关 0 error。⚠ **正在开会的人那一屏仍跑旧包**，须其刷新后重新复制才拿到新链接） |
 
 > ⚠ **详情页这套布局的坑记下来，别再往回改**：「限高」与「吸顶」是两件事，必须两条途径并存。
 > 只靠 `.pin`（滚到吸顶线才定高）会在**大视口 + 短内容**下彻底失效——整页压根滚不动，卡片按内容高
@@ -182,7 +183,7 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 > 白绕一圈）。一行足够定位：`.view.clientHeight` / 卡片 `class` 有无 `pin` / `--detail-view-h`
 > / 卡片 rect.top·bottom / 输入区 rect.bottom 与卡片 bottom 的差（期望 17px = 16 内边距 + 1 边框）。
 
-> **最新已发布 = v2.30.0（2026-11-13）**，下次从它往后推。
+> **最新已发布 = v2.30.1（2026-11-19）**，下次从它往后推。
 >
 > ⚠ **v2.24.0 是纯前端发版，`.86` 上没有走"rsync dist + up -d"** —— plain-frontend 镜像里
 > `dist` 是 `COPY --from=web-build` 烧进去的，compose **没有给它挂任何 volume**（`docker inspect -f
