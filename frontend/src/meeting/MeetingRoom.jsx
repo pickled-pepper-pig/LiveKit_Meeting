@@ -45,11 +45,15 @@ import { rememberLiveMeeting, forgetLiveMeeting } from "../core/liveMeeting.js";
  *
  * 跨源 iframe 读不到顶层地址(window.top.location 抛 SecurityError), 能拿到的只有
  * document.referrer —— 跨源下按默认策略(strict-origin-when-cross-origin)恰好回
- * 「仅源不含路径」, 路径部分用这里的固定落点。该路径 = 门户菜单「会议-发起/加入会议」
- * 的 frame 路由(入口号 meeting_summary_v1), 是门户库里的配置; 若门户侧改了菜单名
- * 或入口号, 这里要跟着改 —— 与会议应用相邻的 invite() 注释是同一件事的另一面。
+ * 「仅源不含路径」, 路径部分用这里的固定落点。该路径 = 门户菜单「会议 / 发起·加入会议」
+ * 的 frame 路由, 是门户库里的配置(portal_menu.path); 若门户侧改了菜单名或入口号,
+ * 这里要跟着改 —— 与会议应用相邻的 invite() 注释是同一件事的另一面。
+ *
+ * 格式是门户 2026-11 起的 `/frame/<应用标识>/<入口标识>/<一级菜单名>-<页面名>`
+ * (应用标识 meeting、入口号 meeting_summary_v1)。旧格式 `/frame/<入口号>/…` 门户虽然
+ * 还兜着(搬家到新路径), 但那条路要多一跳 replace, 别的新接入方也没理由再走它。
  */
-const PORTAL_JOIN_FRAME_PATH = "/frame/meeting_summary_v1/会议-发起/加入会议";
+const PORTAL_JOIN_FRAME_PATH = "/frame/meeting/meeting_summary_v1/会议-发起/加入会议";
 
 function portalInviteBase() {
   if (!IS_EMBEDDED) return "";
