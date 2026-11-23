@@ -4,8 +4,8 @@
 //   * 门单(MinuteAttendee)是阅读权的**基准集合** —— minuteVisExpr 认它, 所以"把人从名单里
 //     删掉"必须等价于"收回他对这篇的阅读权", 否则删人只是个装饰。
 //   * 剔除 = 把 Source 置 'excluded'(不物理删), 行留着才带姓名/工号/部门, "恢复"才不必重新查人。
-//     于是"活跃"这条判据被收成一个谓词函数 attendeeActive(a), 落在 7 处 SQL(授权/计数/role=mine/
-//     列表当页名单/申请单可见范围/随单名单/审批权 Can)。任何一处漏掉, 症状都不是报错而是
+//     于是"活跃"这条判据被收成一个谓词函数 attendeeActive(a), 落在 10 处 SQL(授权/计数/role=mine/
+//     role=attend/列表当页名单/申请单可见范围/随单名单/审批权 Can)。任何一处漏掉, 症状都不是报错而是
 //     "删了人他却还读得到正文 / 还能自批自己的查阅申请" —— 静默的权限残留, 本文件把它钉死。
 //   * 最大的坑: mergeMinuteAttendeesFromParticipants **刻意不过滤** excluded。被剔除者的姓名必须
 //     继续留在 rosterNames 里, 否则 pickAttendeeName 认定"名单里没此人" -> 走 INSERT ->
@@ -47,21 +47,23 @@ const methodRange = (name) => {
   return [sig, next ? sig + 1 + next.index : src.length];
 };
 
-console.log("\n[A1] attendeeActive 的定义与 9 处使用点");
+console.log("\n[A1] attendeeActive 的定义与 10 处使用点");
 ok("`attendeeActive` 的定义恰好 1 处", countAll(/^const\s+attendeeActive\s*=/gm) === 1,
   `实际=${countAll(/^const\s+attendeeActive\s*=/gm)}`);
 // 别名 -> 期望次数:
 //   va=授权(minuteVisExpr) + 房间准入的 FullBy(删录音判「这人的 full 是不是只靠授权成立」)
-//   ta=计数, ra=role=mine
+//   ta=计数, ra=role=mine, aa=role=attend(「我参与的」= 名单内且非主持)
 //   a =列表名单/申请可见范围/随单名单/审批Can + 直接授权的 Can
 // 2026-11-06 从 7 涨到 9: 新增的两处都是**发权/收权的闸门**(grantAccessDirect 的 Can、
 // getRoomAccess 的 FullBy)。它们若漏掉这一判据, 症状与原来那七处一模一样 —— 被主持人剔除
 // 的人还能自己给别人发授权、或还能删走本场录音。所以同样计入这条不变式, 不是巧合。
-for (const [alias, want] of [["va", 2], ["ta", 1], ["ra", 1], ["a", 5]]) {
+// 2026-11-23 到 10: role=attend 是 role=mine 的子集(切掉主持那一档), 剔除的人同样不该在
+// 「我参与的」里冒出来, 所以这条闸门必须一起带上判据。
+for (const [alias, want] of [["va", 2], ["ta", 1], ["ra", 1], ["aa", 1], ["a", 5]]) {
   const n = countAll(new RegExp(`attendeeActive\\("${alias}"\\)`, "g"));
   ok(`attendeeActive("${alias}") 出现 ${want} 次`, n === want, `实际=${n}`);
 }
-ok("合计 9 处使用点(漏一处就是一条静默的权限残留)", countAll(/attendeeActive\("/g) === 9,
+ok("合计 10 处使用点(漏一处就是一条静默的权限残留)", countAll(/attendeeActive\("/g) === 10,
   `实际=${countAll(/attendeeActive\("/g)}`);
 
 console.log("\n[A2] 反向断言: merge 里那条 roster 姓名查询绝不能过滤 excluded");
@@ -205,6 +207,17 @@ async function main() {
   const guyId = Number(findAtt(dIn?.attendees, GUY)?.id ?? 0);
   ok("拿得到被剔除者的行主键(剔除按 Id, 不按姓名)", guyId > 0, `id=${guyId}`);
 
+  console.log("\n[B2b] role=attend(「我参与的」)= 名单内且非主持");
+  const lrAttGuy = await store.listMinuteRows({ role: "attend", minuteIds: [minuteId], viewer: GUY, viewerEmployeeId: GUY_EMP });
+  ok("列席者能从 role=attend 查到这篇", (lrAttGuy?.items ?? []).length === 1, `命中=${(lrAttGuy?.items ?? []).length}`);
+  const lrAttHost = await store.listMinuteRows({ role: "attend", minuteIds: [minuteId], viewer: HOST_NAME, viewerEmployeeId: HOST_EMP });
+  ok("主持人不在 role=attend 里(他的那场只在 role=host / role=mine)", (lrAttHost?.items ?? []).length === 0,
+    `命中=${(lrAttHost?.items ?? []).length}`);
+  // 反证: 上一条的 0 不是"这一档永远查不出来" —— 同一个人换 role=mine 必须命中(主持也算名单内)
+  const lrMineHost0 = await store.listMinuteRows({ role: "mine", minuteIds: [minuteId], viewer: HOST_NAME, viewerEmployeeId: HOST_EMP });
+  ok("同一个人 role=mine 仍命中(host ⊆ mine)", (lrMineHost0?.items ?? []).length === 1,
+    `命中=${(lrMineHost0?.items ?? []).length}`);
+
   console.log("\n[B3] 剔除 = 收回阅读权(本功能的核心)");
   const rRm = await store.setMinuteAttendees(code, { removeIds: [guyId] });
   ok("removed=1", rRm?.removed === 1, `removed=${rRm?.removed}`);
@@ -225,7 +238,7 @@ async function main() {
   ok("被剔除的是别人, 主持人不受影响仍 vis=full", dHostAfter?.vis === "full", `vis=${dHostAfter?.vis}`);
   ok("主持人视角下 attendees 已不含他", !findAtt(dHostAfter?.attendees, GUY));
 
-  console.log("\n[B4] 列表侧同口径(当页名单 / AttendeeCount / role=mine)");
+  console.log("\n[B4] 列表侧同口径(当页名单 / AttendeeCount / role=mine / role=attend)");
   const lr = await store.listMinuteRows({ minuteIds: [minuteId], viewer: HOST_NAME, viewerEmployeeId: HOST_EMP });
   const rowHost = (lr?.items ?? []).find((x) => Number(x.minuteId) === minuteId);
   ok("列表行 attendeeCount=1(只剩主持人)", rowHost?.attendeeCount === 1, `attendeeCount=${rowHost?.attendeeCount}`);
@@ -236,6 +249,9 @@ async function main() {
   const lrMineHost = await store.listMinuteRows({ role: "mine", minuteIds: [minuteId], viewer: HOST_NAME, viewerEmployeeId: HOST_EMP });
   ok("role=mine 对主持人照样命中(上一条不是永远查不出来)", (lrMineHost?.items ?? []).length === 1,
     `命中=${(lrMineHost?.items ?? []).length}`);
+  const lrAttOut = await store.listMinuteRows({ role: "attend", minuteIds: [minuteId], viewer: GUY, viewerEmployeeId: GUY_EMP });
+  ok("剔除后 role=attend 也查不到这篇(B2b 的正证没被这次剔除抵消)", (lrAttOut?.items ?? []).length === 0,
+    `命中=${(lrAttOut?.items ?? []).length}`);
 
   console.log("\n[B5] 剔除即撤权: 显式授权那条路也要一起收掉");
   const ar1 = await store.createAccessRequest({ code, requester: GUY, reason: "回归: 走显式授权进来", level: "read" });

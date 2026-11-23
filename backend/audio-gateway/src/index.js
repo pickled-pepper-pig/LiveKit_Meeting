@@ -1528,7 +1528,7 @@ const httpServer = createServer(async (req, res) => {
 
   // ---- 2. 平台列表(服务端筛选/排序/分页/权限裁决) ----
   //   GET /minutes?page&pageSize&from&to&kw&companyKey&categoryKey&host&visibility
-  //                &role=host|mine|pending&sort=date_desc|date_asc|updated_desc|updated_asc
+  //                &role=host|mine|attend|pending&sort=date_desc|date_asc|updated_desc|updated_asc
   //                |code_desc|code_asc|title_asc|title_desc&viewer&isAdmin&onlyPending
   //                &companyScope=a,b&minuteIds=1,2
   //         -> 200 {total,page,pageSize,items[]} | 503

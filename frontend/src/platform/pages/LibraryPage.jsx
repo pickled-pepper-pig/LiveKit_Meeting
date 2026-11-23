@@ -41,10 +41,11 @@ const DEFAULTS = {
 const RANGE_OPTIONS = [["all", "全部时间"], ["7", "近 7 天"], ["30", "近 30 天"], ["90", "近一季"], ["custom", "自定义…"]];
 
 /**
- * 与"我"的关系(role 由服务端按验签身份判定, 前端不自报身份)。卡头只留这两枚:
+ * 与"我"的关系(role 由服务端按验签身份判定, 前端不自报身份)。卡头只留这两枚, 且两档互斥
+ * (attend 已把主持的那批切掉), 所以「我主持的」+「我参与的」正好等于"我在名单内的全部场次":
  *
  *   · 「我申请的」不再摆在这里 —— 那是跨集团组织**查阅申请**, 归属 查阅授权 页(grants?tab=mine)。
- *     后端也没有这一档(gateway 的 buildMinuteScopeSql 只有 host/mine/pending), 摆成一枚 chip
+ *     后端也没有这一档(gateway 的 buildMinuteScopeSql 只有 host/mine/attend/pending), 摆成一枚 chip
  *     等于用"筛选器"的外形装了个跳转按钮: 它不能和可见性/时间叠加, 点完还跳离本页。
  *   · 「待归档」同样撤掉筛选入口, 但**行本身照旧出现在全部纪要里**(行上有橙色"待归档"标记)。
  *     它是补录/建档流程的待办, 不是查阅主线; 让它占一枚一级 chip, 等于在提醒每个查阅的人
@@ -52,11 +53,18 @@ const RANGE_OPTIONS = [["all", "全部时间"], ["7", "近 7 天"], ["30", "近 
  */
 const ROLE_TIPS = {
   host: "会议由我主持，纪要正文通常可修订",
-  mine: "我在该场参会名单内（主持或列席）",
+  attend: "我在该场参会名单内且非主持人（主持的那些在「我主持的」里）",
 };
 
 /** URL 里 role 的合法值 = 卡头真提供的那两档; 旧链接里的 ?role=pending 会被当成"没筛" */
 const ROLES = Object.keys(ROLE_TIPS);
+
+/**
+ * 入站旧名归一：?role=mine 曾经是「我参与的」那一档，但服务端的 mine 是"名单内（主持或列席）",
+ * 于是 chip 写着 8、点进去是 8+21=29 行。现在那一档换成 attend（名单内且非主持），
+ * 旧的 mine 链接照归一过去，别让它悄悄退化成"没筛"。
+ */
+const ROLE_ALIASES = { mine: "attend" };
 
 const pad2 = (n) => String(n).padStart(2, "0");
 const dayStr = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
@@ -306,7 +314,10 @@ export default function LibraryPage() {
     // 一律当成"没筛"。留着一个界面上没有对应 chip 的筛选状态，比把它归零更难解释
     // —— 用户会看到"我主持的"没亮、列表却只有几行，而且没有取消的地方。
     const legacyTab = searchParams.get("tab");
-    const pickRole = (v) => (ROLES.includes(v) ? v : "");
+    const pickRole = (v) => {
+      const named = ROLE_ALIASES[v] ?? v;
+      return ROLES.includes(named) ? named : "";
+    };
     const role = pickRole(raw("role")) || pickRole(legacyTab);
     return {
       q: raw("q"), company: raw("company"), cat: raw("cat"), range: raw("range"),
@@ -381,6 +392,9 @@ export default function LibraryPage() {
 
   // 卡头两枚 chip 的计数(原型 hostN / mineAll.length - hostN)。
   // 与工作台同一份 /stats 口径, 不在这里数当页的行 —— 数当页会得到"最多 10"的假数。
+  // attendedTotal 走的是 role=mine(名单内, 主持也算), hostTotal 走 role=host, 而主持必然
+  // 在自己那场的名单内 ⇒ host ⊆ mine, 相减就是 role=attend 的行数 —— 与点进去那张表同源,
+  // 不会再出现"chip 写 8、列表 29 行"。
   const stats = useResource(() => getPlatformStats({ scope }), [scope]);
   const mine = stats.data?.mine ?? {};
   const hostN = Number(mine.hostTotal ?? 0);
@@ -406,8 +420,8 @@ export default function LibraryPage() {
 
   /** chip 顺序照原型(host / attendee)；「我申请的」「待归档」为什么不在这里，见 ROLE_TIPS 上方注释 */
   const chips = [
-    { key: "host", role: "host", tip: ROLE_TIPS.host, label: `我主持的 ${hostN}` },
-    { key: "mine", role: "mine", tip: ROLE_TIPS.mine, label: `我参与的 ${attendN}` },
+    { role: "host", tip: ROLE_TIPS.host, label: `我主持的 ${hostN}` },
+    { role: "attend", tip: ROLE_TIPS.attend, label: `我参与的 ${attendN}` },
   ];
 
   /**
@@ -560,7 +574,7 @@ export default function LibraryPage() {
           <h3>纪要清单</h3>
           {chips.map((c) => (
             <span
-              key={c.key}
+              key={c.role}
               role="button"
               tabIndex={0}
               title={c.tip}

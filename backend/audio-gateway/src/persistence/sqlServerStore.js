@@ -795,7 +795,7 @@ const personMatch = (nameCol, empCol, v = "@viewer", ve = "@viewerEmployeeId") =
  * 也不再出现在任何名单读数里。
  *
  * 为什么必须收成一个函数而不是各处手写 N'excluded': 这条判据要同时落在 6 个地方
- * (授权 minuteVisExpr、读数 AttendeeCount、role=mine、列表当页名单、申请单可见范围与
+ * (授权 minuteVisExpr、读数 AttendeeCount、role=mine/attend、列表当页名单、申请单可见范围与
  * 随单名单、审批权 Can)。任何一处漏掉, 症状都不是"报错"而是"主持人删了人, 那人却还
  * 读得到正文 / 还能自批自己的查阅申请" —— 这类静默的权限残留最难被发现。收成一处,
  * 漏没漏在 grep 里一眼可见。
@@ -952,13 +952,22 @@ INSERT INTO @rows
     AND (@visibility  IS NULL OR mn.Visibility = @visibility)
     AND (NOT EXISTS (SELECT 1 FROM @scope) OR mn.CompanyKey IN (SELECT CompanyKey FROM @scope))
     AND (NOT EXISTS (SELECT 1 FROM @ids) OR mn.Id IN (SELECT Id FROM @ids))
-    -- role 的三个分支必须先挡掉"没在按 role 筛"这种情况。写成 @role <> N'host' 是不行的:
+    -- role 的四个分支必须先挡掉"没在按 role 筛"这种情况。写成 @role <> N'host' 是不行的:
     -- @role 为 NULL 时该比较结果是 UNKNOWN, AND 上去会把**所有**行筛掉, 症状是
     -- "不带 role 参数反而一行都查不出来", 且只在调用方传 null 时复现。
     AND (ISNULL(@role, N'') <> N'host'    OR ${personMatch("m.Host", "m.HostEmployeeId")})
     AND (ISNULL(@role, N'') <> N'mine'    OR ${personMatch("m.Host", "m.HostEmployeeId")}
          OR EXISTS (SELECT 1 FROM dbo.${pfx}MinuteAttendee ra WHERE ra.MinuteId = mn.Id AND ${personMatch("ra.Name", "ra.EmployeeId")}
                     AND ${attendeeActive("ra")}))
+    -- 「我参与的」= 名单内**并且**不是主持人。主持人本来就是自己那场名单里的一行, 所以
+    -- role=mine 必然把 role=host 全含进去 —— chip 标着"我参与的 8"(attendedTotal-hostTotal),
+    -- 点进去却是 8+21=29 行, 数字与列表说的不是同一件事。这一档把主持的那批切掉,
+    -- 让两档互斥、相加正好等于 mine。NOT 用 CASE 兜一层: personMatch 在 @viewer 缺席时是
+    -- UNKNOWN, 直接 NOT(...) 会连"列席"的行一起筛掉(症状是这一档永远为空)。
+    AND (ISNULL(@role, N'') <> N'attend'
+         OR (CASE WHEN ${personMatch("m.Host", "m.HostEmployeeId")} THEN 1 ELSE 0 END) = 0
+             AND EXISTS (SELECT 1 FROM dbo.${pfx}MinuteAttendee aa WHERE aa.MinuteId = mn.Id AND ${personMatch("aa.Name", "aa.EmployeeId")}
+                         AND ${attendeeActive("aa")}))
     -- 「待归档」在本文件里只有这一个定义: 没有档案行 / 正文还没生成入库 / 集团组织或类别没确认。
     -- role=pending(列表筛选) 与 @onlyPending(外部按此筛选) 必须逐字共用同一条谓词, 且
     -- platformStats 里的 PendingArchived 也必须同义 —— 之前 role 分支少了 Archived=0,
@@ -3392,7 +3401,7 @@ export class SqlServerTranscriptStore {
       .input("viewer", sql.NVarChar(128), clip(opts.viewer, 128))
       .input("viewerEmployeeId", sql.NVarChar(64), clip(opts.viewerEmployeeId, 64))
       .input("isAdmin", sql.Int, opts.isAdmin ? 1 : 0)
-      .input("role", sql.NVarChar(8), ["host", "mine", "pending"].includes(opts.role) ? opts.role : null)
+      .input("role", sql.NVarChar(8), ["host", "mine", "attend", "pending"].includes(opts.role) ? opts.role : null)
       .input("onlyPending", sql.Int, opts.onlyPending ? 1 : 0)
       .input("from", sql.DateTime2, opts.from == null ? null : new Date(Number(opts.from)))
       .input("to", sql.DateTime2, opts.to == null ? null : new Date(Number(opts.to)))
