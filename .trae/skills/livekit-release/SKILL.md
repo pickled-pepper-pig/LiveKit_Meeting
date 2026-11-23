@@ -170,6 +170,7 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 | v2.30.0 | MINOR | **静音不再误判散会 + 录音自愈双保险**（治 2026-11-13 实发「转写 32 分钟、录音 1 分半」SL-20261113-1f083a24）：① 前端静音改 `pauseFeed` 保连不送帧（WS 保留、采集图 level-only、静默期 25s 心跳帧 `{type:"hb"}` 防代理/NAT 掐死半开连接——链路活性原本全靠音频帧本身证明，gateway 对未知 type 文本帧本就静默忽略故主体零改动；AI 转写总开关仍真断，它同时是录制开关）；② gateway 定稿宽限期 `MINUTE_GEN_GRACE_MS`（默认 60s，`Archived` 与 `GenStatus=ready` 合并判「定稿态」）+ 定稿后新增 `MINUTE_GEN_REGEN_MIN_SEGS`（默认 20 段）自动重生成、人工稿豁免；③ token-service room-state 的 `isJoin` 发现「转写开关仍开 + 无进行中录制」就 fire-and-forget 补开录制（幂等由 egress-ctl `reuseActive` 承担，只真新起一路才写审计）；④ 修改记录页签过滤 AI 自动留痕（按 Actor 判，数据不动） | ✓（`feat`×2 + `fix`×2 混批按大升位；gateway+token-service+plain-frontend 三镜像链（回滚位 `:rollback-20261113`，gateway 容器名是 `livikit-app-gateway-1` 不带 audio 前缀）；真机栈测试全绿：test_minute_generate 40、test_rolling_summary 64、test_recording_resume_rejoin 13（补录归属同场次/幂等复用/关转写不补开）；现网 bundle `index-CYYQXUNx.js` 含 2.30.0、容器指纹 token-service「离会重进补开」×4 / gateway `scheduleGrace`×2 命中、镜像 ID 与本机构建逐一相同、三容器零 error。**残留缺口**：最后一个开转写的人真离场超 12s 宽限录音照停（egress 终态），靠 ③ 在有人重进时补出第二段；离场期间转写者永不回来则补不开（无入会信号），第一版刻意不做对账侧补开） |
 | v2.30.1 | PATCH | 复制会议链接改回能用：门户 2026-11 把 frame 路由改成 `/frame/<应用标识>/<入口标识>/<页面>` 并迁移了测试库 75 条 `portal_menu.path`，而会议应用拼邀请链接时硬编码的落点仍是旧格式 `/frame/meeting_summary_v1/…` → 受邀人点开是「模块 meeting_summary_v1 未配置嵌入地址」整面白屏；新版门户虽有兜底搬家，但那次 `replace` 只换路径，挂在旧地址上的 `?room=&invite=` 跟着丢（门户侧那处一并改了，**属 silan-portal 仓、未随本版发**） | ✓（`fix`，PATCH 无疑；**纯前端 docker cp 热更新、零重建**（回滚位 `:rollback-20261119` = `981616dcb4cc`），bundle `index-DjV8XM27.js` 含 2.30.1 与新路径、`room-bookings`/`RoomCalendar` 各 0 命中（预约三页那批未夹带，用 `git worktree` 从 tag 单独构建取净产物）；18180/10010/9444 三口同 hash、三容器 `Up 5 days` 未重建、换文件瞬间在跑的 `SL-20261119-40cd1f1c` 链路未断、网关 0 error。⚠ **正在开会的人那一屏仍跑旧包**，须其刷新后重新复制才拿到新链接） |
 | v2.30.2 | PATCH | 邀请链接中文路径逐段 percent-encode：`PORTAL_JOIN_FRAME_PATH` 的 `/会议-发起/加入会议` 裸中文段在微信里被截断（微信识别 URL 碰非 ASCII 即断），受邀人点开只剩 `/frame/meeting/meeting_summary_v1` 落空白表单；改为逐段 `encodeURIComponent`（`/` 保持原义不发 %2F）链接全串 ASCII，门户 `normPath` 本就先解码再比对菜单路径，零改动等价兼容 | ✓（`fix`，PATCH 无疑；**纯前端 docker cp 热更新、零重建**（回滚位 `:rollback-20261119b` = `aad77a4af19a` 即 v2.30.1 的 local），净产物照 v2.30.1 用 `git worktree` 从 tag 构建、未夹带工作区预约三页（`RoomCalendar` 0 命中）；bundle `index-Dp_cHnkq.js`=2.30.2 与本地 dist **同 md5**（`82858d1f`）、编码指纹 `["会议-发起","加入会议"].map(encodeURIComponent)` 命中、容器 `Up 6 days` 未重启、unhealthy 一闪自愈、网关 0 error） |
+| v2.31.0 | MINOR | 会议室预约三页（预约日历 / 我的会议 / 会议室管理）：读内部门户库里的泛微 e-cology 镜像表，经 token-service 新增的身份断言桥（`BOOKING_API_BASE_URL` + `BOOKING_ASSERT_SECRET` + 三个 `BOOKING_*` 调参项）取数，缺配置一律 503 中文说明；周/日/月三档共用一次取数、房名多选、月档 6×7 月历格按房间着色、悬停卡新增 `side:"right"` 落点；「我的会议」按 `sys_user.oa_id` 与镜像 `creater_id`/`person_id` 同套编号归户（刻意不按姓名兜底）；台账全员可读、新增/修改只认服务端 `isAdmin` 且写本侧自管的 `meeting_room_local`；同步脚本 `sync-ecology-{rooms,bookings}.mjs`（无 `--apply` 即预演）。另修「我参与的」：新增 `role=attend` = 名单内**且**非主持，让 chip 数与列表同源 | ✓（`feat` + `fix` 混批按大升位；MINOR 判据是**三个新页面/新视图 + 新端点 + 新配置项**，不是 UI 打磨。⚠ 本机三个 `:local` 镜像全是**当日 arm64** 的本地开发产物 —— 正是本 skill 第 1 条坑的活体，照 `DOCKER_DEFAULT_PLATFORM=linux/amd64 NODE_BASE=node:22-alpine` 重建后才 save/load，构建后逐个查 `.Architecture` 确认 amd64；`--force-recreate token-service gateway plain-frontend` 连带把 `egress-ctl` 纳入计划，但它 `:local` tag 与在跑镜像 ID 逐字相同故 compose 判 `Running` 未动，`asr-service` 刻意不在依赖链上（其 `:local` 有两个 ID 且都不等于在跑的 `2abe64436a39`，**别去点名它**）；回滚位 `:rollback-20261123`（token `cc037145…` / gateway `fc0207c0…` / frontend `981616dcb…`）。现网实证：bundle `index-pkN2EM_W.js` 含 `2.31.0`（裸串，带 `v` 搜不到）、9444 门户入口同 hash、三容器镜像 ID 与本机构建逐一相同、三条预约端点 503 中文提示、真库上 `host 21 + attend 8 = mine 29`（旧版 chip 写 8 点进去 29 行，现已对齐）、三容器零 error。**功能未开闸**，见下条） |
 
 > ⚠ **详情页这套布局的坑记下来，别再往回改**：「限高」与「吸顶」是两件事，必须两条途径并存。
 > 只靠 `.pin`（滚到吸顶线才定高）会在**大视口 + 短内容**下彻底失效——整页压根滚不动，卡片按内容高
@@ -184,7 +185,18 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 > 白绕一圈）。一行足够定位：`.view.clientHeight` / 卡片 `class` 有无 `pin` / `--detail-view-h`
 > / 卡片 rect.top·bottom / 输入区 rect.bottom 与卡片 bottom 的差（期望 17px = 16 内边距 + 1 边框）。
 
-> **最新已发布 = v2.30.1（2026-11-19）**，下次从它往后推。
+> **v2.31.0 的部署状态 = 「代码已上、功能未开」**。三页读的上游（`silan-public-page` 的
+> `Ecology*` 控制器/mapper）当时仍是对侧工作区里**未提交**的代码，`.86` 上那两个 jar（test 9020 /
+> prod 9021）里都翻不出这些类，且两边 Nacos 都缺 `identity.livekit-assert-secret`（`POST
+> /prod-api/identity/exchange` 一律 501「会议平台身份接入未配置」）。于是本次刻意**不往服务器
+> `backend/token-service/.env` 写 `BOOKING_*`**，让三条端点保持 fail-closed 的 503 中文提示 ——
+> 这比"配了一半、密钥对不上"好排查。开闸需要三步同时到位：① 对侧 `Ecology*` 上线；② 两边写
+> **同一把** `BOOKING_ASSERT_SECRET` / `identity.livekit-assert-secret`；③ `MEETING_PUBLIC_URL`
+> 登记进对侧 `identity.allowed-origins`（对侧只认 Origin，不退化取 Referer）。
+> ⚠ 另有前置：台账写链路引用的 `dbo.meeting_room_local` 须由门户侧**先建表**（缺表时读接口整张
+> 清单报「对象名无效」），该 DDL 走门户工单，必须早于对侧后端发布。
+
+> **最新已发布 = v2.31.0（2026-11-23）**，下次从它往后推。
 >
 > ⚠ **v2.24.0 是纯前端发版，`.86` 上没有走"rsync dist + up -d"** —— plain-frontend 镜像里
 > `dist` 是 `COPY --from=web-build` 烧进去的，compose **没有给它挂任何 volume**（`docker inspect -f
