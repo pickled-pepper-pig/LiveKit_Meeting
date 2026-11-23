@@ -162,6 +162,38 @@ const PORTAL_SESSION_TTL_MS = Number(process.env.PORTAL_SESSION_TTL_HOURS ?? 12)
 // 表现为"最早那个标签页退回匿名", 而不是进程 OOM。
 const PORTAL_SESSION_MAX = Number(process.env.PORTAL_SESSION_MAX ?? 5000);
 
+// ---------------------------------------------------------------------------
+// 「会议室预约」到内部门户后端的代理(消费 silan-public-page 的 /meeting/* 只读接口)
+// ---------------------------------------------------------------------------
+// 为什么不直连、也不让浏览器直连: 那边的会话是本应用的 JWT + Redis 会话，与本平台完全不同源；
+// 而预约的数据与不变量(泛微 OA 的 29 列日程形态、乐观并发守卫、归属守卫)早已在那套 Java 里落地，
+// 在本服务重写一份等于把同一个业务规则的第二个事实源放进 Node —— 两处规则漂移的表现为
+// "日历上能建的预约，OA 里看不出问题，但本应用下次改期就报冲突"。
+// 身份桥: 本服务用共享密钥签一枚**短时效身份断言**换回那边的会话令牌(见 POST /identity/exchange)。
+// 断言只在本进程内生成、只用于换票、绝不外发给浏览器 —— 它与"免登录直入"只差一次转发。
+//
+// 两个必填项刻意不给默认值(照 PORTAL_EXCHANGE_URL / PORTAL_DIRECTORY_URL 的 fail-closed 口径):
+// 漏配的表现必须是"这三页明确说未配置"，而不是静默打到一个没人认领的地址上、表现为"接口时好时坏"。
+const BOOKING_API_BASE_URL = (process.env.BOOKING_API_BASE_URL ?? "").trim().replace(/\/$/, "");
+// 与 Java 侧私有配置 identity.livekit-assert-secret 必须是同一随机串。
+// 刻意不与 INVITE_SECRET 复用: 那个密钥一旦被转发就是"免登录直入会议室"，这个一旦被转发只是
+// "以某人身份读他自己的日程"，两者的失陷半径不同，共用一把就会一起轮换、一起失陷。
+const BOOKING_ASSERT_SECRET = (process.env.BOOKING_ASSERT_SECRET ?? "").trim();
+// 断言时效。只覆盖"签发→换票"这一跳，不需要覆盖用户的一整次浏览，所以给到分钟级即可；
+// 上限仍留到 1h，是为了让运维在两边时钟差较大时有可解释的调整位，而不是让人把 TTL 当会话时长调。
+const BOOKING_ASSERT_TTL_SEC = clampNum(process.env.BOOKING_ASSERT_TTL_SEC, 120, 30, 3600);
+// 换回的会话令牌在本进程的缓存时长。真实寿命由那边的 identity.token-max-age 决定，
+// 这里取一个明显更短的保守值：缓存过期只会多兑一次票，缓存过长则会撞出 401(那条路也已兜住)。
+const BOOKING_SESSION_TTL_SEC = clampNum(process.env.BOOKING_SESSION_TTL_SEC, 1800, 60, 7200);
+// 上游调用的超时。预约日历一次拉 92 天、台账 193 间，正常都在几百毫秒内；
+// 8s 是给跨网段与 OA 库冷查询留的余量，再长就不如让浏览器先超时、用户看得见"重试"按钮。
+const BOOKING_UPSTREAM_TIMEOUT_MS = clampNum(process.env.BOOKING_UPSTREAM_TIMEOUT_MS, 8000, 1000, 30000);
+// 资源台账的取全页长。Java 侧按请求参数在库上分页，而框架给缺省值是 10 行 ——
+// 实测在用会议室 193 间，一次取 500 条即为取全，页面上不会出现"只有前十间房"。
+// 之所以留到 500 而不是贴着 193：越过上限时台账是"少了房间"而非报错，看不出来也无人去查，
+// 故宁大勿小；本值上限 1000，台账真长到那个量级时该改成服务端筛选而不是继续撑页长。
+const BOOKING_ROOM_LEDGER_PAGE_SIZE = clampNum(process.env.BOOKING_ROOM_LEDGER_PAGE_SIZE, 500, 20, 1000);
+
 // 「重新生成」对浏览器的同步等待上限。必须 < 前端 api.js 里 regenerateMinute 的 60s 超时,
 // 否则浏览器先 abort、用户看到"失败", 而正文几十秒后悄悄落库 —— 是最容易误判成"接口不稳"
 // 的一种错位。留 5s 给响应回程。超时不代表生成失败: 任务继续在后台跑完并回写。
@@ -499,6 +531,11 @@ const ENDPOINT_OF = {
   "/api/platform/notifications": "platform_notifications",
   "/api/platform/notifications/seen": "platform_notifications_seen",
   "/api/platform/attachments/upload-url": "platform_attach_upload",
+  // 会议室预约的四条只读代理(均为固定路径、不含路径参数，故可登记)
+  "/api/platform/room-bookings/rooms": "platform_room_list",
+  "/api/platform/room-bookings/occupancy": "platform_room_occupancy",
+  "/api/platform/room-bookings/mine": "platform_room_mine",
+  "/api/platform/room-resources": "platform_room_resources",
 };
 
 function gwFetch(url, opts = {}) {
@@ -4353,6 +4390,10 @@ async function platformActor(req) {
   const names = [viewer, alias].map(normIdent).filter(Boolean);
   return {
     viewer: viewer || null,
+    // 门户登录号: 与 viewer 的区别是它**只可能是门户给的**、不含会中自报的入会名。
+    // 需要"本系统之外的账号身份"的链路(如向内部门户后端换一枚身份断言)只能用它 ——
+    // 拿 viewer 去映射账号，会把"入会时手敲的名字"当成人事系统里的登录号。
+    loginName: (snap?.userName ? String(snap.userName) : null),
     // 工号与 viewer 同性质(可信、不可自报), 缺席就是空 —— gateway 侧会回落姓名匹配
     employeeId: employeeId || null,
     // 管理员有两条来路(并列, 命中其一即可):
@@ -4541,7 +4582,243 @@ async function fetchPortalDirectory() {
   }
 }
 
-/** 上游非 2xx -> 浏览器响应。状态码尽量原样透传(见 gateway 平台段的统一口径注释) */
+/**
+ * 签一枚向内部门户后端出示的身份断言: `<base64url(json)>.<hmac>`。
+ *
+ * 形态刻意与 issueInvite 同构(签名对象是 Base64URL **文本**、不是它解码后的字节)：
+ * 对什么签名的口径必须由代码替读者钉住 —— 两侧各自理解错一次，症状都是"对方签的票一律验不过"，
+ * 而错误信息与真实成因毫无关系。载荷三键: u=门户登录号、e=过期时刻(Unix 秒)、n=随机串
+ * (让同秒内两次签发的原文不同，也使一枚断言不可被预测或提前造好)。
+ *
+ * @param {string} loginName 门户登录号(platformActor.loginName，即对侧 sys_user.user_name)
+ * @returns {string} 断言原文；调用方不得把它下发给浏览器
+ */
+function issueBookingAssertion(loginName) {
+  const payload = Buffer.from(
+    JSON.stringify({
+      u: String(loginName).slice(0, 128),
+      e: Math.floor(Date.now() / 1000) + BOOKING_ASSERT_TTL_SEC,
+      n: randomBytes(8).toString("hex"),
+    })
+  ).toString("base64url");
+  const sig = createHmac("sha256", BOOKING_ASSERT_SECRET).update(payload).digest("base64url");
+  return `${payload}.${sig}`;
+}
+
+/** 断言→会话令牌的兑换结果缓存: 归一化登录号 -> { token, at } */
+const bookingSessions = new Map();
+
+/**
+ * 为当前请求者取得内部门户后端的会话令牌(带进程内缓存)。
+ *
+ * 返回 { status, data } 两态之一：成功时 data 是令牌字符串，失败时 data.error 是能直接给用户看的一句话。
+ * 三种失败各有明确文案，因为它们要求的动作完全不同：未配置(管理员改配置)、未从门户登录(用户换个入口)、
+ * 兑换被拒(两边密钥或账号不一致)。把它们并成一个"服务不可用"会让用户去刷新一整天。
+ *
+ * @param {{loginName?: string|null}} actor platformActor 的产物
+ * @param {boolean} [force] 跳过缓存重新兑换(上游回 401 时用一次)
+ */
+async function bookingSessionToken(actor, force = false) {
+  if (!BOOKING_API_BASE_URL || !BOOKING_ASSERT_SECRET) {
+    return { status: 503, data: { error: "会议室预约未配置(BOOKING_API_BASE_URL / BOOKING_ASSERT_SECRET), 请联系管理员" } };
+  }
+  const loginName = String(actor?.loginName ?? "").trim();
+  if (!loginName) {
+    // 会中 join token 只有自报的入会名，映射不到人事账号；独立直连则根本没有门户会话。
+    // 这两种情况下都不该去换票 —— 换出去也是"以某个猜出来的名字读别人的日程"。
+    return { status: 401, data: { error: "会议室预约需要门户身份，请从内部门户进入后重试" } };
+  }
+  const key = normIdent(loginName);
+  const hit = bookingSessions.get(key);
+  const ttlMs = BOOKING_SESSION_TTL_SEC * 1000;
+  if (!force && hit && Date.now() - hit.at < ttlMs) return { status: 200, data: hit.token };
+
+  try {
+    // 显式带 Origin: 对侧收票口在匿名放行后仍比一道「来源白名单」(identity.allowed-origins)，
+    // 且只认 Origin、不退化取 Referer —— Node 的 fetch 不自带该头，不补就等于以"来源不明"被拒。
+    // 眼下白名单是 `*` 所以不带也能过，但那是对侧已登记的过渡状态、收紧是既定方向，
+    // 届时本行是唯一的存活路径; MEETING_PUBLIC_URL 未配置时不带头(空 Origin 会被对侧判为无效来源)。
+    const headers = { "Content-Type": "application/json" };
+    if (MEETING_PUBLIC_URL) headers.Origin = MEETING_PUBLIC_URL;
+    const r = await fetch(`${BOOKING_API_BASE_URL}/identity/exchange`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ source: "livekit-assert", credential: issueBookingAssertion(loginName) }),
+      signal: AbortSignal.timeout(BOOKING_UPSTREAM_TIMEOUT_MS),
+    });
+    const j = await r.json().catch(() => ({}));
+    // 那边的约定是「HTTP 恒 200、成败用 body.code 表意」，与门户身份兑换段同一口径。
+    // HTTP 层也一并判：若被前置的网关改成非 200(例如登录态被剥)，只认 body.code 会把"打不通"当成"拒了我"。
+    const token = typeof j?.data === "string" ? j.data : "";
+    if (r.ok && Number(j?.code) === 200 && token) {
+      bookingSessions.set(key, { token, at: Date.now() });
+      if (bookingSessions.size > 2000) {
+        // 到顶即清空重来: 这张表的意义只是省几次兑换，淘汰策略不值得为它设计——
+        // 全清的最坏表现是下一次每人多一次兑换请求，而"Map 无界增长把进程撑爆"是真事故。
+        bookingSessions.clear();
+      }
+      return { status: 200, data: token };
+    }
+    console.warn(`[booking] 身份兑换被拒: login=${loginName} HTTP=${r.status} code=${j?.code ?? ""} msg=${j?.msg ?? ""}`);
+    return {
+      status: 401,
+      data: { error: String(j?.msg || "").trim() || "门户身份兑换失败，请从内部门户重新进入" },
+    };
+  } catch (e) {
+    console.error(`[booking] 身份兑换调用失败: ${e.message}`);
+    return { status: 502, data: { error: `会议室服务不可达: ${e.message}` } };
+  }
+}
+
+/**
+ * GET 内部门户后端的只读接口，返回归一化的 { status, data }。
+ *
+ * 载荷解包规则写在这里而不是各调用点各解一次: 那边的两类返回信封不同 ——
+ * 普通结果是 AjaxResult `{code,msg,data}`，表格结果是 TableDataInfo `{code,msg,rows,total}`(data 缺席)。
+ * 少认一种的表现是页面拿到 undefined 然后渲染成空表，看着像"没有数据"而不是"接口没对接上"。
+ *
+ * 非 200 的 body.code 一律回 400 并透传 msg: 那边把业务拒绝(含参数不合规)统一编成 code 500，
+ * 从报文上分不出"你把参数写歪了"与"它自己抛异常了"，而这两种都不是"服务不可用"——
+ * 回 502 会让用户以为网络故障并开始反复刷新，回 400 才能把 msg 里那句原因原样递到人眼前。
+ * 401 单独处理: 缓存里的令牌可能已被对侧吊销，作废缓存重兑一次再判，不让"令牌过期"表现成"登录掉了"。
+ *
+ * @param {string} path 以 / 开头的接口路径(不含查询串)
+ * @param {Record<string, string|number|undefined|null>} [params] 查询参数，空值一律不拼
+ * @param {object} actor platformActor 的产物
+ */
+async function bookingGet(actor, path, params = {}) {
+  const first = await bookingSessionToken(actor);
+  if (first.status !== 200) return first;
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined || v === null || v === "") continue;
+    q.set(k, String(v));
+  }
+  const tail = q.toString();
+  const url = `${BOOKING_API_BASE_URL}${path}${tail ? `?${tail}` : ""}`;
+
+  let r = null;
+  let j = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const token = attempt === 0 ? first.data : (await bookingSessionToken(actor, true)).data;
+    if (typeof token !== "string" || !token) return { status: 502, data: { error: "会议室服务会话获取失败" } };
+    try {
+      r = await fetch(url, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(BOOKING_UPSTREAM_TIMEOUT_MS),
+      });
+    } catch (e) {
+      console.error(`[booking] ${path} 调用失败: ${e.message}`);
+      return { status: 502, data: { error: `会议室服务不可达: ${e.message}` } };
+    }
+    // 响应体一律先读掉再判状态码：401 那条分支要接着重兑再试，留着未消费的 body 会把这条连接占住
+    j = await r.json().catch(() => ({}));
+    if (r.status === 401) {
+      bookingSessions.delete(normIdent(String(actor?.loginName ?? "").trim()));
+      if (attempt === 0) continue;
+      return { status: 401, data: { error: "门户身份已失效，请从内部门户重新进入" } };
+    }
+    break;
+  }
+  if (!r.ok) {
+    return { status: 502, data: { error: String(j?.msg || "").trim() || `会议室服务 HTTP ${r.status}` } };
+  }
+  if (Number(j?.code) !== 200) {
+    return { status: 400, data: { error: String(j?.msg || "").trim() || "会议室服务拒绝了本次请求" } };
+  }
+  const data = Array.isArray(j?.rows) ? { total: Number(j.total ?? j.rows.length), rows: j.rows } : j?.data;
+  return { status: 200, data: data ?? {} };
+}
+
+/**
+ * POST / PUT 内部门户后端的**写**接口，返回归一化的 { status, data }。
+ *
+ * 与 bookingGet 同一套会话与信封处理(取会话令牌、401 作废缓存重兑一次、HTTP 恒 200 而成败看 body.code)，
+ * 单列一个函数而不给 bookingGet 加 method 参数，是因为两者对"不成功"的解读不同:
+ * 读失败可以给一个空清单加一句降级说明，写失败必须把对侧那句中文原因原样递到人眼前——
+ * 用户要根据它决定"改一下重填"还是"这事该去找泛微侧"，把它并成"保存失败"等于让人盲重试。
+ *
+ * 业务拒绝(code 500 那一族)一律映射 400 而不是 502: 对侧把"参数不合规""台账里已有同名房间"这类
+ * 全部编成 code 500，回 502 会让用户以为是网络故障而反复提交，回 400 才能让前端把 msg 显示成表单错误。
+ *
+ * @param {{loginName?: string|null}} actor platformActor 的产物
+ * @param {"POST"|"PUT"} method 上游动词
+ * @param {string} path 以 / 开头的接口路径(不含查询串)
+ * @param {object} body 请求体，由本层序列化为 JSON
+ */
+async function bookingSend(actor, method, path, body) {
+  const first = await bookingSessionToken(actor);
+  if (first.status !== 200) return first;
+
+  let r = null;
+  let j = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const token = attempt === 0 ? first.data : (await bookingSessionToken(actor, true)).data;
+    if (typeof token !== "string" || !token) return { status: 502, data: { error: "会议室服务会话获取失败" } };
+    try {
+      r = await fetch(`${BOOKING_API_BASE_URL}${path}`, {
+        method,
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body ?? {}),
+        signal: AbortSignal.timeout(BOOKING_UPSTREAM_TIMEOUT_MS),
+      });
+    } catch (e) {
+      console.error(`[booking] ${method} ${path} 调用失败: ${e.message}`);
+      return { status: 502, data: { error: `会议室服务不可达: ${e.message}` } };
+    }
+    // 响应体一律先读掉再判状态码：401 那条分支要接着重兑再试，留着未消费的 body 会把这条连接占住
+    j = await r.json().catch(() => ({}));
+    if (r.status === 401) {
+      bookingSessions.delete(normIdent(String(actor?.loginName ?? "").trim()));
+      if (attempt === 0) continue;
+      return { status: 401, data: { error: "门户身份已失效，请从内部门户重新进入" } };
+    }
+    break;
+  }
+  if (!r.ok) {
+    return { status: 400, data: { error: String(j?.msg || "").trim() || `会议室服务 HTTP ${r.status}` } };
+  }
+  if (Number(j?.code) !== 200) {
+    return { status: 400, data: { error: String(j?.msg || "").trim() || "会议室服务拒绝了本次保存" } };
+  }
+  return { status: 200, data: j?.data ?? {} };
+}
+
+/**
+ * 台账表单入参的白名单整形：只取页面该有这几项，文本按后端实体登记的列宽截断，容量收成整数或 null。
+ *
+ * 在这一层收口而不是把请求体原样转发: 上游是对侧生产库的写入口，多一个字段、超长一个字段
+ * 换回来的是框架层的绑定异常或一句看不懂的 SQL 报错，而这里能直接给出"名称超长"这种可执行的提示。
+ * 编号只在修改时有值，新增一律不带(带了也不取用，由服务端分配)。
+ */
+function shapeRoomForm(raw, { withRoomId }) {
+  const text = (v, max) => String(v ?? "").trim().slice(0, max);
+  const num = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.trunc(n) : null;
+  };
+  const body = {
+    roomName: text(raw?.roomName, 200),
+    areaName: text(raw?.areaName, 100),
+    roomTypeName: text(raw?.roomTypeName, 100),
+    allowMaxNum: num(raw?.allowMaxNum),
+    equipment: text(raw?.equipment, 500),
+    roomDesc: text(raw?.roomDesc, 500),
+    activeFlag: text(raw?.activeFlag, 1) || "1",
+    imageUrls: text(raw?.imageUrls, 2000),
+    remark: text(raw?.remark, 500),
+  };
+  if (withRoomId) {
+    const id = num(raw?.oaRoomId);
+    if (id === null) return null;
+    body.oaRoomId = id;
+  }
+  return body;
+}
+
+/**
+ * 上游非 2xx -> 浏览器响应。状态码尽量原样透传(见 gateway 平台段的统一口径注释)
+ */
 function replyUpstream(send, r) {
   if (isOk(r.status)) return send(200, r.data);
   const st = [400, 401, 403, 404, 409, 413, 503].includes(r.status) ? r.status : 502;
@@ -4550,6 +4827,55 @@ function replyUpstream(send, r) {
       : typeof r.data?.message === "string" ? r.data.message
         : `gateway HTTP ${r.status}`;
   return send(st, { error: msg });
+}
+
+/**
+ * 泛微 e-cology 会议室镜像行 → 预约日历既有的房间清单形态。
+ * 字段名沿用门户侧 MeetingRoomVo(id / name / groupName / capacity)，日历页因此不必随数据源改动：
+ * 它按 `it.deviceId === r.id` 把占用条目归到房间上，两侧必须是同一种编号文本
+ * (门户镜像接口下发的是会议室编号的字符串形态，预约条目侧同样是字符串)，
+ * 故此处显式 String() 而不是原样透出——台账页要的是可直接比对的数值，两边取法不同。
+ * 容量补「人」字: 镜像列是纯人数上限(如 "12")，日历把它当房间名后的一枚小胶囊显示，
+ * 单摆一个数字会被读成编号；未登记容量时保持空串，页面按空串不渲染该胶囊。
+ * 另带一个 desc(台账的说明列): 实测 130 间在用房里只有 21 间登记了数字容量，而有 113 间在说明里
+ * 写着「人数上限7人」这类文本，容量列因此常空。把它一并下发，页面才不至于给九成房间空着第二行。
+ * 下发原文而不在此解析出人数: 说明列是自由文本(还见「仅供接待外来访客」「仅限政府、客户使用」)，
+ * 拿正则从里面抠数字会把使用限制当成容量。
+ * imageUrls 原样透出(逗号分隔的直链文本，拆分归前端一处做): 台账那条路把上游 JSON 整行透出，
+ * 本条整形后也给出同名同形的字段，两页才不必各按一种结构取值 —— 一边是字符串一边是数组，
+ * 迟早有一页在自己的渲染分支里悄悄 split 一次，然后在那一页上照片永远显示不出来。
+ */
+function shapeBookingRoom(r) {
+  const capacity = String(r?.capacity ?? "").trim();
+  return {
+    id: String(r?.id ?? ""),
+    name: String(r?.name ?? ""),
+    groupName: String(r?.area ?? ""),
+    capacity: capacity ? `${capacity} 人` : "",
+    desc: String(r?.description ?? "").trim(),
+    imageUrls: String(r?.imageUrls ?? ""),
+  };
+}
+
+/**
+ * 把「分页台账」信封的上游结果整形成日历要用的房间清单。
+ * 停用房间不下发: 日历按房成组画占用，而泛微侧停用的房间仍留着停用前的历史预约，
+ * 跟着下发等于把一间已经不用的房摆回页面上，且那一格永远只有旧数据。
+ * 台账接口一次给不完(镜像实测 193 间，上限由 BOOKING_ROOM_LEDGER_PAGE_SIZE 兜住)，
+ * 故这里按 total 判断是否被分页切短——切短时宁可少给几间房，也不要静默画出一张缺半边的日历。
+ */
+async function bookingRoomList(actor) {
+  const up = await bookingGet(actor, "/meeting/ecology-room/list", {
+    pageNum: 1, pageSize: BOOKING_ROOM_LEDGER_PAGE_SIZE,
+  });
+  if (!isOk(up.status)) return up;
+  const rows = Array.isArray(up.data?.rows) ? up.data.rows : [];
+  const total = Number(up.data?.total ?? rows.length);
+  if (total > rows.length) {
+    console.warn(`[booking] 会议室台账被分页切短: 取回 ${rows.length} 行 / 共 ${total} 行，`
+      + `请调大 BOOKING_ROOM_LEDGER_PAGE_SIZE`);
+  }
+  return { status: 200, data: rows.filter((r) => String(r?.active ?? "") === "1").map(shapeBookingRoom) };
 }
 
 /** 读 JSON body; 失败时已自行响应并返回 null(调用方 `if (!p) return;`) */
@@ -5899,6 +6225,101 @@ async function handlePlatform(req, res, url) {
       // "我是从门户进来的还是只有入会令牌"。刻意不回 at —— 那是本进程的会话记账字段。
       portal: snap ? { userName: snap.userName, nickName: snap.nickName, deptName: snap.deptName } : null,
     });
+  }
+
+  // ---- 会议室(内部门户后端代理) ----
+  //   GET  /api/platform/room-resources           会议室台账(泛微 e-cology 镜像 + 本侧自管行的合并结果，含停用项)
+  //   POST /api/platform/room-resources           台账新增(仅管理员；写本侧自管表，不改泛微登记)
+  //   PUT  /api/platform/room-resources           台账修改(仅管理员；整表单覆写该间的本侧生效值)
+  //   GET  /api/platform/room-bookings/rooms      会议室清单(预约日历成组用，同一份合并结果只留在用房间)
+  //   GET  /api/platform/room-bookings/occupancy  区间内全部会议室预约(泛微 e-cology 预约镜像，按日展开)
+  //   GET  /api/platform/room-bookings/mine       区间内我的会议室预约(同一条预约镜像，按人收窄后按日展开)
+  //
+  // 四条读都在门户库的 e-cology 镜像上: 前两条读会议室镜像 dbo.meeting_room 并按 dbo.meeting_room_local
+  // 合并(一百多间、区域与类型各有独立列)，台账要停用项、日历清单只留在用项，故同一条上游按两种信封分别整形；
+  // 后两条读预约镜像 dbo.meeting_booking 与它的参与人表 dbo.meeting_booking_member。房间清单与预约条目必须同源:
+  // 日历按 `条目.deviceId === 清单.id` 成组，两侧来自两套编号时页面只会得到一张全空的表。
+  //
+  // 「我的」这一条不传身份: 归户用的泛微人员编号取的是门户账号上的 sys_user.oa_id，由对侧从会话里
+  // 自己取，本层不参与判定。两侧能对上是因为同一套编号——镜像表的预约人编号与参与人编号都是泛微
+  // hrmresource 的数字编号，与 sys_user.oa_id 同源(实测 1828 个预约人编号里 451 个能对上门户账号、
+  // 覆盖 4105 行预约，对上者的 booker_name 与 nick_name 仅 12 行不同)。仍刻意不按姓名兜底:
+  // 实测 16 个姓名下挂了 2~3 个不同编号，按姓名归户会把别人的预约算到他名下。
+  //
+  // 四条读一律要身份 —— 不是为了防读，而是因为"我的"这个口径本身就依赖知道是谁，
+  // 而台账的停用项清单也不是给匿名访客看的东西。needActor() 判的是 viewer(含会中自报名)，
+  // 这里要的是更窄的门户登录号，故另走 bookingSessionToken 的判定：它给得出三条明确的失败文案，
+  // 比在这一层再猜一次"为什么他不能看"更准。两条写在此基础上另加一道 isAdmin 闸门，见下面那一段。
+  //
+  // 刻意不做参数白名单收窄: from/to 的格式、起止先后与 92 天跨度上限由对侧服务层唯一收口
+  // (EcologyBookingServiceImpl 自己收口两条查询)。在本层再校验一遍会
+  // 长出第二套判据，两处不一致时的表现是"同样的参数从别的入口能查、从这里报区间超限"。
+  // 本层只挡空值与非法字符，让它原样冒出来。
+  if (p.startsWith("/api/platform/room-bookings/") || p === "/api/platform/room-resources") {
+    const dateOnly = (v) => {
+      const s = String(v ?? "").trim();
+      // 只放行 YYYY-MM-DD: 对侧也允许非补零写法，但日历页只会发补零串，收紧在这里的代价是
+      // 把一个手打错地址的调试请求变成一次明确的 400，而不是让它打到 OA 库上做字典序比较。
+      return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : "";
+    };
+    if (p === "/api/platform/room-bookings/rooms" && method === "GET") {
+      return replyUpstream(send, await bookingRoomList(actor));
+    }
+    if (p === "/api/platform/room-bookings/occupancy" && method === "GET") {
+      // 预约数据读门户库里的 e-cology 预约镜像，与上面的房间清单同源。
+      // 不下推 category: 镜像表一表只放会议室预约、没有"类别"这一列，
+      // 判据同下面台账那一条注释。
+      return replyUpstream(send, await bookingGet(actor, "/meeting/ecology-booking/occupancy", {
+        from: dateOnly(sp.get("from")), to: dateOnly(sp.get("to")),
+      }));
+    }
+    if (p === "/api/platform/room-bookings/mine" && method === "GET") {
+      // 与上一条同读 e-cology 预约镜像，只多一道按人收窄；同样不下推 category
+      // (镜像表一表只放会议室预约、没有"类别"这一列)。
+      return replyUpstream(send, await bookingGet(actor, "/meeting/ecology-booking/mine", {
+        from: dateOnly(sp.get("from")), to: dateOnly(sp.get("to")),
+      }));
+    }
+    if (p === "/api/platform/room-resources" && method === "GET") {
+      // 台账这一条与上面三条同读泛微 e-cology 在本库的镜像: 台账与房间清单同一张 dbo.meeting_room，
+      // 占用与我的预约同读 dbo.meeting_booking —— 一套编号，四页才不会各说各话。
+      // 镜像表一表只放会议室、没有"类别"这一列，故本条不下推 category：往一个不认该参数的路径上
+      // 带它，框架会静默忽略，参数看着生效、实际什么都没筛，
+      // 等设备台账真被翻出来时已经没人记得这里筛过没有。
+      return replyUpstream(send, await bookingGet(actor, "/meeting/ecology-room/list", {
+        pageNum: 1, pageSize: BOOKING_ROOM_LEDGER_PAGE_SIZE,
+      }));
+    }
+    // 台账的新增(POST)与修改(PUT) —— 对侧写的是本侧自管表 meeting_room_local，不改泛微登记，
+    // 也不改镜像列(镜像列每轮被同步整行覆盖，写进去等于没写)。
+    //
+    // 闸门只认 actor.isAdmin(名单见 ADMIN_IDENTITIES，判据见 platformActor)：会议室台账是全体员工
+    // 选房与预约共同依赖的底座，一次误改会同时错在日历、我的会议与预约选单三处。
+    // 这一条**刻意不只靠前端隐藏按钮** —— 浏览器自报的 isAdmin 在本层一律不采信(见文件头的信任边界)，
+    // 前端不显示入口只是体验，真正的拒绝发生在这一行。
+    //
+    // 参数判定只做到"能不能发出去"这一层: 名称必填、区域必填、容量区间、照片链接形态与重名
+    // 由对侧服务层唯一收口。在这里再校验一遍会长出第二套判据，两处不一致时的表现是
+    // "同样的值从门户那边存得下、从这里报错"，而对侧的中文原因才是用户能照着改的那句。
+    if (p === "/api/platform/room-resources" && (method === "POST" || method === "PUT")) {
+      if (!actor.isAdmin) return send(403, { error: "仅平台管理员可以新增或修改会议室台账" });
+      const raw = await readPlatformBody(req, send);
+      if (raw === null) return;
+      const form = shapeRoomForm(raw, { withRoomId: method === "PUT" });
+      if (!form) return send(400, { error: "缺少会议室编号，请刷新页面后重试" });
+      if (!form.roomName) return send(400, { error: "会议室名称不能为空" });
+      const up = await bookingSend(actor, method, "/meeting/ecology-room", form);
+      audit(req, {
+        action: method === "PUT" ? "room_ledger.update" : "room_ledger.create",
+        room: form.roomName, actor: actor.viewer, actorKnown: true,
+        detail: `id=${form.oaRoomId ?? "新分配"} 区域=${form.areaName} 启用=${form.activeFlag} 结果=${up.status}`,
+      });
+      if (!isOk(up.status)) {
+        console.warn(`[room-ledger] ${method} 保存失败 操作人=${actor.loginName ?? ""} 名称=${form.roomName}: ${up.data?.error ?? up.status}`);
+      }
+      return replyUpstream(send, up);
+    }
+    return send(404, { error: "接口不存在" });
   }
 
   // ---- 字典 ----

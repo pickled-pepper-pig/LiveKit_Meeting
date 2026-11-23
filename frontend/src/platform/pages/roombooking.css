@@ -1,0 +1,402 @@
+/* 会议室三页(预约日历 / 我的会议 / 会议室管理)的私有规则
+ *
+ * 作用域: 三页的根 div 统一是 `.page.rb-page.page-fit`，本文件每条规则都以 `.plf .rb-page` 起头。
+ * 铁律与 library.css 同源 —— CSS import 进来是全局的，少写一层作用域就会把栅格样式漏到别的页面上，
+ * 而漏出去的那几条通常要等到某个不相干的页面"莫名多出 6px 内边距"时才被发现，届时已查不出是谁写的。
+ *
+ * 颜色一律取 platform.css 的设计令牌(.plf 上)：这三页的色块是"同一套语义色的第二批使用者"，
+ * 改主色时应当三页一起变。文件里仅有的几处 hex 是 hover 底色与半深边框，与 platform.css 里
+ * 已有的同值字面量(`#f8fafd` 等)对齐 —— 那几处本仓没有对应令牌，另造一个只会多一个事实源。
+ */
+
+/* ---------------- 通用小件 ---------------- */
+
+/* 状态药丸的两种着色。platform.css 的 .pill 只有中性底，这里补"启用/停用"这一对
+   —— 不直接复用 .g-ask 那类授权页私有修饰，跨页借名会让改名时互相牵制。 */
+.plf .rb-page .pill.on { background: var(--green-s); border-color: #bfe4cd; color: var(--green); }
+.plf .rb-page .pill.off { background: var(--panel-2); border-color: var(--line); color: var(--t3); }
+
+/* 已结束的条目整行压暗：仍要能看清内容(它是历史，不是错误)，但不能与"还没开的"争注意力 */
+.plf .rb-page tr.rb-dim > td,
+.plf .rb-page tr.rb-dim > th { opacity: .55; }
+
+/* 表格单元格单行省略：容量与描述在 OA 里是自由文本，撑破行高会让整表错位 */
+.plf .rb-page td.rb-td-ell { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.plf .rb-page .rb-month { font-size: 12.6px; font-weight: 400; min-width: 96px; text-align: center; }
+
+/* ── 这三页一律不加粗（2026-11-23 定）─────────────────────────────────
+   层级靠字号、颜色（--t1/--t2/--t3）与底色差表达，不靠字重。原先"房名压粗、主题常规"这类
+   字重对比在 MiSans + 白底小块上读起来整片发黑，越到月历这种一格十几条的地方越明显。
+   下面每条把原先的 500/600 与 <b>/<th> 从 UA 与 platform.css 继承来的粗体一并归到 400。
+   JSX 里那些 <b> 保留原样，它们在这里只当"这一行是主行"的结构标记用，粗细一律由本文件说了算。 */
+.plf .rb-page b,
+.plf .rb-page strong { font-weight: 400; }
+/* 表头（周/日视图的日期列头、清单与台账的列头）：platform.css 给的是 600，这里收在 400，
+   它与正文的区分本来就有 --t2 的字色 + --panel-2 的底色两样，不缺这一档字重。 */
+.plf .rb-page .tbl th { font-weight: 400; }
+/* Segmented 的选中项 antd 给的是 600（fontWeightStrong），不在这儿收就会在"日/周/月"那颗
+   控件上独粗一档 */
+.plf .rb-page .ant-segmented-item-selected { font-weight: 400; }
+
+/* 房间名两行式(名称 + 第二行)：第二行取容量或退到台账说明，都是辅助信息，
+   与名称同权重会抢读——真正要扫的是房名。 */
+.plf .rb-page .rb-rn { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plf .rb-page .rb-rc { display: block; font-size: 10.8px; font-weight: 400; color: var(--t3); }
+/* 第二行的另一种取值: 台账的说明列原文(如「人数上限7人」「仅限政府、客户使用」)。
+   与 .rb-rc 同字号同色，差别只在它会很长且不是一枚数字 —— 省略号收在这里比让它撑高整行更好，
+   完整内容走 th 的 title。 */
+.plf .rb-page .rb-rd { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10.8px; font-weight: 400; color: var(--t3); }
+
+/* ---------------- 色块的五种色调 ---------------- */
+/* 房间→色相是按 KeyID 散列出来的稳定值(见 RoomCalendarPage 的 tintOf)，
+   五种是从设计令牌里挑的五支非红语义色：红色要留给"冲突/停用"，不参与随机分配。 */
+.plf .rb-page .t-pri    { --rb-t: var(--pri);    --rb-t-s: var(--pri-s);    --rb-t-b: var(--pri-b); }
+.plf .rb-page .t-green  { --rb-t: var(--green);  --rb-t-s: var(--green-s);  --rb-t-b: #bfe4cd; }
+.plf .rb-page .t-orange { --rb-t: var(--orange); --rb-t-s: var(--orange-s); --rb-t-b: #f3ddb8; }
+.plf .rb-page .t-purple { --rb-t: var(--purple); --rb-t-s: var(--purple-s); --rb-t-b: #ddd0f5; }
+.plf .rb-page .t-cyan   { --rb-t: var(--cyan);   --rb-t-s: var(--cyan-s);   --rb-t-b: #bfe4e6; }
+
+/* ---------------- 周视图 ---------------- */
+
+/* .tw 保持 overflow: visible —— 这是表头钉住的前提(见 platform.css「谁吃剩余高度」段的 ⚠ 注)。
+   周视图一共 1 + 7 列、首列定宽 168px，其余平分容器宽度，正常屏宽下不需要横向滚动；
+   真放不下时宁可让格子变窄，也不要在这里加一层 overflow-x 把 sticky 表头废掉。 */
+.plf .rb-page .tw { overflow: visible; }
+
+.plf .rb-page .rb-tbl { min-width: 880px; }
+
+/* 左上角格：与首列一起构成"冻结的十字"，横向滚动时它是唯一不动的表头单元 */
+.plf .rb-page .rb-tbl th.rb-corner {
+  position: sticky; left: 0; z-index: 3; background: var(--panel-2);
+  border-right: 1px solid var(--line);
+}
+.plf .rb-page .rb-tbl th.rb-rl {
+  position: sticky; left: 0; z-index: 1; background: var(--panel);
+  border-right: 1px solid var(--line); font-weight: 400; color: var(--t1);
+  font-size: 12.4px; line-height: 1.35;
+}
+.plf .rb-page .rb-tbl tbody tr:hover th.rb-rl { background: #f8fafd; }
+
+/* 日期列头：今天用主色描一条底边，过去整列压暗。
+   今天标记不做整格高亮 —— 那一列从上到下上百行都刷上底色，比一条底边更抢视线。 */
+.plf .rb-page .rb-tbl th.rb-dh { text-align: center; font-size: 11.8px; }
+.plf .rb-page .rb-tbl th.rb-dh.today { color: var(--pri); box-shadow: inset 0 -2px 0 var(--pri); }
+.plf .rb-page .rb-tbl th.rb-dh.past { color: var(--t3); }
+
+/* 区域分组带：横跨所有列的一行小字。它带 sticky 左偏移，横向滚动时不会被裁掉半截 */
+.plf .rb-page .rb-tbl tr.rb-grp > td {
+  background: var(--panel-2); color: var(--t3); font-size: 11.2px; letter-spacing: .03em;
+  padding: 5px 12px; border-bottom: 1px solid var(--line-2);
+}
+
+.plf .rb-page .rb-tbl td.rb-cell { padding: 4px 5px; vertical-align: top; min-height: 34px; }
+.plf .rb-page .rb-tbl td.rb-cell.today { background: #f7faff; }
+.plf .rb-page .rb-tbl td.rb-cell.past { background: #fbfbfc; }
+.plf .rb-page .rb-tbl td.rb-cell.past .rb-chip { opacity: .5; }
+
+/* 格内条目：块级堆叠，超两行省略。刻意不做圆点或角标 —— 见 RoomCalendarPage 的 WeekGrid 注释 */
+.plf .rb-page .rb-chip {
+  display: block; margin: 0 0 3px; padding: 2px 6px; border-radius: 5px;
+  background: var(--rb-t-s); border: 1px solid var(--rb-t-b); color: var(--rb-t);
+  font-size: 11.2px; line-height: 1.35; cursor: default;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.plf .rb-page .rb-chip i { font-style: normal; font-variant-numeric: tabular-nums; opacity: .75; margin-right: 4px; }
+
+/* ---------------- 月历（「我的会议」与「预约日历」共用：一格一天，格内逐条排开） ----------------
+   预约日历的月档原先画的是"房间 × 当月日期"的矩阵（房名占住左列 28 行、横拖 31 列，格内一枚枚
+   小徽标）。它读得出"这间房这个月被切成了几段"，读不出"这个月哪天最忙"——而后者才是月这一档的问题，
+   于是同一批数改用按天铺开的月历来答，房间那条轴交给页顶的「房名」下拉（判据见 RoomCalendarPage 的
+   MonthCalendar 注释）。那张矩阵连同它的徽标样式（.rb-mtbl / .rb-mn / 列头三层 rb-dn|rb-dw|rb-ds）
+   一起撤掉了；列头三层在周视图也用不上，别当它是通用件。 */
+
+/* 7 列网格，表头与日期格同在一个网格里。用 grid 而不是 table: 月格的行高由当天条目数决定，
+   而 table 会把整行拉到该行最高那一格 —— 一条"一天四场"就把整月撑成一屏半。 */
+.plf .rb-page .rb-mon { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); }
+
+.plf .rb-page .rb-mon .rb-wd {
+  text-align: center; font-size: 11.4px; font-weight: 400; color: var(--t3);
+  padding: 6px 0; background: var(--panel-2);
+  border-bottom: 1px solid var(--line); border-right: 1px solid var(--line-2);
+}
+
+/* 格子只描右、下两条边: 上边由表头那条、左边由前一格那条提供，
+   否则 42 个格子各描四边会在交界处叠成双线。末列去右边、末行去下边，收在卡片边框上。 */
+.plf .rb-page .rb-mon .rb-mc {
+  border-right: 1px solid var(--line-2); border-bottom: 1px solid var(--line-2);
+  padding: 4px 5px 6px; min-height: 96px; overflow: hidden;
+}
+.plf .rb-page .rb-mon .rb-mc:nth-child(7n) { border-right: 0; }
+.plf .rb-page .rb-mon .rb-mc:nth-last-child(-n+7) { border-bottom: 0; }
+
+.plf .rb-page .rb-mday {
+  font-size: 11.2px; color: var(--t3); margin-bottom: 4px;
+  font-variant-numeric: tabular-nums;
+}
+/* 「预约日历」的日期是这一格的下钻入口（点了切到那一天的日视图）。「我的会议」的月历不给它 .clk，
+   那一页点日期没有下一步，手型就是空头承诺 —— 同一个类名在两页给出两种手势，靠的就是这个开关。 */
+.plf .rb-page .rb-mday.clk { cursor: pointer; }
+.plf .rb-page .rb-mday.clk:hover { color: var(--pri); text-decoration: underline; }
+
+/* 跨月的补白格: 取数区间本身是整月，那里没有条目可放，压暗到只剩一个日期数字，
+   既不让人误读成"那几天我空着"，也不留出一块看着像加载失败的空白 */
+.plf .rb-page .rb-mon .rb-mc.out { background: var(--bg); }
+.plf .rb-page .rb-mon .rb-mc.out .rb-mday { opacity: .5; }
+.plf .rb-page .rb-mon .rb-mc.past { background: #fbfbfc; }
+.plf .rb-page .rb-mon .rb-mc.today { background: #f7faff; }
+/* 今天只描主色、不压粗（这三页不用字重做层级，见上方那条 ── 注） */
+.plf .rb-page .rb-mon .rb-mc.today .rb-mday { color: var(--pri); }
+
+/* 格内条目两行: 上行"时刻 + 房间"(找会靠这两样)，下行主题。
+   详情由悬停卡给出(见 roomBookingShared.jsx 的 useDetailHoverTip)，两份月历共用同一个组件 MonthItem。
+   「我的会议」的格子不折叠(实测单人单日最多 4 条，一屏放得下)，条目也不可点，故那里既没有手型也没有
+   聚焦环；「预约日历」的格子跨全部房间（实测单日峰值 85 条），折叠见下方 .rb-mlist / .rb-more，
+   而条子上只有"这条是我的会"才给 .clk —— 判据在 RoomCalendarPage 的 mineOf。 */
+.plf .rb-page .rb-mitem {
+  display: block; margin: 0 0 3px; padding: 2px 5px; border-radius: 5px;
+  background: var(--rb-t-s); border: 1px solid var(--rb-t-b); color: var(--rb-t);
+  font-size: 11px; line-height: 1.32; overflow: hidden;
+}
+.plf .rb-page .rb-mitem.clk { cursor: pointer; }
+.plf .rb-page .rb-mitem.clk:hover { filter: brightness(.94); box-shadow: 0 0 0 1.5px var(--rb-t-b); }
+.plf .rb-page .rb-mitem > b {
+  display: block; font-weight: 400; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.plf .rb-page .rb-mitem > b i {
+  font-style: normal; font-variant-numeric: tabular-nums; opacity: .78; margin-right: 4px;
+}
+/* 行首的「这间房当天的第几场」徽标。色由它自己带的 t-* 类给（在这枚小方块上覆盖掉外层条目继承来的
+   房间色）：同一个序号全表同一个色，见 roomBookingShared 的 SLOT_TINTS。 */
+.plf .rb-page .rb-sq {
+  display: inline-block; min-width: 13px; margin-right: 3px; padding: 0 2px; border-radius: 3px;
+  background: var(--rb-t-s); border: 1px solid var(--rb-t-b); color: var(--rb-t);
+  font-size: 10px; line-height: 12px; text-align: center; font-variant-numeric: tabular-nums;
+}
+.plf .rb-page .rb-mitem > span {
+  display: block; font-weight: 400; opacity: .85;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.plf .rb-page .rb-mitem.past { opacity: .5; }
+
+/* 加载态的占位条: 不带色相类，故自己的底色要写全，否则继承不到 --rb-t-* 会渲染成透明块 */
+.plf .rb-page .rb-mitem.sk {
+  height: 27px; background: var(--panel-2); border-color: var(--line-2); color: transparent;
+}
+
+/* 格内条目的容器 + 折叠控件（只有「预约日历」的月历用得上；「我的会议」不折叠，
+   那页直接往 .rb-mc 里摆条目，没有这一层容器）。
+   折叠的条数在 RoomCalendarPage 的 MONTH_CELL_MAX，展开后限高 220px 出内部滚动条：
+   全月最忙那天有几十条，不设上限会把这一周行顶到两屏高，其余六格跟着一起空掉。 */
+.plf .rb-page .rb-mon .rb-mlist.open { max-height: 220px; overflow-y: auto; }
+
+.plf .rb-page .rb-mon .rb-more {
+  display: block; width: 100%; margin-top: 1px; padding: 1px 4px;
+  border: 0; background: none; cursor: pointer; text-align: left;
+  font-size: 10.8px; line-height: 1.5; color: var(--pri);
+}
+.plf .rb-page .rb-mon .rb-more:hover { text-decoration: underline; }
+
+/* 月格上方那条汇总: 三个数回答"这个月忙不忙"，末尾一句说清条数与会议数的差别，
+   免得有人拿它对不上自己在 OA 里订的那几场 */
+.plf .rb-page .rb-mstat {
+  display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap;
+  padding: 9px 14px; border-bottom: 1px solid var(--line-2);
+  font-size: 11.8px; color: var(--t2);
+}
+.plf .rb-page .rb-mstat b { color: var(--t1); font-variant-numeric: tabular-nums; }
+.plf .rb-page .rb-mstat .muted { font-size: 11.2px; }
+
+/* ---------------- 日视图 ---------------- */
+
+/* 横向滚动落在 .rb-day 上；它外面是 .fit-body(纵向滚动)。两层各管一个方向，
+   合在一层上会让纵向滚动条把横向内容一起卷走，滚两下就找不到今天那一行了。 */
+.plf .rb-page .rb-day { overflow-x: auto; }
+.plf .rb-page .rb-day-inner { min-width: 100%; }
+
+.plf .rb-page .rb-ruler { position: relative; height: 24px; border-bottom: 1px solid var(--line-2); }
+.plf .rb-page .rb-ruler span {
+  position: absolute; top: 4px; transform: translateX(-50%);
+  font-size: 10.8px; color: var(--t3); font-variant-numeric: tabular-nums;
+}
+
+.plf .rb-page .rb-gband {
+  padding: 5px 12px 5px 0; background: var(--panel-2); color: var(--t3);
+  font-size: 11.2px; letter-spacing: .03em; border-bottom: 1px solid var(--line-2);
+  position: sticky; left: 0;
+}
+.plf .rb-page .rb-drow { display: flex; align-items: stretch; border-bottom: 1px solid var(--line-2); }
+.plf .rb-page .rb-dlabel {
+  position: sticky; left: 0; z-index: 2; flex: 0 0 168px; width: 168px;
+  padding: 6px 10px; background: var(--panel); border-right: 1px solid var(--line);
+  font-size: 12.4px; line-height: 1.35; overflow: hidden;
+}
+.plf .rb-page .rb-drow:hover .rb-dlabel { background: #f8fafd; }
+
+/* 轨道。两条网格线画在背景上: 第一条每 2 格(整点)一条实线、第二条每格(半点)一条浅线，
+   background-size 由 JSX 按 SLOT_PX 同步给出 —— 步长与像素宽必须同源，写两处就会在调密度时对不齐。 */
+.plf .rb-page .rb-drail {
+  position: relative; min-height: 38px; flex: 0 0 auto;
+  background-image:
+    repeating-linear-gradient(to right, var(--line) 0 1px, transparent 1px 100%),
+    repeating-linear-gradient(to right, var(--line-2) 0 1px, transparent 1px 100%);
+  background-repeat: repeat-x, repeat-x;
+}
+.plf .rb-page .rb-drail.past { background-color: #fbfbfc; }
+
+/* 当前时刻线：只画一条竖线、不刷底色。刷底色的版本会把线与它左边那半格一起染掉，
+   看着像"那半小时已经被占了"，而它其实只是现在。 */
+.plf .rb-page .rb-now {
+  position: absolute; top: 0; bottom: 0; width: 0; border-left: 1px solid var(--red); z-index: 1;
+}
+
+/* 泳道定位(top / height)由 JSX 按 layoutRail 分配的结果逐块给，这里只定外观。
+   轨道的最小高度同样由 JSX 给(单道 38px 与本文件原值一致)，两处必须同源。 */
+.plf .rb-page .rb-blk {
+  position: absolute; z-index: 0;
+  display: flex; flex-direction: column; justify-content: center; gap: 0;
+  padding: 0 7px; border-radius: 6px; overflow: hidden; cursor: default;
+  /* 行高收到 1.15 是为了让"时刻 + 主题"两行装进 26px 的泳道高(见 JSX 的 LANE_H)：
+     默认继承的行高会让第二行被裁掉半个字，而多道时这个高度是要重复四次的。 */
+  line-height: 1.15;
+  background: var(--rb-t-s); border: 1px solid var(--rb-t-b);
+  /* 四周同宽的一圈细边，左边不加粗：房间之间的区分靠的就是那层底色(见 --rb-t-s)，
+     加粗左边不多给一分识别，只让每根条子开头多一道黑。日视图、周视图的占用条与「我的会议」
+     的月格条目因此是同一种描边。 */
+  font-size: 11.2px; color: var(--rb-t);
+}
+/* 时刻行不压粗: 这两行是"给已经决定要看这间房的人"读的读数，不是需要跳出来的层级，
+   小块底色本来就带色相，加粗只会让整根条子发黑（开发者口径见本文件上方描边那段） */
+.plf .rb-page .rb-blk b { font-weight: 400; font-size: 10.8px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.plf .rb-page .rb-blk span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plf .rb-page .rb-blk.past { opacity: .48; }
+
+/* 同一间房的重叠预约由 JSX 分配到不同泳道(见 RoomCalendarPage 的 layoutRail)，而不是靠透明度区分：
+   读档数据里同室同时段可以真的撞上，压住一条就等于在页面上少一条预约。 */
+
+/* ---------------- 条目详情（弹窗由「预约日历」点击唤起；悬停详情卡两页共用） ---------------- */
+
+/* 悬停详情卡（见 roomBookingShared.jsx 的 useDetailHoverTip）：深色卡片仿泛微那张提示，
+   鼠标进入条目即时出现、离开即收 —— 原生 title 有约一秒驻留延迟且扫过就重新计时，读起来像没反应。
+   位置锚定在被悬停标签（默认其正上方、带一个指向标签的箭头），坐标由 JSX 量完卡片尺寸后给；
+   pointer-events:none 是必须的：卡片就压在标签上方与鼠标只隔一条缝，
+   若它吃鼠标，就会从条目上"抢走"指针触发 mouseleave，卡片与条目互相顶掉、原地闪烁。
+   z-index 压在 antd 弹窗(1000)之下：点击进弹窗的瞬间这条悬停本就该结束。
+   宽度写死成定值而不是只用 max-width: 卡顶那张照片要铺满卡宽，而 max-width 下的收缩宽度是
+   由最长的一行文字决定的 —— 说明写得长的房间（实测「人员上限24人（会议桌一圈正常16人，其他边上可加座）」）
+   会把卡片撑到上限、照片却仍是定宽，右侧就露出一条卡片底色，看着像照片缺了一块。
+   定宽之后两件事同时成立：照片永远铺满，长说明在卡内折行。 */
+.plf .rb-tip {
+  position: fixed; z-index: 900; pointer-events: none;
+  width: 280px; max-width: calc(100vw - 16px); padding: 8px 12px; border-radius: 6px;
+  background: rgba(38, 42, 50, .95); color: #fff;
+  /* 字重写死 400：这张卡 portal 到 document.body 下，落在门户宿主页的样式范围里（qiankun 挂载时
+     宿主的 body 与全局 reset 够得着它），不钉住就会被外面那一层带粗；深色底配白字本来就比白底黑字
+     显得重，再叠一档继承来的 500 就整张卡都在加粗。 */
+  font-size: 12px; font-weight: 400; line-height: 1.75; text-align: left;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, .28);
+  white-space: normal; word-break: break-all;
+  -webkit-font-smoothing: antialiased;
+}
+/* 箭头：转 45° 的小方块、底色随卡片，一半露在卡片外加 1px 圆角正好收成三角。
+   朝上还是朝下由 .below 决定（翻到标签下方时箭头在卡顶），左右位置 JSX 按标签中心给。 */
+.plf .rb-tip-arrow {
+  position: absolute; width: 8px; height: 8px; background: inherit;
+  transform: translateX(-50%) rotate(45deg); border-radius: 1px;
+}
+.plf .rb-tip:not(.below) .rb-tip-arrow { bottom: -4px; }
+.plf .rb-tip.below .rb-tip-arrow { top: -4px; }
+/* 贴「会议室」列右边出卡（tip.show 的第三参 "row"）：箭头改从卡的左缘指向那一列，
+   纵向落点由 JSX 按被悬停的元素给，故这里只把上下摆时那条 bottom 定位让开、并把方块转成横向居中。
+   类名刻意带 at- 前缀：裸 .row 是本仓既有的布局工具类（display:flex + gap），
+   挂上去会把这张"一行一句"的卡排成横排、文字溢出卡框与屏幕 —— 实发过，别再改回去。 */
+.plf .rb-tip.at-row .rb-tip-arrow { bottom: auto; transform: translate(-50%, -50%) rotate(45deg); }
+/* 贴条子/条目右边出卡（tip.show 的第三参 "right"：三视图的占用条与两张月历的条目）：
+   卡片摆在条子的右侧时箭头从卡的**左缘**伸出、指向那根条子；右侧放不下翻到左侧时反过来，
+   箭头从卡的右缘伸出。纵向落点与 .at-row 同理由 JSX 按被悬停的那根条子给，这里只让开上下摆
+   留下的那条 bottom，并把方块改成纵向居中（不再 translateX，左右那 4px 由 left/right 定死）。
+   两条规则都排在 :not(.below) 之后 —— 选择器权重相同，靠先后压过它。 */
+.plf .rb-tip.at-right .rb-tip-arrow {
+  left: -4px; bottom: auto; transform: translateY(-50%) rotate(45deg);
+}
+.plf .rb-tip.at-left .rb-tip-arrow {
+  right: -4px; left: auto; bottom: auto; transform: translateY(-50%) rotate(45deg);
+}
+/* 卡顶的房间照片。高度写死（154px，与 280 卡宽约 16:9）而不是按原图比例自适应：卡片落点是渲染后量 DOM
+   现算的，而图片加载完成前高度为 0 —— 不钉死就会出现"卡片先按无图的高度摆好、图回来后撑开、
+   下边缘压住被悬停的标签"，那比不摆图更糟。宽度按 内容盒 100% + 左右内边距 算（calc(100% + 24px)）：
+   卡片有 12px 左右内边距，而百分比只对着**内容盒**解析，写 100% 得到的是 256 而不是 280 —— 负
+   外边距只把图整体左移 12px、不会把块盒拉宽，结果左边齐边、右边留一条 24px 的卡片底色。
+   object-fit: cover 让横竖不同的实拍图都占满同一块。
+   负外边距抵掉卡片的上下内边距，使图贴住卡顶（左右由上面的 calc 负责）；底色是加载途中的占位，避免先闪一块纯黑。 */
+.plf .rb-tip-img {
+  display: block; width: calc(100% + 24px); height: 154px; object-fit: cover;
+  margin: -8px -12px 8px; border-radius: 6px 6px 0 0;
+  background: rgba(255, 255, 255, .08);
+}
+/* 台账「照片」列的缩略图。格子高度由图撑住、行高随之统一（各房实拍比例不同，靠 object-fit: cover 裁齐）。
+   <a> 上新标签打开原图，故不另做灯箱：这一列的用途是"点开确认是不是这间"，不是看图。 */
+.plf .rb-thumb {
+  position: relative; display: inline-block; width: 78px; height: 46px;
+  border-radius: 4px; overflow: hidden; vertical-align: middle;
+  background: rgba(0, 0, 0, .05);
+}
+.plf .rb-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.plf .rb-thumb:hover { outline: 2px solid rgba(22, 119, 255, .45); }
+/* 张数角标：多于一张时才出现，压在图右下角 */
+.plf .rb-thumb i {
+  position: absolute; right: 2px; bottom: 2px; padding: 0 4px;
+  font-style: normal; font-size: 10px; line-height: 14px; border-radius: 7px;
+  background: rgba(0, 0, 0, .55); color: #fff;
+}
+/* 缩略图挂在 button 上（点开走弹窗，见 RoomAdminPage 的 RoomThumbs）：把按钮默认的边框、
+   内边距与基线间隙归零，视觉与原先那个 <a> 一致，但它是原生可聚焦、可回车触发的 */
+.plf .rb-page button.rb-thumb { padding: 0; border: 0; line-height: 0; cursor: pointer; }
+
+/* 弹窗里的正文大图与那排小图 */
+.plf .rb-big { display: block; width: 100%; max-height: 62vh; object-fit: contain; border-radius: 4px; background: rgba(0, 0, 0, .04); }
+.plf .rb-bigbar { display: flex; gap: 8px; margin-top: 10px; }
+.plf .rb-thumb.sm { width: 60px; height: 36px; }
+.plf .rb-thumb.on { outline: 2px solid rgba(22, 119, 255, .85); }
+
+/* 预约日历格子上的占用条: 只有"这条是我的会"才带 .clk（判据见 RoomCalendarPage 的 mineOf）。
+   不给非本人的条子加手型，是因为手型是一种承诺 —— 点了没反应的手型比没有手型更让人怀疑页面坏了。
+   悬停用 filter + 一圈描边而不是改尺寸: 占用条是按分钟算出来的绝对定位块，
+   改 padding/宽高会让它与相邻预约的避让泳道当场错位。 */
+.plf .rb-page .rb-chip.clk,
+.plf .rb-page .rb-blk.clk { cursor: pointer; }
+.plf .rb-page .rb-chip.clk:hover,
+.plf .rb-page .rb-blk.clk:hover { filter: brightness(.94); box-shadow: 0 0 0 1.5px var(--rb-t-b); }
+
+/* 详情弹窗整体挂在 body 下的 .ant-modal 上(antd 的弹层不在 .rb-page 里)，
+   故这一段的选择器一律以 .plf 起头而不带 .rb-page，带了就一条也匹配不上 */
+.plf .rb-dt-hd {
+  display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
+  font-size: 15px; margin-bottom: 12px;
+}
+/* 主题在泛微侧是自由文本，长到一行放不下时换行而不是省略: 详情是来看这一场是哪场会的，
+   把主题截断等于把要回答的那个问题删掉了 */
+.plf .rb-dt-hd b { font-weight: 400; line-height: 1.45; min-width: 0; overflow-wrap: anywhere; }
+
+/* 两列式明细。用 dl 而不是 table: 这里没有列要横向对齐的第二份数据，
+   table 的单元格默认基线与行高会把小字号的中文撑得很松 */
+.plf .rb-dl {
+  display: grid; grid-template-columns: 84px 1fr; gap: 7px 12px;
+  margin: 0 0 13px; font-size: 12.6px; line-height: 1.6;
+}
+.plf .rb-dl dt { color: var(--t2); }
+.plf .rb-dl dd {
+  margin: 0; color: var(--t1); min-width: 0;
+  overflow-wrap: anywhere;
+}
+/* 会议室名与区域在台账镜像落后时会同时为空，那种行的读感是"这一项没填"而不是"这一项是空的"，
+   故空值统一由 JSX 给「—」/「未登记房间」这类明示文案，CSS 不再另做处理 */
+
+/* 与会人姓名逐枚成块。用小块而不是逗号串: 一场会实测最多 32 人，一串名字挤在一行里
+   数不出人数，也没法一眼看出自己在不在里面 */
+.plf .rb-names { display: flex; flex-wrap: wrap; gap: 4px; }
+.plf .rb-name {
+  padding: 1px 7px; border-radius: 999px; font-size: 11.6px;
+  background: var(--panel-2); border: 1px solid var(--line-2); color: var(--t1);
+}
+.plf .rb-dl .rb-cnt { display: block; margin-top: 4px; font-size: 11.4px; }

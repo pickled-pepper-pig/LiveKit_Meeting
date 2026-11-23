@@ -123,9 +123,10 @@ export function getPlatformStats(query = {}) {
  * 前端再推一遍规则就会出现两套口径(历史会议页已经在这个坑里返工过一次)。
  *
  * @param {{page?:number,pageSize?:number,scope?:string,company?:string,cat?:string,q?:string,
- *   role?: 'host'|'mine'|'', vis?: 'full'|'meta', from?: string, to?: string, sort?: string,
+ *   role?: 'host'|'attend'|'mine'|'', vis?: 'full'|'meta', from?: string, to?: string, sort?: string,
  *   code?: string, meetingId?: number}} [query]
- *   role: 'host'=我主持的, 'mine'=我参与的(主持或列席); 后端的"我"取自验签身份, 不由前端自报。
+ *   role: 'host'=我主持的, 'attend'=我参与的(名单内且非主持, 卡头那一档), 'mine'=名单内(主持或列席,
+ *   即 /stats 里 attendedTotal 的口径, 列表页不再摆这一档); 后端的"我"取自验签身份, 不由前端自报。
  * @returns {Promise<{total:number,page:number,pageSize:number,rows:Array}>}
  *   rows 每行的字段名(工作台已在用, 改动需同步 DashboardPage):
  *     code            纪要编号(路由 /minutes/:code 用它)
@@ -452,3 +453,149 @@ export function fmtYMDHM(iso) {
 
 /** 月份 '2026-09' -> '9月'(趋势图横轴; 这是**期间标签**不是时刻, 不做时区换算) */
 export const fmtMonth = (m) => `${Number(String(m).slice(5, 7)) || ""}月`;
+
+/**
+ * 一日内的分钟数 -> HH:mm(预约日历的时段端点)。
+ *
+ * 为什么不复用 fmtMDHM 那套: 那几位的输入是**时刻串**，要走 UTC→本地的换算；而这里的分钟数
+ * 是服务端从 OA 的 'HH:mm' 直接算出的**当日偏移量**，本身不含时区信息 —— 再换一次就会把
+ * 「14:00 的会」显示成「22:00」，且这个错在东八区之外的机器上幅度还不一样。
+ * 1440 是合法的结束值(左闭右开的开那一端)，故不做取模。
+ */
+export function fmtMinute(min) {
+  const m = Math.trunc(Number(min));
+  if (!Number.isFinite(m) || m < 0) return "—";
+  return `${String(Math.floor(m / 60) % 24).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+}
+
+// ---------------- 会议室(内部门户后端代理) ----------------
+//
+// 这些页面的数据**不在本仓的库里**，且分属两份台账：
+//   · 会议室台账与房间清单(下面 listRoomResources / listMeetingRooms): 读内部门户库里从泛微 e-cology
+//     同步过来的会议室镜像表，一间房一行，区域 / 类型 / 容纳人数 / 设施各有独立列。
+//     维护动作(下面 createRoomResource / updateRoomResource，仅管理员)写的是**同一座库里的另一张表**
+//     meeting_room_local，不写镜像列、也不写回泛微: 镜像列每轮被同步任务整行覆盖，写进去活不过下一轮。
+//     读侧把两份合并成页面看到的这一行，故保存过的房间以本侧为准(行上带 source / localEdited 可辨)。
+//     台账要连停用项一起看，日历清单只留在用项，故同一条上游按两种信封分别整形。
+//   · 预约占用(listRoomOccupancy): 读同一座库里的 e-cology 预约镜像表，一条预约 × 一间房一行。
+//     房间清单与占用条目必须同源: 页面按 `条目.deviceId === 清单.id` 成组，两侧来自两套编号时
+//     得到的是一张全空的表。
+//   · 我的预约(listMyRoomBookings): 读同一张 e-cology 预约镜像与它的参与人镜像
+//     meeting_booking_member，只多一道按人收窄(归户用门户账号上的泛微人员编号，服务端自己取)。
+// 四类都经 token-service 的身份桥代理过去(见 index.js 的 booking 段)，本仓不直连任何一侧的库。
+//
+// 字段名逐个对齐后端 JSON 属性名：EcologyRoomVo / MeetingOccurrenceVo / MeetingRoomVo。
+// 其中 deviceName / deviceId 两个键是设备与会议室共用同一份 VO 留下的历史名字，会议室语境下
+// 它们分别是"房间名"和"房间 KeyID" —— 改名属跨仓破坏性契约变更，此处按原名对齐并在注释里说明，
+// 不在前端偷偷起第三个名字(那会让排查时在两套称呼之间来回猜)。
+
+/**
+ * 会议室清单(在用房间，页面按 groupName 成组)。
+ *
+ * 服务端已把 e-cology 镜像整形成 MeetingRoomVo 的字段: groupName 取镜像的区域列
+ * (实测 6 个取值如「杭州区」「厦门区」，未登记时为空串，页面按空串归到「其他」)，
+ * capacity 是带单位的人数文本如「30 人」，未登记时为空串；desc 是台账的说明列原文。
+ * 第二行必须两列都看: 实测 130 间在用房里只有 21 间登记了数字容量，另有 113 间把
+ * 「人数上限7人」这类信息写在说明里 —— 只认 capacity 会让九成房间的第二行空着。
+ * id 是会议室编号的**字符串**形态，必须与 listRoomOccupancy 的 deviceId 同形，页面才归得对组。
+ * imageUrls 是逗号分隔的照片直链文本（本仓自管列的搬运结果，无照片时为空串）；台账那条链路
+ * (listRoomResources)下发的是同名同形的字段，拆分统一走 roomBookingShared.jsx 的 roomImgs()。
+ * @returns {Promise<Array<{id:string,name:string,groupName:string,capacity:string,desc:string,imageUrls:string}>>}
+ */
+export const listMeetingRooms = () => req(`${BASE}/room-bookings/rooms`);
+
+/**
+ * 区间内的全部会议室预约(按日展开后的条目)。
+ * @param {{from:string,to:string}} query 均为 YYYY-MM-DD；跨度上限 92 天由服务端判，超限回 400
+ * @returns {Promise<Array<{
+ *   id:number, deviceId:string, deviceName:string, location:string, title:string,
+ *   date:string, startMin:number, endMin:number, booker:string,
+ *   users:string[], joiners:string[], remark:string, cycle:string,
+ *   memberCount:number|null, relation:string, requestNo:string
+ * }>>}
+ *   deviceName=房间名、location=房间所属区域；date 是**归属日**而非时刻，原样输出不做时区换算；
+ *   startMin/endMin 是自当日 00:00 的分钟偏移(左闭右开)，出参没有状态字段 —— 「未开始/进行中/已结束」
+ *   由条目时间与当前时刻现算，服务端算会把长时间开着的页面的状态冻在加载那一刻。
+ *   这一条是全体占用，服务端不知道"我"是谁，故 relation 恒为空串、joiners 恒为空集合
+ *   (与会名单只对「我的会议」那条链路聚合取回，日历一次问两万行不该为它跑两万次聚合)。
+ *   users / remark 两个键镜像里没有对应列，恒为空。
+ *   cycle 恒为「无」—— 泛微把循环预约的每次召开落成独立记录，镜像里没有"一串"。
+ */
+export function listRoomOccupancy(query = {}) {
+  return req(`${BASE}/room-bookings/occupancy${qs({ from: query.from, to: query.to })}`);
+}
+
+/**
+ * 区间内**我的**会议室预约(读 e-cology 预约镜像与参与人镜像)。
+ * 条目在 listRoomOccupancy 那组字段之外还多填几个键，它们只在这条链路有值:
+ *   · relation —— 本人与这场会的关系，「登记人」/「参与人」两个取值，判据是登记人编号等不等于本人；
+ *   · joiners —— 与会人姓名清单，**不含登记人本人**(泛微的名单本来恒包含登记人，
+ *     不排除会在详情页把同一个人印两遍)。源侧没登记这份名单时为空集合，
+ *     实测约三分之一的预约如此 —— 空集合是"没登记"，不是"没人参加"，页面据此分开说；
+ *   · requestNo —— 泛微侧的审批流程单号，空串表示这条预约是直接登记、未走流程(源侧 0 与空同义)；
+ *   · memberCount —— 泛微侧登记的与会人数，与 joiners 的人数不等是常态(前者含登记人、
+ *     后者要本库查得到姓名)，两个数并排给出才说得出"登记 30 人、查得到 27 人"。
+ * "我的"由服务端按当前门户账号的泛微人员编号(sys_user.oa_id)判定，命中「预约人 ∪ 参与人」两支之一；
+ * 前端不传身份、也不拿姓名再筛一遍 —— 两套口径同时生效时，表现是"列表里有但我筛掉了"。
+ * 账号未绑定该编号时服务端按「名下无预约」回空数组(实测在册账号里有 24 个尚未维护)，
+ * 那是只读链路的既定口径，前端据此显示空态即可，不要把它当成错误。
+ * 详情只由这里已经拿到的条目渲染，不再按编号发第二次请求 —— 开了那条口子，
+ * "只能看自己的会"就只剩前端自觉了。
+ * 「预约日历」也调本接口，但**只用它判一根占用条是不是我的**（按 预约编号 + 房间 + 归属日 建索引，
+ * 实测同一周内两边 7 条全对上）：对上号的才给点击弹窗与悬停详情，页面画法仍走
+ * listRoomOccupancy 的全体数据。
+ */
+export function listMyRoomBookings(query = {}) {
+  return req(`${BASE}/room-bookings/mine${qs({ from: query.from, to: query.to })}`);
+}
+
+/**
+ * 会议室台账(在用房间的全量清单，含停用项)。
+ * @returns {Promise<{total:number, rows:Array<{
+ *   id:string, name:string, area:string, roomType:string, capacity:string,
+ *   equipment:string, description:string, active:string, imageUrls:string,
+ *   source:string, localEdited:string
+ * }>}>}
+ *   id 是泛微会议室编号的数字串(不是本仓主键)，页面只当不透明标识用作行 key 与筛选比对；
+ *   本侧新增的房间拿到的是后端递减分配的负数编号，同样是数字串，页面不需要区分。
+ *   capacity 是纯数字串(单位人)，源侧未登记人数上限时为空串 —— 空串是「没登记」，
+ *   不是「坐得下 0 人」，页面据此渲染「未填」而不是「0 人」。
+ *   area 是泛微侧的分公司名，roomType 实测只有「对内」「对外」两档加空(源侧未分类)。
+ *   active 是 '1'/'0' 两个字符串而不是布尔 —— 由后端从泛微状态列折算而来，
+ *   与后台字典(sys_normal_disable)的字面语义相反，所以这里禁止套字典、只做字符串比较。
+ *   imageUrls 与 listMeetingRooms 同名同形（逗号分隔的照片直链文本，无照片为空串）。
+ *   source 是 '1' 泛微镜像 / '2' 本侧登记；localEdited 是 '1' 该间的值已被本页保存过(以本侧为准)
+ *   / '0' 完全跟随泛微。两者都是字符串，判法与 active 同一口径。
+ */
+export function listRoomResources() {
+  return req(`${BASE}/room-resources`);
+}
+
+/**
+ * 台账表单的字段集 —— 与后端 meeting_room_local 一行的可写列逐字同名，两处不同名保存即静默丢字段。
+ * @typedef {{
+ *   roomName: string, areaName: string, roomTypeName: string, allowMaxNum: number|null,
+ *   equipment: string, roomDesc: string, activeFlag: '1'|'0', imageUrls: string, remark: string
+ * }} RoomForm
+ */
+
+/**
+ * 新增一间会议室(仅平台管理员；非管理员由后端拒 403，前端的入口隐藏只是体验)。
+ * 写的是本侧自管表，泛微侧不产生任何改动 —— 台账页因此能在泛微还没登记这间房时就把它摆上日历。
+ * @param {RoomForm} form
+ * @returns {Promise<object>} 后端的结果信封(成功时为空对象)
+ */
+export function createRoomResource(form) {
+  return req(`${BASE}/room-resources`, { method: "POST", body: form });
+}
+
+/**
+ * 修改一间会议室(仅平台管理员)。整表单覆写该间的本侧生效值，故未改动的字段也要按原值一并提交 ——
+ * 后端不逐列拼装，一次保存后这一间的展示值全部以本侧为准。
+ * @param {string} id 台账行的 id(泛微会议室编号的数字串，原样回传)
+ * @param {RoomForm} form
+ * @returns {Promise<object>}
+ */
+export function updateRoomResource(id, form) {
+  return req(`${BASE}/room-resources`, { method: "PUT", body: { ...form, oaRoomId: id } });
+}
