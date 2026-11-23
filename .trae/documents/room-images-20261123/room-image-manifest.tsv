@@ -1,0 +1,31 @@
+oa_room_id	room_name	seq	imagefileid	imagefilename	imagefiletype	filesize	storagestatus	filerealpath
+501	黄姑山主一楼1004小会议室	1	59880	1004会议室（1）.jpg	image/jpeg	1254656	1	/oradata/weaver/ecology/filesystem/202006/W/3b5d423d-0444-4b5f-b464-2cd79b38fbae.zip
+501	黄姑山主一楼1004小会议室	2	59881	1004会议室（2）.jpg	image/jpeg	1202099	1	/oradata/weaver/ecology/filesystem/202006/E/ec4605d1-303d-418b-9d8b-1e80c6d03005.zip
+501	黄姑山主一楼1004小会议室	3	59882	1004会议室（3）.jpg	image/jpeg	1304957	1	/oradata/weaver/ecology/filesystem/202006/B/e8926e71-0251-4fe5-9600-0af8327022a5.zip
+504	黄姑山主楼三楼301小会议室（无窗）	1	7887822	301会议室.jpg	image/jpeg	670459	1	/oradata/weaver/ecology/filesystem/202606/Z/f334dbe2-b2ed-4d52-bb0d-9cb5332f86bf.zip
+1001	黄姑山主楼三楼303大会议室	1	414	303-2.jpg	image/jpeg	241746	1	/oradata/weaver/ecology/filesystem/201912/D/fc54a303-a057-4b91-9a29-03e251e67557.zip
+1001	黄姑山主楼三楼303大会议室	2	59810	303大会议室（黄姑山）.jpg	image/jpeg	1186945	1	/oradata/weaver/ecology/filesystem/202006/F/19eaeef7-e07e-4d2a-aaba-1cd1a3ce98e1.zip
+1514	黄姑山主一楼前台后面接待室(四)	1	59801	1楼接待室4（黄姑山）.jpg	image/jpeg	1201507	1	/oradata/weaver/ecology/filesystem/202006/N/f00e5863-91a3-4229-af76-9d4095c5bf97.zip
+1516	黄姑山主楼三楼302小会议室	1	5503768	主楼三楼302会议室.jpg	image/jpeg	3290444	1	/oradata/weaver/ecology/filesystem/202505/P/aa6ba342-a957-4504-b256-0535eda5ed66.zip
+24002	黄姑山主一楼前台后面接待室(三)	1	5503716	接待室三.jpg	image/jpeg	3863177	1	/oradata/weaver/ecology/filesystem/202505/G/cb96d7e6-a1fb-48ac-8625-9448f737eecf.zip
+24003	黄姑山主一楼前台后面接待室(五)	1	5503719	接待室五.jpg	image/jpeg	4136109	1	/oradata/weaver/ecology/filesystem/202505/V/d3e1a1f0-8c75-496d-86f8-26b28038f32e.zip
+24004	黄姑山北楼101会议室	1	7997124	黄姑山北楼101.jpg	image/jpeg	133315	1	/oradata/weaver/ecology/filesystem/202606/B/7bf50af2-ee74-40ce-976b-b8ff19abd95c.zip
+24005	黄姑山北楼102会议室	1	5503752	北楼一楼102会议室.jpg	image/jpeg	3621613	1	/oradata/weaver/ecology/filesystem/202505/H/171548c5-9191-44f4-8fe4-36b8cc59d3fa.zip
+24006	黄姑山北楼201会议室	1	5503728	北楼201会议室.jpg	image/jpeg	3793498	1	/oradata/weaver/ecology/filesystem/202505/Q/1f5fa946-d36d-4f79-96fb-8e3878ba165e.zip
+24007	黄姑山北楼202会议室	1	5503746	微信图片_20250522142001.jpg	image/jpeg	3889996	1	/oradata/weaver/ecology/filesystem/202505/I/d241a19e-c4fe-41a4-9238-8630de1ca574.zip
+24008	黄姑山主楼四楼会议室	1	5478568	IMG20250516144415.jpg	image/jpeg	3230361	1	/oradata/weaver/ecology/filesystem/202505/D/a70e4887-85ea-4adb-9ae6-ddaca996c036.zip
+24010	黄姑山南楼会议室(酒庄二楼)	1	5478645	IMG20250513151756.jpg	image/jpeg	3240041	1	/oradata/weaver/ecology/filesystem/202505/U/eb040593-7b36-40b9-8196-ed686525567b.zip
+24011	滨江三楼培训室304	1	2848650	304培训室.jpg	image/jpeg	2203940	1	/oradata/weaver/ecology/filesystem/202309/W/81210c7b-693f-41e0-a585-e6cdd0b757fd.zip
+24017	滨江二楼会议室 213	1	7524694	213会议室.jpg	image/jpeg	2946626	1	/oradata/weaver/ecology/filesystem/202604/F/20ebb31f-6655-4bb4-8559-1792769543af.zip
+24018	滨江二楼会议室 201	1	2848683	201会议室.png	image/png	17059315	1	/oradata/weaver/ecology/filesystem/202309/U/d4ea5ffb-b21b-46b2-8587-eceb62c1266c.zip
+24019	滨江二楼会议室 208	1	2848678	208会议室.jpg	image/jpeg	2472236	1	/oradata/weaver/ecology/filesystem/202309/E/b627f349-d6b6-4328-bd58-7dc6c47831fa.zip
+40001	王道601会议室	1	5168576	王道601会议室.jpg	image/jpeg	3799505	1	/oradata/weaver/ecology/filesystem/202503/L/298203e9-149f-454d-8b59-94db1714df85.zip
+40002	王道612会议室	1	5168606	王道612会议室.jpg	image/jpeg	3691627	1	/oradata/weaver/ecology/filesystem/202503/Q/359bbd9d-f6fc-43fe-8cba-9836a8c550fd.zip
+45001	王道614会议室	1	5168623	王道614会议室.jpg	image/jpeg	3547255	1	/oradata/weaver/ecology/filesystem/202503/M/eabc2171-f7a7-46fc-be0a-1aecad1afa9b.zip
+45002	王道615会议室	1	5168631	王道615会议室.jpg	image/jpeg	3998614	1	/oradata/weaver/ecology/filesystem/202503/H/9f4cd595-8b33-4e60-8a38-f8446c6daf94.zip
+50001	滨江二楼会议室 202	1	5290562	微信图片_20250414162037.jpg	image/jpeg	339963	1	/oradata/weaver/ecology/filesystem/202504/Q/0d51db73-3461-4b5b-ba01-44b02a6f6e14.zip
+65001	天科十楼会议室（一）	1	5441586	2687bbd57e59639b4ddcd7e0d808966.jpg	image/jpeg	530173	1	/oradata/weaver/ecology/filesystem/202505/K/1494bcd2-e2fd-4764-88a9-934be8990419.zip
+65002	天科十楼会议室（二）	1	5441365	微信图片_20250512170237.jpg	image/jpeg	3595160	1	/oradata/weaver/ecology/filesystem/202505/D/36162faf-36d7-4e42-93e3-5935969168ad.zip
+95001	王道604会议室	1	7414160	王道604会议室.jpg	image/jpeg	526773	1	/oradata/weaver/ecology/filesystem/202604/Q/7ca7a015-79b3-4315-8ab7-fda38d4b6127.zip
+100001	天科九楼会议室(一)	1	7854664	天科九楼大会议室.png	image/png	706860	1	/oradata/weaver/ecology/filesystem/202606/M/1cdfe189-c5d5-4823-85c2-17cafdeeebbd.zip
+100002	天科九楼会议室(二)	1	7854694	天科九楼小会议室.png	image/png	709331	1	/oradata/weaver/ecology/filesystem/202606/I/b786a3a5-dfe8-4f12-ab67-95651352020f.zip
