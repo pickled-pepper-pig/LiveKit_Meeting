@@ -598,7 +598,7 @@ export function IdentityGate({ me, children }) {
         <PortalRequiredNotice error="需从门户进入" />
         <div className="row" style={{ gap: 8, justifyContent: "center", marginTop: 4 }}>
           <span className="muted" style={{ fontSize: 11.8 }}>
-            {me.loading ? "正在向服务端确认身份…" : meError ? `服务端答复：${meError}` : "当前身份：未识别"}
+            {me.loading ? "正在向服务端确认身份…" : me.meError ? `服务端答复：${me.meError}` : "当前身份：未识别"}
           </span>
           <button type="button" className="btn btn-xs" onClick={me.reloadMe}>重新确认</button>
         </div>
