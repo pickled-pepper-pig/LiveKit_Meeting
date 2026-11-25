@@ -1,6 +1,6 @@
-// 「按天」预约撞上占用时的逐日预检表（登记会议弹窗的第三步，不是第四个入口）
+// 「重复」预约撞上占用时的逐日预检表（登记会议弹窗的第三步，不是第四个入口）
 //
-// 为什么要这一张：一条「按天」的预约撞上占用，可能是五天里的一天，也可能是一天都不是。
+// 为什么要这一张：一条重复的预约撞上占用，可能是五天里的一天，也可能是一天都不是。
 // 直接回一句 409 让人自己试，等于要他把 12 月 7 号到 11 号一天一天试过去；
 // 而服务端替他跳过被占的日子又是替他做主 —— 他可能本来就是要那三天里被占的那一天，
 // 只是想换个时刻。所以把逐日实情摊开给他看，跳不跳由他点。
@@ -12,8 +12,11 @@
 // 段落数（freeSegments.length）也一并显示：跳天登记一次会落成多条预约，
 // 每条能单独取消 —— 不写这一句，人会以为自己订的是"一场五天的会"，
 // 之后取消时发现还剩三条挂在日历上，那一下会被读成取消没生效。
+// 表里那几行是**展开后的日子**，按周重复的预约本来就只列勾中的那几天（周六日不在表里是对的，
+// 不是漏了），所以这里没有再按星期二次筛一遍的必要。
 import React from "react";
 import { Button, Modal, Table, Tag } from "antd";
+import { weekdayLabel } from "../pages/roomBookingShared.jsx";
 
 const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 
@@ -43,6 +46,9 @@ export default function BookingConflictDialog({ plan, topic, onClose, onConfirm 
   const occupiedDays = Number(plan?.occupiedDays ?? 0) || 0;
   const segments = Array.isArray(plan?.freeSegments) ? plan.freeSegments : [];
   const slot = `${plan?.beginTime ?? "?"}–${plan?.endTime ?? "?"}`;
+  // 「每天」还是「每周一、三、五」出自服务端回的那份勾选 —— 这句话是复述**他刚填的东西**，
+  // 在这里说成"每天"，一个只勾了工作日的人就会以为自己在把周六日一起占下
+  const every = weekdayLabel(plan?.weekdays) || "每天";
 
   const columns = [
     {
@@ -90,11 +96,11 @@ export default function BookingConflictDialog({ plan, topic, onClose, onConfirm 
       }
     >
       <div style={{ marginBottom: 10, lineHeight: 1.8 }}>
-        您申请的是 <b>{dayLabel(plan?.beginDate)}</b> 到 <b>{dayLabel(plan?.endDate)}</b>、每天 {slot}，共 {days.length} 天。
+        您申请的是 <b>{dayLabel(plan?.beginDate)}</b> 到 <b>{dayLabel(plan?.endDate)}</b>、{every === "每天" ? "每天" : `每${every}`} {slot}，共 {days.length} 天。
         <br />
         其中 <b style={{ color: "var(--red)" }}>{occupiedDays}</b> 天该时段已有别人的预约；
         {freeDays
-          ? <>其余 <b>{freeDays}</b> 天该时段空着，可以订上，将按连续日期登记为 <b>{segments.length}</b> 条预约（每条可单独取消）。</>
+          ? <>其余 <b>{freeDays}</b> 天该时段空着，可以订上，将登记为 <b>{segments.length}</b> 条预约（每条可单独取消）。</>
           : "一天都订不上，请换个时段、改日期或另选会议室。"}
       </div>
       {topic ? <div className="muted" style={{ marginBottom: 8, fontSize: 12 }}>会议名称：{topic}</div> : null}

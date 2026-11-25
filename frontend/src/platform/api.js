@@ -517,7 +517,7 @@ export const listMeetingRooms = () => req(`${BASE}/room-bookings/rooms`);
  * @returns {Promise<Array<{
  *   id:number, deviceId:string, deviceName:string, location:string, title:string,
  *   date:string, startMin:number, endMin:number, booker:string,
- *   users:string[], joiners:string[], remark:string, cycle:string,
+ *   users:string[], joiners:string[], remark:string, cycle:string, weekdays:number[],
  *   memberCount:number|null, relation:string, requestNo:string
  * }>>}
  *   deviceName=房间名、location=房间所属区域；date 是**归属日**而非时刻，原样输出不做时区换算；
@@ -526,7 +526,10 @@ export const listMeetingRooms = () => req(`${BASE}/room-bookings/rooms`);
  *   这一条是全体占用，服务端不知道"我"是谁，故 relation 恒为空串、joiners 恒为空集合
  *   (与会名单只对「我的会议」那条链路聚合取回，日历一次问两万行不该为它跑两万次聚合)。
  *   users / remark 两个键镜像里没有对应列，恒为空。
- *   cycle 恒为「无」—— 泛微把循环预约的每次召开落成独立记录，镜像里没有"一串"。
+ *   cycle 是周期原文「无 / 按天 / 按周」: 泛微镜像行恒为「无」(它把每次召开落成独立记录，
+ *   镜像里没有"一串")；只有本平台登记的负号行会带出「按天 / 按周」。
+ *   weekdays 是与「按周」同批发下来的勾选星期下标(0=周一…6=周日，与 WEEK_HEADS 同序)，
+ *   「无」与「按天」的条目给空数组 —— 详情卡那句「按周 · 周一、周三、周五」全靠它，别在前端另推一遍。
  */
 export function listRoomOccupancy(query = {}) {
   return req(`${BASE}/room-bookings/occupancy${qs({ from: query.from, to: query.to })}`);
@@ -561,20 +564,24 @@ export function listMyRoomBookings(query = {}) {
  *
  * roomId 传房间清单里的 `id`(那是**字符串**形态的编号，如 "1501")：服务端自己 Number() 它，
  * 前端不必先转 —— 转一次就多一处"空串变 0"的形态，而 0 会被服务端当成"没选房间"拒掉。
- * cycle 是周期，`'none'`(无，缺省) 或 `'daily'`(按天)。**只有 'daily' 时 endDate 才参与**：
- * 无周期下服务端把截止日期收口成起始日期(页面上那一栏此时是灰的)，'daily' 则是"区间内每一天
- * 各占 beginTime~endTime 那一段"。两个时刻都是 HH:mm 且必须在当日之内 —— 本平台不支持跨零点，
- * 服务端拒 "24:00" 也拒 end<begin。
+ * cycle 是周期，`'none'`(无，缺省) 或 `'repeat'`(重复)。**只有 'repeat' 时 endDate 与 weekdays 才参与**：
+ * 无周期下服务端把截止日期收口成起始日期(页面上那一栏此时是灰的)；'repeat' 是"区间内**只占勾选的那几个
+ * 星期**、各占 beginTime~endTime 那一段"，weekdays 就是那份勾选(下标 0=周一…6=周日，与 WEEK_HEADS 同序，
+ * 去重升序、不能为空、区间内一个勾选日都没有时服务端拒单)。
+ * 全选 7 个即老的那一档「按天」—— 服务端仍收旧前端包的 `'daily'`(等价于 repeat + 全选)，新代码不要再送它。
+ * 两个时刻都是 HH:mm 且必须在当日之内 —— 本平台不支持跨零点，服务端拒 "24:00" 也拒 end<begin。
  * joiners 是**工号**数组(可为空)，服务端逐个反查门户目录换成泛微人员编号，查不到人就整单拒绝而不是
  * 把那个人悄悄抹掉；上限 50 与选人器一致。
  * skipOccupied 只在人已经看过预检弹窗、点过「只登记订得上的那几天」之后传 true：服务端会把订不上的
- * 日子摘出去、剩下的空闲日按连续日期归并成段逐段落库(一次登记于是变成多条预约，可逐条取消)。
+ * 日子摘出去、剩下的空闲日归并成段逐段落库(归并判据是"两段之间没被别人的占用切断就并成一段"，
+ * 不是"日历上相邻"，所以按周勾选出的那些不相邻的日子仍落成**一条**预约、一次取消整段退)。
  * 不传或 false 时任一冲突即整单拒绝 —— 静默挑日子是替人做主。
  *
  * 失败信封是 `{ error: "一句可直接展示的中文原因" }`：400 是表单与业务判定，409 是该时段已被占用、
  * 两人同时登记、或取消的时机已过(那句 409 已经点名撞上的是哪一场会、哪个时段、谁登记的，原样展示，
  * 不要去 parse 它另造说法)；502/503 是门户库与同步链路的问题，改表单解决不了。
- * @param {{roomId:string|number, topic:string, cycle?:'none'|'daily', beginDate:string, endDate?:string,
+ * @param {{roomId:string|number, topic:string, cycle?:'none'|'repeat', weekdays?:number[],
+ *          beginDate:string, endDate?:string,
  *          beginTime:string, endTime:string, joiners:string[], remark:string, skipOccupied?:boolean}} form
  * @returns {Promise<{bookingId:number, bookingIds:number[], registeredDays:number, skippedDays:number}>}
  *          bookingId 是本次登记用到的**第一个**负数预约编号(跳天登记时还有 bookingIds 全量)
@@ -589,7 +596,7 @@ export function addRoomBooking(form) {
  * 入参与 addRoomBooking 同形(服务端走的是同一个 resolveBookingPlan，两处的判据必须一字不差)，
  * 区别只在响应：200 且带逐日清单，不做"撞上即 409"。
  * @param {object} form 同 addRoomBooking，skipOccupied 无意义、不用传
- * @returns {Promise<{cycle:string, beginDate:string, endDate:string, beginTime:string, endTime:string,
+ * @returns {Promise<{cycle:string, weekdays:number[], beginDate:string, endDate:string, beginTime:string, endTime:string,
  *   totalDays:number, freeDays:number, occupiedDays:number, allFree:boolean,
  *   freeSegments:Array<{beginDate:string,endDate:string}>,
  *   days:Array<{date:string, free:boolean,

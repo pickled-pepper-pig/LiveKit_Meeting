@@ -46,6 +46,26 @@ export const VISIBLE_AREA = "士兰微";
 export const WEEK_HEADS = ["一", "二", "三", "四", "五", "六", "日"];
 
 /**
+ * 勾选的星期下标清单（0 = 周一 … 6 = 周日，与上面的 WEEK_HEADS 逐位同序）-> 给人看的那一句。
+ *
+ * - 7 个齐全时给「每天」：那本就是同一件事，念一串「周一、周二、…、周日」是把简单话绕远；
+ *   而且库里那批 repeat_type=1 的老行读出来也叫「按天」，两代前端的说法由此一致。
+ * - 空集合给空串而不是"每周"：调用方要么是表单（一个都没勾早就被挡住提交），要么是泛微镜像行
+ *   （压根没有勾选这一回事），印出一个光秃秃的「每周」是病句。
+ *
+ * 收在 WEEK_HEADS 旁边而不是各页各 join 一份：星期名一旦有两张表（比如某处从周日排起），
+ * 表现就是表单里勾的周三在详情卡上写成周四 —— 那种错最难被看出来。
+ */
+export function weekdayLabel(list) {
+  const set = new Set((Array.isArray(list) ? list : [])
+    .map((n) => Number(n))
+    .filter((n) => Number.isInteger(n) && n >= 0 && n < WEEK_HEADS.length));
+  if (!set.size) return "";
+  if (set.size === WEEK_HEADS.length) return "每天";
+  return WEEK_HEADS.map((w, i) => (set.has(i) ? `周${w}` : null)).filter(Boolean).join("、");
+}
+
+/**
  * 这个区域值在不在可见范围内。
  *
  * 空值按不可见处理：台账区域未填时页面本来归到「其他」，让它穿过过滤会在三页上各冒出一间
@@ -335,8 +355,8 @@ export function useDetailHoverTip() {
  *     摆一个空值会让人以为系统把它弄丢了；
  *   · 人数两说: memberCount 是泛微侧登记的数，joiners 是本库能查到姓名的数(且不含登记人)，
  *     两者不等是常态，只在不等时并排给出，否则读者会拿一个数去对另一个；
- *   · cycle 只在「按天」时占一行: 泛微镜像与「无」周期的行它恒为「无」，摆一行"周期：无"是噪声，
- *     而「按天」那一行必须摆 —— 它同时告诉人"取消这一格会把这一整段一起取消"，
+ *   · cycle 只在「按天 / 按周」时占一行: 泛微镜像与「无」周期的行它恒为「无」，摆一行"周期：无"是噪声，
+ *     而重复的那一行必须摆 —— 它同时告诉人"取消这一格会把这一整段一起取消"，
  *     remark 与 users 仍不展示（这条数据源上恒为空）。
  *
  * 传进来的条目必须来自「我的会议」那条按人收窄的链路: relation 与 joiners 只有那条语句会填。
@@ -416,12 +436,15 @@ export function BookingDetail({ item, onClose, onChanged }) {
             <span className="mono">{fmtMinute(it.startMin)}–{fmtMinute(it.endMin)}</span>
             {span ? `　${span}` : ""}
           </dd>
-          {it.cycle === "按天" ? (
+          {it.cycle === "按天" || it.cycle === "按周" ? (
             <>
               <dt>周期</dt>
-              {/* 这一行不是装饰：「按天」的一场会是一整段连续日期，人在这一格里点取消退掉的是整段，
-                  不写明就会让他以为只退了今天 */}
-              <dd>按天 · 每一天都是这一段，取消连同整段一起退</dd>
+              {/* 这一行不是装饰：重复的一场会是一整段日期，人在这一格里点取消退掉的是整段，
+                  不写明就会让他以为只退了今天。按周还要点出勾的是哪几个星期 —— 只说"按周"，
+                  人认不出自己订的到底是周一三五还是整周 */}
+              <dd>{it.cycle === "按周"
+                ? `按周 · ${weekdayLabel(it.weekdays) || "未登记星期"} · 区间内每个勾选的星期都占这一段，取消连同整段一起退`
+                : "按天 · 每一天都是这一段，取消连同整段一起退"}</dd>
             </>
           ) : null}
           <dt>会议室</dt>
@@ -487,8 +510,11 @@ export function BookingDetail({ item, onClose, onChanged }) {
       </p>
       <ul style={{ fontSize: 12.8, lineHeight: 1.9, margin: 0, paddingLeft: 18, color: "var(--t2)" }}>
         <li>取消后这条占用从本页日历与「我的会议」消失，与会名单随之一起下架。</li>
-        {it.cycle === "按天" ? (
-          <li>这一场是<b>「按天」预约里的一天</b>：取消退掉的是它所属的那一整段连续日期，同段的其他日子会一并空出来。
+        {it.cycle === "按天" || it.cycle === "按周" ? (
+          <li>这一场是<b>「{it.cycle}」预约里的一天</b>：取消退掉的是它所属的那一整段
+            {it.cycle === "按周"
+              ? `（从起始日到截止日，区间内每个${weekdayLabel(it.weekdays) || "勾选的星期"}都在内，其间不重复的日子也一并撤下）`
+              : "连续日期"}，同段的其他日子会一并空出来。
             只想退其中某几天，请取消这一整段后按剩下的日期重新登记。</li>
         ) : null}
         <li>这一步<b>不可回退</b>：要改时间或换房，请先取消这场、再重新登记一场。</li>
