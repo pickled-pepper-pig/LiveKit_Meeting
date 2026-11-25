@@ -178,6 +178,28 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 
 | v2.33.0 | MINOR | 把 v2.32.0 发版时按 hunk 排除在外、留在工作区的两笔在途改动补发出来（经用户确认「A+B 全发」）：**A**「入口号跟随门户收敛」——门户 2026-11-24 把这套系统(10010)上的 `meeting_summary_v1` 与遗留 `summary` 统一收敛回 `meeting_summary`，邀请链接的 frame 路径随之由 `/frame/meeting/meeting_summary_v1/…` 改为 `/frame/meeting/meeting_summary/…`（旧路径门户仍在兜，只是多一跳 replace），`index.js` 补两处入口号注释；**B**「会议室台账撤下类型与容量」——表格去掉两列（设施与说明同吃剩余宽度，避免只留一列吃余量横出大片空白）、表单去掉这两项但**保存时按打开时读到的原值随载荷回传**（后端整行覆写生效值，不回传会把库里原本登记的类型与容量抹成空）、状态筛选默认「启用」、搜索字段与页签描述同步 | ✓（`fix` + `feat` 混批按大升位；MINOR 的尺沿用 v2.11.0 / v2.22.0 的「**可见入口退役 / 默认行为变了**」，不是 UI 打磨 —— 台账少两列、表单少两项、进页面默认口径从「全部」变「启用」。**只发前端**：A 的 `index.js` 是纯注释、B 全在前端，接口路径与出参键名一字未动，`token-service` 无需重建镜像。前端走 `docker cp` + `docker commit` 热更新（与 v2.24.0 / v2.31.1 同一条路子；**必须先提交再 build**，否则工作区的他人 WIP 会被烘进净产物——本次 5 个文件已全部入 `261d5f1` + `9528c44`，工作树干净）。回滚位 `:rollback-20261125`（`238512f29814`）。实证：三口（18180 / 9444 / 10010）同 bundle `index-DmntsF0G.js`、含裸串 `2.33.0` 与 `/frame/meeting/meeting_summary`、`index.html` 指向新包、旧包 `index-RgFyo3WR.js` 已从容器内删除、五容器 `Up` 天数未动、`unhealthy` 一闪约 20 秒后自愈。⚠ 两处已知遗留：① `docker inspect` 的 `container.Image` 仍是 `dbe0309…` 而 `:local` 被 commit 换成本次新 ID —— 这是 `docker commit` 的正常形态（容器 `.Image` 只记录创建时那份），别误判成镜像漂移；② 「已本地覆盖」的 hover 说明仍写着「名称、类型、容量、设施、说明、状态与照片以本页登记值为准」，而表单已不再编辑类型与容量（值仍随原值回传，故表述不算错，但下轮碰这块时可收敛）） |
 
+| v2.34.0 | MINOR | **「预约日历」能添加与取消会议**（此前这三页只能读泛微镜像，看着格子空着也订不进去）：`POST /api/platform/room-bookings/{add,cancel}` 两条写直接往 `dbo.meeting_booking(+_member)` 插**本侧自造的负数编号行**（编号 = `min(本表最小编号,0)-1`），与两条读同表，故刷新即见、零 DDL；`scripts/sync-ecology-bookings.mjs` 的两条下架语句加 `oa_booking_id > 0` 守卫放过本侧行；**不回写泛微**（使用者裁定），弹窗页脚把这一句写给人看；取消是软删、入口只对「负编号 + 登记人是本人」开放；登记的占用闸口与日历画的那一格同源 `buildOccurrences`，撞上回 409 点名是哪一场、哪个时段、谁登记的；表单**不收楼宇与楼层**（预约镜像表实测无该列，`meeting_room.building/floor_name` 实测 193 间只有 39/40 间有值——位置是房间台账属性、由所选房间唯一决定） | ✓（`feat`：新增接口 + 以前做不到的能力，MINOR 无疑；不是 UI 打磨。**双镜像链**：`DOCKER_DEFAULT_PLATFORM=linux/amd64 NODE_BASE=node:22-alpine docker compose build token-service plain-frontend`（本机依赖层全命中缓存，零联网）→ `docker save \| ssh docker load` → `cd infra/app && docker compose up -d --force-recreate --no-deps token-service plain-frontend`（`--no-deps` 是刻意的，实测 gateway `Up 43 hours` / egress-ctl `Up 2 weeks` 未动）。回滚位 `:rollback-20261125b` 指向发版前那两份 `:local`（token `6a75f354d484` / frontend `4d4dfddde0e5`；更早的 v2.32.0 那侧仍留成 `:rollback-20261125`）。**随版必须 rsync `scripts/sync-ecology-bookings.mjs`**——见下方那条更正。实证：本地容器 + 浏览器走通四条路径（带票进页面渲染出 28 间房与格子占用、点空格子预填登记成功且刷新后仍在、重复时段 409 且红字落在「结束时刻」栏并点名既有会议、详情弹窗「取消会议」二次确认后格子回到空白态且「我的会议」不再列出，预约编号实测 `-1`/`-2`）；现网 18180 与 9444 同 bundle `index-D0l03swW.js`（与本机 dist 同名）、含裸串 `2.34.0`、两容器 `.Image` 与本机构建 ID 逐字相同、容器内 `insertBooking`/`room_booking.create` 指纹命中、`POST .../add` 不带身份回 **401 而非 404**、真票兑换后 `room-resources` 回 `total:193`、token-service 零 error。库里两条测试行按设计留成 `del_flag='2'`（取消即软删，行不删））
+
+> ⚠ **本版实证中撞到的两条本机环境坑（都不是产品缺陷，但都会把人带走偏）**：
+> ① **`fetchPortalDirectory` 只取 `PORTAL_APP_KEYS[0]`，不像 `/api/portal-identity` 那样逐号重试**。
+> 门户入口号收敛后，若把旧号 `meeting_summary_v1` 排在第一个，症状是「添加会议」弹窗里
+> 「与会人员」整块显示「组织架构目录暂不可用」（`/api/platform/{companies,categories}` 恒 503），
+> 而日历、兑换、登记主链路全部正常 —— 因为那一栏可留空。日志指纹：
+> `[platform] 门户目录响应异常: HTTP 200 code=40103 msg=入口未注册或未启用：<旧号>`。
+> 多号并存时**把门户当前认的那个号放第一位**。
+> ② `scripts/start-all.sh` 起的宿主机中继是 `nohup` 后台进程，**在工具会话里会被回收**，
+> 表现为过一会儿 `portal-relay`/`portal-db-relay`/`db-relay` 全没了、页面报 `fetch failed` 与 503
+> （`status.sh` 显示 `[stopped] … pid 已退出`）。要么用常驻终端跑，要么每次实证前重新起一遍。
+> 另记：审计经 gateway 落会议库，本机没起 `db-relay`(18434) 时每次写操作都带一行
+> `[audit] 落库失败 action=… HTTP 503` —— 与业务写是否成功无关，别据此判定功能坏了。
+
+> ⚠ **更正上一条 v2.34.0 之前写的「服务器仓库工作区必须是新的那一份」**：实测
+> `.86:/home/livekit-meeting` **不是 git 检出**（`git log` 停在 v2.7.0 时代那一串提交），
+> 历次发版全靠 rsync 与镜像投递，`scripts/` 下**原本连 `sync-ecology-{rooms,bookings}.mjs` 都没有**。
+> 所以"带上新脚本"这件事只能落成**显式 rsync 那一个文件**（本版已把 bookings 脚本发过去，
+> md5 与本机一致、两条 `oa_booking_id > 0` 守卫都在；rooms 脚本仍未发，本仓无同步需求时别顺手发）。
+> 核对守卫用 `grep -c '\[oa_booking_id\] > 0'`（带方括号——裸写 `oa_booking_id > 0` 只会命中注释那一行）。
+
 > ⚠ **详情页这套布局的坑记下来，别再往回改**：「限高」与「吸顶」是两件事，必须两条途径并存。
 > 只靠 `.pin`（滚到吸顶线才定高）会在**大视口 + 短内容**下彻底失效——整页压根滚不动，卡片按内容高
 > 缩在半路（实发：952px 视口 / 283px 空提问屏 / 输入框停在屏幕中间，而 683px 视口一切正常，
@@ -207,14 +229,15 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 > 发这版时**要连同 `scripts/sync-ecology-bookings.mjs` 一起带上去**——那脚本的两条下架语句靠
 > `oa_booking_id > 0` 守卫放过本侧行，服务器上还是旧脚本 + 有人跑了同步，本平台登记的会议就会被
 > 静默置 `del_flag='2'`（日历上会自己消失，且没有任何报错）。该脚本是人工执行的，不带 cron，
-> 所以发版当场不产生效果，但**服务器仓库工作区必须是新的那一份**。
+> 所以发版当场不产生效果，但**服务器上那一份必须是新的**——那台机不是 git 检出，只能显式 rsync
+> 那一个文件过去，落位判据见上面 v2.34.0 下面的更正块。
 > 四张镜像表的建表与改列不归本仓：DDL 由 silan-public-page 侧走 Bytebase 工单，那边改列时必须
 > 同时通知本仓改 `roomBookingStore.js`，否则表现是这三页集体 503 并点名「表结构与本服务所依赖的
 > 不一致」（缺表 / 改列都归这一档，SQL 原文在报文的 `detail` 里）。本仓在
 > `backend/token-service/sql/portal-meeting-schema.sql` 存有一份结构副本，用途是门户库整体重建或
 > 新搭联调库时一次性建表、以及改列后比对列形态——它不是变更单，平时不要拿它去动共享库。
 
-> **最新已发布 = v2.33.0（2026-11-25）**，下次从它往后推。
+> **最新已发布 = v2.34.0（2026-11-25）**，下次从它往后推。
 >
 > ⚠ **v2.24.0 是纯前端发版，`.86` 上没有走"rsync dist + up -d"** —— plain-frontend 镜像里
 > `dist` 是 `COPY --from=web-build` 烧进去的，compose **没有给它挂任何 volume**（`docker inspect -f
