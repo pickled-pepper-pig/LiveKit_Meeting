@@ -469,7 +469,8 @@ function CalendarBody({ view, range, anchorYMD, date, onPickDay }) {
             {pickLabel ? <span>只看 <b>{pickLabel}</b></span> : null}
             <span className="muted">
               格内一行是一间房的一场会（行首数字 = 这间房当天的第几场，同一个数字全表同一个色；随后是开始时刻 · 房名 · 主题），
-              一天最多摊开 {MONTH_CELL_MAX} 条、其余点「+N 条」在格里展开；悬停看详情，点日期切到那一天的日视图
+              一天最多摊开 {MONTH_CELL_MAX} 条、其余点「+N 条」在格里展开；悬停看详情，点日期切到那一天的日视图，
+              点格内空白处登记这一天的会议
             </span>
           </div>
           {monStat.total === 0 ? (pickLabel ? (
@@ -489,6 +490,8 @@ function CalendarBody({ view, range, anchorYMD, date, onPickDay }) {
             <MonthCalendar
               anchor={date} mon={mon} roomsById={roomsById} mineOf={mineOf} tip={tip}
               onPickDay={onPickDay} onPick={setPicked}
+              onBook={(roomId, ymd) => setBooking({ roomId, date: ymd })}
+              bookRoomId={pickRooms.length === 1 ? pickRooms[0].id : ""}
             />
           )}
         </>
@@ -877,8 +880,13 @@ const MONTH_CELL_MAX = 3;
  *     同色即同房，跨格追一间房的排期不必逐条读房名。
  *   · **行首徽标 = 这间房当天的第几场**（色按序号取，全表同一个序号同一个色）。光靠条子的上下位置
  *     读不出"别的那些格子当天排到了第几场"，要跨格比就必须有个数，编号算法见格内的 slot。
+ *
+ * 一格里并存两个手势，各落各的区域：点**日期数字**下钻到那一天的日视图，点**格内空白**登记这一天的
+ * 会议（onBook 带上当月与日期，等价于页顶那颗「添加会议」但省掉再挑一次日期）。房间由 bookRoomId
+ * 决定：顶部「房名」筛到只剩一间时才预填那一间，一间没筛或筛了多间一律留空让人自己挑 —— 这一格答的是
+ * "这一天"、不是"这间房这一天"，替人猜一间房会把会订到别的房上去，比不预填更糟。
  */
-function MonthCalendar({ anchor, mon, roomsById, mineOf, tip, onPickDay, onPick }) {
+function MonthCalendar({ anchor, mon, roomsById, mineOf, tip, onPickDay, onPick, onBook, bookRoomId }) {
   /** 展开的日期集合。按日存、不存条目下标：换月份/换筛选后下标会指错东西，而日期不会 */
   const [open, setOpen] = useState(() => new Set());
   const weeks = useMemo(() => monthWeeks(anchor), [anchor]);
@@ -920,10 +928,26 @@ function MonthCalendar({ anchor, mon, roomsById, mineOf, tip, onPickDay, onPick 
         if (out) cls.push("out");
         if (ymd === todayYMD) cls.push("today");
         else if (isWholeDayPast(ymd)) cls.push("past");
+        // 「点空白登记」只开给这一格真订得了的日子：跨月补白格不在取数区间（订完刷新也看不见它），
+        // 整日已经过去的日子登记上没有意义（服务端那六道判据同样会拒，不如一开始不给这个手势）。
+        // 与周视图那条"只有整格全空才给点"的判据不同 —— 月历的一格是一**天**、跨全部房间，
+        // 实测单日峰值 85 条，照那条写就等于这功能整年也遇不上几回。这里靠"落在哪个元素上"分手势。
+        const bookable = Boolean(onBook) && !out && !isWholeDayPast(ymd);
+        if (bookable) cls.push("bk");
         return (
-          <div key={ymd} className={cls.join(" ")}>
-            {/* 日期是这一格唯一的"下钻"入口：点了切到那一天的日视图（房间×时间轴），
-                跨月补白格不在取数区间内、也就无可下钻，故不给它手型 */}
+          <div
+            key={ymd}
+            className={cls.join(" ")}
+            onClick={bookable ? (e) => {
+              // 格内已有手势的三处不抢：日期数字（切那一天的日视图）、条子（自己的那条给详情）、
+              // 「+N 条」（就地展开）。判据用 closest 而不是 e.target === currentTarget ——
+              // 后者会把条子周围那圈 padding 也算成"别的元素"，格子越挤越点不中
+              if (e.target.closest(".rb-mday, .rb-mitem, .rb-more")) return;
+              onBook(bookRoomId ?? "", ymd);
+            } : undefined}
+          >
+            {/* 同一格里的两个手势各落一处：点**日期数字**下钻到那一天的日视图（房间×时间轴），
+                点**格内空白**登记这一天的会议。跨月补白格不在取数区间、也就无可下钻，两者都不给手型 */}
             <div
               className={`rb-mday${out ? "" : " clk"}`}
               onClick={out ? undefined : () => onPickDay?.(ymd)}
@@ -947,6 +971,11 @@ function MonthCalendar({ anchor, mon, roomsById, mineOf, tip, onPickDay, onPick 
                 );
               })}
             </div>
+            {/* 全空的格子给一句明写的入口：这一格本来什么都没有，光靠手型变化没人看得见；
+                有内容的格子不摆这句（底下往往没剩多少空白，硬塞一行会把最后那条挤没） */}
+            {bookable && !list.length ? (
+              <div className="rb-mempty muted">点这里登记会议</div>
+            ) : null}
             {list.length > MONTH_CELL_MAX ? (
               <button type="button" className="rb-more" onClick={() => toggle(ymd)}>
                 {isOpen ? "收起" : `+${list.length - MONTH_CELL_MAX} 条`}

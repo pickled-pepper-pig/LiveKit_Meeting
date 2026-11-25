@@ -153,6 +153,12 @@
 .plf .rb-page .rb-mon .rb-mc.today { background: #f7faff; }
 /* 今天只描主色、不压粗（这三页不用字重做层级，见上方那条 ── 注） */
 .plf .rb-page .rb-mon .rb-mc.today .rb-mday { color: var(--pri); }
+/* 月历格子的「点空白登记」：整格给手型、悬停描一圈内边（与周视图 .rb-cell.free 同一个表示法）。
+   格内已有手势的三处（日期数字 / 条子 / +N 条）不被它改变，分流判据见 RoomCalendarPage 的 MonthCalendar */
+.plf .rb-page .rb-mon .rb-mc.bk { cursor: pointer; }
+.plf .rb-page .rb-mon .rb-mc.bk:hover { box-shadow: inset 0 0 0 1px var(--pri-b); }
+/* 全空格子里那句入口。只吃间距与字号，颜色沿用 .muted（三页的灰话只有一处定义） */
+.plf .rb-page .rb-mempty { margin-top: 3px; font-size: 11.2px; line-height: 1.4; }
 
 /* 格内条目两行: 上行"时刻 + 房间"(找会靠这两样)，下行主题。
    详情由悬停卡给出(见 roomBookingShared.jsx 的 useDetailHoverTip)，两份月历共用同一个组件 MonthItem。
