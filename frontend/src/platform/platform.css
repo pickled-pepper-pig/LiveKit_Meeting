@@ -912,15 +912,25 @@
  * "从 index.css 漏进来、又被本文件逐条覆盖过"的规则会跟着变, 而那种回归看不出来 —— 作用域
  * 收到一个类里, 影响面就只有它自己。
  *
- * 高度写死同 .inv-modal 的理由(index.css:1752 那段): 列表区随内容伸缩会让弹窗一搜索就跳高。 */
+ * 定高同 .inv-modal 的理由(index.css:1752 那段): 列表区随内容伸缩会让弹窗一搜索就跳高 ——
+ * 两千人的目录全铺开来是六千多像素，没有这根线就根本没有"滚动"这件事。
+ *
+ * 但这根线**只许套在两列列表上，不许套在整块上**。原先它是 `.inv-picker { height: 360px }`，
+ * 而下面那行已选 chips 是 flex:none 的内容项: 选 2 个人时列表有 324px，选 30 个人时 chips
+ * 铺到 190px、列表被压成 162px(部门树只剩两行、人员列表只剩一行) —— 等于每勾一个人列表就矮
+ * 一截，人越多越难继续加人。改成"列表定高 + chips 限高后自滚"，两块各自独立伸缩。 */
 .plf .inv-picker {
   --fg: var(--t1); --muted: var(--t2); --border: var(--line); --accent: var(--pri);
   display: flex; flex-direction: column; gap: 8px;
-  height: 360px;
 }
-.plf .inv-picker .inv-cols { padding: 0; gap: 10px; }
-.plf .inv-picker .inv-picked { padding: 0; min-height: 28px; }
-.plf .inv-picker .modal-body { padding: 0; flex: 1 1 auto; min-height: 0; }
+/* 320px 是原先 360px 总高减去 chips 那一行(28px)与间距，取值不变、只是不再被 chips 挤 */
+.plf .inv-picker .inv-cols { padding: 0; gap: 10px; flex: none; height: 320px; }
+/* chips 一枚约 24px、行距 6px，150px ≈ 5 行，再多走内部滚动: 上限 50 人不设顶会铺开十几行，
+   把登记表单的备注与提交按钮顶到几千像素外。 */
+.plf .inv-picker .inv-picked { padding: 0; flex: none; min-height: 28px; max-height: 150px; overflow-y: auto; }
+/* 加载中 / 目录出错走的是 .modal-body 而不是两列列表，补同一根线免得首帧只有一行字、
+   数据到了再跳成三百多像素。 */
+.plf .inv-picker .modal-body { padding: 0; flex: 1 1 auto; min-height: 320px; }
 /* 悬停/选中底色在 index.css 里是写死的 rgba(255,255,255,.05) 与主题青 rgba(0,164,224,.12):
    白底上"提亮"等于看不见, 而那支青色与平台的 --pri 蓝也不是一套色相。 */
 .plf .inv-picker .inv-dept-row:hover,
