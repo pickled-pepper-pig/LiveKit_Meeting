@@ -13,8 +13,9 @@
 //  3) **点 × 只是标记, 写库发生在保存之后**, 所以二次确认放在保存前一次做(把要收回权利的人
 //     逐个列出来), 而不是每点一个 × 问一次 —— 连删三个人被问三遍只会让人开始乱点确认。
 import React, { useMemo, useState } from "react";
-import { Button, Modal } from "antd";
-import OrgPicker, { orgUserKey } from "../../core/ui/OrgPicker.jsx";
+import { Button, Input, Modal } from "antd";
+import { orgUserKey } from "../../core/ui/OrgPicker.jsx";
+import OrgPickerDialog from "../../core/ui/OrgPickerDialog.jsx";
 import { updateMinuteAttendees } from "../api.js";
 import { Avatar } from "./Tags.jsx";
 import { toast } from "../toast.jsx";
@@ -32,6 +33,7 @@ import ConfirmModal from "./ConfirmModal.jsx";
  */
 export default function AttendeeEditModal({ open, onClose, code, title, attendees = [], excluded = [], onSaved }) {
   const [picked, setPicked] = useState([]);   // 本次要加入的人(来自组织架构)
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [markRemove, setMarkRemove] = useState(() => new Set());
   const [markRestore, setMarkRestore] = useState(() => new Set());
   const [busy, setBusy] = useState(false);
@@ -172,20 +174,38 @@ export default function AttendeeEditModal({ open, onClose, code, title, attendee
 
           <section>
             <div className="k" style={{ marginBottom: 6 }}>从组织架构加入</div>
-            {/* .inv-picker 这层壳是给样式用的: 会中那套 .inv-* 走深色令牌, 这里在
-                platform.css 里按这一棵子树补了浅色对应(变量别名 + 几处写死的 rgba)。 */}
-            <div className="inv-picker">
-              <OrgPicker
-                picked={picked}
-                onChange={setPicked}
-                max={50}
-                excludeKeys={activeKeys}
-                onNotice={(msg) => toast.info(msg)}
-              />
-            </div>
+            {/* 只读输入框 + 点击开选人弹窗（与登记会议同形，见 core/ui/OrgPickerDialog.jsx）。
+                名单里已有的那些人在弹窗里是**置灰**而不是消失 —— excludeKeys 传的就是这份，
+                少了它人可以重复勾同一个人然后被上限挡住，那头看不出为什么加不进去 */}
+            <Input
+              readOnly
+              style={{ cursor: "pointer" }}
+              placeholder="点击选择，可按部门批量选人"
+              suffix={<span className="muted" style={{ fontSize: 11.5 }}>选择…</span>}
+              value={picked.map((p) => p.name).join("、")}
+              title={picked.map((p) => `${p.name}${p.deptName ? `（${p.deptName}）` : ""}`).join("、")}
+              onClick={() => setPickerOpen(true)}
+            />
+            {!!picked.length && (
+              <div className="muted" style={{ marginTop: 4, fontSize: 11.5 }}>
+                本次要加入 {picked.length} 人
+                <Button type="link" size="small" style={{ padding: 0, marginLeft: 6, height: "auto" }} onClick={() => setPicked([])}>清空</Button>
+              </div>
+            )}
           </section>
         </div>
       </Modal>
+
+      <OrgPickerDialog
+        open={pickerOpen}
+        title="选择出席人员"
+        picked={picked}
+        max={50}
+        excludeKeys={activeKeys}
+        onNotice={(msg) => toast.info(msg)}
+        onConfirm={(next) => { setPicked(next); setPickerOpen(false); }}
+        onClose={() => setPickerOpen(false)}
+      />
 
       <ConfirmModal
         open={askSave}

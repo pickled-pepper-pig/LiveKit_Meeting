@@ -16,8 +16,9 @@
 //  4) **保存前一次二次确认**, 且把"谁、什么级别、会造成什么"逐条列清楚。授权是往外给权利,
 //     点错了不会立刻看出来 —— 症状是三个月后 someone 还在读他早该没权限的会。
 import React, { useEffect, useMemo, useState } from "react";
-import { Button, Modal, Radio } from "antd";
-import OrgPicker, { orgUserKey } from "../../core/ui/OrgPicker.jsx";
+import { Button, Input, Modal, Radio } from "antd";
+import { orgUserKey } from "../../core/ui/OrgPicker.jsx";
+import OrgPickerDialog from "../../core/ui/OrgPickerDialog.jsx";
 import { grantMinuteAccess } from "../api.js";
 import { Avatar } from "./Tags.jsx";
 import { toast } from "../toast.jsx";
@@ -37,6 +38,7 @@ const LV = { read: "只读", write: "读写" };
  */
 export default function GrantAccessModal({ open, onClose, code, title, attendees = [], grants = [], onSaved }) {
   const [picked, setPicked] = useState([]);
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [level, setLevel] = useState("read");
   const [busy, setBusy] = useState(false);
   const [ask, setAsk] = useState(false);
@@ -145,21 +147,39 @@ export default function GrantAccessModal({ open, onClose, code, title, attendees
 
           <section>
             <div className="k" style={{ marginBottom: 6 }}>从组织架构选择</div>
-            {/* .inv-picker 这层壳是给样式用的: 会中那套 .inv-* 走深色令牌, 这里在
-                platform.css 里按这一棵子树补了浅色对应(与 AttendeeEditModal 同一处理)。 */}
-            <div className="inv-picker">
-              <OrgPicker
-                picked={picked}
-                onChange={setPicked}
-                max={50}
-                excludeKeys={attendeeKeys}
-                blockedLabel="已是出席者，本就拥有全文阅读权，无需授权"
-                onNotice={(msg) => toast.info(msg)}
-              />
-            </div>
+            {/* 只读输入框 + 点击开选人弹窗（与登记会议、修改出席名单同形）。
+                出席者本人在弹窗里置灰而非消失，并带着那句"他本就有全文权"的理由 ——
+                这一行是唯一的解释入口，少了它会被读成"控件坏了"（blockedLabel 的来由见 OrgPicker） */}
+            <Input
+              readOnly
+              style={{ cursor: "pointer" }}
+              placeholder="点击选择，可按部门批量选人"
+              suffix={<span className="muted" style={{ fontSize: 11.5 }}>选择…</span>}
+              value={picked.map((p) => p.name).join("、")}
+              title={picked.map((p) => `${p.name}${p.deptName ? `（${p.deptName}）` : ""}`).join("、")}
+              onClick={() => setPickerOpen(true)}
+            />
+            {!!picked.length && (
+              <div className="muted" style={{ marginTop: 4, fontSize: 11.5 }}>
+                本次要授权 {picked.length} 人
+                <Button type="link" size="small" style={{ padding: 0, marginLeft: 6, height: "auto" }} onClick={() => setPicked([])}>清空</Button>
+              </div>
+            )}
           </section>
         </div>
       </Modal>
+
+      <OrgPickerDialog
+        open={pickerOpen}
+        title="选择授权对象"
+        picked={picked}
+        max={50}
+        excludeKeys={attendeeKeys}
+        blockedLabel="已是出席者，本就拥有全文阅读权，无需授权"
+        onNotice={(msg) => toast.info(msg)}
+        onConfirm={(next) => { setPicked(next); setPickerOpen(false); }}
+        onClose={() => setPickerOpen(false)}
+      />
 
       <ConfirmModal
         open={ask}
