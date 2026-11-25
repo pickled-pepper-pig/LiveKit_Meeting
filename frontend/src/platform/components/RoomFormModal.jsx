@@ -11,10 +11,9 @@
 // 权限：入口只对管理员显示，但真正的闸门在 token-service（它只认服务端推导出的 isAdmin）。
 // 前端把按钮藏起来只是不让无关的人白填一次表单，不是安全边界。
 import React, { useEffect, useMemo, useState } from "react";
-import { AutoComplete, Button, Input, InputNumber, Modal, Radio } from "antd";
+import { Button, Input, Modal, Radio } from "antd";
 import { createRoomResource, updateRoomResource } from "../api.js";
 import { toast } from "../toast.jsx";
-import { POPUP_CLASS } from "../antdTheme.js";
 
 const { TextArea } = Input;
 
@@ -26,12 +25,11 @@ const toUrls = (v) => String(v ?? "").split(/[\n,]/).map((s) => s.trim()).filter
  * @param {object} p
  * @param {boolean} p.open
  * @param {object|null} p.room 台账行；null 表示新增一间房
- * @param {string[]} p.typeOptions 类型候选（取台账里已登记过的类型名，避免同义异写）
  * @param {string} p.area 新增时的默认归属区域（本页按区域收口，见 roomBookingShared 的 VISIBLE_AREA）
  * @param {() => void} p.onClose
  * @param {() => void} [p.onSaved] 保存成功后由页面重新取数
  */
-export default function RoomFormModal({ open, room, typeOptions = [], area, onClose, onSaved }) {
+export default function RoomFormModal({ open, room, area, onClose, onSaved }) {
   const editing = Boolean(room);
   // 泛微镜像行（source 非 '2'）没有"这一间是本侧造出来的"这回事，区域因此只读；
   // 本侧新增的行可以改自己的区域，那是这一行唯一的区域出处
@@ -44,6 +42,8 @@ export default function RoomFormModal({ open, room, typeOptions = [], area, onCl
     setF({
       roomName: room?.name ?? "",
       areaName: room?.area || area || "",
+      // 类型与容量不在表单上填，但后端保存是整行覆写这一间的生效值：这两项按打开时读到的原值
+      // 随载荷一起回传，否则保存一次设施就把台账里原本登记的类型与容量抹成空
       roomTypeName: room?.roomType ?? "",
       allowMaxNum: room?.capacity ? Number(room.capacity) : null,
       equipment: room?.equipment ?? "",
@@ -62,8 +62,6 @@ export default function RoomFormModal({ open, room, typeOptions = [], area, onCl
     if (!editing) return true;
     return (
       String(f.roomName ?? "").trim() !== String(room?.name ?? "")
-      || String(f.roomTypeName ?? "") !== String(room?.roomType ?? "")
-      || Number(f.allowMaxNum ?? 0) !== Number(room?.capacity || 0)
       || String(f.equipment ?? "") !== String(room?.equipment ?? "")
       || String(f.roomDesc ?? "") !== String(room?.description ?? "")
       || String(f.activeFlag) !== String(room?.active ?? "1")
@@ -130,30 +128,6 @@ export default function RoomFormModal({ open, room, typeOptions = [], area, onCl
           <Input size="small" maxLength={100} disabled={areaLocked} value={f.areaName} onChange={(e) => set("areaName")(e.target.value)} />
         </Field>
 
-        <Field label="类型" hint="取台账里已登记过的写法；留空为未分类">
-          <AutoComplete
-            size="small"
-            popupClassName={POPUP_CLASS}
-            options={typeOptions.map((v) => ({ value: v }))}
-            value={f.roomTypeName}
-            onChange={set("roomTypeName")}
-            placeholder="如 对内 / 对外"
-          />
-        </Field>
-
-        <Field label="容量" hint="单位人；留空表示未登记，页面显示「未填」">
-          <InputNumber
-            size="small"
-            min={0}
-            max={999}
-            precision={0}
-            style={{ width: 140 }}
-            value={f.allowMaxNum}
-            onChange={set("allowMaxNum")}
-            placeholder="未登记"
-          />
-        </Field>
-
         <Field label="设施" hint="逗号分隔，如 投影仪,电视机显示屏,白板">
           <Input size="small" maxLength={500} value={f.equipment} onChange={(e) => set("equipment")(e.target.value)} />
         </Field>
@@ -188,7 +162,7 @@ export default function RoomFormModal({ open, room, typeOptions = [], area, onCl
   );
 }
 
-/** 一行标签 + 控件 + 可选的说明文字；台账表单九项同形，不为此引一套 Form 组件 */
+/** 一行标签 + 控件 + 可选的说明文字；台账表单七项同形，不为此引一套 Form 组件 */
 function Field({ label, required, hint, children }) {
   return (
     <div>

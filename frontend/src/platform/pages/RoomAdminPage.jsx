@@ -5,7 +5,7 @@
 //
 // 新增与修改只对平台管理员开放，且**不写镜像列**：镜像列每轮被同步任务整行覆盖，写进去的值活不过
 // 下一轮同步，届时无人说得出页面上那行值是谁改的。后端因此把本侧的值另记在同步作用范围之外的一张
-// 自管表里，读侧再合并成这一页看到的行 —— 于是泛微侧登记错的容量能当场改对，泛微还没登记的房间
+// 自管表里，读侧再合并成这一页看到的行 —— 于是泛微侧登记错的设施与说明能当场改对，泛微还没登记的房间
 // 也能先摆上台账与日历。代价是这一间保存过之后就以本侧为准，页面用「已本地覆盖 / 本侧新增」标出来。
 // 归属区域不受本侧登记影响（有泛微镜像行时区域一律取泛微），表单里那一栏对它是只读的。
 //
@@ -35,21 +35,26 @@ const ACTIVE_OPTIONS = [
   { value: "0", label: "停用" },
 ];
 
-/** 「区域」列已随只展示一个区域而撤下；说明列拿剩余宽度，故不设 w。
- *  照片列排最前：这是一眼认出「就是这间」的信息，扫台账时它比类型与容量都先被用到 */
+/** 进页面默认只看启用：这一页的主用途是「这间房能不能订」，停用的房间夹在中间只会碍事。
+ *  要看停用项把状态切到「停用」或「全部状态」，两条路都在筛选下拉里 */
+const ACTIVE_DEFAULT = "1";
+
+/** 只列认得出房间、订房前要用得上的列；类型与容量对这一步没有区分度，不进台账。
+ *  设施与说明两列都不设 w、平分剩下的宽度：只留一列吃余量会把窗口里多出来的宽度全塞给它，
+ *  于是中间横出一条比说明本身长几倍的空白，而状态与操作被推到屏幕最右 —— 两列同吃，
+ *  表格既撑满整张卡，读起来也是一行铺满的行。
+ *  照片列排最前：这是一眼认出「就是这间」的信息 */
 const COLS = [
   { w: 220, k: "name", t: "会议室" },
   { w: 96, k: "images", t: "照片" },
-  { w: 78, k: "roomType", t: "类型" },
-  { w: 78, k: "capacity", t: "容量" },
-  { w: 190, k: "equipment", t: "设施" },
+  { k: "equipment", t: "设施" },
   { k: "desc", t: "说明" },
   { w: 82, k: "active", t: "状态" },
 ];
 
 /** 管理员才有的操作列。非管理员是整列不渲染，而不是每行挂一个点了会吃 403 的按钮 ——
  *  闸门在 token-service，这里少一列只是不让无关的人白点一次 */
-const COL_OP = { w: 60, k: "op", t: "操作" };
+const COL_OP = { w: 80, k: "op", t: "操作" };
 
 /**
  * 一间房的实景照片。
@@ -121,7 +126,7 @@ function AdminBody() {
   const res = useResource(() => listRoomResources(), []);
   const { isAdmin } = useMinutes();
   const [q, setQ] = useState("");
-  const [active, setActive] = useState("");
+  const [active, setActive] = useState(ACTIVE_DEFAULT);
   // 弹窗的两种打开方式合一：null=关着，{}=新增，{room:行}=修改。
   // 用一个状态而不是两个布尔，是为了让"同时开着新增和修改"这种状态在类型上就不存在
   const [form, setForm] = useState(null);
@@ -144,19 +149,12 @@ function AdminBody() {
     return rowsRaw.filter((r) => {
       if (active && String(r.active ?? "") !== active) return false;
       if (!kw) return true;
-      return [r.name, r.roomType, r.capacity, r.equipment, r.description]
+      return [r.name, r.equipment, r.description]
         .some((v) => String(v ?? "").toLowerCase().includes(kw));
     });
   }, [rowsRaw, q, active]);
 
   const filtered = Boolean(q.trim() || active);
-
-  /** 类型候选取台账里已登记过的写法：这一列在源侧是自由文本，给死选项会挡住新写法，
-   *  给纯输入框又放任同义异写（「对内」与「内部」各算一类），故按现值给候选、允许自填 */
-  const typeOptions = useMemo(
-    () => [...new Set(rowsRaw.map((r) => String(r.roomType ?? "").trim()).filter(Boolean))].sort(),
-    [rowsRaw]
-  );
 
   return (
     <>
@@ -169,7 +167,7 @@ function AdminBody() {
                 size="small"
                 allowClear
                 style={{ width: 252 }}
-                placeholder="名称 / 类型 / 容量 / 设施 / 说明"
+                placeholder="名称 / 设施 / 说明"
                 value={q}
                 onChange={(e) => setQ(e.target.value)}
               />
@@ -224,8 +222,6 @@ function AdminBody() {
                     <tr key={r.id} className={String(r.active) === "1" ? "" : "rb-dim"}>
                       <td className="rb-td-ell" title={r.name}>{r.name || "（无名）"}</td>
                       <td><RoomThumbs room={r} /></td>
-                      <td>{r.roomType || <span className="muted">未分类</span>}</td>
-                      <td>{r.capacity ? `${r.capacity} 人` : <span className="muted">未填</span>}</td>
                       <td className="rb-td-ell" title={r.equipment}>{r.equipment || <span className="muted">—</span>}</td>
                       <td className="rb-td-ell" title={r.description}>{r.description || <span className="muted">—</span>}</td>
                       <td>
@@ -255,7 +251,7 @@ function AdminBody() {
               <b>{rowsRaw.length ? "没有符合条件的会议室" : `「${VISIBLE_AREA}」区域下一间房间也没有`}</b>
               <div className="muted" style={{ marginTop: 6, maxWidth: 520 }}>
                 {rowsRaw.length
-                  ? "换个关键字或状态看看；停用项默认包含在「全部状态」里。"
+                  ? "换个关键字看看；这一页默认只列启用的房间，要找回停用的那间，把状态切到「停用」或「全部状态」。"
                   : `本页只展示「${VISIBLE_AREA}」区域的房间。若确定泛微侧有房间，请先在台账里把它的区域登记为「${VISIBLE_AREA}」，或确认镜像同步已执行、会议室接口的发布已到当前环境。`}
               </div>
             </div>
@@ -268,7 +264,6 @@ function AdminBody() {
       <RoomFormModal
         open={Boolean(form)}
         room={form?.room ?? null}
-        typeOptions={typeOptions}
         area={VISIBLE_AREA}
         onClose={() => setForm(null)}
         onSaved={res.reload}

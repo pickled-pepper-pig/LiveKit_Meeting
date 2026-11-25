@@ -151,7 +151,7 @@ export const NAV = [
   // 前两项各自受自己的开关控制(两个常量都已开放，开关留着是为了能一键收口，详见各自的注释)。
   { key: "roomCalendar", label: "预约日历", icon: "cal", path: PLATFORM_PATHS.roomCalendar, off: !ROOM_CALENDAR_ENABLED },
   { key: "roomMine", label: "我的会议", icon: "people", path: PLATFORM_PATHS.roomMine, off: !ROOM_MINE_ENABLED },
-  // 台账页只列房间本身(名称/照片/类型/容量/设施/说明)，全员可见: 房间在哪一层、能坐几个人，
+  // 台账页只列房间本身(名称/照片/设施/说明/状态)，全员可见: 房间在哪一层、配了什么设备，
   // 是每个人订房前都要查的事，不是治理信息。新增与修改只对管理员开放(闸门在 token-service)，
   // 且写的是本侧自管台账、不写回泛微 —— 镜像列每轮被同步整行覆盖，写那里等于没写。
   { key: "roomAdmin", label: "会议室管理", icon: "dom", path: PLATFORM_PATHS.roomAdmin },
@@ -183,7 +183,7 @@ const PAGE_TITLE = {
   // 的注释)，而这三页是要长期盯的栅格与列表 —— 居中一张小卡会把周视图挤成没法看的宽度。
   roomCalendar: { title: "预约日历", sub: "会议室占用，数据与泛微 e-cology 同源" },
   roomMine: { title: "我的会议", sub: "按月看与我相关的会议室预约：我登记的、我参与的" },
-  roomAdmin: { title: "会议室管理", sub: "会议室台账：区域、类型、容量与设施，数据与泛微 e-cology 同源" },
+  roomAdmin: { title: "会议室管理", sub: "会议室台账：房间、设施与说明，数据与泛微 e-cology 同源" },
 };
 
 /** 由 pathname 反推页头元信息(详情页没有独立 NAV 项) */
