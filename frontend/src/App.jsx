@@ -27,9 +27,20 @@
 import React from "react";
 import { App as AntdApp, ConfigProvider } from "antd";
 import zhCN from "antd/locale/zh_CN";
+import dayjs from "dayjs";
+import "dayjs/locale/zh-cn";
 import { AppRoutes } from "./platform/routes.jsx";
 import { MessageBinder } from "./platform/toast.jsx";
 import { PLATFORM_ANTD_THEME } from "./platform/antdTheme.js";
+
+// antd v5 的日期控件只管**自己那份文案**（按钮、"年"、空态），月份名与星期名是从 **dayjs 的全局
+// locale** 取的。所以光有下面那个 locale={zhCN} 会混出一句半中半英的话 —— 实测 DatePicker 面板
+// 标题写成「2026 年 Nov」、列头是 Su Mo Tu。这里补上 dayjs 那一半，全应用一次定死。
+// 刻意设在模块顶层而不是 ConfigProvider 里：dayjs 是全局单例，页面各自设一遍等于按加载顺序决胜，
+// 而这类"某个月名突然变英文"最难查。
+// 副作用范围已核：全仓不用 startOf/endOf("week")（周首一律自己算，见 roomBookingShared.jsx 的
+// weekDays），zh-cn 把 weekStart 从 0 改成 1 因此影响不到任何逻辑，只影响月份/星期的**显示**。
+dayjs.locale("zh-cn");
 
 export default function App() {
   return (
