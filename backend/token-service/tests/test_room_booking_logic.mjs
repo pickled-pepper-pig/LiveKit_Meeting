@@ -12,6 +12,9 @@ import {
   normalizeRange,
   buildOccurrences,
   parsePersonId,
+  normalizeBookingForm,
+  bookingRowForExpansion,
+  findOccupancyConflicts,
   RoomBookingParamError,
   MAX_RANGE_DAYS,
   SCENE_CALENDAR,
@@ -237,6 +240,93 @@ console.log("\n[8] 台账写侧的形态判定(normalizeRoomLocal，纯函数、
       === "https://a.invalid/1.png,https://a.invalid/2.png");
   ok("协议大小写混写的绝对地址放行(对侧先转小写再比前缀)",
     normalizeRoomLocal({ ...base, imageUrls: "HTTP://a.invalid/1.png" }, { requireArea: true }).imageUrls === "HTTP://a.invalid/1.png");
+}
+
+// ---------------------------------------------------------------------------
+// 9. 登记会议的表单归一与占用判定(写侧的纯函数部分)
+// ---------------------------------------------------------------------------
+// 为什么单独测这一段: 写侧的失败形态与读侧一样是"页面上看不见"而不是报错 ——
+// 24:00 落进库里会让这条预约在日历上整条消失，跨天登记少摊一天会让某天被双重预订。
+// 这些用例钉的是"什么形态根本不该落库"与"该摊成哪几天"。
+console.log("\n[9] 登记会议: 表单归一");
+const ctx = { personId: 43358, bookerName: "戴佳佳", selfEmployeeId: "SL100001" };
+const form = (over = {}) => ({
+  roomId: 1501, topic: "产品评审会", beginDate: "2026-12-01", endDate: "2026-12-01",
+  beginTime: "09:00", endTime: "10:00", joiners: [], remark: "", ...over,
+});
+const reject = (over, want) => {
+  let msg = "(未抛错)";
+  try { normalizeBookingForm(form(over), ctx); } catch (e) { msg = e.message; }
+  ok(want[0], msg !== "(未抛错)" && msg.includes(want[1]), `「${msg}」`);
+};
+reject({ topic: "   " }, ["空名称被拒", "会议名称不能为空"]);
+reject({ topic: "题".repeat(201) }, ["名称超长被拒", "不能超过 200 个字"]);
+reject({ roomId: "" }, ["未选房间被拒", "请选择要预约的会议室"]);
+reject({ roomId: 0 }, ["房间编号 0 被拒(负数是本侧登记行的标记，0 不是任何一间的编号)", "请选择"]);
+reject({ roomId: 1.5 }, ["房间编号非整数被拒", "请选择"]);
+reject({ beginDate: "2026-12-1" }, ["非补零日期被拒(与读侧同一档定宽判据)", "格式必须为 yyyy-MM-dd"]);
+reject({ beginDate: "2026-12-32" }, ["月内不存在的日子被拒(定宽之外还校验真实日数，不给夹到月末)", "格式必须为 yyyy-MM-dd"]);
+reject({ beginDate: "2026-12-10", endDate: "2026-12-09" }, ["截止早于起始被拒", "截止日期不能早于起始日期"]);
+reject({ beginDate: "2026-12-01", endDate: "2027-06-01" }, ["跨度超限被拒", "不得超过 92 天"]);
+reject({ beginTime: "9:00" }, ["单位数时刻被拒(库里是 char(5) 定宽)", "格式必须为 HH:mm"]);
+reject({ endTime: "24:00" }, ["24:00 被拒(读侧解析限定小时 0..23，落库会让这条预约在日历上消失)", "00:00 到 23:59"]);
+reject({ endTime: "00:00" }, ["跨零点被拒并给出可执行的下一步", "23:59 为止"]);
+reject({ endTime: "09:00" }, ["零时长被拒", "结束时刻必须晚于开始时刻"]);
+reject({ endTime: "08:00" }, ["结束早于开始被拒", "结束时刻必须晚于开始时刻"]);
+reject({ joiners: Array.from({ length: 51 }, (_, i) => `SL${i}`) }, ["与会人超上限被拒", "最多 50 人"]);
+
+ok("结束日期省略即按单日落", normalizeBookingForm({ ...form(), endDate: "" }, ctx).endDate === "2026-12-01");
+eq("与会人按工号去重且剔除本人",
+  normalizeBookingForm(form({ joiners: ["SL100001", "SL2", "", "SL2", "SL3 "] }), ctx).joiners, ["SL2", "SL3"]);
+ok("应到人数 = 与会人 + 登记人本人",
+  normalizeBookingForm(form({ joiners: ["SL2", "SL3"] }), ctx).memberCount === 3);
+ok("登记人姓名与编号取自会话而非表单(请求体里塞 createrId 不生效)",
+  (() => {
+    const r = normalizeBookingForm(form({ createrId: 999, bookerName: "冒名者" }), ctx);
+    return r.createrId === 43358 && r.bookerName === "戴佳佳";
+  })());
+ok("备注按上限截断前先拒(超长给的是中文原因而不是 SQL 报错)",
+  normalizeBookingForm(form({ remark: "备".repeat(500) }), ctx).remark.length === 500);
+
+console.log("\n[9b] 登记会议: 要占的日段与既有占用同源于读侧展开");
+{
+  const range3 = normalizeRange("2026-12-01", "2026-12-03");
+  const f = normalizeBookingForm(form({ beginDate: "2026-12-01", endDate: "2026-12-03" }), ctx);
+  const own = buildOccurrences(SCENE_CALENDAR, [bookingRowForExpansion(f)], range3, null, {});
+  // 这条用例钉的是"跨天 = 连续占用"这一条语义: 首日占到 24:00、中间整日、末日占到结束时刻。
+  // 它不是"每天 09:00–10:00"—— 镜像表的单行本来就表达不了后者(泛微那侧的按天循环是 repeattype，
+  // 而同步进来的行全部 repeattype=0 已摊平)。表单必须照这个口径写文案，否则登记三天会占下三天整日。
+  eq("跨三天的连续占用摊成三条日段(首日 09:00 起、中间整日、末日 10:00 止)",
+    own.map((o) => `${o.date}|${o.startMin}-${o.endMin}`),
+    ["2026-12-01|540-1440", "2026-12-02|0-1440", "2026-12-03|0-600"]);
+  ok("房间编号保持数字字符串形态(与清单侧成组靠它)", own.every((o) => o.deviceId === "1501"));
+
+  // 单日会议才谈得上"首尾相接"，先把跨天那条放回去: 09:00–10:00 一天
+  const one = buildOccurrences(SCENE_CALENDAR,
+    [bookingRowForExpansion(normalizeBookingForm(form(), ctx))],
+    normalizeRange("2026-12-01", "2026-12-01"), null, {});
+  eq("单日会议展开就是一条 540–600 的日段", one.map((o) => `${o.date}|${o.startMin}-${o.endMin}`), ["2026-12-01|540-600"]);
+  const hitsSame = findOccupancyConflicts(one, [{ date: "2026-12-01", startMin: 570, endMin: 660, title: "周例会", booker: "李四" }]);
+  ok("同一天时段相交即命中并点名占用方", hitsSame.length === 1 && hitsSame[0].title === "周例会");
+  const hitsAfter = findOccupancyConflicts(one, [{ date: "2026-12-01", startMin: 600, endMin: 660, title: "下一场", booker: "李四" }]);
+  ok("紧接在其后的占用不算冲突(左闭右开)", hitsAfter.length === 0);
+  const hitsBefore = findOccupancyConflicts(one, [{ date: "2026-12-01", startMin: 480, endMin: 540, title: "上一场", booker: "李四" }]);
+  ok("紧接在其前的占用不算冲突", hitsBefore.length === 0);
+  const hitsInside = findOccupancyConflicts(one, [{ date: "2026-12-01", startMin: 480, endMin: 1440, title: "全天布置", booker: "王五" }]);
+  ok("被整日占用完全盖住同样只命中一次", hitsInside.length === 1);
+  const hitsOtherDay = findOccupancyConflicts(one, [{ date: "2026-12-02", startMin: 540, endMin: 600, title: "次日", booker: "李四" }]);
+  ok("区间外的同日段不误判(取数已按房间与区间收窄，这里再按日比对)", hitsOtherDay.length === 0);
+  // 跨天会议撞上的既有占用分布在多天: 中间日与末日各一处(首日 540 起、既有 480–510 相接不撞)
+  const hitsSpan = findOccupancyConflicts(own, [
+    { date: "2026-12-01", startMin: 480, endMin: 510, title: "早会", booker: "王五" },
+    { date: "2026-12-02", startMin: 540, endMin: 600, title: "中间日", booker: "赵六" },
+    { date: "2026-12-03", startMin: 570, endMin: 720, title: "末日内", booker: "钱七" },
+  ]);
+  ok("跨天占用可与多日的既有预约分别撞上(报第一处，计数进 detail)", hitsSpan.length === 2);
+  const wholeDay = buildOccurrences(SCENE_CALENDAR, [bookingRowForExpansion(
+    normalizeBookingForm(form({ beginTime: "00:00", endTime: "23:59" }), ctx))], range3, null, {});
+  ok("占到当日最后一分钟仍可表达(00:00 起、23:59 止)",
+    wholeDay[0].startMin === 0 && wholeDay[0].endMin === 1439);
 }
 
 console.log(`\n结果: ${pass} passed, ${fail} failed`);

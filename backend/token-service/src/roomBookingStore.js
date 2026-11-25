@@ -2,12 +2,14 @@
 //
 // 读: dbo.meeting_room + dbo.meeting_room_local（台账合并结果）、
 //     dbo.meeting_booking + dbo.meeting_booking_member（预约与参与人镜像）。
-// 写: 只写 dbo.meeting_room_local —— 镜像列每轮被同步任务整行覆盖, 写进镜像列等于写一份
-//     活不过下一轮同步的数据。
+// 写: dbo.meeting_room_local 全部列；dbo.meeting_booking(+_member) 只写本平台自己登记的行。
+//     镜像列每轮被同步任务整行覆盖，把内容写进镜像列等于写一份活不过下一轮同步的数据 ——
+//     预约侧之所以还能写这两张表，靠的是「本平台的行一律取负数预约编号」+「同步脚本的下架语句
+//     豁免负数行」这一对前提，两条都写在 SQL_INSERT_BOOKING 的注释里，改任何一条前先读它。
 //
 // 【本表所有权与 DDL 边界】四张表的 DDL 归 silan-public-page 的 sql/system/meeting/ 与
-// Bytebase 工单，本文件对门户库只产出查询与 meeting_room_local 的 INSERT / UPDATE，不产出任何
-// DDL，也不改任何同步脚本。表结构变了必须由 public-page 侧发起并同时通知本仓 —— 那侧的统一资源
+// Bytebase 工单，本文件对门户库只产出查询与上述 INSERT / UPDATE，不产出任何 DDL。表结构变了必须由
+// public-page 侧发起并同时通知本仓 —— 那侧的统一资源
 // 台账视图与园区码补算任务、本仓的这些语句与两个同步脚本，共用的是同一份 schema。本仓另在
 // sql/portal-meeting-schema.sql 存有一份结构副本，用途只有两个: 门户库整体重建或新搭联调库时
 // 一次性建表、改列后比对列形态; 它不是变更单。
@@ -58,8 +60,10 @@ const IMAGE_URL_PREFIXES = ["http://", "https://"];
 /** 容量封顶(单位人): 台账实测最大 200 人, 越界即视为把工号或日期填错了格子 */
 const CAPACITY_MAX = 999;
 
-/** 列宽(与移植源 EcologyRoomLocal 的 @Size 同源，该实体已随对侧实现摘除): 超长在 SQL 侧只会得到一句截断报错, 在这里判能给得出中文原因 */
-const WIDTHS = { roomName: 200, areaName: 100, roomTypeName: 100, equipment: 500, roomDesc: 500, imageUrls: 2000, remark: 500 };
+/** 文本入参的收口宽度(房间那几项与移植源 EcologyRoomLocal 的 @Size 同源，该实体已随对侧实现摘除；
+ *  topic / personName 出自预约登记表单，收得比镜像表的列宽更紧)。超长在 SQL 侧只会得到一句截断报错,
+ *  在这里判能给得出中文原因 */
+const WIDTHS = { roomName: 200, areaName: 100, roomTypeName: 100, equipment: 500, roomDesc: 500, imageUrls: 2000, remark: 500, topic: 200, personName: 200 };
 
 const trim = (v) => String(v ?? "").trim();
 
@@ -268,6 +272,116 @@ const SQL_UPDATE_LOCAL = `
             updated_by_id  = @updatedById,
             updated_time   = GETDATE()
         WHERE del_flag = '0' AND oa_room_id = @oaRoomId`;
+
+/**
+ * 本表已用的最小泛微预约编号。
+ *
+ * 实测取值是 7.5e7 这种量级(e-cology 的单号不是从 1 起的小整数)，所以"取本表最小值减一"
+ * 落在正数区、随时可能撞上一条尚未进入同步窗口的真实泛微单号 —— 本平台这条通路靠的是
+ * "负数即本侧登记"这一约定，编号必须真负。分配规则收在 nextLocalBookingId 里，不在别处重述。
+ */
+const SQL_MIN_LOCAL_BOOKING_ID = `SELECT ISNULL(MIN(oa_booking_id), 0) AS minId FROM dbo.meeting_booking`;
+
+/**
+ * 这间会议室是否在册且启用(镜像行 + 本侧登记行合并判定)。
+ * 两个来源的启停位都是 '1' = 启用(与 SQL_ROOM_LIST 的折算同一口径), 但列名不同:
+ * 镜像走 oa_status、本侧走 active_flag, 少查一支就会出现"本侧新登记的房间选不出来"。
+ */
+const SQL_COUNT_ACTIVE_ROOM = `
+        SELECT COUNT(1) AS n
+        FROM (
+              SELECT r.oa_room_id AS room_id
+              FROM dbo.meeting_room AS r
+              WHERE r.del_flag = '0' AND r.oa_status = '1' AND r.oa_room_id = @oaRoomId
+              UNION ALL
+              SELECT l.oa_room_id AS room_id
+              FROM dbo.meeting_room_local AS l
+              WHERE l.del_flag = '0' AND l.active_flag = '1' AND l.oa_room_id = @oaRoomId
+             ) AS t`;
+
+/**
+ * 本平台登记的一条会议预约。
+ *
+ * 写的是泛微镜像表本身, 这是刻意的例外, 与文件头"只写 meeting_room_local"相对, 三条前提缺一不可:
+ *   1) 编号一律取负数(见 SQL_MIN_LOCAL_BOOKING_ID), 与泛微真实单号永不相撞, 故同步脚本的
+ *      比对与插入语句按 (oa_booking_id, oa_room_id) 连接时恒命中不了本地行;
+ *   2) 同步脚本的下架语句已加 `oa_booking_id > 0` 守卫(scripts/sync-ecology-bookings.mjs),
+ *      否则每轮同步都会把本平台登记的会议静默置 del_flag='2';
+ *   3) 本平台不回写泛微, 这场会在 e-cology 里不存在 —— 页面上必须写明这一点, 让人知道
+ *      在这里订房不等于在泛微订到了房。
+ * 三条中任何一条被改掉, 本方法的写入都会静默丢失, 改动前先看那两处的注释。
+ *
+ * 不带入的列各有缘由: booking_id 是 IDENTITY; src_modify_time 是源侧修改时间的原文, 本地行没有源;
+ * request_id 是泛微流程单号, 本平台不走流程。
+ * 本表**没有**楼宇与楼层这一列(实测列集里无 location): 位置是会议室自己的属性，归房间台账那些列管，
+ * 一场会订在哪间房由 oa_room_id 唯一决定，登记表单因此不收这两项、这里也就没有可写的地方。
+ * room_address_raw 写房间编号原文而不是拼一段地址文案: 读侧回显的是"哪间房"，地址由房间台账给。
+ * oa_status 取 2(泛微"已安排"档)而不是留空: 读侧收窄条件是 `ISNULL(oa_status,0) <> 4`,
+ * 留空虽然也能过, 但库里会出现一批与镜像形态不同的行, 下次按状态做统计时它们会被算成另一类。
+ */
+const SQL_INSERT_BOOKING = `
+        INSERT INTO dbo.meeting_booking (
+            oa_booking_id, oa_room_id, topic, begin_date, end_date, begin_time, end_time,
+            creater_id, booker_name, member_count, oa_status, oa_cancel_flag, repeat_type,
+            room_address_raw, remark,
+            created_by, created_by_id, created_time, updated_by, updated_by_id
+        ) VALUES (
+            @oaBookingId, @oaRoomId, @topic, CONVERT(date, @beginDate), CONVERT(date, @endDate),
+            @beginTime, @endTime, @createrId, @bookerName, @memberCount, 2, '0', 0,
+            @oaRoomId, @remark,
+            @createdBy, @createdById, GETDATE(), @updatedBy, @updatedById
+        )`;
+
+/** 与会人按人拆行(与泛微镜像同表同形态, 编号取门户 sys_user.oa_id 换算出的泛微人员编号) */
+const SQL_INSERT_BOOKING_MEMBER = `
+        INSERT INTO dbo.meeting_booking_member (
+            oa_booking_id, person_id, person_name,
+            created_by, created_by_id, created_time, updated_by, updated_by_id
+        ) VALUES (
+            @oaBookingId, @personId, @personName,
+            @createdBy, @createdById, GETDATE(), @updatedBy, @updatedById
+        )`;
+
+/**
+ * 取消本平台登记的一条会议: 软删, 行留在库里。
+ * WHERE 里三道守卫一道都不能省 —— 编号为正即泛微镜像行(本平台不改泛微的预约)、
+ * creater_id 不符即别人的会(管理员同样不放开, 与高低温箱的归属口径一致)、
+ * del_flag 非 '0' 即已被取消(重复取消不该报成功)。
+ * 受影响行数为 0 时调用方按"取消不了"处理, 不存在"先删了再判断该不该删"的窗口。
+ * 同时把 oa_cancel_flag 置 '1': 读侧那两道收窄任一道还认它就还会画出来, 两个标志要一起落。
+ */
+const SQL_CANCEL_BOOKING = `
+        UPDATE dbo.meeting_booking
+        SET del_flag       = '2',
+            oa_cancel_flag = '1',
+            updated_by     = @updatedBy,
+            updated_by_id  = @updatedById,
+            updated_time   = GETDATE()
+        WHERE del_flag = '0' AND oa_booking_id = @oaBookingId
+          AND oa_booking_id < 0 AND creater_id = @createrId`;
+
+/** 与会名单随行一并下架(读侧按 mm.del_flag='0' 取名单, 漏了这一步会让取消后的会仍挂着人名) */
+const SQL_CANCEL_BOOKING_MEMBERS = `
+        UPDATE dbo.meeting_booking_member
+        SET del_flag       = '2',
+            updated_by     = @updatedBy,
+            updated_by_id  = @updatedById,
+            updated_time   = GETDATE()
+        WHERE del_flag = '0' AND oa_booking_id = @oaBookingId AND oa_booking_id < 0`;
+
+/**
+ * 工号反查泛微人员编号与姓名(门户 sys_user, 只读)。
+ * 列名逐个绑定而不是拼 IN 串: 入参来自浏览器, 拼一次就等于给出一条能读全库的注入口。
+ * status='0' AND del_flag='0' 把停用与删除账号挡在外面 —— 与"不静默丢人"的口径配套,
+ * 查不到即整单拒绝, 而不是把这个人从名单里悄悄抹掉。
+ */
+const sqlResolvePersons = (n) => `
+        SELECT LTRIM(RTRIM(employee_id)) AS employeeId,
+               oa_id                     AS oaId,
+               LTRIM(RTRIM(ISNULL(NULLIF(LTRIM(RTRIM(nick_name)), ''), user_name))) AS personName
+        FROM dbo.sys_user
+        WHERE del_flag = '0' AND status = '0'
+          AND LTRIM(RTRIM(employee_id)) IN (${Array.from({ length: n }, (_, i) => `@e${i}`).join(", ")})`;
 
 /**
  * 门户库连接配置。键名一律 PORTAL_DB_*，与会议库那组(DB_*)刻意分开:
@@ -537,5 +651,109 @@ export class RoomBookingStore {
     req.input("updatedById", sql.NVarChar(64), audit.updatedById);
     const res = await req.query(SQL_UPDATE_LOCAL);
     return Number(res.recordset?.[0]?.rows ?? res.rowsAffected?.[0] ?? 0);
+  }
+
+  /**
+   * 本侧登记的下一张预约编号: 恒为负数且比本表已用的最小值更小。
+   *
+   * 不能照抄台账那侧的"最小值减一": 实测 meeting_booking 的 oa_booking_id 最小值已在 7.5e7 量级，
+   * 减一仍落在正数区，既破坏"负数即本平台登记"这一约定，也可能撞上一条本轮不在窗口内的真实泛微单号。
+   * 并发下两次分配会撞唯一索引 uk_oa_booking_room，由调用方折成 409 让人重试。
+   */
+  async nextLocalBookingId() {
+    const r = await (await this._req()).query(SQL_MIN_LOCAL_BOOKING_ID);
+    const min = Number(r?.recordset?.[0]?.minId ?? 0);
+    return (Number.isFinite(min) ? Math.min(0, min) : 0) - 1;
+  }
+
+  /** 这间会议室是否在册且启用(0 = 不存在或已停用, 不接受在这样的房间上登记会议) */
+  async countActiveRoom(oaRoomId) {
+    const req = await this._req();
+    req.input("oaRoomId", sql.Int, oaRoomId);
+    return Number((await req.query(SQL_COUNT_ACTIVE_ROOM)).recordset[0]?.n ?? 0);
+  }
+
+  /**
+   * 落一条会议预约与其与会名单。
+   *
+   * 两条写之间没有事务: 本仓的连接池是共享池, 为一行预约挂住一条连接不划算, 而失败的后果是
+   * 「会议已登记、名单少几个人」这种看得见的偏差(页面上应到人数与名单不符), 不是静默丢数据。
+   * 真要把两步原子化, 得先给这个池加事务支持, 那是跨整个会议室链路的改动, 不在本次范围内。
+   * @param {Record<string, unknown>} row 归一后的预约行(编号已由服务端分配)
+   * @param {Array<{personId:number,personName:string}>} members 与会人(已按工号反查过编号)
+   */
+  async insertBooking(row, members, audit) {
+    const req = await this._req();
+    req.input("oaBookingId", sql.Int, row.oaBookingId);
+    req.input("oaRoomId", sql.Int, row.oaRoomId);
+    req.input("topic", sql.NVarChar(WIDTHS.topic), row.topic);
+    req.input("beginDate", sql.NVarChar(10), row.beginDate);
+    req.input("endDate", sql.NVarChar(10), row.endDate);
+    req.input("beginTime", sql.Char(5), row.beginTime);
+    req.input("endTime", sql.Char(5), row.endTime);
+    req.input("createrId", sql.Int, row.createrId);
+    req.input("bookerName", sql.NVarChar(200), row.bookerName);
+    req.input("memberCount", sql.Int, row.memberCount);
+    req.input("remark", sql.NVarChar(500), row.remark);
+    req.input("createdBy", sql.NVarChar(64), audit.updatedBy);
+    req.input("createdById", sql.NVarChar(64), audit.updatedById);
+    req.input("updatedBy", sql.NVarChar(64), audit.updatedBy);
+    req.input("updatedById", sql.NVarChar(64), audit.updatedById);
+    await req.query(SQL_INSERT_BOOKING);
+    for (const m of members) {
+      const mr = await this._req();
+      mr.input("oaBookingId", sql.Int, row.oaBookingId);
+      mr.input("personId", sql.Int, m.personId);
+      mr.input("personName", sql.NVarChar(200), m.personName);
+      mr.input("createdBy", sql.NVarChar(64), audit.updatedBy);
+      mr.input("createdById", sql.NVarChar(64), audit.updatedById);
+      mr.input("updatedBy", sql.NVarChar(64), audit.updatedBy);
+      mr.input("updatedById", sql.NVarChar(64), audit.updatedById);
+      await mr.query(SQL_INSERT_BOOKING_MEMBER);
+    }
+  }
+
+  /**
+   * 取消本人登记的一条会议; 返回受影响行数(0 = 不是本人登记的 / 不是本平台登记的 / 已取消)
+   */
+  async cancelBooking(oaBookingId, createrId, audit) {
+    const req = await this._req();
+    req.input("oaBookingId", sql.Int, oaBookingId);
+    req.input("createrId", sql.Int, createrId);
+    req.input("updatedBy", sql.NVarChar(64), audit.updatedBy);
+    req.input("updatedById", sql.NVarChar(64), audit.updatedById);
+    const res = await req.query(SQL_CANCEL_BOOKING);
+    const n = Number(res.recordset?.[0]?.rows ?? res.rowsAffected?.[0] ?? 0);
+    if (n > 0) {
+      const mr = await this._req();
+      mr.input("oaBookingId", sql.Int, oaBookingId);
+      mr.input("updatedBy", sql.NVarChar(64), audit.updatedBy);
+      mr.input("updatedById", sql.NVarChar(64), audit.updatedById);
+      await mr.query(SQL_CANCEL_BOOKING_MEMBERS);
+    }
+    return n;
+  }
+
+  /**
+   * 工号 -> { 泛微人员编号, 姓名 }。
+   * @param {string[]} employeeIds 已去重去空的工号清单(上限由调用方把住)
+   * @returns {Map<string,{oaId:string,personName:string}>} 查不到的工号不会出现在结果里, 由调用方判"查无此人"
+   */
+  async resolvePersons(employeeIds) {
+    const ids = (employeeIds ?? []).map((v) => String(v ?? "").trim()).filter(Boolean);
+    const out = new Map();
+    if (!ids.length) return out;
+    const req = await this._req();
+    ids.forEach((v, i) => req.input(`e${i}`, sql.NVarChar(64), v));
+    for (const r of (await req.query(sqlResolvePersons(ids.length))).recordset) {
+      if (!r?.employeeId) continue;
+      // oa_id 为空的行照样留在结果里: 调用方要分得开"查无此人"与"有账号但未绑定泛微编号"，
+      // 在这里滤掉就等于把后一种人说成前一种人，找错人问的事比报错本身更耗时间。
+      out.set(String(r.employeeId).trim(), {
+        oaId: String(r.oaId ?? "").trim(),
+        personName: String(r.personName ?? "").trim(),
+      });
+    }
+    return out;
   }
 }

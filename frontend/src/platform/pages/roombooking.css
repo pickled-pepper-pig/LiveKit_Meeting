@@ -95,6 +95,12 @@
 .plf .rb-page .rb-tbl td.rb-cell.past { background: #fbfbfc; }
 .plf .rb-page .rb-tbl td.rb-cell.past .rb-chip { opacity: .5; }
 
+/* 全空、且还没过去的那一格是「点这里登记」的入口（判据见 RoomCalendarPage 的 WeekGrid）。
+   只描一条内阴影、不改底色：today 与 past 两档的底色各有其义，hover 时把它们刷掉会让"今天"
+   这一列在鼠标底下忽蓝忽白。挂 .free 的格子里必定没有条子，故手型不会与占用条的点击抢同一处鼠标 */
+.plf .rb-page .rb-tbl td.rb-cell.free { cursor: pointer; }
+.plf .rb-page .rb-tbl td.rb-cell.free:hover { box-shadow: inset 0 0 0 1px var(--pri-b); }
+
 /* 格内条目：块级堆叠，超两行省略。刻意不做圆点或角标 —— 见 RoomCalendarPage 的 WeekGrid 注释 */
 .plf .rb-page .rb-chip {
   display: block; margin: 0 0 3px; padding: 2px 6px; border-radius: 5px;

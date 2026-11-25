@@ -441,7 +441,10 @@ SET @i = @@ROWCOUNT;
 ;WITH k AS (SELECT * FROM OPENJSON(@keys) WITH (${KEY_SCHEMA}))
 UPDATE b SET b.[del_flag] = '2', b.[updated_by] = @app, b.[updated_by_id] = @appId, b.[updated_time] = GETDATE()
   FROM dbo.meeting_booking AS b
-  WHERE b.[del_flag] = '0' AND NOT EXISTS (SELECT 1 FROM k WHERE ${ON_K_B});
+  -- oa_booking_id > 0: 负数编号是本平台自己在页面上登记的会议(见 token-service 的
+  -- roomBookingStore.SQL_INSERT_BOOKING)，它们永远不出现在本轮泛微载荷里，
+  -- 不加这一道守卫就会被当成"泛微那边已经删掉了"而静默下架，用户在日历上看到的是自己的会凭空消失。
+  WHERE b.[del_flag] = '0' AND b.[oa_booking_id] > 0 AND NOT EXISTS (SELECT 1 FROM k WHERE ${ON_K_B});
 SET @r = @@ROWCOUNT;
 
 -- 成员表的"更新"有两种情形: 该人的姓名变了要改写、该人曾被移出名单这一轮又回来要重新上架，
@@ -462,7 +465,8 @@ SET @mi = @@ROWCOUNT;
 ;WITH k AS (SELECT * FROM OPENJSON(@mkeys) WITH (${MKEY_SCHEMA}))
 UPDATE m SET m.[del_flag] = '2', m.[updated_by] = @app, m.[updated_by_id] = @appId, m.[updated_time] = GETDATE()
   FROM dbo.meeting_booking_member AS m
-  WHERE m.[del_flag] = '0' AND NOT EXISTS (SELECT 1 FROM k WHERE ${ON_M_K});
+  -- 与上面预约表同一道守卫: 本平台登记的会议(负编号)的与会名单同样不在泛微载荷里
+  WHERE m.[del_flag] = '0' AND m.[oa_booking_id] > 0 AND NOT EXISTS (SELECT 1 FROM k WHERE ${ON_M_K});
 SET @mr = @@ROWCOUNT;
 
 SELECT @u AS updated, @i AS inserted, @r AS retired, @mu AS mUpdated, @mi AS mInserted, @mr AS mRetired;

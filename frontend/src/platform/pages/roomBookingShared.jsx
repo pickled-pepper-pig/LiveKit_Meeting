@@ -10,8 +10,10 @@
 // 为一个减法引入新插件、再确认它与 antd 内部那个 dayjs 实例是否共享配置, 代价大于收益。
 import React, { useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Modal } from "antd";
-import { fmtMinute } from "../api.js";
+import { Button, Modal } from "antd";
+import { cancelRoomBooking, fmtMinute } from "../api.js";
+import ConfirmModal from "../components/ConfirmModal.jsx";
+import { toast } from "../toast.jsx";
 import { useMinutes } from "../MinutesContext.jsx";
 import { Empty } from "../components/PageState.jsx";
 
@@ -337,8 +339,20 @@ export function useDetailHoverTip() {
  *
  * 传进来的条目必须来自「我的会议」那条按人收窄的链路: relation 与 joiners 只有那条语句会填。
  * 「预约日历」要弹这个窗，也是先按编号去那份数据里查到、才允许点（见 RoomCalendarPage 的 mineOf）。
+ *
+ * 「取消会议」这颗按钮开在两个条件都成立的时候：`relation === "登记人"`（这场是我登记的）
+ * 与 `Number(id) < 0`（这一行是本平台的登记，不是泛微镜像）。后一条不是体验上的取舍而是数据上的
+ * 必需 —— 镜像行每轮被同步任务按源侧状态整行覆盖，在这里把它标删，下一轮它就自己回来了，
+ * "取消了又出现"比根本不给取消更让人怀疑页面坏了。泛微镜像那条会在弹窗里给一句去泛微办理的话，
+ * 两个条件各挡一半：前者挡住"取消别人的会"（服务端也判，按钮只是不让人白点一次），
+ * 后者挡住"在镜像上改出一句谎话"。
+ *
+ * @param {object} p
+ * @param {object|null} p.item 详情条目；null 表示关着
+ * @param {() => void} p.onClose
+ * @param {() => void} [p.onChanged] 取消成功后的刷新回调（由页面重取占用与「我的会议」两份数）
  */
-export function BookingDetail({ item, onClose }) {
+export function BookingDetail({ item, onClose, onChanged }) {
   const it = item ?? {};
   const roster = it.joiners ?? [];
   const declared = Number(it.memberCount) || 0;
@@ -351,7 +365,32 @@ export function BookingDetail({ item, onClose }) {
   const countNote = declared > 0 && roster.length + 1 !== declared
     ? `泛微侧登记 ${declared} 人，本库可查到姓名的参与人 ${roster.length} 人（名单不含登记人）`
     : "";
+  /** 本平台的登记行（负数预约编号）才有取消这一说；id 缺失时 Number() 给 NaN，两条判据都不成立 */
+  const local = Number(it.id) < 0;
+  const cancellable = local && it.relation === "登记人";
+  const [askCancel, setAskCancel] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  const doCancel = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await cancelRoomBooking({ bookingId: Number(it.id), roomName: it.deviceName || "" });
+      setAskCancel(false);
+      setBusy(false);
+      onClose?.();
+      toast.success("已取消这场会议");
+      onChanged?.();
+    } catch (e) {
+      // 失败留在确认框里、只把服务端那句原因递出来：这一刻人已经确认过一次，
+      // 收掉弹窗等于让他从「找到那场会」重新来一遍
+      toast.error(e?.message || "取消失败，请稍后重试");
+      setBusy(false);
+    }
+  };
+
   return (
+    <>
     <Modal
       // antd 把弹层渲染到 body 下, 而 platform.css 的规则全部以 .plf 开头 ——
       // 不传这个类，弹窗里的 .note/.pill 会退化成裸标签(同 HowFlowModal 的注释)
@@ -391,7 +430,12 @@ export function BookingDetail({ item, onClose }) {
             {countNote ? <div className="muted rb-cnt">{countNote}</div> : null}
           </dd>
           <dt>预约编号</dt>
-          <dd className="mono">{it.id ?? "—"}</dd>
+          <dd className="mono">
+            {it.id ?? "—"}
+            {/* 负数是本平台自己占的号（服务端按本表最小编号减一往下分配）。不说明这一句，
+                一个负数编号看着像数据出错，而它其实是"这一场能在本页取消"的唯一凭据 */}
+            {local ? <span className="muted rb-cnt">负数是本平台登记的会议在预约表里占的号</span> : null}
+          </dd>
           {it.requestNo ? (
             <>
               <dt>OA 流程单号</dt>
@@ -400,11 +444,44 @@ export function BookingDetail({ item, onClose }) {
           ) : null}
         </dl>
         <div className="note">
-          以上取自泛微 e-cology 的预约镜像，随同步任务按滚动窗口更新；改期、换房与取消都要回泛微侧办理，
-          这一页只读。
+          {local
+            ? "这一场是在本平台登记的，只影响本页日历与「我的会议」；泛微 e-cology 里没有它，"
+              + "要改时间或换房就取消这场再重新登记。"
+            : "这一场取自泛微 e-cology 的预约镜像，随同步任务按滚动窗口更新；改期、换房与取消都要回泛微侧办理，"
+              + "本平台不改它。"}
         </div>
+        {cancellable ? (
+          <div className="row" style={{ justifyContent: "flex-end", marginTop: 12 }}>
+            <Button danger size="small" loading={busy} onClick={() => setAskCancel(true)}>取消会议</Button>
+          </div>
+        ) : null}
       </div>
     </Modal>
+
+    <ConfirmModal
+      open={askCancel}
+      danger
+      title="确认取消这场会议？"
+      okText="确认取消会议"
+      cancelText="返回"
+      confirmLoading={busy}
+      onCancel={() => !busy && setAskCancel(false)}
+      onOk={doCancel}
+    >
+      <p style={{ fontSize: 13, lineHeight: 1.85 }}>
+        将取消 <b>{it.title || "（无主题）"}</b>：
+      </p>
+      <p className="muted" style={{ fontSize: 12.8, lineHeight: 1.9, margin: "2px 0 8px" }}>
+        {it.date}{weekdayCn(it.date) ? ` ${weekdayCn(it.date)}` : ""}　{fmtMinute(it.startMin)}–{fmtMinute(it.endMin)}
+        　{it.deviceName || "未登记房间"}
+      </p>
+      <ul style={{ fontSize: 12.8, lineHeight: 1.9, margin: 0, paddingLeft: 18, color: "var(--t2)" }}>
+        <li>取消后这条占用从本页日历与「我的会议」消失，与会名单随之一起下架。</li>
+        <li>这一步<b>不可回退</b>：要改时间或换房，请先取消这场、再重新登记一场。</li>
+        <li>这场会本来就没进泛微 e-cology，取消它也不需要去泛微再操作一遍。</li>
+      </ul>
+    </ConfirmModal>
+    </>
   );
 }
 

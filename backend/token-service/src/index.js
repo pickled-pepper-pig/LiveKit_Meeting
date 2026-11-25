@@ -51,6 +51,10 @@ import {
   normalizeRange,
   parsePersonId,
   buildOccurrences,
+  normalizeBookingForm,
+  bookingRowForExpansion,
+  findOccupancyConflicts,
+  minutesToClock,
   QUERY_ROW_LIMIT,
   SCENE_CALENDAR,
   SCENE_MINE,
@@ -4746,8 +4750,12 @@ async function dbRoomList() {
   const miss = portalDbMissing();
   if (miss) return miss;
   try {
-    const rows = await roomBookingStore().listRooms();
-    return { status: 200, data: rows.filter((r) => String(r?.active ?? "") === "1").map(shapeBookingRoom) };
+    const store = roomBookingStore();
+    const rows = await store.listRooms();
+    return {
+      status: 200,
+      data: rows.filter((r) => String(r?.active ?? "") === "1").map((r) => shapeBookingRoom(r)),
+    };
   } catch (e) {
     return mapRoomDbError(e);
   }
@@ -4875,6 +4883,175 @@ function isUniqueViolation(e) {
 async function requireNameAvailable(store, roomName, excludeRoomId) {
   if ((await store.countRoomByName(roomName, excludeRoomId ?? null)) > 0) {
     throw new RoomLedgerParamError(`台账里已有同名会议室「${roomName}」，请换一个名称或改已有的那一间`);
+  }
+}
+
+/**
+ * 登记一场会议(写 meeting_booking + meeting_booking_member)。
+ *
+ * 六道校验依次收口在这里与 normalizeBookingForm 里，顺序是有讲究的:
+ *   1. 本人须绑定泛微人员编号 —— 它是这场会的归属键，也是取消时唯一的凭据；
+ *   2. 表单形态(名称、房间、日期时刻、名单上限) —— 纯函数判定，无库；
+ *   3. 房间在册且启用 —— 停用房间画在日历上只会有历史占用，不该成为新的去处；
+ *   4. 与会人员逐个反查门户目录 —— 只收工号、姓名与编号都由服务端取，查不到人就整单拒绝，
+ *      绝不静默把某人从名单里抹掉(名单少一个人，那个人自己不会知道)；
+ *   5. 时段占用闸口 —— 与日历同一套展开判据，撞上即拒绝并点名是哪一场会、谁登记的；
+ *   6. 编号由服务端按本表最小值减一分配 —— 允许前端指定就等于允许把会挂到别人的单号上。
+ *
+ * @param {object} actor platformActor 的产物(须带门户会话)
+ * @param {object} raw 请求体
+ * @returns {{status:number, data:object}}
+ */
+async function dbBookingAdd(actor, raw) {
+  const miss = portalDbMissing();
+  if (miss) return miss;
+  const store = roomBookingStore();
+  const log = {
+    info: (fmt, ...a) => console.log(`[room-booking] ${fmtOf(fmt, a)}`),
+    warn: (fmt, ...a) => console.warn(`[room-booking] ${fmtOf(fmt, a)}`),
+  };
+  try {
+    const personId = parsePersonId(actor?.oaId, log);
+    if (personId === null) {
+      return {
+        status: 400,
+        data: { error: "你的门户账号还没有绑定泛微人员编号，无法登记会议。请先在门户「个人中心」补全工号对应关系后重试" },
+      };
+    }
+    const form = normalizeBookingForm(raw, {
+      personId, bookerName: actor?.viewer, selfEmployeeId: actor?.employeeId, log,
+    });
+    if ((await store.countActiveRoom(form.roomId)) <= 0) {
+      return { status: 400, data: { error: "这间会议室不在册或已停用，请刷新页面后重新选择" } };
+    }
+
+    const members = await resolveJoinerMembers(store, form.joiners, personId, log);
+    if (members.error) return { status: 400, data: { error: members.error } };
+
+    const range = normalizeRange(form.beginDate, form.endDate, log);
+    const rows = await store.listBookingRows({
+      from: range.fromDate, to: range.toDate, roomId: String(form.roomId), rowLimit: QUERY_ROW_LIMIT,
+    });
+    // 既有占用与本次要占的日段都出自同一个 buildOccurrences —— 判据与页面画的那一格必须同一个来源，
+    // 否则"看着空、提交却报占用"的分歧迟早会出现(取数与拆段本身的完成日志由前一条读记，这里不再重复记)
+    const existing = buildOccurrences(SCENE_CALENDAR, rows, range, null, {});
+    const own = buildOccurrences(SCENE_CALENDAR, [bookingRowForExpansion(form)], range, null, {});
+    const hits = findOccupancyConflicts(own, existing);
+    if (hits.length) {
+      const f = hits[0];
+      return {
+        status: 409,
+        data: {
+          error: `${f.date} ${minutesToClock(f.startMin)}–${minutesToClock(f.endMin)} 这一时段已被「${f.title || "未命名会议"}」`
+            + `（${f.booker || "登记人未同步"}）占用，请换个时段或另选会议室`,
+          detail: `冲突日段 ${hits.length} 处`,
+        },
+      };
+    }
+
+    const audit = {
+      updatedBy: String(actor?.viewer ?? "").trim().slice(0, 64),
+      updatedById: String(actor?.employeeId ?? "").trim().slice(0, 64),
+    };
+    const oaBookingId = await store.nextLocalBookingId();
+    log.info("会议登记开始: 预约编号:{}, 会议室:{}, 区间:{} ~ {}, 时刻:{} ~ {}, 登记人:{}, 与会:{} 人",
+      oaBookingId, form.roomId, form.beginDate, form.endDate, form.beginTime, form.endTime,
+      audit.updatedBy, members.list.length);
+    try {
+      await store.insertBooking({
+        oaBookingId,
+        oaRoomId: form.roomId,
+        topic: form.topic,
+        beginDate: form.beginDate,
+        endDate: form.endDate,
+        beginTime: form.beginTime,
+        endTime: form.endTime,
+        createrId: form.createrId,
+        bookerName: form.bookerName,
+        memberCount: form.memberCount,
+        remark: form.remark,
+      }, members.list, audit);
+    } catch (e) {
+      if (isUniqueViolation(e)) {
+        return { status: 409, data: { error: "两人同时登记这场会议，请刷新后重试" } };
+      }
+      throw e;
+    }
+    log.info("会议登记完成: 预约编号:{}, 会议室:{}, 名称:{}", oaBookingId, form.roomId, form.topic);
+    return { status: 200, data: { bookingId: oaBookingId } };
+  } catch (e) {
+    return mapRoomDbError(e);
+  }
+}
+
+/**
+ * 逐个把与会工号换成落库要用的泛微人员编号与姓名快照。
+ *
+ * 两类失败分开报，因为该做的事不同: 「查无此人」是让登记的人回去核对选人结果，
+ * 「未绑定泛微编号」是让管理员补门户账号数据 —— 混成一句"人员无效"，两方都不知道找谁。
+ *
+ * @returns {{list:Array<{personId:number,personName:string}>} | {error:string}}
+ */
+async function resolveJoinerMembers(store, employeeIds, personId, log) {
+  if (!employeeIds.length) return { list: [] };
+  const map = await store.resolvePersons(employeeIds);
+  const unknown = [];
+  const unbound = [];
+  const list = [];
+  for (const emp of employeeIds) {
+    const hit = map.get(emp);
+    if (!hit) { unknown.push(emp); continue; }
+    const pid = parsePersonId(hit.oaId, log);
+    if (pid === null) { unbound.push(hit.personName || emp); continue; }
+    if (pid === personId) continue; // 本人已在登记人位上，不再进名单
+    list.push({ personId: pid, personName: (hit.personName || "").slice(0, 200) || `（未同步姓名 ${emp}）` });
+  }
+  if (unknown.length) {
+    return { error: `以下人员在门户里查不到在职账号，请重新选择：${unknown.join("、")}` };
+  }
+  if (unbound.length) {
+    return { error: `以下人员未绑定泛微人员编号，无法记入会议名单：${unbound.join("、")}` };
+  }
+  return { list };
+}
+
+/**
+ * 取消本人登记的一场会议(软删，行留库)。
+ *
+ * 只放开本平台自己登记的行: 泛微镜像行每轮被同步整行覆盖，在这里改它的删除标志，
+ * 下一轮同步又会按源侧在册状态把它置回 '0' —— 表现为"取消了又自己回来"，比不给取消更糟。
+ * 归属与"是本平台登记的"两条判据同时焊在 SQL 的 WHERE 里(见 SQL_CANCEL_BOOKING)，
+ * 因此凭他人单号或泛微单号调用只会得到 0 行影响，不存在"先删了再判断该不该删"的窗口。
+ */
+async function dbBookingCancel(actor, raw) {
+  const miss = portalDbMissing();
+  if (miss) return miss;
+  const store = roomBookingStore();
+  const log = {
+    info: (fmt, ...a) => console.log(`[room-booking] ${fmtOf(fmt, a)}`),
+    warn: (fmt, ...a) => console.warn(`[room-booking] ${fmtOf(fmt, a)}`),
+  };
+  try {
+    const id = Number(raw?.bookingId);
+    if (!Number.isSafeInteger(id) || id >= 0) {
+      return { status: 400, data: { error: "只能取消本平台登记的会议；在泛微里订的会请回泛微改期或取消" } };
+    }
+    const personId = parsePersonId(actor?.oaId, log);
+    if (personId === null) {
+      return { status: 400, data: { error: "你的门户账号还没有绑定泛微人员编号，无法确认这场会是否由你登记" } };
+    }
+    const audit = {
+      updatedBy: String(actor?.viewer ?? "").trim().slice(0, 64),
+      updatedById: String(actor?.employeeId ?? "").trim().slice(0, 64),
+    };
+    const n = await store.cancelBooking(id, personId, audit);
+    if (n <= 0) {
+      return { status: 409, data: { error: "这场会不是由你登记的，或已经取消过了，请刷新后重试" } };
+    }
+    log.info("会议取消完成: 预约编号:{}, 操作人:{}", id, audit.updatedBy);
+    return { status: 200, data: {} };
+  } catch (e) {
+    return mapRoomDbError(e);
   }
 }
 
@@ -6234,6 +6411,8 @@ async function handlePlatform(req, res, url) {
   //   GET  /api/platform/room-bookings/rooms      会议室清单(预约日历成组用，同一份合并结果只留在用房间)
   //   GET  /api/platform/room-bookings/occupancy  区间内全部会议室预约(泛微 e-cology 预约镜像，按日展开)
   //   GET  /api/platform/room-bookings/mine       区间内我的会议室预约(同一条预约镜像，按人收窄后按日展开)
+  //   POST /api/platform/room-bookings/add        登记一场会议(写本表内负数编号的行，全员可用，不回写泛微)
+  //   POST /api/platform/room-bookings/cancel     取消本人登记的一场会议(仅本平台登记的行，软删)
   //
   // 四条读都在门户库的 e-cology 镜像上: 前两条读会议室镜像 dbo.meeting_room 并按 dbo.meeting_room_local
   // 合并(一百多间、区域与类型各有独立列)，台账要停用项、日历清单只留在用项，故同一条上游按两种信封分别整形；
@@ -6288,6 +6467,44 @@ async function handlePlatform(req, res, url) {
       // "看任意人的日程"，而后者是一条没有登记的越权读人通道。
       return replyUpstream(send,
         await dbBookingOccurrences("mine", actor, dateOnly(sp.get("from")), dateOnly(sp.get("to"))));
+    }
+    // 会议的登记与取消 —— 与上面四条读同一张 dbo.meeting_booking，因此登记完刷新即见，
+    // 不需要第二条读链路。两条都不设 isAdmin 闸门: 订会议室是全员动作，不是管理动作，
+    // 真正的约束在归属(只能取消自己登记的)与形态(服务端逐项判)上，判据见 dbBookingAdd 的注释。
+    //
+    // 本平台登记行不回写泛微(用户已裁定): 在这里订上的房在 e-cology 里不存在，
+    // 页面上必须把这一句写给人看，否则会以为会议室已在泛微锁住。
+    if (p === "/api/platform/room-bookings/add" && method === "POST") {
+      const raw = await readPlatformBody(req, send);
+      if (raw === null) return;
+      const up = await dbBookingAdd(actor, raw);
+      audit(req, {
+        action: "room_booking.create",
+        room: String(raw?.roomName ?? "").trim() || String(raw?.roomId ?? ""),
+        target: String(up.data?.bookingId ?? ""),
+        actor: actor.viewer, actorKnown: true,
+        detail: `名称=${String(raw?.topic ?? "").slice(0, 60)} 区间=${String(raw?.beginDate ?? "")}~${String(raw?.endDate ?? "")} 结果=${up.status}`,
+      });
+      if (!isOk(up.status)) {
+        console.warn(`[room-booking] POST 登记失败 操作人=${actor.loginName ?? ""} 会议室=${raw?.roomId}: ${up.data?.error ?? up.status}`);
+      }
+      return replyUpstream(send, up);
+    }
+    if (p === "/api/platform/room-bookings/cancel" && method === "POST") {
+      const raw = await readPlatformBody(req, send);
+      if (raw === null) return;
+      const up = await dbBookingCancel(actor, raw);
+      audit(req, {
+        action: "room_booking.cancel",
+        room: String(raw?.roomName ?? "").trim(),
+        target: String(raw?.bookingId ?? ""),
+        actor: actor.viewer, actorKnown: true,
+        detail: `结果=${up.status}`,
+      });
+      if (!isOk(up.status)) {
+        console.warn(`[room-booking] POST 取消失败 操作人=${actor.loginName ?? ""} 预约编号=${raw?.bookingId}: ${up.data?.error ?? up.status}`);
+      }
+      return replyUpstream(send, up);
     }
     if (p === "/api/platform/room-resources" && method === "GET") {
       // 台账这一条与上面三条同读泛微 e-cology 在本库的镜像: 台账与房间清单同一张 dbo.meeting_room，

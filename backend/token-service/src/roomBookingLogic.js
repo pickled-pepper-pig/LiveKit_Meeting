@@ -49,6 +49,13 @@ const MIN_SEGMENT_MINUTES = 1;
 /** 预约周期原文: 镜像表内的行全部已是单次 occurrence, 故恒为该值 */
 const CYCLE_SINGLE = "无";
 
+/** 会议名称与备注的落库上限(镜像表 topic 是 nvarchar(1000)、remark 是 nvarchar(500)，名称收得比列更紧、备注与列同宽) */
+const TOPIC_MAX = 200;
+const REMARK_MAX = 500;
+
+/** 与会人上限: 与选人器 max、数据访问层的绑定参数上限同一个数, 三处不一致时页面上能选满、服务端却说太多 */
+export const MAX_JOINERS = 50;
+
 /** 与本人的关系: 这场会由本人登记 / 本人只在与会名单里 / 本条链路不按人取数 */
 const RELATION_BOOKER = "登记人";
 const RELATION_JOINER = "参与人";
@@ -388,4 +395,163 @@ export function buildOccurrences(scene, rows, range, personId, log = {}) {
   info("{}查询完成: 起始日期:{}, 截止日期:{}, 原始行数:{}, 日条目数:{}, 丢弃行数:{}",
     scene, range.fromDate, range.toDate, rows.length, occurrences.length, dropped);
   return occurrences;
+}
+
+// ---------------------------------------------------------------------------
+// 登记会议(写侧)的表单归一与占用判定
+// ---------------------------------------------------------------------------
+
+/**
+ * 校验并归一「登记会议」表单。
+ *
+ * 身份类字段(登记人编号与姓名)一律由调用方从门户会话取，不接受请求传参 —— 表单里若能带
+ * createrId，就等于开出一条"以别人的名义登记会议"的通道，而登记人正是取消动作的唯一凭据。
+ *
+ * 跨天在镜像表里的含义是**连续占用**、不是"每天同一时段": 一条 begin_date ≠ end_date 的行展开后是
+ * 「首日到 24:00、中间整日、日到结束时刻为止」(判据见 dayRange)。这不是本侧的选择 —— 泛微那侧的
+ * "每天同一时段"由 repeattype 循环表达，而同步进镜像表的行全部 repeattype=0 已摊平成一条行。
+ * 因此页面上「截止日期」那一栏必须把这句写给人看(否则想订"连续三天每天上午"的人会一次占下三天整日)，
+ * 本平台也不做按天拆行: 那会让一次登记变成 N 条独立会议，取消时只能一条条点。
+ *
+ * @param {Record<string, unknown>} raw 请求体
+ * @param {{personId:number, bookerName:string, selfEmployeeId?:string, log?:object}} ctx
+ *        本人泛微人员编号、显示名与本人工号(名单里出现本人时按工号剔除 —— 入参是工号，不是编号)
+ * @returns {{roomId:number,topic:string,beginDate:string,endDate:string,beginTime:string,endTime:string,
+ *            startMin:number,endMin:number,remark:string,bookerName:string,createrId:number,
+ *            joiners:string[],memberCount:number}}
+ * @throws {RoomBookingParamError} 任一项形态不符，message 即递给表单的那句中文原因
+ */
+export function normalizeBookingForm(raw, { personId, bookerName, selfEmployeeId, log = {} }) {
+  const text = (v, max, label) => {
+    const s = String(v ?? "").trim();
+    if (s.length > max) throw new RoomBookingParamError(`${label}不能超过 ${max} 个字`);
+    return s;
+  };
+
+  const topic = text(raw?.topic, TOPIC_MAX, "会议名称");
+  if (!topic) throw new RoomBookingParamError("会议名称不能为空");
+
+  const roomId = Number(raw?.roomId);
+  if (!Number.isSafeInteger(roomId) || roomId === 0) throw new RoomBookingParamError("请选择要预约的会议室");
+
+  const day = (v, label) => {
+    const parsed = parseDateStrict(String(v ?? "").trim());
+    if (!parsed) throw new RoomBookingParamError(`${label}格式必须为 ${DATE_PATTERN}`);
+    return { days: toEpochDays(parsed.y, parsed.m, parsed.d), text: formatDate(parsed) };
+  };
+  const begin = day(raw?.beginDate, "起始日期");
+  const end = day(raw?.endDate || raw?.beginDate, "截止日期");
+  if (end.days < begin.days) throw new RoomBookingParamError("截止日期不能早于起始日期");
+  const span = spanDays(begin.days, end.days);
+  if (span > MAX_RANGE_DAYS) throw new RoomBookingParamError(`一场会议的日期区间跨度不得超过 ${MAX_RANGE_DAYS} 天`);
+
+  // 时刻必须落在当日之内: 镜像表的 begin_time / end_time 是 char(5) 的 HH:mm，而读侧解析时把小时
+  // 限定在 0..23(parseTimeToMinutes)。写成 "24:00" 会让这条预约在日历上整条消失 —— 登记成功却看不见，
+  // 比登记失败更难解释，所以在这里就拒绝，且不给"折成 23:59"这种静默改写(少一分钟占用是实打实的)。
+  const clock = (v, label) => {
+    const m = /^(\d{2}):(\d{2})$/.exec(String(v ?? "").trim());
+    if (!m) throw new RoomBookingParamError(`${label}格式必须为 HH:mm，例如 14:00`);
+    const hh = Number(m[1]);
+    const mm = Number(m[2]);
+    if (hh >= HOURS_OF_DAY || mm >= MINUTES_OF_HOUR) {
+      throw new RoomBookingParamError(`${label}必须是 00:00 到 23:59 之间的时刻`);
+    }
+    return hh * MINUTES_OF_HOUR + mm;
+  };
+  const startMin = clock(raw?.beginTime, "开始时刻");
+  const endMin = clock(raw?.endTime, "结束时刻");
+  if (endMin === 0 && startMin > 0) {
+    throw new RoomBookingParamError("本平台不支持跨零点占用，结束时刻请填到 23:59 为止");
+  }
+  if (endMin <= startMin) throw new RoomBookingParamError("结束时刻必须晚于开始时刻");
+
+  const seen = new Set();
+  const joiners = [];
+  const selfEmp = String(selfEmployeeId ?? "").trim();
+  for (const v of Array.isArray(raw?.joiners) ? raw.joiners : []) {
+    const emp = String(v ?? "").trim().slice(0, 64);
+    // 本人不必进名单: 读侧取与会名单时本来就排除预约人，落一份副本会让「应到人数」多算一个
+    if (!emp || (selfEmp && emp === selfEmp)) continue;
+    if (seen.has(emp)) continue;
+    seen.add(emp);
+    joiners.push(emp);
+  }
+  if (joiners.length > MAX_JOINERS) throw new RoomBookingParamError(`与会人员最多 ${MAX_JOINERS} 人`);
+
+  const remark = text(raw?.remark, REMARK_MAX, "备注");
+  // 表单刻意不收楼宇与楼层两个字段: 预约镜像表没有那一列(实测该表列集里无 location)，
+  // 而位置本来就是会议室的属性(见房间台账)，由所选房间决定、不该由登记人另敲一遍。
+  // 页面认房间靠的是清单下发的区域与房名，这里不需要再造一个地址字段。
+
+  return {
+    roomId,
+    topic,
+    beginDate: begin.text,
+    endDate: end.text,
+    beginTime: minutesToClock(startMin),
+    endTime: minutesToClock(endMin),
+    startMin,
+    endMin,
+    remark,
+    bookerName: String(bookerName ?? "").trim().slice(0, TOPIC_MAX),
+    createrId: personId,
+    joiners,
+    memberCount: joiners.length + 1,
+  };
+}
+
+/** 日段左闭右开的分钟数 -> HH:mm 展示串(只用于回写表单与给人看的文案) */
+export function minutesToClock(min) {
+  const v = Number(min) || 0;
+  return `${String(Math.floor(v / MINUTES_OF_HOUR)).padStart(2, "0")}:${String(v % MINUTES_OF_HOUR).padStart(2, "0")}`;
+}
+
+/**
+ * 把归一后的表单折成一条"虚拟预约行"，交给读侧那套展开逻辑算出它占据的日段。
+ * 与 listBookingRows 取回的行同形，因此展开走的是同一个 expandRow，不会长出第二套占用口径。
+ */
+export function bookingRowForExpansion(row) {
+  return {
+    oaBookingId: null,
+    oaRoomId: row.roomId,
+    roomName: "",
+    areaName: "",
+    topic: row.topic,
+    beginDate: row.beginDate,
+    endDate: row.endDate,
+    beginTime: row.beginTime,
+    endTime: row.endTime,
+    bookerName: row.bookerName,
+    memberCount: row.memberCount,
+  };
+}
+
+/**
+ * 一条预约在日条目上的占用区间(与日历画出来的那一格完全同源)。
+ *
+ * 判冲突不另写一句 SQL: 读侧的跨天裁剪(首日只到 24:00、末日从 00:00 起)是有规则的，
+ * 自行写 `begin_date <= @end AND end_date >= @start` 只能答"两条预约的日期区间相交吗"，
+ * 答不出"12 月 3 日 14:00 这一格是不是已经被占" —— 于是会出现日历上看着空、提交却说占用的分歧。
+ * 高低温箱那侧踩过同一坑后定下的口径也在这里沿用: 占用判定与展示共用一条展开链路。
+ *
+ * @param {Array<{date:string,startMin:number,endMin:number}>} own 本次要登记的日段
+ * @param {Array<object>} others 该房间在区间内的既有日段
+ * @returns {Array<{date:string,startMin:number,endMin:number,title:string,booker:string}>} 命中的既有占用
+ */
+export function findOccupancyConflicts(own, others) {
+  const hits = [];
+  for (const a of own) {
+    for (const b of others ?? []) {
+      if (b.date !== a.date) continue;
+      if (!(a.startMin < b.endMin && b.startMin < a.endMin)) continue;
+      hits.push({
+        date: b.date,
+        startMin: b.startMin,
+        endMin: b.endMin,
+        title: String(b.title ?? "").trim(),
+        booker: String(b.booker ?? "").trim(),
+      });
+    }
+  }
+  return hits;
 }

@@ -22,6 +22,7 @@ import dayjs from "dayjs";
 import { useSearchParams } from "react-router-dom";
 import { fmtMinute, listMeetingRooms, listMyRoomBookings, listRoomOccupancy } from "../api.js";
 import { Failed, TableSkeleton } from "../components/PageState.jsx";
+import RoomBookingFormModal from "../components/RoomBookingFormModal.jsx";
 import { useResource } from "../useResource.js";
 import { POPUP_CLASS } from "../antdTheme.js";
 import {
@@ -154,8 +155,8 @@ function EmptyWindow() {
     <div className="empty">
       <b>这段时间没有会议室预约</b>
       <div className="muted" style={{ marginTop: 6, maxWidth: 520 }}>
-        本页读泛微里已登记的会议室预约，只保留最近两个月起往后的部分；周末与节假日多为空属正常，
-        更早的日期不在本页范围内。已取消的预约不计入占用。
+        本页读的是会议室预约（在泛微里登记的与在本平台登记的），只保留最近两个月起往后的部分；
+        周末与节假日多为空属正常，更早的日期不在本页范围内。已取消的预约不计入占用。
       </div>
     </div>
   );
@@ -268,6 +269,18 @@ function CalendarBody({ view, range, anchorYMD, date, onPickDay }) {
   const [picked, setPicked] = useState(null);
   /** 悬停详情卡（周/日两视图共用一张，判据见 useDetailHoverTip） */
   const tip = useDetailHoverTip();
+  /**
+   * 登记会议的弹窗：null = 关着，{} = 从工具栏点开的空表单，{roomId,date} = 从某一格点进来的预填。
+   * 用一个状态而不是「开着的布尔 + 预填」两份，与 RoomAdminPage 的 form 同一手法 ——
+   * 让"开着弹窗但预填还指着上一格"这种组合在数据上就不存在。
+   */
+  const [booking, setBooking] = useState(null);
+  /**
+   * 登记或取消之后重取这两份：格子由 occupancy 画、"这根条子是不是我的"由 mine 判，
+   * 少刷一份就是刚登记完的会在格子里出现却点不开（或反过来：详情里还挂着一条已经取消掉的会）。
+   * rooms 不用刷 —— 登记不动房间清单。
+   */
+  const reloadBookings = () => { occRes.reload(); mineRes.reload(); };
 
   const roomsAll = roomsRes.data ?? [];
   /** 本页只画 VISIBLE_AREA 那一个区域的房间（口径与判据见 roomBookingShared.jsx）。
@@ -483,7 +496,7 @@ function CalendarBody({ view, range, anchorYMD, date, onPickDay }) {
     }
     return view === "day"
       ? <DayGrid groups={groups} occRes={occRes} day={anchorYMD} busyIds={busyIds} mineOf={mineOf} onPick={setPicked} tip={tip} occCount={occCount} spanLabel={spanLabel} />
-      : <WeekGrid groups={groups} occRes={occRes} anchor={fromYMD(range.from) || new Date()} busyIds={busyIds} mineOf={mineOf} onPick={setPicked} tip={tip} occCount={occCount} spanLabel={spanLabel} />;
+      : <WeekGrid groups={groups} occRes={occRes} anchor={fromYMD(range.from) || new Date()} busyIds={busyIds} mineOf={mineOf} onPick={setPicked} tip={tip} occCount={occCount} spanLabel={spanLabel} onBook={(roomId, ymd) => setBooking({ roomId, date: ymd })} />;
   };
 
   return (
@@ -530,13 +543,28 @@ function CalendarBody({ view, range, anchorYMD, date, onPickDay }) {
               <Button size="small" onClick={clearFilters}>清空筛选</Button>
             </div>
           )}
+          <span className="sp" />
+          <div className="flt-item">
+            {/* 登记入口放在筛选那一排的最右端，跟着"这几间房、这段时间"这条主线走；
+                它开的是空白表单，房间、日期、时刻都在表单里挑（从某一格点进来的那条入口才带得上预填） */}
+            <Button size="small" type="primary" onClick={() => setBooking({})}>添加会议</Button>
+          </div>
         </div>
       </div>
       <div className="card-bd fit-body" style={{ padding: 0 }}>{body()}</div>
       {tip.node}
       {/* 详情用的就是「我的会议」那份数据里的同一条对象，所以两页弹的窗逐字相同。
           antd 把弹层 portal 到 body 下，写在这一层只表示"随本视图装卸"，不影响 DOM 位置 */}
-      <BookingDetail item={picked} onClose={() => setPicked(null)} />
+      <BookingDetail item={picked} onClose={() => setPicked(null)} onChanged={reloadBookings} />
+      {/* 房间候选给**本区全部在用房间**（rooms）、不跟随「房名」筛选（shown）: 筛选说的是"眼下想盯哪几间"，
+          让它顺带把登记表单里的候选也削掉，会出现"筛到只剩两间、想订第三间时下拉里没有" */}
+      <RoomBookingFormModal
+        open={booking !== null}
+        rooms={rooms}
+        preset={booking ?? undefined}
+        onClose={() => setBooking(null)}
+        onSaved={reloadBookings}
+      />
     </div>
   );
 }
@@ -640,7 +668,7 @@ function layoutRail(items, axis) {
  * 格子里放条目本身而不是圆点: 周视图的价值就在"一眼看出这天被切成几段"，
  * 圆点只告诉你有事件、还得点进去才知是几点 —— 那不如直接看日视图。
  */
-function WeekGrid({ groups, occRes, anchor, busyIds, mineOf, onPick, tip, occCount, spanLabel }) {
+function WeekGrid({ groups, occRes, anchor, busyIds, mineOf, onPick, tip, occCount, spanLabel, onBook }) {
   if (occRes.loading && !occRes.data) {
     return <TableSkeleton cols={[LABEL_W, 120, 120, 120, 120, 120, 120, 120]} rows={8} />;
   }
@@ -687,8 +715,20 @@ function WeekGrid({ groups, occRes, anchor, busyIds, mineOf, onPick, tip, occCou
                     {days.map((d, di) => {
                       const items = byDay[di].get(r.id) ?? [];
                       const ymd = toYMD(d);
+                      const past = isWholeDayPast(ymd);
+                      /* 「点这里登记」的入口只开给**这一天还没过去**且**整格一条占用也没有**的格子。
+                         不放宽到"格里有别人的占用、剩下那片空白也能点"：那种格子里鼠标落在哪儿由条子决定，
+                         点条子弹详情、点它旁边两像素开登记表单，同一格给两种手势最容易点错。
+                         反过来，全空的格子本来点了什么都没发生（它里面没有任何可点的元素），
+                         给它一个手势不改变任何既有点击行为。 */
+                      const free = Boolean(onBook) && !past && !items.length;
                       return (
-                        <td key={ymd} className={`rb-cell${isWholeDayPast(ymd) ? " past" : ""}${ymd === today ? " today" : ""}`}>
+                        <td
+                          key={ymd}
+                          className={`rb-cell${past ? " past" : ""}${ymd === today ? " today" : ""}${free ? " free" : ""}`}
+                          title={free ? `在「${r.name}」这天登记一场会议` : undefined}
+                          onClick={free ? () => onBook(r.id, ymd) : undefined}
+                        >
                           {items.map((it) => {
                             // 只有"这条是我的会"才给点击与手型，且悬停出的是详情卡（detailLines，
                             // 与「我的会议」同源）。别人的占用条画出来是为了回答"这间房空不空"，

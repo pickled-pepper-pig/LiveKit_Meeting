@@ -194,7 +194,7 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 > **会议室三页的发版核对项（直连门户库之后）**：这三页由 token-service 直连内部门户库
 > `SilanPortalTest`，不再经 silan-public-page 的 Java 接口，也不再需要两侧的共享密钥。
 > 服务器侧 `.86:/home/livekit-meeting/backend/token-service/.env` 必须配齐 `PORTAL_DB_HOST` /
-> `PORTAL_DB_USER` / `PORTAL_DB_PASSWORD` 三项（缺任一项 = 五个端点回 503 并点名缺哪个变量，
+> `PORTAL_DB_USER` / `PORTAL_DB_PASSWORD` 三项（缺任一项 = 那七个端点回 503 并点名缺哪个变量，
 > 这三页整体不可用，但**不影响其余任何功能**，也不会让进程起不来）。
 > 容器内填的是中继还是真地址取决于那台机的网段：macOS 开发机的容器打不到 `192.168.65.0/24`，
 > 须 `PORTAL_DB_HOST=host.docker.internal` + `PORTAL_DB_PORT=18435` 并确认
@@ -203,6 +203,11 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 > 改 `backend/token-service/.env`（compose 的 env_file 就是这一份）里的 `PORTAL_DB_*` **必须
 > `docker compose up -d token-service` 重建**该容器才生效（env_file 在容器创建时读入，
 > `docker restart` 不重读）。
+> 「预约日历」上的添加会议与取消那两条写直接往 `meeting_booking(+_member)` 插负数编号行，
+> 发这版时**要连同 `scripts/sync-ecology-bookings.mjs` 一起带上去**——那脚本的两条下架语句靠
+> `oa_booking_id > 0` 守卫放过本侧行，服务器上还是旧脚本 + 有人跑了同步，本平台登记的会议就会被
+> 静默置 `del_flag='2'`（日历上会自己消失，且没有任何报错）。该脚本是人工执行的，不带 cron，
+> 所以发版当场不产生效果，但**服务器仓库工作区必须是新的那一份**。
 > 四张镜像表的建表与改列不归本仓：DDL 由 silan-public-page 侧走 Bytebase 工单，那边改列时必须
 > 同时通知本仓改 `roomBookingStore.js`，否则表现是这三页集体 503 并点名「表结构与本服务所依赖的
 > 不一致」（缺表 / 改列都归这一档，SQL 原文在报文的 `detail` 里）。本仓在

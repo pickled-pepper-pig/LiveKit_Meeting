@@ -482,7 +482,12 @@ export function fmtMinute(min) {
 //     得到的是一张全空的表。
 //   · 我的预约(listMyRoomBookings): 读同一张 e-cology 预约镜像与它的参与人镜像
 //     meeting_booking_member，只多一道按人收窄(归户用门户账号上的泛微人员编号，服务端自己取)。
-// 四类都由 token-service 直连那座门户库完成(判据见其 roomBookingStore.js / roomBookingLogic.js)，
+//   · 会议的登记与取消(addRoomBooking / cancelRoomBooking): 写的正是上面那两条读的那两张表，
+//     故登记完刷新即见，不必另起一条读链路。本侧按「本表最小编号减一」分配**负数**预约编号占位，
+//     泛微侧不产生任何改动 —— 这一间房在全公司台账里并没有因此锁住，页面上必须把这一句写给人看；
+//     取消同样只认负数编号的行：正数是镜像行，改它的删除标志会被下一轮同步按源侧状态整行覆盖回来，
+//     表现成「取消了它又自己回来」，比不给取消更糟。
+// 六类都由 token-service 直连那座门户库完成(判据见其 roomBookingStore.js / roomBookingLogic.js)，
 // 浏览器侧不直连任何数据库，也不经任何 Java 后端中转。
 //
 // 字段名逐个对齐服务端 JSON 属性名：出参键由 roomBookingStore 的语句别名与 index.js /
@@ -549,6 +554,40 @@ export function listRoomOccupancy(query = {}) {
  */
 export function listMyRoomBookings(query = {}) {
   return req(`${BASE}/room-bookings/mine${qs({ from: query.from, to: query.to })}`);
+}
+
+/**
+ * 登记一场会议(全员可用，登记人由服务端从门户会话取，表单里不带、也带不上)。
+ *
+ * roomId 传房间清单里的 `id`(那是**字符串**形态的编号，如 "1501")：服务端自己 Number() 它，
+ * 前端不必先转 —— 转一次就多一处"空串变 0"的形态，而 0 会被服务端当成"没选房间"拒掉。
+ * endDate 与 beginDate 相同时可以省略(服务端按同一天补)，跨天要说的是"连续占用到某天"；
+ * 两个时刻都是 HH:mm 且必须在当日之内 —— 本平台不支持跨零点，服务端拒 "24:00" 也拒 end<begin。
+ * joiners 是**工号**数组(可为空)，服务端逐个反查门户目录换成泛微人员编号，查不到人就整单拒绝而不是
+ * 把那个人悄悄抹掉；上限 50 与选人器一致。
+ *
+ * 失败信封是 `{ error: "一句可直接展示的中文原因" }`：400 是表单与业务判定，409 是该时段已被占用、
+ * 两人同时登记、或取消的时机已过(那句 409 已经点名撞上的是哪一场会、哪个时段、谁登记的，原样展示，
+ * 不要去 parse 它另造说法)；502/503 是门户库与同步链路的问题，改表单解决不了。
+ * @param {{roomId:string|number, topic:string, beginDate:string, endDate?:string,
+ *          beginTime:string, endTime:string, joiners:string[], remark:string}} form
+ * @returns {Promise<{bookingId:number}>} bookingId 是本侧分配的**负数**预约编号
+ */
+export function addRoomBooking(form) {
+  return req(`${BASE}/room-bookings/add`, { method: "POST", body: form });
+}
+
+/**
+ * 取消一场由本人通过本平台登记的会议(软删，行留库；日历与「我的会议」随之不再画它)。
+ *
+ * bookingId 取条目的 `id`，必须是负数 —— 正数是泛微镜像行，服务端直接回 400 让人回泛微改期或取消。
+ * 归属同样由服务端判(登记人编号 = 本人)，前端那个"只能取消自己登记的"入口只是不让人白点一次。
+ * roomName 只进审计日志，说清是哪间房，不参与任何判定。
+ * @param {{bookingId:number, roomName?:string}} payload
+ * @returns {Promise<object>} 成功时为空对象
+ */
+export function cancelRoomBooking(payload) {
+  return req(`${BASE}/room-bookings/cancel`, { method: "POST", body: payload });
 }
 
 /**
