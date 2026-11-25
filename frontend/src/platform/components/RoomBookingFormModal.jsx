@@ -11,13 +11,18 @@
 // 缺什么只逐栏标红 + 栏下写一句，不往右上角飘 toast —— 它与栏下那句话是同一句说两遍。
 // 服务端回来的 400/409 按同一口径分发：说的是哪一栏就落哪一栏（时段被占用该落在结束时刻旁边，
 // 因为要改的就是那两个时刻），说不清归属的（门户库不可达、两人同时登记）才走通栏提示。
-// 两种失败都留在表单里、填过的东西原样不动：一次 502 不该让人把八栏重敲一遍。
+// 两种失败都留在表单里、填过的东西原样不动：一次 502 不该让人把这些栏重敲一遍。
+//
+// 「按天」的区间撞上占用时不直接报错，而是先弹一张逐日的预检表（BookingConflictDialog）让人自己
+// 决定"只订订得上的那几天"还是"回去改日期" —— 静默挑日子是替他做主，而整单拒绝又太钝：
+// 五天的例行周会里有一天被占，不该逼着人把剩下四天分四次登。口径照门户侧的高低温箱预约。
 import React, { useEffect, useMemo, useState } from "react";
-import { Button, DatePicker, Input, Modal, Select, TimePicker } from "antd";
+import { Button, DatePicker, Input, Modal, Segmented, Select, TimePicker } from "antd";
 import dayjs from "dayjs";
-import { addRoomBooking } from "../api.js";
+import { addRoomBooking, checkRoomBookingConflicts } from "../api.js";
 import { POPUP_CLASS } from "../antdTheme.js";
-import OrgPicker from "../../core/ui/OrgPicker.jsx";
+import OrgPickerDialog from "../../core/ui/OrgPickerDialog.jsx";
+import BookingConflictDialog from "./BookingConflictDialog.jsx";
 import { toast } from "../toast.jsx";
 
 const { TextArea } = Input;
@@ -25,6 +30,16 @@ const { TextArea } = Input;
 /** 与会人数上限 —— 与服务端 normalizeBookingForm 的那个上限、选人器 max 同一个数，三处不同值时
  *  页面上选得满、提交却被说"太多" */
 const MAX_JOINERS = 50;
+
+/**
+ * 周期。取值与服务端 normalizeBookingForm 认的那两个串逐字同名。
+ * 「无」= 就订这一天(截止日期那一栏随之灰掉并同值)；「按天」= 区间内**每天**都占同一时段。
+ * 缺省是「无」—— 与加这一栏之前的表单同形，老习惯直接点「登记」得到的还是他原来订的东西。
+ */
+const CYCLE_OPTIONS = [
+  { value: "none", label: "无" },
+  { value: "daily", label: "按天" },
+];
 
 /** 必填项与它的中文名: 校验失败时要能指名道姓, 只说"请完善表单"等于没说。
  *  动词按控件类型给 —— 输入框是"请填写", 下拉与日期时刻是"请选择"。
@@ -85,6 +100,12 @@ export default function RoomBookingFormModal({ open, rooms = [], preset, onClose
   const [errors, setErrors] = useState({});
   const [fatal, setFatal] = useState("");
   const [busy, setBusy] = useState(false);
+  // 选人器不在表单里内嵌，点那枚只读输入框才开弹窗（OrgPickerDialog）
+  const [pickerOpen, setPickerOpen] = useState(false);
+  // 预检结果与"等预检通过后要发的那份表单"：弹窗点「继续预约」时按原样重发，
+  // 中途不重新读一遍 state —— 人在预检弹窗上停留的那几秒里，背后的表单不该有机会被改
+  const [conflict, setConflict] = useState(null);
+  const [pendingBody, setPendingBody] = useState(null);
 
   useEffect(() => {
     if (!open) return;
@@ -92,8 +113,9 @@ export default function RoomBookingFormModal({ open, rooms = [], preset, onClose
     setF({
       roomId: preset?.roomId ?? "",
       topic: "",
+      cycle: "none",
       beginDate: begin,
-      // 截止日期默认同起始日期：跨天要说的是"连续占用到某天"，不是一开始就让人填两天
+      // 截止日期默认同起始日期，且「无」周期下它不参与：跨天要说的是"每天同一时段"，那是「按天」
       endDate: begin,
       beginTime: null,
       endTime: null,
@@ -106,6 +128,9 @@ export default function RoomBookingFormModal({ open, rooms = [], preset, onClose
     setErrors({});
     setFatal("");
     setBusy(false);
+    setPickerOpen(false);
+    setConflict(null);
+    setPendingBody(null);
   }, [open, preset]);
 
   /** 改一处只清那一栏的红字：留着别栏的报错，会被读成"那一栏也没填" */
@@ -118,7 +143,21 @@ export default function RoomBookingFormModal({ open, rooms = [], preset, onClose
    *  而那两栏本来就是一条区间的两端 */
   const setBegin = (d) => {
     set("beginDate", d);
-    setF((s) => (d && s.endDate && s.endDate.isBefore(d, "day") ? { ...s, endDate: d } : s));
+    // 「无」周期下截止日期是那枚灰掉的框，人改不了也看不见它 —— 必须跟着起始日期走，
+    // 否则 REQUIRED 那条"请选择截止日期"会堵死提交（实测: 从页顶「添加会议」进来就是这一态）
+    setF((s) => (!d ? s
+      : s.cycle === "daily"
+        ? (s.endDate && s.endDate.isBefore(d, "day") ? { ...s, endDate: d } : s)
+        : { ...s, endDate: d }));
+  };
+
+  /** 切回「无」时把截止日期拉回起始日期：那一栏此时是灰的，留着一个看不见的值等于在提交一份
+   *  人没在页面上确认过的区间（服务端也会收口，两边收的必须是同一个值，否则日历画的与订的不是一个）*/
+  const setCycle = (v) => {
+    set("cycle", v);
+    // 切到「按天」时若还没填过截止日期，先铺成起始日期：那一栏刚从灰变亮，
+    // 给一个空框会让人以为"按天"还要额外填一个和起始日期同名的东西
+    setF((s) => ({ ...s, endDate: v === "none" ? s.beginDate : (s.endDate ?? s.beginDate) }));
   };
 
   /** 下拉候选：房名 + 「区域 · 人数信息」。区域放在这里而不是另设一栏，是因为它由房间决定、
@@ -138,17 +177,33 @@ export default function RoomBookingFormModal({ open, rooms = [], preset, onClose
     [rooms],
   );
 
-  const submit = async () => {
-    if (busy) return;
+  /** 服务端回来的失败按栏分发。登记与预检两条路共用它 —— 预检 400 说的是同一份表单，
+   *  该落的栏位自然也是同一栏，没有另写一套分发的道理。 */
+  const reportFailure = (e) => {
+    // 文案一律用服务端给的：它点名的冲突会（哪一场、哪个时段、谁登记的）比前端能编的任何
+    // 一句都具体。401 单说 —— 那缺的不是表单里的东西，是门户入口。
+    const msg = e?.message || "登记失败，请稍后重试";
+    const field = e?.status === 400 || e?.status === 409 ? fieldOfError(msg) : "";
+    if (field) setErrors((x) => ({ ...x, [field]: msg }));
+    else setFatal(e?.status === 401 ? `${msg}。请从内部门户进入后再登记。` : msg);
+  };
+
+  /** 校验并把表单收成请求体；没过校验返回 null（红字已就地标好） */
+  const buildBody = () => {
     const missing = {};
+    const cycle = f.cycle === "daily" ? "daily" : "none";
     for (const [k, label, verb] of REQUIRED) {
+      // 「无」周期下截止日期不是必填项: 那一栏是灰的，值由起始日期同值带过来（服务端也这么收口），
+      // 把它列进必填等于让人去填一个页面根本没有的输入框
+      if (k === "endDate" && cycle !== "daily") continue;
       if (!String(f[k] ?? "").trim()) missing[k] = `${verb}${label}`;
     }
     const noEmp = picked.filter((p) => !String(p.employeeId ?? "").trim());
     if (noEmp.length) {
       missing.joiners = `以下人员在目录里没有工号，服务端认不出他：${noEmp.map((p) => p.name || "（无名）").join("、")}`;
     }
-    if (f.beginDate && f.endDate && f.endDate.isBefore(f.beginDate, "day")) {
+    // 截止日期的存在意义就是"往后还有几天"，「无」周期下它等于起始日期，那条判据也就无从成立
+    if (cycle === "daily" && f.beginDate && f.endDate && f.endDate.isBefore(f.beginDate, "day")) {
       missing.endDate = "截止日期不能早于起始日期";
     }
     if (f.beginTime && f.endTime && f.endTime.format("HH:mm") <= f.beginTime.format("HH:mm")) {
@@ -156,49 +211,84 @@ export default function RoomBookingFormModal({ open, rooms = [], preset, onClose
     }
     // 已经结束的时段不给提交。服务端也判这一条（normalizeBookingForm 用门户库钟判），
     // 这里挡是为了让人不必提交一次才知道改哪一栏；两边判据同形：都取**末日的那条结束时刻**，
-    // 因为跨天预约的最后一天才是它结束的地方。
+    // 因为按天预约的最后一天才是它结束的地方（末日还没过完，就还有订得上的日子）。
     if (!missing.endDate && !missing.endTime && f.endDate && f.endTime) {
       const endAt = f.endDate.hour(f.endTime.hour()).minute(f.endTime.minute()).second(0);
       if (endAt.isBefore(dayjs())) missing.endTime = "这个时段已经过去，登记它没有意义，请改到往后的日期或时刻";
     }
     setErrors(missing);
-    if (Object.keys(missing).length) return;
+    if (Object.keys(missing).length) return null;
 
     const topic = String(f.topic ?? "").trim();
-    const body = {
+    return {
       // 房间编号原样传清单给的**字符串**（如 "1501"）：服务端自己 Number() 它，这里转一次
       // 就多一处"没选时是空串、转完变 0"的形态，而 0 会被当成一间不存在的房来判
       roomId: f.roomId,
       topic,
+      cycle,
       beginDate: f.beginDate.format("YYYY-MM-DD"),
-      endDate: f.endDate.format("YYYY-MM-DD"),
+      endDate: (cycle === "daily" ? f.endDate : f.beginDate).format("YYYY-MM-DD"),
       beginTime: f.beginTime.format("HH:mm"),
       endTime: f.endTime.format("HH:mm"),
       joiners: picked.map((p) => p.employeeId),
       remark: String(f.remark ?? "").trim(),
     };
+  };
+
+  /** 发登记。body 是已经过校验（可能已经过预检）的那一份，成功后整窗关掉 */
+  const runAdd = async (body) => {
+    if (busy) return;
     setBusy(true);
     setFatal("");
     try {
-      await addRoomBooking(body);
-      toast.success(`已登记「${topic}」`);
+      const r = await addRoomBooking(body);
+      const days = Number(r?.registeredDays ?? 1) || 1;
+      const skipped = Number(r?.skippedDays ?? 0) || 0;
+      toast.success(skipped
+        ? `已登记「${body.topic}」：订上 ${days} 天（${(r?.bookingIds ?? []).length} 条），跳过 ${skipped} 天`
+        : (body.cycle === "daily"
+          ? `已登记「${body.topic}」：${days} 天内每天 ${body.beginTime}–${body.endTime}`
+          : `已登记「${body.topic}」`));
       onSaved?.();
       onClose?.();
     } catch (e) {
       setBusy(false);
-      // 文案一律用服务端给的：它点名的冲突会（哪一场、哪个时段、谁登记的）比前端能编的任何
-      // 一句都具体。401 单说 —— 那缺的不是表单里的东西，是门户入口。
-      const msg = e?.message || "登记失败，请稍后重试";
-      const field = e?.status === 400 || e?.status === 409 ? fieldOfError(msg) : "";
-      if (field) setErrors((x) => ({ ...x, [field]: msg }));
-      else setFatal(e?.status === 401 ? `${msg}。请从内部门户进入后再登记。` : msg);
+      reportFailure(e);
     }
   };
 
+  const submit = async () => {
+    if (busy) return;
+    const body = buildBody();
+    if (!body) return;
+    setFatal("");
+    // 只有「按天」且确实跨天才预检：单日那一撞直接点名就够了，弹一张只有一行的表是白多看一跳
+    if (body.cycle === "daily" && body.endDate > body.beginDate) {
+      setBusy(true);
+      let plan = null;
+      try {
+        plan = await checkRoomBookingConflicts(body);
+      } catch (e) {
+        setBusy(false);
+        reportFailure(e);
+        return;
+      }
+      setBusy(false);
+      if (!plan?.allFree) {
+        setPendingBody(body);
+        setConflict(plan);
+        return;
+      }
+    }
+    await runAdd(body);
+  };
+
   return (
+    <>
     <Modal
       // antd 把弹层渲染到 body 下，而 platform.css 的规则全部以 .plf 开头 ——
-      // 不传这个类，弹窗里的 .fm/.field-err/.inv-picker 会退化成裸标签（同 RoomFormModal 的注释）
+      // 不传这个类，弹窗里的 .fm/.field-err 会退化成裸标签（同 RoomFormModal 的注释）。
+      // 选人与预检那两只是**并列的第三层弹窗**，也在 body 下，故各自带自己的 .plf
       className="plf"
       open={open}
       title="登记会议"
@@ -253,6 +343,24 @@ export default function RoomBookingFormModal({ open, rooms = [], preset, onClose
           {errors.topic ? <span className="field-err">{errors.topic}</span> : null}
         </div>
 
+        <div className="f full">
+          <label>周期</label>
+          {/* 两档的差别只在"跨不跨天"上，而这一栏决定了下面那栏截止日期是不是灰着的:
+              没有它，想订"下周一到周五每天上午"的人会把整周五天全占下。
+              用 Segmented 与页面上日/周/月视图那颗控件同款，本文件里不出现第二种分段控件 */}
+          <Segmented
+            options={CYCLE_OPTIONS}
+            value={f.cycle ?? "none"}
+            onChange={(v) => setCycle(v)}
+          />
+          <span className="muted" style={{ fontSize: 11.5, lineHeight: 1.6 }}>
+            {f.cycle === "daily"
+              ? "按天：从起始日期到截止日期，每一天都占下面这一条时刻（含起始与截止当日）"
+              : "无：只订起始日期这一天。要订「每天同一时段」请选「按天」"}
+          </span>
+          {errors.cycle ? <span className="field-err">{errors.cycle}</span> : null}
+        </div>
+
         <div className="f">
           <label>起始日期 <Req /></label>
           <DatePicker
@@ -270,15 +378,16 @@ export default function RoomBookingFormModal({ open, rooms = [], preset, onClose
         </div>
 
         <div className="f">
-          <label>截止日期 <Req /></label>
+          <label>截止日期 {f.cycle === "daily" ? <Req /> : null}</label>
           <DatePicker
             className="fm-ctl"
             status={errors.endDate ? "error" : undefined}
             popupClassName={POPUP_CLASS}
             allowClear={false}
             format="YYYY-MM-DD"
-            placeholder="默认同起始日期"
+            placeholder={f.cycle === "daily" ? "选择日期" : "同起始日期"}
             value={f.endDate}
+            disabled={f.cycle !== "daily"}
             disabledDate={(d) => d.isBefore(dayjs(), "day") || (f.beginDate ? d.isBefore(f.beginDate, "day") : false)}
             onChange={(d) => d && set("endDate", d)}
           />
@@ -319,16 +428,26 @@ export default function RoomBookingFormModal({ open, rooms = [], preset, onClose
 
         <div className="f full">
           <label>与会人员<span className="muted" style={{ fontWeight: 400 }}>（可留空，最多 {MAX_JOINERS} 人）</span></label>
-          {/* .inv-picker 这层壳是给样式用的: 会中那套 .inv-* 走深色令牌，platform.css 按这一棵子树
-              补了浅色对应（同 AttendeeEditModal 的处置）。传的是**工号**，姓名只是给人看的快照 */}
-          <div className="inv-picker">
-            <OrgPicker
-              picked={picked}
-              onChange={setPicked}
-              max={MAX_JOINERS}
-              onNotice={(msg) => toast.info(msg)}
-            />
-          </div>
+          {/* 只读输入框 + 点击开选人弹窗（形态照门户侧的「选择参与人」）。
+              不再内嵌两列列表: 这张表单本身已有七栏，再塞一块定高的树 + 名单会把备注与提交按钮
+              顶到看不见的位置，而选人弹窗自己的宽度才够那两列舒展。
+              显示的是姓名顿号串，真正提交的是 picked 里那些**工号**（姓名只是给人看的快照）。 */}
+          <Input
+            readOnly
+            status={errors.joiners ? "error" : undefined}
+            style={{ cursor: "pointer" }}
+            placeholder="点击选择，可按部门批量选人"
+            suffix={<span className="muted" style={{ fontSize: 11.5 }}>选择…</span>}
+            value={picked.map((p) => p.name).join("、")}
+            title={picked.map((p) => `${p.name}${p.deptName ? `（${p.deptName}）` : ""}`).join("、")}
+            onClick={() => setPickerOpen(true)}
+          />
+          {!!picked.length && (
+            <span className="muted" style={{ fontSize: 11.5 }}>
+              已选 {picked.length} 人
+              <Button type="link" size="small" style={{ padding: 0, marginLeft: 6, height: "auto" }} onClick={() => setPicked([])}>清空</Button>
+            </span>
+          )}
           {errors.joiners ? <span className="field-err">{errors.joiners}</span> : null}
         </div>
 
@@ -350,6 +469,34 @@ export default function RoomBookingFormModal({ open, rooms = [], preset, onClose
         <div className="note note-warn" style={{ marginTop: 12 }} role="alert">{fatal}</div>
       ) : null}
     </Modal>
+
+    <OrgPickerDialog
+      open={pickerOpen}
+      title="选择与会人员"
+      picked={picked}
+      max={MAX_JOINERS}
+      onNotice={(msg) => toast.info(msg)}
+      onConfirm={(next) => {
+        setPicked(next);
+        // 名单一改动就把那一栏的红字清掉: 留着"以下人员没有工号"而人已经被换掉，是拿旧账说新事
+        setErrors((e) => (e.joiners ? { ...e, joiners: undefined } : e));
+        setPickerOpen(false);
+      }}
+      onClose={() => setPickerOpen(false)}
+    />
+
+    <BookingConflictDialog
+      plan={conflict}
+      topic={pendingBody?.topic}
+      onClose={() => { setConflict(null); setPendingBody(null); }}
+      onConfirm={() => {
+        const body = pendingBody ? { ...pendingBody, skipOccupied: true } : null;
+        setConflict(null);
+        setPendingBody(null);
+        if (body) runAdd(body);
+      }}
+    />
+    </>
   );
 }
 

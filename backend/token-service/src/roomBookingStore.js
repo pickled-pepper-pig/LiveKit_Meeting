@@ -161,6 +161,7 @@ const BOOKING_COLUMNS = `
                LTRIM(RTRIM(ISNULL(b.begin_time, '')))                  AS beginTime,
                LTRIM(RTRIM(ISNULL(b.end_time, '')))                    AS endTime,
                ISNULL(LTRIM(RTRIM(b.booker_name)), '')                 AS bookerName,
+               ISNULL(b.repeat_type, 0)                                AS repeatType,
                b.member_count                                          AS memberCount`;
 
 /**
@@ -334,6 +335,13 @@ const SQL_COUNT_ACTIVE_ROOM = `
  * room_address_raw 写房间编号原文而不是拼一段地址文案: 读侧回显的是"哪间房"，地址由房间台账给。
  * oa_status 取 2(泛微"已安排"档)而不是留空: 读侧收窄条件是 `ISNULL(oa_status,0) <> 4`,
  * 留空虽然也能过, 但库里会出现一批与镜像形态不同的行, 下次按状态做统计时它们会被算成另一类。
+ *
+ * repeat_type 是泛微搬来的列(镜像行实测恒 0)，本平台在**自己登记的负号行**上借它存周期:
+ * 0 = 无(单日，跨天即连续占用)、1 = 按天(区间内每天各占同一时段)。**没有另加 cycle_type 列**是
+ * 有意的 —— 这张表的 DDL 不归本仓(改列要走门户库那一侧的建表工单，本仓只在 sql/portal-meeting-schema.sql
+ * 存一份结构副本)，而读侧的解释被 roomBookingLogic.js 的 isDailyRow 焊死在"仅负号行生效"上,
+ * 所以借用不会改写到任何泛微行的语义。反过来, 哪天泛微真搬来 repeat_type≠0 的行, 那条判据
+ * 不能放宽, 否则本平台会把源侧的另一套重复语义铺成每天同一时段。
  */
 const SQL_INSERT_BOOKING = `
         INSERT INTO dbo.meeting_booking (
@@ -343,7 +351,7 @@ const SQL_INSERT_BOOKING = `
             created_by, created_by_id, created_time, updated_by, updated_by_id
         ) VALUES (
             @oaBookingId, @oaRoomId, @topic, CONVERT(date, @beginDate), CONVERT(date, @endDate),
-            @beginTime, @endTime, @createrId, @bookerName, @memberCount, 2, '0', 0,
+            @beginTime, @endTime, @createrId, @bookerName, @memberCount, 2, '0', @repeatType,
             @oaRoomId, @remark,
             @createdBy, @createdById, GETDATE(), @updatedBy, @updatedById
         )`;
@@ -721,52 +729,64 @@ export class RoomBookingStore {
    * 这是人工在页面上点出来的低频写，同一时刻抢这把锁的最多几个人，为一个号挂住一条连接的
    * 成本与台账读侧刻意不走事务的取舍不在同一量级上 —— 读侧那 12 条语句一个都不在这个分支里。
    *
-   * @param {Record<string, unknown>} row 归一后的预约行(编号由本方法分配，行里没有 oaBookingId)
-   * @param {Array<{personId:number,personName:string}>} members 与会人(已按工号反查过编号)
-   * @returns {Promise<number>} 本次登记使用的负预约编号
+   * 一次登记可以落一到多段: 跳天登记会把订不上的日子摘出去，剩下的空闲日归并成连续日期段、
+   * 一段一条行(口径见 planFreeDays)。多段必须同在一把事务里 —— 否则登记到第二段时进程挂掉，
+   * 人看到的就是一场会只订上了前三天、后两天凭空不存在。取号因此写在循环**里面**重取:
+   * 上一段刚插进去的那个负号已被 UPDLOCK/HOLDLOCK 锁住并计入 MIN，下一发必然拿到更小的号。
+   *
+   * @param {Record<string, unknown>} row 除起止日期外的公共字段(编号由本方法分配，行里没有 oaBookingId)
+   * @param {Array<{beginDate:string,endDate:string}>} segments 要落的连续日期段(至少一段)
+   * @param {Array<{personId:number,personName:string}>} members 与会人(已按工号反查过编号)，逐段各复制一份
+   * @returns {Promise<number[]>} 本次登记用到的负编号，顺序与 segments 一致
    */
-  async insertBooking(row, members, audit) {
+  async insertBooking(row, segments, members, audit) {
     const tx = await this._tx();
+    const ids = [];
     try {
-      // 1) 取号: 这把锁要一直持有到本事务提交，所以取号与插入之间不给并发第二发插队的位置
-      const alloc = new sql.Request(tx);
-      const min = Number((await alloc.query(SQL_ALLOC_LOCAL_BOOKING_ID)).recordset?.[0]?.minId ?? 0);
-      const oaBookingId = (Number.isFinite(min) ? Math.min(0, min) : 0) - 1;
+      for (const seg of segments) {
+        // 1) 取号: 这把锁要一直持有到本事务提交，所以取号与插入之间不给并发第二发插队的位置
+        const alloc = new sql.Request(tx);
+        const min = Number((await alloc.query(SQL_ALLOC_LOCAL_BOOKING_ID)).recordset?.[0]?.minId ?? 0);
+        const oaBookingId = (Number.isFinite(min) ? Math.min(0, min) : 0) - 1;
 
-      // 2) 预约行
-      const req = new sql.Request(tx);
-      req.input("oaBookingId", sql.Int, oaBookingId);
-      req.input("oaRoomId", sql.Int, row.oaRoomId);
-      req.input("topic", sql.NVarChar(WIDTHS.topic), row.topic);
-      req.input("beginDate", sql.NVarChar(10), row.beginDate);
-      req.input("endDate", sql.NVarChar(10), row.endDate);
-      req.input("beginTime", sql.Char(5), row.beginTime);
-      req.input("endTime", sql.Char(5), row.endTime);
-      req.input("createrId", sql.Int, row.createrId);
-      req.input("bookerName", sql.NVarChar(200), row.bookerName);
-      req.input("memberCount", sql.Int, row.memberCount);
-      req.input("remark", sql.NVarChar(500), row.remark);
-      req.input("createdBy", sql.NVarChar(64), audit.updatedBy);
-      req.input("createdById", sql.NVarChar(64), audit.updatedById);
-      req.input("updatedBy", sql.NVarChar(64), audit.updatedBy);
-      req.input("updatedById", sql.NVarChar(64), audit.updatedById);
-      await req.query(SQL_INSERT_BOOKING);
+        // 2) 预约行
+        const req = new sql.Request(tx);
+        req.input("oaBookingId", sql.Int, oaBookingId);
+        req.input("oaRoomId", sql.Int, row.oaRoomId);
+        req.input("topic", sql.NVarChar(WIDTHS.topic), row.topic);
+        req.input("beginDate", sql.NVarChar(10), seg.beginDate);
+        req.input("endDate", sql.NVarChar(10), seg.endDate);
+        req.input("beginTime", sql.Char(5), row.beginTime);
+        req.input("endTime", sql.Char(5), row.endTime);
+        req.input("createrId", sql.Int, row.createrId);
+        req.input("bookerName", sql.NVarChar(200), row.bookerName);
+        req.input("memberCount", sql.Int, row.memberCount);
+        req.input("repeatType", sql.Int, row.repeatType ?? 0);
+        req.input("remark", sql.NVarChar(500), row.remark);
+        req.input("createdBy", sql.NVarChar(64), audit.updatedBy);
+        req.input("createdById", sql.NVarChar(64), audit.updatedById);
+        req.input("updatedBy", sql.NVarChar(64), audit.updatedBy);
+        req.input("updatedById", sql.NVarChar(64), audit.updatedById);
+        await req.query(SQL_INSERT_BOOKING);
 
-      // 3) 名单行(空名单这里什么都不做)
-      for (const m of members) {
-        const mr = new sql.Request(tx);
-        mr.input("oaBookingId", sql.Int, oaBookingId);
-        mr.input("personId", sql.Int, m.personId);
-        mr.input("personName", sql.NVarChar(200), m.personName);
-        mr.input("createdBy", sql.NVarChar(64), audit.updatedBy);
-        mr.input("createdById", sql.NVarChar(64), audit.updatedById);
-        mr.input("updatedBy", sql.NVarChar(64), audit.updatedBy);
-        mr.input("updatedById", sql.NVarChar(64), audit.updatedById);
-        await mr.query(SQL_INSERT_BOOKING_MEMBER);
+        // 3) 名单行(空名单这里什么都不做)
+        for (const m of members) {
+          const mr = new sql.Request(tx);
+          mr.input("oaBookingId", sql.Int, oaBookingId);
+          mr.input("personId", sql.Int, m.personId);
+          mr.input("personName", sql.NVarChar(200), m.personName);
+          mr.input("createdBy", sql.NVarChar(64), audit.updatedBy);
+          mr.input("createdById", sql.NVarChar(64), audit.updatedById);
+          mr.input("updatedBy", sql.NVarChar(64), audit.updatedBy);
+          mr.input("updatedById", sql.NVarChar(64), audit.updatedById);
+          await mr.query(SQL_INSERT_BOOKING_MEMBER);
+        }
+
+        ids.push(oaBookingId);
       }
 
       await tx.commit();
-      return oaBookingId;
+      return ids;
     } catch (e) {
       // 回滚失败不覆盖原始错误: 号没落上、行也没落上，调用方按 e 分类就够了
       await tx.rollback().catch(() => {});

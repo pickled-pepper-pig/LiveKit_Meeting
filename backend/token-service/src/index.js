@@ -53,7 +53,7 @@ import {
   buildOccurrences,
   normalizeBookingForm,
   bookingRowForExpansion,
-  findOccupancyConflicts,
+  planFreeDays,
   minutesToClock,
   QUERY_ROW_LIMIT,
   SCENE_CALENDAR,
@@ -4887,24 +4887,25 @@ async function requireNameAvailable(store, roomName, excludeRoomId) {
 }
 
 /**
- * 登记一场会议(写 meeting_booking + meeting_booking_member)。
+ * 把一份登记表单跑到"能算出哪几天订得上"为止，预检端点与登记写侧共用它。
  *
  * 六道校验依次收口在这里与 normalizeBookingForm 里，顺序是有讲究的:
  *   1. 本人须绑定泛微人员编号 —— 它是这场会的归属键，也是取消时唯一的凭据；
- *   2. 表单形态(名称、房间、日期时刻、时段不得已经过去、名单上限) —— 纯函数判定，无库；
+ *   2. 表单形态(名称、周期、房间、日期时刻、时段不得已经过去、名单上限) —— 纯函数判定，无库；
  *      其中"已经过去"这条原先只有前端挡，实测服务端照收，绕进去的行在界面上取消不掉；
  *   3. 房间在册且启用 —— 停用房间画在日历上只会有历史占用，不该成为新的去处；
  *   4. 与会人员逐个反查门户目录 —— 只收工号、姓名与编号都由服务端取，查不到人就整单拒绝，
  *      绝不静默把某人从名单里抹掉(名单少一个人，那个人自己不会知道)；
- *   5. 时段占用闸口 —— 与日历同一套展开判据，撞上即拒绝并点名是哪一场会、谁登记的；
- *   6. 编号由服务端在事务里取(本表最小负号减一) —— 允许前端指定就等于允许把会挂到别人的单号上，
- *      而取号与插入不同事务则会让并发两发分到同一个号，那两行会随后被一次取消一起带走。
+ *   5. 时段占用闸口 —— 与日历同一套展开判据(planFreeDays 内部就是 findOccupancyConflicts)，
+ *      逐日给出"这天订不订得上"，撞上时点名是哪一场会、谁登记的。
  *
- * @param {object} actor platformActor 的产物(须带门户会话)
- * @param {object} raw 请求体
- * @returns {{status:number, data:object}}
+ * 两个入口共用这一个是刻意的: 预检说"这天空着"而真登记时又说占用，人就会认定页面在骗他。
+ * 判据只要有一份住在 handler 里，另一份就迟早会长歪。
+ *
+ * @returns {Promise<{status:number, data:object} | {store:object, form:object, members:Array, plan:object}>}
+ *          前一种是要直接回给调用方的错误信封；后一种带着落库要用的全部材料
  */
-async function dbBookingAdd(actor, raw) {
+async function resolveBookingPlan(actor, raw) {
   const miss = portalDbMissing();
   if (miss) return miss;
   const store = roomBookingStore();
@@ -4929,7 +4930,6 @@ async function dbBookingAdd(actor, raw) {
     if ((await store.countActiveRoom(form.roomId)) <= 0) {
       return { status: 400, data: { error: "这间会议室不在册或已停用，请刷新页面后重新选择" } };
     }
-
     const members = await resolveJoinerMembers(store, form.joiners, personId, log);
     if (members.error) return { status: 400, data: { error: members.error } };
 
@@ -4941,53 +4941,148 @@ async function dbBookingAdd(actor, raw) {
     // 否则"看着空、提交却报占用"的分歧迟早会出现(取数与拆段本身的完成日志由前一条读记，这里不再重复记)
     const existing = buildOccurrences(SCENE_CALENDAR, rows, range, null, {});
     const own = buildOccurrences(SCENE_CALENDAR, [bookingRowForExpansion(form)], range, null, {});
-    const hits = findOccupancyConflicts(own, existing);
-    if (hits.length) {
-      const f = hits[0];
+    return { store, log, form, members: members.list, plan: planFreeDays(own, existing) };
+  } catch (e) {
+    return mapRoomDbError(e);
+  }
+}
+
+/** 冲突日段的点名文案: 最多列三处就收，全列会把弹窗撑成一面清单，而人要改的从来是第一处 */
+function conflictText(hits) {
+  const one = (f) => `${f.date} ${minutesToClock(f.startMin)}–${minutesToClock(f.endMin)} 被「${f.title || "未命名会议"}」`
+    + `（${f.booker || "登记人未同步"}）占用`;
+  const head = hits.slice(0, 3).map(one).join("；");
+  return hits.length > 3 ? `${head}；等 ${hits.length} 处` : head;
+}
+
+/**
+ * 登记前的占用预检(只读，不落库)。
+ *
+ * 「按天」的预约撞上一部分日子已被占用时，页面上要能逐日看清哪几天订得上、哪几天被谁占，
+ * 再由人决定"只订订得上的那几天"还是"回去改日期" —— 口径照 silan-public-page 的高低温箱预约。
+ * 返回的 days 是**每一天**一条(含订得上的)，前端据此画那张表，不需要自己再判一次。
+ *
+ * @returns {Promise<{status:number, data:object}>}
+ */
+async function dbBookingConflicts(actor, raw) {
+  const r = await resolveBookingPlan(actor, raw);
+  if (r.status) return r;
+  const { form, plan } = r;
+  return {
+    status: 200,
+    data: {
+      cycle: form.cycle,
+      roomId: form.roomId,
+      beginDate: form.beginDate,
+      endDate: form.endDate,
+      beginTime: form.beginTime,
+      endTime: form.endTime,
+      totalDays: plan.days.length,
+      freeDays: plan.freeDays,
+      occupiedDays: plan.occupiedDays,
+      allFree: plan.occupiedDays === 0,
+      days: plan.days.map((d) => ({
+        date: d.date,
+        free: d.free,
+        hits: d.hits.map((h) => ({
+          title: h.title, booker: h.booker,
+          beginTime: minutesToClock(h.startMin), endTime: minutesToClock(h.endMin),
+        })),
+      })),
+      freeSegments: plan.freeSegments,
+    },
+  };
+}
+
+/**
+ * 登记一场会议(写 meeting_booking + meeting_booking_member)。
+ *
+ * 编号由服务端在事务里取(本表最小负号减一): 允许前端指定就等于允许把会挂到别人的单号上，
+ * 而取号与插入不同事务则会让并发两发分到同一个号，那两行会随后被一次取消一起带走。
+ * 判据与闸口见 resolveBookingPlan。
+ *
+ * skipOccupied 只由「看过预检、确认只登记订得上的那几天」这个动作置真。默认 false 时
+ * 任一冲突即整单拒绝 —— 静默挑日子是拿人的预期换一个自作主张的结果，必须他点头。
+ * 真跳天时一次登记会落成多行(每个连续空闲段一行)，各自可单独取消，这一点由页面上那句
+ * "将按连续日期登记为 N 条预约"事先说清。
+ *
+ * @param {object} actor platformActor 的产物(须带门户会话)
+ * @param {object} raw 请求体
+ * @returns {{status:number, data:object}}
+ */
+async function dbBookingAdd(actor, raw) {
+  const r = await resolveBookingPlan(actor, raw);
+  if (r.status) return r;
+  const { store, log, form, members, plan } = r;
+  const skipOccupied = raw?.skipOccupied === true || raw?.skipOccupied === "true";
+
+  let segments = [{ beginDate: form.beginDate, endDate: form.endDate }];
+  if (plan.occupiedDays > 0) {
+    const hits = plan.days.flatMap((d) => d.hits);
+    if (!skipOccupied) {
       return {
         status: 409,
         data: {
-          error: `${f.date} ${minutesToClock(f.startMin)}–${minutesToClock(f.endMin)} 这一时段已被「${f.title || "未命名会议"}」`
-            + `（${f.booker || "登记人未同步"}）占用，请换个时段或另选会议室`,
+          error: `${conflictText(hits)}，请换个时段或另选会议室`,
           detail: `冲突日段 ${hits.length} 处`,
         },
       };
     }
-
-    const audit = {
-      updatedBy: String(actor?.viewer ?? "").trim().slice(0, 64),
-      updatedById: String(actor?.employeeId ?? "").trim().slice(0, 64),
-    };
-    log.info("会议登记开始: 会议室:{}, 区间:{} ~ {}, 时刻:{} ~ {}, 登记人:{}, 与会:{} 人",
-      form.roomId, form.beginDate, form.endDate, form.beginTime, form.endTime,
-      audit.updatedBy, members.list.length);
-    // 取号在 store 的事务里做(与本条预约、与会名单同提交同回滚)，返回的就是分配到的负编号
-    let bookingId;
-    try {
-      bookingId = await store.insertBooking({
-        oaRoomId: form.roomId,
-        topic: form.topic,
-        beginDate: form.beginDate,
-        endDate: form.endDate,
-        beginTime: form.beginTime,
-        endTime: form.endTime,
-        createrId: form.createrId,
-        bookerName: form.bookerName,
-        memberCount: form.memberCount,
-        remark: form.remark,
-      }, members.list, audit);
-    } catch (e) {
-      // 走到这里事务已回滚，库里不会留下"会议行在、名单没在"的半条预约
-      if (isUniqueViolation(e)) {
-        return { status: 409, data: { error: "两人同时登记这场会议，请刷新后重试" } };
-      }
-      throw e;
+    if (!plan.freeDays) {
+      return {
+        status: 409,
+        data: { error: "这些日子的该时段都已被占用，一天也订不上，请换个时段、改日期或另选会议室" },
+      };
     }
-    log.info("会议登记完成: 预约编号:{}, 会议室:{}, 名称:{}", bookingId, form.roomId, form.topic);
-    return { status: 200, data: { bookingId } };
-  } catch (e) {
-    return mapRoomDbError(e);
+    segments = plan.freeSegments;
   }
+
+  const audit = {
+    updatedBy: String(actor?.viewer ?? "").trim().slice(0, 64),
+    updatedById: String(actor?.employeeId ?? "").trim().slice(0, 64),
+  };
+  log.info("会议登记开始: 会议室:{}, 区间:{} ~ {}, 时刻:{} ~ {}, 周期:{}, 段落:{} 段, 登记人:{}, 与会:{} 人",
+    form.roomId, form.beginDate, form.endDate, form.beginTime, form.endTime, form.cycle,
+    segments.length, audit.updatedBy, members.length);
+  // 取号在 store 的事务里做(与本条预约、与会名单同提交同回滚)，返回的就是分配到的那些负编号
+  const registeredDays = segments.reduce((n, s) => n + segmentDayCount(s), 0);
+  let ids;
+  try {
+    ids = await store.insertBooking({
+      oaRoomId: form.roomId,
+      topic: form.topic,
+      beginTime: form.beginTime,
+      endTime: form.endTime,
+      createrId: form.createrId,
+      bookerName: form.bookerName,
+      memberCount: form.memberCount,
+      repeatType: form.repeatType,
+      remark: form.remark,
+    }, segments, members, audit);
+  } catch (e) {
+    // 走到这里事务已回滚，库里不会留下"会议行在、名单没在"的半条预约，也不会留下前几段
+    if (!isUniqueViolation(e)) return mapRoomDbError(e);
+    return { status: 409, data: { error: "两人同时登记这场会议，请刷新后重试" } };
+  }
+  log.info("会议登记完成: 预约编号:{}, 会议室:{}, 名称:{}, 登记天数:{}, 跳过天数:{}",
+    ids.join(","), form.roomId, form.topic, registeredDays, plan.occupiedDays);
+  return {
+    status: 200,
+    data: {
+      bookingId: ids[0],
+      bookingIds: ids,
+      registeredDays,
+      skippedDays: plan.occupiedDays,
+    },
+  };
+}
+
+/** 一个连续日期段含首尾的天数(段两端都是 'YYYY-MM-DD'，比字典序比不出天数，故换算成时刻) */
+function segmentDayCount(seg) {
+  const a = Date.parse(`${seg.beginDate}T00:00:00Z`);
+  const b = Date.parse(`${seg.endDate}T00:00:00Z`);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return 1;
+  return Math.round((b - a) / 86400000) + 1;
 }
 
 /**
@@ -6474,12 +6569,21 @@ async function handlePlatform(req, res, url) {
       return replyUpstream(send,
         await dbBookingOccurrences("mine", actor, dateOnly(sp.get("from")), dateOnly(sp.get("to"))));
     }
-    // 会议的登记与取消 —— 与上面四条读同一张 dbo.meeting_booking，因此登记完刷新即见，
+    // 会议的占用预检、登记与取消 —— 与上面四条读同一张 dbo.meeting_booking，因此登记完刷新即见，
     // 不需要第二条读链路。两条都不设 isAdmin 闸门: 订会议室是全员动作，不是管理动作，
     // 真正的约束在归属(只能取消自己登记的)与形态(服务端逐项判)上，判据见 dbBookingAdd 的注释。
     //
     // 本平台登记行不回写泛微(用户已裁定): 在这里订上的房在 e-cology 里不存在，
     // 页面上必须把这一句写给人看，否则会以为会议室已在泛微锁住。
+    // 登记前的占用预检(只读，故与上面四条同档不写审计): 「按天」的区间撞上占用时，页面上要先
+    // 逐日看清哪几天订得上、被占的那几天是哪一场占到几点，再由人决定跳天还是回去改日期。
+    // 判据与下面的 add 共用 resolveBookingPlan —— 预检与登记两处的口径必须一字不差，
+    // 否则"预检说空着、登记又报占用"会让人认定页面在骗他。
+    if (p === "/api/platform/room-bookings/conflicts" && method === "POST") {
+      const raw = await readPlatformBody(req, send);
+      if (raw === null) return;
+      return replyUpstream(send, await dbBookingConflicts(actor, raw));
+    }
     if (p === "/api/platform/room-bookings/add" && method === "POST") {
       const raw = await readPlatformBody(req, send);
       if (raw === null) return;
@@ -6487,7 +6591,8 @@ async function handlePlatform(req, res, url) {
       audit(req, {
         action: "room_booking.create",
         room: String(raw?.roomName ?? "").trim() || String(raw?.roomId ?? ""),
-        target: String(up.data?.bookingId ?? ""),
+        // 跳天登记一次会落成多行，审计里要把这一批负号全留下，只记第一条等于把其余几条记丢了
+        target: String(up.data?.bookingIds?.join(",") ?? up.data?.bookingId ?? ""),
         actor: actor.viewer, actorKnown: true,
         detail: `名称=${String(raw?.topic ?? "").slice(0, 60)} 区间=${String(raw?.beginDate ?? "")}~${String(raw?.endDate ?? "")} 结果=${up.status}`,
       });

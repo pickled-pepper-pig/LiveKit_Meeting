@@ -335,7 +335,9 @@ export function useDetailHoverTip() {
  *     摆一个空值会让人以为系统把它弄丢了；
  *   · 人数两说: memberCount 是泛微侧登记的数，joiners 是本库能查到姓名的数(且不含登记人)，
  *     两者不等是常态，只在不等时并排给出，否则读者会拿一个数去对另一个；
- *   · 不展示 cycle / remark / users: 这条数据源上恒为空或恒为「无」，摆三行"—"只是噪声。
+ *   · cycle 只在「按天」时占一行: 泛微镜像与「无」周期的行它恒为「无」，摆一行"周期：无"是噪声，
+ *     而「按天」那一行必须摆 —— 它同时告诉人"取消这一格会把这一整段一起取消"，
+ *     remark 与 users 仍不展示（这条数据源上恒为空）。
  *
  * 传进来的条目必须来自「我的会议」那条按人收窄的链路: relation 与 joiners 只有那条语句会填。
  * 「预约日历」要弹这个窗，也是先按编号去那份数据里查到、才允许点（见 RoomCalendarPage 的 mineOf）。
@@ -414,6 +416,14 @@ export function BookingDetail({ item, onClose, onChanged }) {
             <span className="mono">{fmtMinute(it.startMin)}–{fmtMinute(it.endMin)}</span>
             {span ? `　${span}` : ""}
           </dd>
+          {it.cycle === "按天" ? (
+            <>
+              <dt>周期</dt>
+              {/* 这一行不是装饰：「按天」的一场会是一整段连续日期，人在这一格里点取消退掉的是整段，
+                  不写明就会让他以为只退了今天 */}
+              <dd>按天 · 每一天都是这一段，取消连同整段一起退</dd>
+            </>
+          ) : null}
           <dt>会议室</dt>
           <dd>{it.deviceName || "未登记房间"}</dd>
           <dt>区域</dt>
@@ -477,6 +487,10 @@ export function BookingDetail({ item, onClose, onChanged }) {
       </p>
       <ul style={{ fontSize: 12.8, lineHeight: 1.9, margin: 0, paddingLeft: 18, color: "var(--t2)" }}>
         <li>取消后这条占用从本页日历与「我的会议」消失，与会名单随之一起下架。</li>
+        {it.cycle === "按天" ? (
+          <li>这一场是<b>「按天」预约里的一天</b>：取消退掉的是它所属的那一整段连续日期，同段的其他日子会一并空出来。
+            只想退其中某几天，请取消这一整段后按剩下的日期重新登记。</li>
+        ) : null}
         <li>这一步<b>不可回退</b>：要改时间或换房，请先取消这场、再重新登记一场。</li>
         <li>这场会本来就没进泛微 e-cology，取消它也不需要去泛微再操作一遍。</li>
       </ul>

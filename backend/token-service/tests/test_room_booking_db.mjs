@@ -393,6 +393,77 @@ await startTk("ledger-admin", { ADMIN_IDENTITIES: "zhangsan" });
     ok("收尾: 两场都已取消", cb.status === 200
       && !JSON.stringify(occ2.body ?? "").includes("并发取号回归"), `取消 B=${cb.status}`);
   }
+
+  // ---- 8. 按天周期与跳天登记 ----
+  // 钉的是 v2.35.0 新加的那条链路上的三件事，缺一件都会在人身上炸:
+  //  1) 一条行带 repeat_type=1 必须**每天各占同一时段**(而不是像「无」那样摊成整日) —— 展开判据
+  //     在 roomBookingLogic.js 的 isDailyRow，只有本侧负号行认它;
+  //  2) 撞上占用的「按天」区间要先能预检出一张逐日清单，且**默认整单拒绝**: 静默挑日子是替人做主;
+  //  3) 人点头跳天之后，空闲日按连续段归并、**一段一条行**，且一次事务写多段 —— 中途挂掉不能留下
+  //     只订上前半段的半条预约。取号仍在那把事务里(见上一组)，多段就是一次事务里连取多发。
+  if (!DB_READY || !rooms.length) {
+    skip("按天登记与跳天预检", DB_READY ? "可用房间不足一间" : "未配置门户库");
+  } else {
+    const room = rooms[0];
+    const D = ["2027-02-08", "2027-02-09", "2027-02-10", "2027-02-11"]; // 周一~周四，远在同步窗口之外
+    const daily = (beginDate, endDate, tag) => ({
+      roomId: room.id, topic: `按天回归${tag}`, cycle: "daily",
+      beginDate, endDate, beginTime: "09:00", endTime: "10:00",
+      joiners: ["SL104475"], remark: "自检写入，随即取消",
+    });
+    // 先占掉第二天，给后面的预检制造一个"四天里有一天订不上"的局面
+    const seed = await sendReq("POST", "/api/platform/room-bookings/add", c, {
+      ...daily(D[1], D[1], "占位"), cycle: "none", topic: "按天回归占位",
+    });
+    ok("预置: 单独订上区间内第二天 09:00–10:00", seed.status === 200, `status=${seed.status} ${JSON.stringify(seed.body).slice(0, 80)}`);
+
+    const pre = await sendReq("POST", "/api/platform/room-bookings/conflicts", c, daily(D[0], D[3], "预检"));
+    ok("预检逐日给清单: 四天里三天空着、一天被占",
+      pre.status === 200 && pre.body?.totalDays === 4 && pre.body?.freeDays === 3 && pre.body?.occupiedDays === 1,
+      `status=${pre.status} ${JSON.stringify({ t: pre.body?.totalDays, f: pre.body?.freeDays, o: pre.body?.occupiedDays })}`);
+    ok("空闲日归并成两段(第一天单独、后两天连续)",
+      JSON.stringify(pre.body?.freeSegments) === JSON.stringify([
+        { beginDate: D[0], endDate: D[0] }, { beginDate: D[2], endDate: D[3] }]),
+      JSON.stringify(pre.body?.freeSegments));
+    ok("被占那天点名到登记人与时刻(页面上那一列全靠它)",
+      (pre.body?.days ?? []).filter((d) => !d.free).length === 1
+        && (pre.body?.days ?? []).flatMap((d) => d.hits).every((h) => h.booker && h.beginTime === "09:00"),
+      JSON.stringify((pre.body?.days ?? []).filter((d) => !d.free)));
+
+    const blind = await sendReq("POST", "/api/platform/room-bookings/add", c, daily(D[0], D[3], "整单"));
+    ok("不跳天时整单拒绝并点名冲突(静默挑日子是替人做主)",
+      blind.status === 409 && /占用/.test(String(blind.body?.error)),
+      `status=${blind.status} error=${blind.body?.error}`);
+
+    const jumped = await sendReq("POST", "/api/platform/room-bookings/add", c, { ...daily(D[0], D[3], "跳天"), skipOccupied: true });
+    const jids = jumped.body?.bookingIds ?? [];
+    ok("跳天登记: 落成两段、登记 3 天、跳过 1 天",
+      jumped.status === 200 && jids.length === 2 && jumped.body?.registeredDays === 3 && jumped.body?.skippedDays === 1,
+      `status=${jumped.status} ${JSON.stringify({ ids: jids, r: jumped.body?.registeredDays, s: jumped.body?.skippedDays })}`);
+
+    const occ = await get(`/api/platform/room-bookings/occupancy?from=${D[0]}&to=${D[3]}`, c);
+    const mine = (occ.body ?? []).filter((o) => String(o.title).startsWith("按天回归跳天"));
+    ok("按天的行每天各铺一条同段占用(不是把整日占下)",
+      mine.length === 3 && mine.every((o) => o.startMin === 540 && o.endMin === 600),
+      JSON.stringify(mine.map((o) => `${o.date}|${o.startMin}-${o.endMin}`)));
+    ok("日条目带上周期原文(页面据此说明取消退的是整段)",
+      mine.every((o) => o.cycle === "按天"), JSON.stringify(mine.map((o) => o.cycle)));
+
+    const ca = await sendReq("POST", "/api/platform/room-bookings/cancel", c, { bookingId: jids[0] });
+    const occ2 = await get(`/api/platform/room-bookings/occupancy?from=${D[0]}&to=${D[3]}`, c);
+    const left = (occ2.body ?? []).filter((o) => String(o.title).startsWith("按天回归跳天"));
+    ok("取消第一段只退第一段(其余日子仍在册)",
+      ca.status === 200 && left.length === 2 && left.every((o) => o.date >= D[2]),
+      `cancel=${ca.status} 剩=${JSON.stringify(left.map((o) => o.date))}`);
+
+    for (const id of [jids[1], seed.body?.bookingId]) {
+      await sendReq("POST", "/api/platform/room-bookings/cancel", c, { bookingId: id });
+    }
+    const occ3 = await get(`/api/platform/room-bookings/occupancy?from=${D[0]}&to=${D[3]}`, c);
+    ok("收尾: 自检写入的按天预约全部取消",
+      !(occ3.body ?? []).some((o) => String(o.title).startsWith("按天回归")),
+      JSON.stringify((occ3.body ?? []).filter((o) => String(o.title).startsWith("按天回归")).map((o) => o.title)));
+  }
 }
 stopTk();
 

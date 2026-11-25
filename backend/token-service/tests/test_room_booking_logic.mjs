@@ -15,6 +15,7 @@ import {
   normalizeBookingForm,
   bookingRowForExpansion,
   findOccupancyConflicts,
+  planFreeDays,
   RoomBookingParamError,
   MAX_RANGE_DAYS,
   SCENE_CALENDAR,
@@ -274,7 +275,9 @@ ok("末日结束时刻正好等于当前时间仍放行", (() => {
 })());
 ok("跨天预约看的是末日而不是首日", (() => {
   try {
-    normalizeBookingForm(form({ beginDate: "2026-11-24", endDate: "2026-11-26", endTime: "10:00" }), ctx);
+    // 必须显式给「按天」: 「无」周期下截止日期不参与(见下面的 cycle 用例)，
+    // 不带 cycle 的这份表单会被收口成 11-24 单日，那条判据根本走不到
+    normalizeBookingForm(form({ cycle: "daily", beginDate: "2026-11-24", endDate: "2026-11-26", endTime: "10:00" }), ctx);
     return true;
   } catch { return false; }
 })());
@@ -291,8 +294,10 @@ reject({ roomId: 0 }, ["房间编号 0 被拒(负数是本侧登记行的标记�
 reject({ roomId: 1.5 }, ["房间编号非整数被拒", "请选择"]);
 reject({ beginDate: "2026-12-1" }, ["非补零日期被拒(与读侧同一档定宽判据)", "格式必须为 yyyy-MM-dd"]);
 reject({ beginDate: "2026-12-32" }, ["月内不存在的日子被拒(定宽之外还校验真实日数，不给夹到月末)", "格式必须为 yyyy-MM-dd"]);
-reject({ beginDate: "2026-12-10", endDate: "2026-12-09" }, ["截止早于起始被拒", "截止日期不能早于起始日期"]);
-reject({ beginDate: "2026-12-01", endDate: "2027-06-01" }, ["跨度超限被拒", "不得超过 92 天"]);
+// 这两条判据只在「按天」下才够得到: 「无」周期会把截止日期收口成起始日期，
+// 于是"截止早于起始"与"跨度超限"在单日预约里根本不成立。给它们带上 cycle 才是钉住本来的判据。
+reject({ cycle: "daily", beginDate: "2026-12-10", endDate: "2026-12-09" }, ["截止早于起始被拒", "截止日期不能早于起始日期"]);
+reject({ cycle: "daily", beginDate: "2026-12-01", endDate: "2027-06-01" }, ["跨度超限被拒", "不得超过 92 天"]);
 reject({ beginTime: "9:00" }, ["单位数时刻被拒(库里是 char(5) 定宽)", "格式必须为 HH:mm"]);
 reject({ endTime: "24:00" }, ["24:00 被拒(读侧解析限定小时 0..23，落库会让这条预约在日历上消失)", "00:00 到 23:59"]);
 reject({ endTime: "00:00" }, ["跨零点被拒并给出可执行的下一步", "23:59 为止"]);
@@ -316,14 +321,39 @@ ok("备注按上限截断前先拒(超长给的是中文原因而不是 SQL 报�
 console.log("\n[9b] 登记会议: 要占的日段与既有占用同源于读侧展开");
 {
   const range3 = normalizeRange("2026-12-01", "2026-12-03");
-  const f = normalizeBookingForm(form({ beginDate: "2026-12-01", endDate: "2026-12-03" }), ctx);
-  const own = buildOccurrences(SCENE_CALENDAR, [bookingRowForExpansion(f)], range3, null, {});
-  // 这条用例钉的是"跨天 = 连续占用"这一条语义: 首日占到 24:00、中间整日、末日占到结束时刻。
-  // 它不是"每天 09:00–10:00"—— 镜像表的单行本来就表达不了后者(泛微那侧的按天循环是 repeattype，
-  // 而同步进来的行全部 repeattype=0 已摊平)。表单必须照这个口径写文案，否则登记三天会占下三天整日。
-  eq("跨三天的连续占用摊成三条日段(首日 09:00 起、中间整日、末日 10:00 止)",
-    own.map((o) => `${o.date}|${o.startMin}-${o.endMin}`),
+  // 一条行按"无"周期铺 = 连续占用摊平(首日到 24:00、中间整日、末日到结束时刻)；按"按天"铺 =
+  // 每天各占同一时段。这两种形态现在是同一张表里的两档，判据只差在 repeat_type 上。
+  // 这里不能再用 normalizeBookingForm 造跨天的"无"行(它会把截止日期收口成起始日期)，
+  // 故直接按 Mapper 出来的行形态造，顺带把"仅负号行才认按天"那条闸门也钉住。
+  const rowLike = (over) => ({
+    oaBookingId: -1, oaRoomId: 1501, roomName: "", areaName: "", topic: "产品评审会",
+    beginDate: "2026-12-01", endDate: "2026-12-03", beginTime: "09:00", endTime: "10:00",
+    bookerName: "戴佳佳", memberCount: 1, repeatType: 0, ...over,
+  });
+  const flat = buildOccurrences(SCENE_CALENDAR, [rowLike()], range3, null, {});
+  // 「无 + 跨天」的行在界面上已造不出来，但库里与镜像侧都有这种形态，读侧那条摊平判据不能松:
+  // 它是泛微搬来的单行多天预约在日历上的唯一正确画法。
+  eq("无周期的跨天行仍按连续占用摊成三条日段(首日 09:00 起、中间整日、末日 10:00 止)",
+    flat.map((o) => `${o.date}|${o.startMin}-${o.endMin}`),
     ["2026-12-01|540-1440", "2026-12-02|0-1440", "2026-12-03|0-600"]);
+  eq("本侧负号行 + repeat_type=1 即按天: 三天各占 09:00–10:00",
+    buildOccurrences(SCENE_CALENDAR, [rowLike({ repeatType: 1 })], range3, null, {})
+      .map((o) => `${o.date}|${o.startMin}-${o.endMin}`),
+    ["2026-12-01|540-600", "2026-12-02|540-600", "2026-12-03|540-600"]);
+  // 泛微镜像行的 repeat_type 不归本平台解释(源侧那是另一套重复语义)。哪天同步搬来一个非 0 的行，
+  // 这条闸门保证它仍按连续占用画 —— 放宽它的后果是日历上凭空多出几十格没人订过的占用。
+  eq("镜像行(正号)带着 repeat_type=1 仍按连续占用摊平",
+    buildOccurrences(SCENE_CALENDAR, [rowLike({ oaBookingId: 8891, repeatType: 1 })], range3, null, {})
+      .map((o) => `${o.date}|${o.startMin}-${o.endMin}`),
+    ["2026-12-01|540-1440", "2026-12-02|0-1440", "2026-12-03|0-600"]);
+  const own = buildOccurrences(SCENE_CALENDAR,
+    [bookingRowForExpansion(normalizeBookingForm(form({ cycle: "daily", beginDate: "2026-12-01", endDate: "2026-12-03" }), ctx))],
+    range3, null, {});
+  eq("表单走「按天」时待登记行也铺成三条同段日段(与落库后的画法同源)",
+    own.map((o) => `${o.date}|${o.startMin}-${o.endMin}`),
+    ["2026-12-01|540-600", "2026-12-02|540-600", "2026-12-03|540-600"]);
+  ok("日条目上的周期原文跟着行走(页面据此区分整段取消与逐日取消)",
+    flat[0].cycle === "无" && own[0].cycle === "按天");
   ok("房间编号保持数字字符串形态(与清单侧成组靠它)", own.every((o) => o.deviceId === "1501"));
 
   // 单日会议才谈得上"首尾相接"，先把跨天那条放回去: 09:00–10:00 一天
@@ -352,6 +382,44 @@ console.log("\n[9b] 登记会议: 要占的日段与既有占用同源于读侧�
     normalizeBookingForm(form({ beginTime: "00:00", endTime: "23:59" }), ctx))], range3, null, {});
   ok("占到当日最后一分钟仍可表达(00:00 起、23:59 止)",
     wholeDay[0].startMin === 0 && wholeDay[0].endMin === 1439);
+}
+
+console.log("\n[9c] 登记会议: 周期归一与跳天登记的空闲段归并");
+{
+  const f = (over) => normalizeBookingForm(form(over), ctx);
+  ok("缺省周期是「无」(加这一栏之前的请求体不带 cycle，行为必须不变)", f().cycle === "none");
+  ok("「无」→ repeat_type 0", f().repeatType === 0);
+  ok("「按天」→ repeat_type 1", f({ cycle: "daily", endDate: "2026-12-05" }).repeatType === 1);
+  ok("「无」把截止日期收口成起始日期(页面上那一栏是灰的，服务端也收一次)",
+    f({ beginDate: "2026-12-01", endDate: "2026-12-09" }).endDate === "2026-12-01");
+  ok("「按天」保留截止日期", f({ cycle: "daily", endDate: "2026-12-09" }).endDate === "2026-12-09");
+  let cycMsg = "(未抛错)";
+  try { f({ cycle: "weekly" }); } catch (e) { cycMsg = e.message; }
+  ok("周期认错值不回落成「无」(拼错的人想订的是每天，收成单日等于替他改了主意)",
+    cycMsg !== "(未抛错)" && cycMsg.includes("预约周期"), `「${cycMsg}」`);
+
+  // 空闲日要归并成连续段: 一条行本就代表一段连续日期，订得上的 5 天落一条行而不是五条，
+  // 取消才是一键取消整段。判据与 findOccupancyConflicts 同源，这里只钉归并与逐日打标。
+  const days5 = ["2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]
+    .map((date) => ({ date, startMin: 540, endMin: 600 }));
+  const allFree = planFreeDays(days5, []);
+  eq("全空闲归并成一段", allFree.freeSegments, [{ beginDate: "2026-12-07", endDate: "2026-12-11" }]);
+  ok("全空闲时 occupiedDays 为 0", allFree.occupiedDays === 0 && allFree.freeDays === 5);
+  const partly = planFreeDays(days5, [
+    { date: "2026-12-08", startMin: 570, endMin: 660, title: "周例会", booker: "李四" },
+    { date: "2026-12-11", startMin: 480, endMin: 510, title: "早会", booker: "王五" },
+  ]);
+  eq("中间被占一天即拆成两段，末日那场在本场开始前就结束的算订得上",
+    partly.freeSegments,
+    [{ beginDate: "2026-12-07", endDate: "2026-12-07" }, { beginDate: "2026-12-09", endDate: "2026-12-11" }]);
+  ok("空闲/占用天数分别计数(页面那两句「共 N 天，其中 K 天订不上」用的就是这两个数)",
+    partly.freeDays === 4 && partly.occupiedDays === 1);
+  eq("逐日清单给到每一天且写明被谁占(预检弹窗逐日显示就靠它)",
+    partly.days.map((d) => `${d.date}:${d.free ? "空" : d.hits[0].booker}`),
+    ["2026-12-07:空", "2026-12-08:李四", "2026-12-09:空", "2026-12-10:空", "2026-12-11:空"]);
+  const none = planFreeDays(days5, days5.map((d) => ({ ...d, title: "全天", booker: "赵六" })));
+  ok("一天都不空时不产出任何段(登记侧据此拒单，而不是写一条空区间)",
+    none.freeSegments.length === 0 && none.occupiedDays === 5);
 }
 
 console.log(`\n结果: ${pass} passed, ${fail} failed`);

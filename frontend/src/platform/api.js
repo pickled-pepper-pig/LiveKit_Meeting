@@ -561,20 +561,42 @@ export function listMyRoomBookings(query = {}) {
  *
  * roomId 传房间清单里的 `id`(那是**字符串**形态的编号，如 "1501")：服务端自己 Number() 它，
  * 前端不必先转 —— 转一次就多一处"空串变 0"的形态，而 0 会被服务端当成"没选房间"拒掉。
- * endDate 与 beginDate 相同时可以省略(服务端按同一天补)，跨天要说的是"连续占用到某天"；
- * 两个时刻都是 HH:mm 且必须在当日之内 —— 本平台不支持跨零点，服务端拒 "24:00" 也拒 end<begin。
+ * cycle 是周期，`'none'`(无，缺省) 或 `'daily'`(按天)。**只有 'daily' 时 endDate 才参与**：
+ * 无周期下服务端把截止日期收口成起始日期(页面上那一栏此时是灰的)，'daily' 则是"区间内每一天
+ * 各占 beginTime~endTime 那一段"。两个时刻都是 HH:mm 且必须在当日之内 —— 本平台不支持跨零点，
+ * 服务端拒 "24:00" 也拒 end<begin。
  * joiners 是**工号**数组(可为空)，服务端逐个反查门户目录换成泛微人员编号，查不到人就整单拒绝而不是
  * 把那个人悄悄抹掉；上限 50 与选人器一致。
+ * skipOccupied 只在人已经看过预检弹窗、点过「只登记订得上的那几天」之后传 true：服务端会把订不上的
+ * 日子摘出去、剩下的空闲日按连续日期归并成段逐段落库(一次登记于是变成多条预约，可逐条取消)。
+ * 不传或 false 时任一冲突即整单拒绝 —— 静默挑日子是替人做主。
  *
  * 失败信封是 `{ error: "一句可直接展示的中文原因" }`：400 是表单与业务判定，409 是该时段已被占用、
  * 两人同时登记、或取消的时机已过(那句 409 已经点名撞上的是哪一场会、哪个时段、谁登记的，原样展示，
  * 不要去 parse 它另造说法)；502/503 是门户库与同步链路的问题，改表单解决不了。
- * @param {{roomId:string|number, topic:string, beginDate:string, endDate?:string,
- *          beginTime:string, endTime:string, joiners:string[], remark:string}} form
- * @returns {Promise<{bookingId:number}>} bookingId 是本侧分配的**负数**预约编号
+ * @param {{roomId:string|number, topic:string, cycle?:'none'|'daily', beginDate:string, endDate?:string,
+ *          beginTime:string, endTime:string, joiners:string[], remark:string, skipOccupied?:boolean}} form
+ * @returns {Promise<{bookingId:number, bookingIds:number[], registeredDays:number, skippedDays:number}>}
+ *          bookingId 是本次登记用到的**第一个**负数预约编号(跳天登记时还有 bookingIds 全量)
  */
 export function addRoomBooking(form) {
   return req(`${BASE}/room-bookings/add`, { method: "POST", body: form });
+}
+
+/**
+ * 登记前的占用预检(只读，不落库)。
+ *
+ * 入参与 addRoomBooking 同形(服务端走的是同一个 resolveBookingPlan，两处的判据必须一字不差)，
+ * 区别只在响应：200 且带逐日清单，不做"撞上即 409"。
+ * @param {object} form 同 addRoomBooking，skipOccupied 无意义、不用传
+ * @returns {Promise<{cycle:string, beginDate:string, endDate:string, beginTime:string, endTime:string,
+ *   totalDays:number, freeDays:number, occupiedDays:number, allFree:boolean,
+ *   freeSegments:Array<{beginDate:string,endDate:string}>,
+ *   days:Array<{date:string, free:boolean,
+ *                hits:Array<{title:string, booker:string, beginTime:string, endTime:string}>}>}>}
+ */
+export function checkRoomBookingConflicts(form) {
+  return req(`${BASE}/room-bookings/conflicts`, { method: "POST", body: form });
 }
 
 /**
