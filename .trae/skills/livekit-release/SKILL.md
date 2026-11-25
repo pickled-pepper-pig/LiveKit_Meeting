@@ -182,6 +182,7 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 
 | v2.34.1 | PATCH | 修 v2.34.0 那条**静默的取号缺陷**：「取号 → 插预约 → 插名单」收进同一事务，读 `MIN` 那句带 `UPDLOCK, HOLDLOCK` 且只看负号区（与 `Math.min(0, MIN(全表))` 等价，只把锁范围从整表收到几行）。旧实现假定"并发由唯一索引兜底"，而 `uk_oa_booking_room` 是 (编号, 房间) —— **不同房间不违例**，实测两发并发落在同一个 `-3` 上（A=200/房24004、B=409/房24005 两行同时入库），随后一次取消把两间房的会一起带走；名单表那条 `uk_oa_booking_person(oa_booking_id, person_id)` 更把 B 伪装成「两人同时登记，请刷新后重试」，而它的会议行其实已经提交，人照提示再登一次就是重复订房。顺带把「时段不得已经过去」补到服务端（原先六道形态判据里唯独它落在浏览器，实测服务端直接收下三天前的预约 `200/-5`，而那行在「我的会议」里看得见却没有取消入口）——时钟取门户库 `GETDATE()` 而非进程钟，容器默认 UTC、这些日期是东八区墙钟，用进程钟会把"过去"判到八小时之后反而拦掉正当登记 | ✓（两条都是 `fix`、无新能力 → PATCH。真库回归新增第 7 组钉住本缺陷（并发两发编号不重号 + 取消其一不带走另一场），逻辑单测新增 5 条过去时段判据、`nowText` 由调用方注入使单测不随当天时间漂移。本地容器 + 现网各跑一次：过去 400、未来 200/`-14`(本地)、`-15`(现网)、取消 200。**双镜像链**同 v2.34.0，回滚位 `:rollback-20261125c`（token `61de54904c57` / frontend `c4a6fe16ff31`，即 v2.34.0 那两份）。现网实证：18180 与 9444 同 bundle `index-BOsjMR2T.js`、含裸串 `2.34.1`、容器指纹 `SQL_ALLOC_LOCAL_BOOKING_ID`×3 / `portalNowText`×1 / `nextLocalBookingId`×0、gateway `Up 43 hours` 与 egress-ctl `Up 2 weeks` 未动。⚠ `ssh` 上去记得 `cd /home/livekit-meeting/infra/app` 用绝对路径——本次第一次 recreate 因登录目录是 `/root` 而 `cd infra/app` 失败，容器实际没换，靠 `docker ps` 的 `Up 19 minutes` 才看出来） |
 | v2.34.2 | PATCH | 「登记会议 / 修改出席名单 / 发授权」三处共用的组织架构选人块（`core/ui/OrgPicker.jsx`）在平台侧被压瘪：定高线原先套在**整块**上（`.plf .inv-picker { height: 360px }`），而块里那行已选 chips 是 `flex: none` 的内容项，于是选 2 人时两列列表还有 324px、选到 30 人时 chips 铺开 190px、列表被挤成 162px —— 部门树只剩两行、人员列表只剩一行，**人越多越难继续加人**（登记会议可留空也可选满 50 人，所以它最先暴露）。改法是把定高线只套在 `.inv-cols` 上（`flex: none; height: 320px`，320 = 原 360 总高减去 chips 那行与间距，观感不变），chips 另限 `max-height: 150px` 后自带内部滚动，两块各自独立伸缩；`.modal-body`（加载中 / 目录出错那一态）补同一条 `min-height` 免得首帧跳高 | ✓（`fix`，改的是既有控件的排版、无新能力 → PATCH。⚠ 中途曾把 `height` 改成 `min-height` 试了一版，实测两列被两千人目录铺成 6038px、弹窗 6653px —— **定高线只能收紧不能放宽**，`min-height` 只封下限、封不住上界，那版没提交。实证口径同前：本地 `npm run build` + `docker cp` 进容器后取 DOM `getBoundingClientRect`，左框 258 / 右框 225 / chips 150 封顶，全选 50 人两框不变；`.inv-picker` 走的是 `platform.css` 那一棵别名子树，三处调用点一次全修。本版纯前端，走 v2.24.0 那条热更新路子（rsync dist → `docker exec -u root` 删旧 → `docker cp` → `chown/chmod` → `docker commit` 固化，零重建），回滚位 `:rollback-20261125d`（`1d4e5eb23232`，即 v2.34.1 那一份）。现网实证：18180 产物 `index-BsHODrRb.js` / `index-NZ2HGqdT.css`、侧栏徽标 v2.34.2，四条 `.inv-picker` 规则逐字命中，换文件那一下健康检查短暂 `unhealthy` 后自愈，gateway `Up 43 hours` 与 egress-ctl `Up 2 weeks` 未动） |
+| v2.35.0 | MINOR | **「登记会议」支持按天周期与跳天登记，选人器改独立弹窗**：表单加「无 / 按天」分段控件（缺省「无」与加这一栏之前同形），「无」下截止日期置灰并由起始日期同值（前端跟随 + 服务端 `normalizeBookingForm` 收口，两边必须收同一个值）；「按天」= 区间内**每天占同一时段**，周期借 `repeat_type` 存且只在本侧负号行上解释（判据 `isDailyRow`，见下条核对项）；新增只读预检 `POST /api/platform/room-bookings/conflicts`（与写侧共用同一个 `resolveBookingPlan`，两处判据一字不差），跨天区间先弹逐日清单（哪几天空着、被占那天哪一场占到几点、谁登记），人点「只登记 N 个空闲日」才带 `skipOccupied` 重发，订得上的日子按连续日期**归并成段、一段一条行**（一次事务写多段，取号仍在段循环与那把锁下），于是不点即整单 409、点了可各自单独取消；平台三处弹窗（登记会议 / 修改出席名单 / 查问授权）的与会人员一律改成**只读输入框 + 独立选人弹窗** `core/ui/OrgPickerDialog.jsx`（草稿态、点「确定」才回传），不再把两列树内嵌进本已有七八栏的表单里互抢高度 | ✓（`feat`：新增接口 + 新增参数 + 以前做不到的能力（一次登一周），MINOR 无疑，不是 UI 打磨——同批改的选人形态只是顺带把三处收口成一只壳。**双镜像链**：本机 `DOCKER_DEFAULT_PLATFORM=linux/amd64 NODE_BASE=node:22-alpine docker compose build token-service`（`.env` 里 `NODE_BASE=docker.1ms.run/…` 那份是 arm64 缓存，照例覆盖；构建后查 `.Architecture=amd64`）→ `docker save \| ssh docker load` → `cd /home/livekit-meeting/infra/app && docker compose up -d --force-recreate --no-deps token-service`；前端照 v2.24.0 那条 `docker cp` + `docker commit` 热更新（零重建，`unhealthy` 一闪约 30 秒自愈）。回滚位 `:rollback-20261125e`（token `da4264887537` / frontend `db79f06c9b37`，即 v2.34.2 / v2.34.1 那两份）。现网实证：18180 / 9444 / 10010 三口同 bundle `index-B0DehlcD.js`、含裸串 `2.35.0` 与 `room-bookings/conflicts`；容器内 `planFreeDays`×2 / `room-bookings/conflicts`×1 / `repeatType`×3 命中、`.Image` 与本机构建 ID 逐字相同（`a503382f4bea`）；`/conflicts` 不带身份回 **401 而非 404**；容器内直拨 `192.168.65.161:1433` 读到 `meeting_room` 193 行与 `repeat_type int DEFAULT ((0))`；浏览器真登记「按天」2027-03-08~10 → toast「3 天内每天 09:00–10:00」、月历三天各一根色块、详情显「周期 按天」、取消后三天同消（编号 `-31`，已复原）。gateway `Up 46 hours`、egress-ctl `Up 2 weeks`、asr `Up 4 weeks` 未动，三容器零 error。⚠ **本版另夹带一笔工作区遗留改动**（`RoomFormModal` 撤下台账表单页脚的覆盖说明与备注提示语，单独一个 `style` 提交）——它先于本次编码存在于工作区、已被烘进 dist，为避免"产物与提交不符"一并发出，需要时单独 revert）
 
 > ⚠ **本版实证中撞到的两条本机环境坑（都不是产品缺陷，但都会把人带走偏）**：
 > ① **`fetchPortalDirectory` 只取 `PORTAL_APP_KEYS[0]`，不像 `/api/portal-identity` 那样逐号重试**。
@@ -234,13 +235,20 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 > 静默置 `del_flag='2'`（日历上会自己消失，且没有任何报错）。该脚本是人工执行的，不带 cron，
 > 所以发版当场不产生效果，但**服务器上那一份必须是新的**——那台机不是 git 检出，只能显式 rsync
 > 那一个文件过去，落位判据见上面 v2.34.0 下面的更正块。
+> **预约周期借用 `repeat_type` 这一列，判据不许放宽**：库里不加新列，本侧负数编号的行按
+> `0 = 无`（只订起始日那一天）/ `1 = 按天`（区间内每天占同一时段）解释；**泛微镜像的正数行永远按
+> 「连续占用」读**，与本列取什么值无关。这条收窄判据是 `roomBookingLogic.isDailyRow`（同时看
+> `repeat_type` 与 `oa_booking_id` 的正负），去掉它 = 本平台擅自改写别人家数据的解释，泛微哪天
+> 搬来一个 `repeat_type≠0` 的行，日历上那几天的占用就会凭空变形。2026-11-25 现网实测：全库
+> `ISNULL(repeat_type,0)<>0` 的 8 行**全是本侧自测遗留行**（都已 `del_flag='2'`），镜像行仍恒为 0，
+> 所以这条借用目前不与任何真数据争列。
 > 四张镜像表的建表与改列不归本仓：DDL 由 silan-public-page 侧走 Bytebase 工单，那边改列时必须
 > 同时通知本仓改 `roomBookingStore.js`，否则表现是这三页集体 503 并点名「表结构与本服务所依赖的
 > 不一致」（缺表 / 改列都归这一档，SQL 原文在报文的 `detail` 里）。本仓在
 > `backend/token-service/sql/portal-meeting-schema.sql` 存有一份结构副本，用途是门户库整体重建或
 > 新搭联调库时一次性建表、以及改列后比对列形态——它不是变更单，平时不要拿它去动共享库。
 
-> **最新已发布 = v2.34.2（2026-11-25）**，下次从它往后推。
+> **最新已发布 = v2.35.0（2026-11-25）**，下次从它往后推。
 >
 > ⚠ **v2.24.0 是纯前端发版，`.86` 上没有走"rsync dist + up -d"** —— plain-frontend 镜像里
 > `dist` 是 `COPY --from=web-build` 烧进去的，compose **没有给它挂任何 volume**（`docker inspect -f
