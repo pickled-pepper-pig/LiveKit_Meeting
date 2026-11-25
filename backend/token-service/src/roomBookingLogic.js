@@ -47,23 +47,48 @@ const HOURS_OF_DAY = 24;
 const MIN_SEGMENT_MINUTES = 1;
 
 /**
- * 日条目上的周期原文。镜像行恒为「无」; 本侧登记的行按 repeat_type 折算(判据见 isDailyRow)。
- * 页面拿它做两件事: 详情里那一行写「按天 · 每天 09:00–10:00」，以及逐日段与整段取消的措辞差别。
+ * 日条目上的周期原文。镜像行恒为「无」; 本侧登记的行按 repeat_type 折算(判据见 recurrenceOf)。
+ * 页面拿它做两件事: 详情里那一行写「按天 · 每一天都是这一段」，以及逐日段与整段取消的措辞差别。
+ * 「按周」= 只占区间内勾选的那几个星期。7 个全选时不另起一个词、仍叫「按天」—— 那本就是同一件事，
+ * 而且 v2.35.0 以来库里那批 repeat_type=1 的老行与今天全选登记出来的行因此在页面上同形。
  */
 const CYCLE_SINGLE = "无";
 const CYCLE_DAILY_TEXT = "按天";
+const CYCLE_WEEKLY_TEXT = "按周";
 
 /**
- * 「登记会议」表单的周期取值(前端 radio 直接送这两个串)。
- * 镜像表没有 cycle_type 那一列，本侧行的周期落在泛微搬来的 repeat_type 上，含义见 REPEAT_* 两条。
+ * 「登记会议」表单的周期取值(前端分段控件直接送这些串)。
+ * - 'none'   就订起始日期那一天(截止日期收口成同值)
+ * - 'repeat' 区间内只占勾选的那几个星期，星期集合由 weekdays 给
+ * - 'daily'  v2.35.0/v2.36.0 那两版前端送的「按天」，等价于 'repeat' + 全选。留着是因为前端是静态包、
+ *            后端是容器，两者不会在同一瞬间换掉; 新前端不再送它，但服务端必须还认得它。
+ * 镜像表没有 cycle_type 那一列，本侧行的周期落在泛微搬来的 repeat_type 上，含义见下面 REPEAT_* 三条。
  */
 export const CYCLE_NONE = "none";
+export const CYCLE_REPEAT = "repeat";
 export const CYCLE_DAILY = "daily";
+
+/**
+ * 星期下标: 0 = 周一 … 6 = 周日，共 DOW_COUNT 个。
+ * 以周一开头是刻意的 —— 与前端表头 WEEK_HEADS(["一"…"日"]，见 roomBookingShared.jsx)逐位同序，
+ * 两边共用一个下标，不必各留一张换算表、也不必在"周"与数字之间来回翻译一遍。
+ */
+export const DOW_COUNT = 7;
+/** 周一与周五的下标: 「工作日」那枚快捷钮的勾选集合就是这两个数张成的闭区间 */
+export const DOW_FIRST = 0;
+export const DOW_LAST_WORKDAY = 4;
 
 /** repeat_type 在**本侧负号行**上的取值: 0 = 无(单次，跨天即连续占用，与镜像行同一解释) */
 export const REPEAT_NONE = 0;
-/** repeat_type 在**本侧负号行**上的取值: 1 = 按天(区间内每一天各占同一时段) */
+/** repeat_type 在**本侧负号行**上的取值: 1 = 每天(区间内每一天各占同一时段，即 7 个星期全选) */
 export const REPEAT_DAILY = 1;
+/** repeat_type 的"低 7 位是星期掩码"标记位。另占一位而不复用 1，是为了让老行的 1 继续是"每天" */
+export const REPEAT_MARKER = 128;
+/** repeat_type 低 7 位的星期掩码: bit0 = 周一 … bit6 = 周日 */
+export const REPEAT_WEEKDAY_BITS = 127;
+
+/** 全部星期(按 0..6 升序)。冻起来是为了能当默认值到处递: 展开结果会原样下发给页面 */
+const ALL_DOW = Object.freeze(Array.from({ length: DOW_COUNT }, (_, i) => i));
 
 /** 会议名称与备注的落库上限(镜像表 topic 是 nvarchar(1000)、remark 是 nvarchar(500)，名称收得比列更紧、备注与列同宽) */
 const TOPIC_MAX = 200;
@@ -123,6 +148,49 @@ function toEpochDays(y, m, d) {
 function fromEpochDays(n) {
   const dt = new Date((n + EPOCH_UTC_DAYS) * MS_PER_DAY);
   return { y: dt.getUTCFullYear(), m: dt.getUTCMonth() + 1, d: dt.getUTCDate() };
+}
+
+/**
+ * 纪元日序号 -> 星期下标(0 = 周一 … 6 = 周日)。
+ *
+ * 锚点: 1970-01-01(序号 0)是**周四**，即下标 3，故偏移 +3。纯模运算、不碰 Date，与上面那套日期
+ * 工具同一口径 —— 进程时区不参与进来，容器跑 UTC、开发机跑 +08 也得到同一个星期，
+ * 否则"每周一"这种预约会随部署位置整体挪一天(与本文件开头那段不用 Date 的理由是同一条)。
+ * 负数序号取不出来的话公式就没有"1970 年之前的历史预约"这一说，故照旧加一道 % 修正。
+ */
+export function weekdayIndex(days) {
+  return ((days + 3) % DOW_COUNT + DOW_COUNT) % DOW_COUNT;
+}
+
+/** 星期掩码 -> 升序下标清单 */
+function weekdaysOfMask(mask) {
+  const out = [];
+  for (let i = 0; i < DOW_COUNT; i++) if ((mask & (1 << i)) !== 0) out.push(i);
+  return out;
+}
+
+/** 升序下标清单 -> 星期掩码 */
+function maskOfWeekdays(list) {
+  let mask = 0;
+  for (const d of list ?? []) mask |= 1 << d;
+  return mask;
+}
+
+/**
+ * 区间内**最后一个真正被占的日期**，'YYYY-MM-DD'; 区间里一个勾选日都没有时返回 null。
+ *
+ * 两个消费方都要它: 登记校验拿它判"这条预约的最后一场是不是已经过去了"(按周时截止日期可能
+ * 是个没勾选的周日，拿它判会把还能订的会拦掉)，以及判"勾选的星期在这段区间里一天都没有"
+ * (那会落出一条日历上不画、名单里也找不到的隐形行)。
+ * 区间上限 92 天(MAX_RANGE_DAYS)，倒着找到一个就返回，不必正向数完。
+ */
+function lastOccurrenceDate(beginDays, endDays, weekdays) {
+  if (!weekdays?.length) return null;
+  const set = new Set(weekdays);
+  for (let n = endDays; n >= beginDays; n--) {
+    if (set.has(weekdayIndex(n))) return formatDate(fromEpochDays(n));
+  }
+  return null;
 }
 
 /** 补零成 yyyy-MM-dd */
@@ -312,20 +380,31 @@ function daySlot(row, day, startMin, endMin, warn) {
 }
 
 /**
- * 这条行是不是「按天」。
+ * 这条行按什么周期铺开: `{ kind: "none" | "daily" | "weekly", weekdays: number[] }`。
  *
  * 判据必须同时看两样，缺一不可:
  * - repeat_type 是泛微搬来的镜像列(实测在册行恒为 0)。本平台只在**自己登记的负号行**上给它
- *   0=无 / 1=按天 的含义; 镜像行永远按连续占用解释 —— 哪天泛微搬来一个 repeat_type=1 的行，
- *   那是源侧另一套重复语义，本平台照自己的口径铺成"每天同一时段"就是凭空多出几十格占用，
- *   而这种错在日历上看起来完全正常，只有跟泛微对台账时才暴露。
+ *   0=无 / 1=每天 / 128|星期掩码 这三档含义; 镜像行永远按连续占用解释 —— 哪天泛微搬来一个
+ *   repeat_type 非 0 的行，那是源侧另一套重复语义，本平台照自己的口径铺成"每天同一时段"或
+ *   "只占某几个星期"就是凭空多出或凭空少掉几十格占用，而这种错在日历上看起来完全正常，
+ *   只有跟泛微对台账时才暴露。落库值由 normalizeBookingForm 编，读侧这一处是唯一解码口。
  * - oaBookingId 为 null 是 bookingRowForExpansion 造的"待登记虚拟行"，同属本侧，要跟着生效，
- *   否则冲突预检按连续占用铺、登记完日历按天铺，两次展开不同源。
+ *   否则冲突预检按连续占用铺、登记完日历按周期铺，两次展开不同源。
+ * 认不出来的值一律回 none(按连续占用摊平): 与本侧行没编过码时的历史表现一致，
+ * 宁可多占也不能凭空少占 —— 少占会让人以为那天空着，是把房放给别人的错。
  */
-function isDailyRow(row) {
-  if (Number(row?.repeatType) !== REPEAT_DAILY) return false;
+export function recurrenceOf(row) {
+  const none = { kind: "none", weekdays: [] };
+  const rt = Number(row?.repeatType);
+  if (!Number.isInteger(rt) || rt <= REPEAT_NONE) return none;
   const id = row?.oaBookingId;
-  return id === null || id === undefined || Number(id) < 0;
+  if (!(id === null || id === undefined || Number(id) < 0)) return none;
+  if (rt === REPEAT_DAILY) return { kind: "daily", weekdays: [...ALL_DOW] };
+  if ((rt & REPEAT_MARKER) === REPEAT_MARKER) {
+    const weekdays = weekdaysOfMask(rt & REPEAT_WEEKDAY_BITS);
+    if (weekdays.length) return { kind: "weekly", weekdays };
+  }
+  return none;
 }
 
 /** 把 Mapper 聚合出的与会人姓名串拆成清单(逐项去空白、丢空项) */
@@ -370,9 +449,14 @@ function expandRow(row, beginDays, endDays, personId, warn) {
   }
   const windowStart = Math.max(startDate, beginDays);
   const windowEnd = Math.min(endDate, endDays);
-  const daily = isDailyRow(row);
+  const rec = recurrenceOf(row);
+  const sameSlotEveryDay = rec.kind !== "none";
+  const picked = new Set(rec.weekdays);
   for (let day = windowStart; day <= windowEnd && occurrences.length < MAX_OCCURRENCES_PER_ROW; day++) {
-    const seg = daily
+    // 按周重复的行在没勾选的那个星期里根本不出现(跳过而不是铺一段零时长): 这份日条目是日历、
+    // 冲突预检、跳天登记三处共用的唯一口径，这里少跳一天就是替人多占一天
+    if (rec.kind === "weekly" && !picked.has(weekdayIndex(day))) continue;
+    const seg = sameSlotEveryDay
       ? daySlot(row, day, startMin, endMin, warn)
       : dayRange(row, day, startDate, endDate, startMin, endMin, warn);
     if (!seg) continue;
@@ -394,7 +478,11 @@ function expandRow(row, beginDays, endDays, personId, warn) {
       users: [],
       joiners: splitNames(row.memberNames),
       remark: "",
-      cycle: daily ? CYCLE_DAILY_TEXT : CYCLE_SINGLE,
+      cycle: rec.kind === "none" ? CYCLE_SINGLE : rec.kind === "daily" ? CYCLE_DAILY_TEXT : CYCLE_WEEKLY_TEXT,
+      // 勾选的星期只在「按周」时下发(页面靠它把"每周一、三、五"这句话说全)。
+      // 「每天」给空数组而不是给 0..6: 那一档的意思就是全占，页面上不该出现一串七个"周X"；
+      // 用空数组而不是 null 是为了让消费方一律 .map() 就完事，不必每处判一次
+      weekdays: rec.kind === "weekly" ? rec.weekdays : [],
       relation: relationOf(personId, row.createrId),
       memberCount: row.memberCount ?? null,
       requestNo: requestNoOf(row.requestId),
@@ -453,9 +541,11 @@ export function buildOccurrences(scene, rows, range, personId, log = {}) {
  * 身份类字段(登记人编号与姓名)一律由调用方从门户会话取，不接受请求传参 —— 表单里若能带
  * createrId，就等于开出一条"以别人的名义登记会议"的通道，而登记人正是取消动作的唯一凭据。
  *
- * 周期有「无」与「按天」两档，落库都是**一条行**，差别只在读侧怎么把它铺成日条目(判据见 isDailyRow):
- * - 「按天」= 区间内每一天各占 begin_time~end_time 那一段，这是页面上"订下周一到周五每天上午"要的形态;
- *   一次登记仍只发一个请求、只落一行(取消才是一键取消整段)，不按天循环写 N 条。
+ * 周期有「无」与「重复」两档(后者由勾选的星期几决定落在哪几天)，落库都是**一条行**，
+ * 差别只在读侧怎么把它铺成日条目(判据见 recurrenceOf):
+ * - 「重复」= 区间内**勾选了的那些星期**各占 begin_time~end_time 那一段，这是页面上
+ *   "每周一、三、五上午例会"要的形态。7 个全选就是原来的「按天」，落库也仍写 1，新旧行同形。
+ *   一次登记仍只发一个请求、只落一行(取消才是一键取消整段)，不逐个星期循环写 N 条。
  * - 「无」= 单日一次。表单上截止日期随它锁死成同一天，但**读侧**遇到起止日期不等的「无」行仍按
  *   连续占用摊平(首日到 24:00、中间整日、日到结束时刻为止) —— 泛微搬来的行就是这种形态，
  *   镜像行的 repeat_type 恒为 0，本平台不改写它的解释方式。
@@ -464,8 +554,9 @@ export function buildOccurrences(scene, rows, range, personId, log = {}) {
  * @param {Record<string, unknown>} raw 请求体
  * @param {{personId:number, bookerName:string, selfEmployeeId?:string, log?:object}} ctx
  *        本人泛微人员编号、显示名与本人工号(名单里出现本人时按工号剔除 —— 入参是工号，不是编号)
- * @returns {{roomId:number,topic:string,cycle:string,repeatType:number,beginDate:string,endDate:string,
- *            beginTime:string,endTime:string,startMin:number,endMin:number,remark:string,
+ * @returns {{roomId:number,topic:string,cycle:string,weekdays:number[],repeatType:number,
+ *            beginDate:string,endDate:string,beginTime:string,endTime:string,
+ *            startMin:number,endMin:number,remark:string,
  *            bookerName:string,createrId:number,joiners:string[],memberCount:number}}
  * @throws {RoomBookingParamError} 任一项形态不符，message 即递给表单的那句中文原因
  */
@@ -482,12 +573,41 @@ export function normalizeBookingForm(raw, { personId, bookerName, selfEmployeeId
   const roomId = Number(raw?.roomId);
   if (!Number.isSafeInteger(roomId) || roomId === 0) throw new RoomBookingParamError("请选择要预约的会议室");
 
-  // 周期只认两个串，缺省按「无」(与加这一栏之前的请求体同形，老前端不必同时上线)。
+  // 周期认「无 / 重复」两档，外加认旧前端送来的 'daily'(等价于重复 + 全选)，缺省按「无」
+  // (与加这一栏之前的请求体同形，老前端不必同时上线)。
   // 认错值不回落: 一个拼错的 cycle 若被当成「无」，人想订的"每天 9 点"就会变成占下整段。
-  const cycle = String(raw?.cycle ?? CYCLE_NONE).trim();
-  if (cycle !== CYCLE_NONE && cycle !== CYCLE_DAILY) {
-    throw new RoomBookingParamError(`预约周期只能是「${CYCLE_SINGLE}」或「${CYCLE_DAILY_TEXT}」`);
+  const asked = String(raw?.cycle ?? CYCLE_NONE).trim();
+  if (asked !== CYCLE_NONE && asked !== CYCLE_DAILY && asked !== CYCLE_REPEAT) {
+    throw new RoomBookingParamError(`预约周期只能是「${CYCLE_SINGLE}」或「重复」`);
   }
+  const recurring = asked === CYCLE_DAILY || asked === CYCLE_REPEAT;
+  // 归一后的 cycle 只留两档。'daily' 不再往回写进 cycle 字段是刻意的: 下发给页面的 form.cycle
+  // 由此恒等于新前端送的那个值，读侧的「按天 / 按周」措辞则一律看展开出来的日条目，不看这里。
+  const cycle = recurring ? CYCLE_REPEAT : CYCLE_NONE;
+
+  // 勾选的星期: 下标 0=周一 … 6=周日(与前端表头同序，见 DOW_COUNT)。
+  // 只有「重复」档参与; 'daily' 旧前端没有这一栏，按全选处理 —— 那正是它当时的唯一行为。
+  let weekdays = [];
+  if (asked === CYCLE_DAILY) weekdays = [...ALL_DOW];
+  if (asked === CYCLE_REPEAT) {
+    const list = Array.isArray(raw?.weekdays) ? raw.weekdays : [];
+    const seenDow = new Set();
+    for (const v of list) {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < DOW_FIRST || n >= DOW_COUNT) {
+        throw new RoomBookingParamError(`勾选的星期只能是 0(周一) 到 ${DOW_COUNT - 1}(周日) 之间的整数`);
+      }
+      seenDow.add(n);
+    }
+    weekdays = [...seenDow].sort((a, b) => a - b);
+    if (!weekdays.length) throw new RoomBookingParamError("「重复」请至少勾选一个星期几");
+  }
+  const repeatType = !recurring
+    ? REPEAT_NONE
+    : weekdays.length === DOW_COUNT
+      // 全选归一成 1 而不是 128|127: 老行就是这个值，两代前端因此在同一张表里形态一致
+      ? REPEAT_DAILY
+      : REPEAT_MARKER | maskOfWeekdays(weekdays);
 
   const day = (v, label) => {
     const parsed = parseDateStrict(String(v ?? "").trim());
@@ -501,6 +621,15 @@ export function normalizeBookingForm(raw, { personId, bookerName, selfEmployeeId
   if (end.days < begin.days) throw new RoomBookingParamError("截止日期不能早于起始日期");
   const span = spanDays(begin.days, end.days);
   if (span > MAX_RANGE_DAYS) throw new RoomBookingParamError(`一场会议的日期区间跨度不得超过 ${MAX_RANGE_DAYS} 天`);
+
+  // 区间里一个勾选日都没有 → 这条预约一场都不会发生。必须在这里拒: 放行会落一条**永远不可见**的行
+  // (读侧展开出 0 个日条目，日历不画、「我的会议」没有)，人以为订上了，而那一间房其实谁都能订，
+  // 要清掉它只能进库删。页面上那句预览("共 N 天")是给人看的，这一条是替人兜底的。
+  const lastDay = recurring ? lastOccurrenceDate(begin.days, end.days, weekdays) : end.text;
+  if (recurring && lastDay === null) {
+    throw new RoomBookingParamError(
+      `勾选的星期在 ${begin.text} 到 ${end.text} 之间一天都没有，请改日期或补勾星期几`);
+  }
 
   // 时刻必须落在当日之内: 镜像表的 begin_time / end_time 是 char(5) 的 HH:mm，而读侧解析时把小时
   // 限定在 0..23(parseTimeToMinutes)。写成 "24:00" 会让这条预约在日历上整条消失 —— 登记成功却看不见，
@@ -522,19 +651,22 @@ export function normalizeBookingForm(raw, { personId, bookerName, selfEmployeeId
   }
   if (endMin <= startMin) throw new RoomBookingParamError("结束时刻必须晚于开始时刻");
 
-  // 已经结束的时段不落库。判据取**末日的那条结束时刻**(跨天预约在最后一天才结束)，两边都是
+  // 已经结束的时段不落库。判据取**最后一场的那个结束时刻**(跨天预约在最后一场才结束)，两边都是
   // 定宽的 'YYYY-MM-DD HH:mm'，比大小即字典序，不必造 Date 也不必碰时区。
   // 这一条原先只在浏览器里挡: 实测服务端直接收下三天前的预约，而绕进去的行在「我的会议」里
   // 看得见却没有取消入口，要回预约日历手动翻到那一周才够得着 —— 前面的形态判据全在服务端，
   // 唯独这条落在前端，等于闸门可绕，故补到这里。
+  // 取的是 lastDay 而不是截止日期，这一换只会**更严**: 按周重复的区间末尾可能正好落在没勾选的周日
+  // 身上，拿那个日期判会让"最后一场其实在昨天"的一整条预约放行 —— 它落库后在日历上只会以
+  // 清一色的过去时出现，既订不到未来的房，又要人翻回上周才够得着取消。
   // 时钟由调用方注入(门户库 GETDATE()，见 store.portalNowText)，这里刻意不 new Date():
   // 容器默认 UTC、而这些日期是东八区墙钟，用进程钟会把"过去"判到八小时之后，反而拦掉正当的预约。
   const nowStamp = String(nowText ?? "").trim();
   if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(nowStamp)) {
     throw new RoomBookingParamError("没能取到门户库的当前时间，为避免误判时段，请稍后重试");
   }
-  if (`${end.text} ${minutesToClock(endMin)}` < nowStamp) {
-    throw new RoomBookingParamError("这个时段已经过去（末日结束时刻早于当前时间），请改到往后的日期或时刻");
+  if (`${lastDay} ${minutesToClock(endMin)}` < nowStamp) {
+    throw new RoomBookingParamError("这个时段已经过去（最后一场的结束时刻早于当前时间），请改到往后的日期或时刻");
   }
 
   const seen = new Set();
@@ -559,7 +691,8 @@ export function normalizeBookingForm(raw, { personId, bookerName, selfEmployeeId
     roomId,
     topic,
     cycle,
-    repeatType: cycle === CYCLE_DAILY ? REPEAT_DAILY : REPEAT_NONE,
+    weekdays,
+    repeatType,
     beginDate: begin.text,
     endDate: end.text,
     beginTime: minutesToClock(startMin),
@@ -597,7 +730,7 @@ export function bookingRowForExpansion(row) {
     endTime: row.endTime,
     bookerName: row.bookerName,
     memberCount: row.memberCount,
-    // 带上周期，让待登记行与落库后的行铺出一样的日条目(判据见 isDailyRow)
+    // 带上周期(含勾选的星期那一档)，让待登记行与落库后的行铺出一样的日条目(判据见 recurrenceOf)
     repeatType: row.repeatType ?? REPEAT_NONE,
   };
 }
@@ -632,20 +765,19 @@ export function findOccupancyConflicts(own, others) {
   return hits;
 }
 
-/** 'yyyy-MM-dd' -> 纪元天数; 非法串返回 NaN(调用方按"不相邻"处理，归并段落时宁可多拆一段也不并错) */
-function dayOrdinal(text) {
-  const p = parseDateStrict(String(text ?? "").trim());
-  return p ? toEpochDays(p.y, p.m, p.d) : NaN;
-}
-
 /**
- * 逐日判"这一天的这个时段订不订得上"，并把订得上的日子归并成连续日期段。
+ * 逐日判"这一天的这个时段订不订得上"，并把订得上的日子归并成日期段。
  *
  * 口径出自 silan-public-page 的高低温箱预约(BookingServiceImpl#collectSpans 与
  * addBookingSkippingOccupied): 相交判据仍走 findOccupancyConflicts，**不另写第二套**，
  * 于是"预检说订得上的那天"与"登记完日历画出来的那天"必然同源;
- * 归并成段是因为一条行本来就代表一段连续日期 —— 空闲的 5 天落成一条行而不是五行，
- * 取消才是一键取消整段，与"一次登记只发一个请求"的读侧口径对得上。
+ * 归并成段是因为一条行本来就代表一段日期 —— 取消才是一键取消整段，
+ * 与"一次登记只发一个请求"的读侧口径对得上。
+ *
+ * 归并的判据是「上一个**要占的**日子订得上就并进来」，不是「自然日相邻才并」(两者在按天/无两档下
+ * 完全等价，因为那时要占的日子覆盖整个区间、逐日无缺口)。按周重复的那档必须用前者: 勾选的星期
+ * 天然隔三天，按自然日相邻判会把一次登记拆成十几条单日行，"取消整段"随之退化成逐日取消十几回，
+ * 而这正是这一档要避免的形态。段的两端因此可以含不勾选的日子 —— 那些天本来就不占，不构成冲突。
  *
  * @param {Array<{date:string,startMin:number,endMin:number}>} own 本次要占的日段(expandRow 的产物)
  * @param {Array<object>} others 该房间在区间内的既有日段
@@ -670,18 +802,14 @@ export function planFreeDays(own, others) {
     }))
     .sort((x, y) => (x.date < y.date ? -1 : x.date > y.date ? 1 : 0));
 
+  // days 已按日期升序，故"上一个要占的日子"就是数组里的上一条: 它订得上就并段，它被占就断段
   const freeSegments = [];
-  let prevFreeDay = NaN;
+  let prevFree = false;
   for (const d of days) {
-    if (!d.free) {
-      prevFreeDay = NaN;
-      continue;
-    }
-    const ord = dayOrdinal(d.date);
     const last = freeSegments[freeSegments.length - 1];
-    if (last && prevFreeDay === ord - 1) last.endDate = d.date;
-    else freeSegments.push({ beginDate: d.date, endDate: d.date });
-    prevFreeDay = ord;
+    if (d.free && last && prevFree) last.endDate = d.date;
+    else if (d.free) freeSegments.push({ beginDate: d.date, endDate: d.date });
+    prevFree = d.free;
   }
   const freeDays = days.filter((d) => d.free).length;
   return { days, freeSegments, freeDays, occupiedDays: days.length - freeDays };

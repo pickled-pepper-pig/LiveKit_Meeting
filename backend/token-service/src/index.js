@@ -4972,6 +4972,8 @@ async function dbBookingConflicts(actor, raw) {
     status: 200,
     data: {
       cycle: form.cycle,
+      // 勾选的星期原样回给弹窗措辞用(全选时是 7 个，页面据此说"每天"而不是念一串"周X")
+      weekdays: form.weekdays,
       roomId: form.roomId,
       beginDate: form.beginDate,
       endDate: form.endDate,
@@ -5041,13 +5043,15 @@ async function dbBookingAdd(actor, raw) {
     updatedBy: String(actor?.viewer ?? "").trim().slice(0, 64),
     updatedById: String(actor?.employeeId ?? "").trim().slice(0, 64),
   };
-  log.info("会议登记开始: 会议室:{}, 区间:{} ~ {}, 时刻:{} ~ {}, 周期:{}, 段落:{} 段, 登记人:{}, 与会:{} 人",
+  log.info("会议登记开始: 会议室:{}, 区间:{} ~ {}, 时刻:{} ~ {}, 周期:{}, 勾选星期:{}, 段落:{} 段, 登记人:{}, 与会:{} 人",
     form.roomId, form.beginDate, form.endDate, form.beginTime, form.endTime, form.cycle,
-    segments.length, audit.updatedBy, members.length);
-  // 取号在 store 的事务里做(与本条预约、与会名单同提交同回滚)，返回的就是分配到的那些负编号
-  const registeredDays = segments.reduce((n, s) => n + segmentDayCount(s), 0);
+    form.weekdays.join(",") || "-", segments.length, audit.updatedBy, members.length);
+  // 登记到的**天数**按展开出来的日条目数算，不拿段的两端日期相减: 按周重复的一段里本来就有
+  // 不占的日子(周六日)，用自然日数会把"订上 12 天"报成 28 天，而这句话是直接给人看的
+  const registeredDays = segments === plan.freeSegments ? plan.freeDays : plan.days.length;
   let ids;
   try {
+    // 取号在 store 的事务里做(与本条预约、与会名单同提交同回滚)，返回的就是分配到的那些负编号
     ids = await store.insertBooking({
       oaRoomId: form.roomId,
       topic: form.topic,
@@ -5075,14 +5079,6 @@ async function dbBookingAdd(actor, raw) {
       skippedDays: plan.occupiedDays,
     },
   };
-}
-
-/** 一个连续日期段含首尾的天数(段两端都是 'YYYY-MM-DD'，比字典序比不出天数，故换算成时刻) */
-function segmentDayCount(seg) {
-  const a = Date.parse(`${seg.beginDate}T00:00:00Z`);
-  const b = Date.parse(`${seg.endDate}T00:00:00Z`);
-  if (!Number.isFinite(a) || !Number.isFinite(b)) return 1;
-  return Math.round((b - a) / 86400000) + 1;
 }
 
 /**

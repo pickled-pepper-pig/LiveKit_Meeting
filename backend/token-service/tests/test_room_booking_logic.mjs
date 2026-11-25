@@ -16,8 +16,11 @@ import {
   bookingRowForExpansion,
   findOccupancyConflicts,
   planFreeDays,
+  weekdayIndex,
+  recurrenceOf,
   RoomBookingParamError,
   MAX_RANGE_DAYS,
+  REPEAT_MARKER,
   SCENE_CALENDAR,
   SCENE_MINE,
 } from "../src/roomBookingLogic.js";
@@ -73,7 +76,7 @@ console.log("\n[2] 单日预约: 左闭右开的分钟数与全套字段形态")
   eq("整条目", list[0], {
     id: 100, deviceId: "1501", deviceName: "12A301", location: "厦门区", title: "周会",
     date: "2026-11-23", startMin: 540, endMin: 600, booker: "张三", users: [], joiners: [],
-    remark: "", cycle: "无", relation: "", memberCount: 3, requestNo: "",
+    remark: "", cycle: "无", weekdays: [], relation: "", memberCount: 3, requestNo: "",
   });
   ok("deviceId 是数字**字符串**(与房间清单同形，日历按它成组)", list[0].deviceId === "1501");
   ok("relation 空串(日历链路没有「我」，不猜一个身份标签)", list[0].relation === "");
@@ -394,9 +397,12 @@ console.log("\n[9c] 登记会议: 周期归一与跳天登记的空闲段归并"
     f({ beginDate: "2026-12-01", endDate: "2026-12-09" }).endDate === "2026-12-01");
   ok("「按天」保留截止日期", f({ cycle: "daily", endDate: "2026-12-09" }).endDate === "2026-12-09");
   let cycMsg = "(未抛错)";
-  try { f({ cycle: "weekly" }); } catch (e) { cycMsg = e.message; }
+  // 取「monthly」而不是「weekly」: 后者从这一版起是合法周期，拿它当反例等于把新档位判成错值
+  try { f({ cycle: "monthly" }); } catch (e) { cycMsg = e.message; }
   ok("周期认错值不回落成「无」(拼错的人想订的是每天，收成单日等于替他改了主意)",
     cycMsg !== "(未抛错)" && cycMsg.includes("预约周期"), `「${cycMsg}」`);
+  ok("旧前端送的 'daily' 仍认(v2.35.0/v2.36.0 的静态包会与新版后端并存一段时间)，且等价于全选",
+    f({ cycle: "daily", endDate: "2026-12-05" }).repeatType === 1);
 
   // 空闲日要归并成连续段: 一条行本就代表一段连续日期，订得上的 5 天落一条行而不是五条，
   // 取消才是一键取消整段。判据与 findOccupancyConflicts 同源，这里只钉归并与逐日打标。
@@ -420,6 +426,88 @@ console.log("\n[9c] 登记会议: 周期归一与跳天登记的空闲段归并"
   const none = planFreeDays(days5, days5.map((d) => ({ ...d, title: "全天", booker: "赵六" })));
   ok("一天都不空时不产出任何段(登记侧据此拒单，而不是写一条空区间)",
     none.freeSegments.length === 0 && none.occupiedDays === 5);
+}
+
+console.log("\n[9d] 按星期几重复: 下标锚点、编码、展开与各类拒绝");
+{
+  const ed = (s) => Date.parse(`${s}T00:00:00Z`) / 86_400_000;
+  // 锚点只有一个事实: 1970-01-01 是周四。剩下的全是模运算，但偏移写错会整档错位一天，
+  // 而错位的表现在日历上完全正常(周一的会画到周二)，只有跟人核对才发现，故用一整周钉死。
+  eq("weekdayIndex: 2026-11-23 那一周依次是 0..6(0 = 周一，与前端 WEEK_HEADS 同序)",
+    ["2026-11-23", "2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27", "2026-11-28", "2026-11-29"]
+      .map((s) => weekdayIndex(ed(s))),
+    [0, 1, 2, 3, 4, 5, 6]);
+
+  const wf = (over) => normalizeBookingForm(
+    form({ beginDate: "2026-11-30", endDate: "2026-12-26", cycle: "repeat", ...over }), ctx);
+  const refuse = (over, want) => {
+    let msg = "(未抛错)";
+    try { wf(over); } catch (e) { msg = e.message; }
+    ok(want[0], msg !== "(未抛错)" && msg.includes(want[1]), `「${msg}」`);
+  };
+
+  const mwf = wf({ weekdays: [4, 0, 0, 2] });
+  eq("勾选清单去重并升序: [4,0,0,2] → [0,2,4]", mwf.weekdays, [0, 2, 4]);
+  ok("周一三五 → 128|21 = 149(标记位 + 星期掩码)", mwf.repeatType === (REPEAT_MARKER | 21));
+  ok("七个全选归一成 1 而不是 255 —— 与 v2.35.0 以来那批老行同形，一页之内看不出两代前端的差别",
+    wf({ weekdays: [0, 1, 2, 3, 4, 5, 6] }).repeatType === 1);
+  {
+    const single = normalizeBookingForm(form(), ctx);
+    ok("「无」不编码星期: repeat_type 0 且星期清单为空",
+      single.repeatType === 0 && single.weekdays.length === 0);
+  }
+  refuse({ weekdays: [] }, ["一个星期都没勾就被拒(否则会落一条永远不占房的隐形行)", "至少勾选"]);
+  refuse({ weekdays: [7] }, ["下标越界被拒", "0(周一)"]);
+  refuse({ weekdays: [1.5] }, ["非整数下标被拒", "整数"]);
+  refuse({ beginDate: "2026-11-29", endDate: "2026-11-29", weekdays: [0] },
+    ["区间里一个勾选日都没有 → 拒(起始=截止=周日却只勾了周一)", "一天都没有"]);
+  ok("区间末尾那个没勾选的周日不作数: 最后一场(周五 11-27)已过就拒(拿截止日期判会放行一条全是过去的行)",
+    (() => {
+      let msg = "(未抛错)";
+      // 11-26 周四是起始、11-29 周日是截止，只勾周五 → 全场只有 11-27 那一场;
+      // 此刻已是 11-28 中午，那一场的 09:00–10:00 早过了，但"截止日期 + 结束时刻"还没过 —— 判据必须落在最后一场上
+      try {
+        normalizeBookingForm(form({ beginDate: "2026-11-26", endDate: "2026-11-29",
+          cycle: "repeat", weekdays: [4] }), { ...ctx, nowText: "2026-11-28 12:00" });
+      } catch (e) { msg = e.message; }
+      return msg.includes("已经过去");
+    })());
+
+  const like = (over = {}) => ({
+    oaBookingId: -1, oaRoomId: 1501, roomName: "", areaName: "", topic: "周例会",
+    beginDate: "2026-11-30", endDate: "2026-12-07", beginTime: "09:00", endTime: "10:00",
+    bookerName: "戴佳佳", memberCount: 1, repeatType: 0, ...over,
+  });
+  eq("149 那行在 11-30~12-07 里只落周一三五(没勾选的日期一个条目都不产出)",
+    occ([like({ repeatType: 149 })], "2026-11-30", "2026-12-07").map((o) => o.date),
+    ["2026-11-30", "2026-12-02", "2026-12-04", "2026-12-07"]);
+  eq("按周的条目带「按周」+ 勾选的星期; 全选那档仍是「按天」+ 空清单(页面的措辞就分这两档)",
+    (() => {
+      const w = occ([like({ repeatType: 149 })], "2026-11-30", "2026-12-07")[0];
+      const d = occ([like({ repeatType: 1 })], "2026-11-30", "2026-12-07")[0];
+      return [w.cycle, w.weekdays, d.cycle, d.weekdays];
+    })(),
+    ["按周", [0, 2, 4], "按天", []]);
+  eq("镜像行(正编号)带着 149 仍按连续占用摊平 —— 「仅负号行才认周期」那道闸门没有为新档位放宽",
+    occ([like({ oaBookingId: 100, repeatType: 149 })], "2026-11-30", "2026-12-07")
+      .map((o) => `${o.date}|${o.startMin}-${o.endMin}`).slice(0, 2),
+    ["2026-11-30|540-1440", "2026-12-01|0-1440"]);
+  eq("本侧行上认不出的 repeat_type(2..127)一律按「无」处理: 宁可多占也不能凭空少占",
+    recurrenceOf({ oaBookingId: -1, repeatType: 5 }), { kind: "none", weekdays: [] });
+  eq("待登记虚拟行与落库后的行铺出同一批日子(不同源就会出现「日历看着空、提交却说占用」)",
+    buildOccurrences(SCENE_CALENDAR, [bookingRowForExpansion(mwf)],
+      range("2026-11-30", "2026-12-26"), null, {}).map((o) => o.date),
+    occ([like({ repeatType: 149, endDate: "2026-12-26" })], "2026-11-30", "2026-12-26").map((o) => o.date));
+
+  // 归并判据从「自然日相邻」换成「上一个要占的日子订得上」。按周重复的勾选日天然隔三天，
+  // 沿用旧判据会把一次登记拆成一天一条行，「一键取消整段」随之退化成逐日取消十几回。
+  const wk = occ([like({ repeatType: 149 })], "2026-11-30", "2026-12-07")
+    .map((o) => ({ date: o.date, startMin: o.startMin, endMin: o.endMin }));
+  eq("12-02 被占 → 只拆两段，且后段跨过周六日照并成一段(那些天本就不占，不构成冲突)",
+    planFreeDays(wk, [{ date: "2026-12-02", startMin: 540, endMin: 600, title: "别人的会", booker: "李四" }]).freeSegments,
+    [{ beginDate: "2026-11-30", endDate: "2026-11-30" }, { beginDate: "2026-12-04", endDate: "2026-12-07" }]);
+  ok("逐日清单只列勾选的那些天(预检弹窗因此不会摆一堆不占的周末给人看)",
+    planFreeDays(wk, []).days.length === 4);
 }
 
 console.log(`\n结果: ${pass} passed, ${fail} failed`);

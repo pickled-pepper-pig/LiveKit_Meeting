@@ -394,13 +394,14 @@ await startTk("ledger-admin", { ADMIN_IDENTITIES: "zhangsan" });
       && !JSON.stringify(occ2.body ?? "").includes("并发取号回归"), `取消 B=${cb.status}`);
   }
 
-  // ---- 8. 按天周期与跳天登记 ----
-  // 钉的是 v2.35.0 新加的那条链路上的三件事，缺一件都会在人身上炸:
+  // ---- 8. 重复周期(按天 / 按勾选星期)与跳天登记 ----
+  // 钉的是 v2.35.0 那条链路上的三件事，缺一件都会在人身上炸:
   //  1) 一条行带 repeat_type=1 必须**每天各占同一时段**(而不是像「无」那样摊成整日) —— 展开判据
-  //     在 roomBookingLogic.js 的 isDailyRow，只有本侧负号行认它;
-  //  2) 撞上占用的「按天」区间要先能预检出一张逐日清单，且**默认整单拒绝**: 静默挑日子是替人做主;
-  //  3) 人点头跳天之后，空闲日按连续段归并、**一段一条行**，且一次事务写多段 —— 中途挂掉不能留下
+  //     在 roomBookingLogic.js 的 recurrenceOf，只有本侧负号行认它;
+  //  2) 撞上占用的重复区间要先能预检出一张逐日清单，且**默认整单拒绝**: 静默挑日子是替人做主;
+  //  3) 人点头跳天之后，空闲日归并、**一段一条行**，且一次事务写多段 —— 中途挂掉不能留下
   //     只订上前半段的半条预约。取号仍在那把事务里(见上一组)，多段就是一次事务里连取多发。
+  // 末尾另有一条**按勾选星期**的用例(那批的 repeat_type 是 128|掩码)，钉的是"勾选日不相邻也仍是一条行"。
   if (!DB_READY || !rooms.length) {
     skip("按天登记与跳天预检", DB_READY ? "可用房间不足一间" : "未配置门户库");
   } else {
@@ -455,6 +456,38 @@ await startTk("ledger-admin", { ADMIN_IDENTITIES: "zhangsan" });
     ok("取消第一段只退第一段(其余日子仍在册)",
       ca.status === 200 && left.length === 2 && left.every((o) => o.date >= D[2]),
       `cancel=${ca.status} 剩=${JSON.stringify(left.map((o) => o.date))}`);
+
+    // 按勾选星期重复: 只勾周一三五、跨一整周。这条钉的是新编码 `128|掩码` 的两端 ——
+    // 落库仍是**一条行**(勾选日天然不相邻，若按自然日相邻归并就会被拆成三条，取消退化成逐日点)，
+    // 而回读要带得出星期集合(详情页那一行与取消确认的措辞全靠它)。
+    // 取**下一个整周**: 上面那两段跳天登记此刻还在册(第二段是 02-10~02-11)，同周做这条会撞上它，
+    // 于是"409 占用"会被误读成按周的闸口出问题。
+    const W_BEGIN = "2027-02-15"; // 周一
+    const WEEK_END = "2027-02-21"; // 周日
+    const W = ["2027-02-15", "2027-02-17", "2027-02-19"]; // 该周内被勾中的那三天
+    const weekly = { ...daily(W_BEGIN, WEEK_END, "按周"), cycle: "repeat", weekdays: [0, 2, 4] };
+    const wAdd = await sendReq("POST", "/api/platform/room-bookings/add", c, weekly);
+    const wids = wAdd.body?.bookingIds ?? [];
+    ok("按周登记只落一条行、登记 3 天",
+      wAdd.status === 200 && wids.length === 1 && wAdd.body?.registeredDays === 3,
+      `status=${wAdd.status} ${JSON.stringify({ ids: wids, r: wAdd.body?.registeredDays })}`);
+
+    const wocc = await get(`/api/platform/room-bookings/occupancy?from=${W_BEGIN}&to=${WEEK_END}`, c);
+    const wmine = (wocc.body ?? []).filter((o) => String(o.title) === weekly.topic);
+    ok("按周只铺勾中的那三天、各占同一时段(周六日不受影响)",
+      wmine.length === 3 && wmine.map((o) => o.date).join() === W.join()
+        && wmine.every((o) => o.startMin === 540 && o.endMin === 600),
+      JSON.stringify(wmine.map((o) => `${o.date}|${o.startMin}-${o.endMin}`)));
+    ok("按周的日条目带回周期原文与星期集合",
+      wmine.length === 3 && wmine.every((o) => o.cycle === "按周"
+        && JSON.stringify(o.weekdays) === "[0,2,4]"),
+      JSON.stringify(wmine.map((o) => `${o.cycle}|${JSON.stringify(o.weekdays)}`)));
+
+    const wc = await sendReq("POST", "/api/platform/room-bookings/cancel", c, { bookingId: wids[0] });
+    const wocc2 = await get(`/api/platform/room-bookings/occupancy?from=${W_BEGIN}&to=${WEEK_END}`, c);
+    ok("取消按周预约: 三个勾选日一起退(一条行即整段)",
+      wc.status === 200 && !(wocc2.body ?? []).some((o) => String(o.title) === weekly.topic),
+      `cancel=${wc.status}`);
 
     for (const id of [jids[1], seed.body?.bookingId]) {
       await sendReq("POST", "/api/platform/room-bookings/cancel", c, { bookingId: id });
