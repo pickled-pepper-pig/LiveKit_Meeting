@@ -29,6 +29,10 @@ SERVICES=(
   # failed"(表现为门户进来永远是匿名, 且前端静默不报错)。本机 token-service 的
   # PORTAL_EXCHANGE_URL 指 host.docker.internal:18500 由这里代拨。
   "portal-relay|18500|$ROOT/infra/app|env DB_RELAY_TARGET=192.168.65.86:9000 DB_RELAY_PORT=18500 node db-relay.mjs"
+  # 宿主机侧门户库 TCP 中继: 会议室三页直连门户库 SilanPortalTest(192.168.65.161:1433),
+  # 与上面两条撞的是同一个 Docker Desktop 网段问题。token-service 的 PORTAL_DB_HOST 指
+  # host.docker.internal:18435 由这里代拨; 服务器侧容器可直接拨真地址, 不需要这一路。
+  "portal-db-relay|18435|$ROOT/infra/app|env DB_RELAY_TARGET=192.168.65.161:1433 DB_RELAY_PORT=18435 node db-relay.mjs"
 )
 
 # 只取服务名(给"未知服务"的报错与校验用), 从 SERVICES 派生而非另写一份清单。

@@ -187,16 +187,23 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 > 白绕一圈）。一行足够定位：`.view.clientHeight` / 卡片 `class` 有无 `pin` / `--detail-view-h`
 > / 卡片 rect.top·bottom / 输入区 rect.bottom 与卡片 bottom 的差（期望 17px = 16 内边距 + 1 边框）。
 
-> **v2.31.0 的部署状态 = 「代码已上、功能未开」**。三页读的上游（`silan-public-page` 的
-> `Ecology*` 控制器/mapper）当时仍是对侧工作区里**未提交**的代码，`.86` 上那两个 jar（test 9020 /
-> prod 9021）里都翻不出这些类，且两边 Nacos 都缺 `identity.livekit-assert-secret`（`POST
-> /prod-api/identity/exchange` 一律 501「会议平台身份接入未配置」）。于是本次刻意**不往服务器
-> `backend/token-service/.env` 写 `BOOKING_*`**，让三条端点保持 fail-closed 的 503 中文提示 ——
-> 这比"配了一半、密钥对不上"好排查。开闸需要三步同时到位：① 对侧 `Ecology*` 上线；② 两边写
-> **同一把** `BOOKING_ASSERT_SECRET` / `identity.livekit-assert-secret`；③ `MEETING_PUBLIC_URL`
-> 登记进对侧 `identity.allowed-origins`（对侧只认 Origin，不退化取 Referer）。
-> ⚠ 另有前置：台账写链路引用的 `dbo.meeting_room_local` 须由门户侧**先建表**（缺表时读接口整张
-> 清单报「对象名无效」），该 DDL 走门户工单，必须早于对侧后端发布。
+> **会议室三页的发版核对项（直连门户库之后）**：这三页由 token-service 直连内部门户库
+> `SilanPortalTest`，不再经 silan-public-page 的 Java 接口，也不再需要两侧的共享密钥。
+> 服务器侧 `.86:/home/livekit-meeting/backend/token-service/.env` 必须配齐 `PORTAL_DB_HOST` /
+> `PORTAL_DB_USER` / `PORTAL_DB_PASSWORD` 三项（缺任一项 = 五个端点回 503 并点名缺哪个变量，
+> 这三页整体不可用，但**不影响其余任何功能**，也不会让进程起不来）。
+> 容器内填的是中继还是真地址取决于那台机的网段：macOS 开发机的容器打不到 `192.168.65.0/24`，
+> 须 `PORTAL_DB_HOST=host.docker.internal` + `PORTAL_DB_PORT=18435` 并确认
+> `scripts/status.sh` 里 `portal-db-relay` 在跑（它随 `start-all.sh` 起，别用裸前台进程顶——
+> 与 `llm-proxy` 那次掉线事故同一条教训）；服务器侧容器可直接拨 `192.168.65.161:1433`。
+> 改 `backend/token-service/.env`（compose 的 env_file 就是这一份）里的 `PORTAL_DB_*` **必须
+> `docker compose up -d token-service` 重建**该容器才生效（env_file 在容器创建时读入，
+> `docker restart` 不重读）。
+> 四张镜像表的建表与改列不归本仓：DDL 由 silan-public-page 侧走 Bytebase 工单，那边改列时必须
+> 同时通知本仓改 `roomBookingStore.js`，否则表现是这三页集体 503 并点名「表结构与本服务所依赖的
+> 不一致」（缺表 / 改列都归这一档，SQL 原文在报文的 `detail` 里）。本仓在
+> `backend/token-service/sql/portal-meeting-schema.sql` 存有一份结构副本，用途是门户库整体重建或
+> 新搭联调库时一次性建表、以及改列后比对列形态——它不是变更单，平时不要拿它去动共享库。
 
 > **最新已发布 = v2.31.1（2026-11-24）**，下次从它往后推。
 >

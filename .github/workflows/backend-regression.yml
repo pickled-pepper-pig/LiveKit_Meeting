@@ -96,13 +96,14 @@ jobs:
       - name: 兑换门槛 + 来源校验 + 快照认人
         run: node tests/test_portal_identity.mjs
 
-  # 会议室预约代理(/api/platform/room-bookings/*、/api/platform/room-resources)。
+  # 会议室三页直连门户库(/api/platform/room-bookings/*、/api/platform/room-resources)。
   # 单独成 job 的理由与 portal-identity 同源: 这条链路的失败形态全是"页面看着正常但没数据"
-  # (未配置、没从门户进来、两边密钥不一致、上游把参数判歪), 不报错、不红灯，靠人肉验收必然漏。
-  # 两个上游都在本文件内起假服务，其中假的内部门户后端**真的做 HMAC 验签**，
-  # 于是"密钥漂移"这一类只在生产暴露的错配也被钉成一条断言。
-  room-booking-proxy:
-    name: 会议室预约代理回归 (test_room_booking_proxy.mjs)
+  # (未配置、没从门户进来、账号没绑泛微编号、区间被判歪), 不报错、不红灯，靠人肉验收必然漏。
+  # CI 里没有门户库，故该文件按设计**跳过取数断言**并打印 SKIP —— 配置闸门、身份闸门、
+  # 区间参数闸门与台账写的形态判定四组不连库也能判，这些正是改坏后最容易静默溜过的部分;
+  # 连库的形态与同源断言在开发机上跑同一个文件(需 backend/token-service/.env 配好 PORTAL_DB_*)。
+  room-booking-db:
+    name: 会议室直连门户库回归 (test_room_booking_db.mjs)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -115,8 +116,10 @@ jobs:
           node-version: "22"
       - name: 安装依赖
         run: npm ci --no-audit --no-fund
-      - name: fail-closed 门槛 + 换票取数 + 失败分档 + 密钥漂移
-        run: node tests/test_room_booking_proxy.mjs
+      - name: fail-closed 门槛 + 身份闸门 + 区间参数 + 台账写形态判定
+        run: node tests/test_room_booking_db.mjs
+      - name: 拆段与折算的纯函数单测(不连库)
+        run: node tests/test_room_booking_logic.mjs
 
   # 录音的"会议级共享"边界。单独成 job 的理由: 这套规则横跨 egress-ctl / token-service /
   # 前端三层, 任何一层都可以悄悄退回旧口径(多传一个 operator、漏判主持人、恢复客户端

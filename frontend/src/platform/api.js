@@ -468,7 +468,7 @@ export function fmtMinute(min) {
   return `${String(Math.floor(m / 60) % 24).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
 }
 
-// ---------------- 会议室(内部门户后端代理) ----------------
+// ---------------- 会议室(token-service 直连内部门户库) ----------------
 //
 // 这些页面的数据**不在本仓的库里**，且分属两份台账：
 //   · 会议室台账与房间清单(下面 listRoomResources / listMeetingRooms): 读内部门户库里从泛微 e-cology
@@ -476,17 +476,19 @@ export function fmtMinute(min) {
 //     维护动作(下面 createRoomResource / updateRoomResource，仅管理员)写的是**同一座库里的另一张表**
 //     meeting_room_local，不写镜像列、也不写回泛微: 镜像列每轮被同步任务整行覆盖，写进去活不过下一轮。
 //     读侧把两份合并成页面看到的这一行，故保存过的房间以本侧为准(行上带 source / localEdited 可辨)。
-//     台账要连停用项一起看，日历清单只留在用项，故同一条上游按两种信封分别整形。
+//     台账要连停用项一起看，日历清单只留在用项，故同一条语句按两种信封分别整形。
 //   · 预约占用(listRoomOccupancy): 读同一座库里的 e-cology 预约镜像表，一条预约 × 一间房一行。
 //     房间清单与占用条目必须同源: 页面按 `条目.deviceId === 清单.id` 成组，两侧来自两套编号时
 //     得到的是一张全空的表。
 //   · 我的预约(listMyRoomBookings): 读同一张 e-cology 预约镜像与它的参与人镜像
 //     meeting_booking_member，只多一道按人收窄(归户用门户账号上的泛微人员编号，服务端自己取)。
-// 四类都经 token-service 的身份桥代理过去(见 index.js 的 booking 段)，本仓不直连任何一侧的库。
+// 四类都由 token-service 直连那座门户库完成(判据见其 roomBookingStore.js / roomBookingLogic.js)，
+// 浏览器侧不直连任何数据库，也不经任何 Java 后端中转。
 //
-// 字段名逐个对齐后端 JSON 属性名：EcologyRoomVo / MeetingOccurrenceVo / MeetingRoomVo。
-// 其中 deviceName / deviceId 两个键是设备与会议室共用同一份 VO 留下的历史名字，会议室语境下
-// 它们分别是"房间名"和"房间 KeyID" —— 改名属跨仓破坏性契约变更，此处按原名对齐并在注释里说明，
+// 字段名逐个对齐服务端 JSON 属性名：出参键由 roomBookingStore 的语句别名与 index.js /
+// roomBookingLogic.js 的整形函数定形（当初与之对应的三个 Java VO 类随对侧实现一并摘除，键名原样保留）。
+// 其中 deviceName / deviceId 两个键是设备与会议室共用同一份出参形态留下的历史名字，会议室语境下
+// 它们分别是"房间名"和"房间编号" —— 改名属前后端契约变更，此处按原名对齐并在注释里说明，
 // 不在前端偷偷起第三个名字(那会让排查时在两套称呼之间来回猜)。
 
 /**

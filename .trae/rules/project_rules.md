@@ -52,19 +52,29 @@
   没变就是浏览器跑了旧包（缓存/没强刷/服务没重建），不是代码问题。<!-- 本环境已多次
   在此绕圈：服务端确认在发新包、产物里也已是新逻辑，最后都是浏览器旧包。 -->
 
-## 7. 在宿主机直跑 e2e 测试的两个坑（不照做会得到假结论）
+## 7. 在宿主机直跑 e2e 测试与服务的三个坑（不照做会得到假结论）
 
 - **必须带 `DB_HOST=127.0.0.1`。** `backend/*/.env` 里的 `DB_HOST=host.docker.internal`
   是给**容器内**进程用的（SQL 中继监听在宿主机，容器靠该域名拨回来），宿主机进程解析不了它。
   漏掉的表现是测试跑到连库那一步抛异常，而 `finally` 里带 `process.exit` 的脚本会**把异常吞掉**
   ——只剩一行"结果: N passed"就退出，看着像通过。已在本机实发。
-  中继端口 `18434`（真库 `192.168.65.161:1433`）：`scripts/status.sh` 里 `db-relay` 须在跑。
+  中继端口 `18434`（真库 `192.168.65.127:1433`，即 `infra/app/db-relay.mjs` 里 `DB_RELAY_TARGET`
+  的默认值——**不是**门户库 `.161`，门户库在另一台机上，本仓的 e2e 打不到它）：
+  `scripts/status.sh` 里 `db-relay` 须在跑。
   正确姿势：`cd backend/egress-ctl && DB_HOST=127.0.0.1 node tests/test_xxx.mjs`。
 - **测权限的断言要压掉内部令牌。** `tests/lib/internal-auth.mjs` 会给打到 18890 的**每个**请求
   注入真 `x-internal-token`，而 token-service 各把关函数的第一行就是该令牌的旁路
   （`internalBearerOk`）。于是"某人不能做某事"这类断言会**永远显示通过**——它测的是旁路，
   不是闸门。凡要证明真实浏览器视角下的权限判定，都得显式带上一个假的 `x-internal-token`
   把注入压掉（两份 recording 测试里的 `NO_BYPASS` 常量即为此）。
+- **宿主直跑 token-service 必须覆盖 `PORTAL_EXCHANGE_URL` / `PORTAL_DIRECTORY_URL`。** 这两条在
+  `backend/token-service/.env` 里同样是 `host.docker.internal:...` 写法（那是给容器读的），宿主机
+  进程解析不了。漏掉的表现是兑票恒 502「门户不可达: fetch failed」、前端静默停在匿名态，会议室三页
+  于是回 401「会议室预约需要门户身份」——症状长得像权限闸门出问题，实际只是地址不通。宿主直跑要么指
+  `http://127.0.0.1:18500`（`portal-relay` 须在跑），要么直拨 `http://192.168.65.86:9000`。
+  反向亦然：同一份 `.env` 里的 `PORTAL_DB_HOST=192.168.65.161` 只有宿主机能用，回到 docker 模式必须
+  改成 `host.docker.internal` + `PORTAL_DB_PORT=18435` 并跑起 `portal-db-relay`，否则会议室三页 502
+  （本机实发：一次改成宿主值、一次忘了改回来，两边各踩一回）。
 
 ## 8. 本机局域网 IP 漂移（远端入会报 invalid authorization token / 媒体不通先查这里）
 

@@ -106,7 +106,7 @@ export const PLATFORM_PATHS = {
    *
    * 数据不在本仓: 台账（会议室管理）读内部门户库里的泛微 e-cology 会议室镜像表，
    * 会议安排（占用与我的预约）读同库的预约镜像 dbo.meeting_booking 与其参与人表，
-   * 三条链路都经 token-service 的身份桥代理取数(见 api.js 的会议室段与 index.js 的 booking 段)。
+   * 三条链路都由 token-service 直连那座门户库取数(判据见其 roomBookingStore.js，取数口径见 api.js 的会议室段)。
    */
   roomCalendar: "/room-calendar",
   /** 我的会议预约: 按月列出与本人相关的条目，是 roomCalendar 的"我的"子集(收窄口径见 ROOM_MINE_ENABLED) */

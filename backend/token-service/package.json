@@ -8,6 +8,7 @@
   },
   "dependencies": {
     "livekit-server-sdk": "^2.8.1",
+    "mssql": "^11.0.1",
     "undici": "^7.29.1"
   }
 }

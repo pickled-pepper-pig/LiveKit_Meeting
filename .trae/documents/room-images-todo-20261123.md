@@ -4,7 +4,7 @@
 
 - 图片到手：泛微「使用情况」报表接口 `POST http://sloa.silan.com/api/meeting/room/getRoomReportData`（带 OA 登录 Cookie）
   逐间返回 `img: ["/weaver/weaver.file.FileDownload?fileid=<加密串>"]`，该链配同一 Cookie 直接 GET 出图本体。
-  下载到 `livekit_meeting/.tmp/incoming/` 共 30 张（27 间有图；501 三张、1001 两张，余每间一张）。
+  取回 30 张（27 间有图；501 三张、1001 两张，余每间一张）；一次性中转目录不保留，图本体的存放处只有对象存储。
   匿名调这两个接口会被拒（noright.jsp / 「登录信息超时」）——**仅一次性搬运，不做自动刷新链路**。
 - 压缩上传：`sips` 统一压到长边 ≤1600 的 jpeg（79MB → 8.6MB），经 `@aws-sdk/client-s3` 上传到
   **门户头像同一 MinIO**（取值读 `silan-public-page/deploy/nacos/test/common-external.yml` 的 `oss` 段，
@@ -15,8 +15,15 @@
 - 库变更（EXE-07 走工单，测试库 SilanPortalTest）：
   - `sql/system/meeting/ddl_meeting_room_add_image_urls_20261123.sql` + 同名 `drop_` 回滚脚本（成对）。
   - 工单 **1497（加列）/ 1498（列说明）已 DONE 并实测生效**（`sys.columns` 有 image_urls nvarchar(2000)、列说明已登记）。
-  - 工单 **1499 = `dml_meeting_room_backfill_image_urls_20261123.sql` 的回填语句，状态 OPEN，待人工批准**；
-    批准前测试库该列全空（页面表现为"没有照片"，不报错）。
+  - 工单 **1897 = `dml_meeting_room_backfill_image_urls_20261123.sql` 的回填语句，已 DONE 并实测生效**
+    （`meeting_room.image_urls` 非空 27 行，与搬运清单逐间对应）。同题的**工单 1499 仍 OPEN，须作废**：
+    它提交的是 VALUES 行源缺每行括号的形态，实测该形态在 SQL Server 上直接报 `Incorrect syntax near '1'`，
+    批准执行只会失败；落仓脚本已按 `(<oa_room_id>, N'<直链串>')` 逐行补齐括号。
+  - **`dbo.meeting_room_local` 已建成**：建表脚本按「去守卫的等价单语句」拆成 21 条逐单提交（建表 1 条、
+    唯一索引 1 条、表说明 1 条、列说明 18 条），全部 DONE；实测该表 18 列、`pk_meeting_room_local` 与
+    筛选唯一索引 `uk_local_oa_room_id` 俱在、14 个默认约束、19 条说明（1 表 + 18 列）零缺漏。
+  - 读路径实测：直接执行 `EcologyRoomMapper.xml` 的 `selectEcologyRoomList` 合并语句返回 193 行、其中 27 行带
+    照片直链、本侧登记行 0 行；对象存储直链匿名 GET 实测 200 且 `content-type: image/jpeg`。
 - 后端（silan-public-page，签名只增）：`EcologyRoomVo` 加 `imageUrls`、`EcologyRoomMapper.xml` 的 SELECT
   加 `ISNULL(LTRIM(RTRIM(r.image_urls)), '') AS imageUrls`；`mvn -o -q compile` 通过（EXIT=0）。
 - 代理（livekit_meeting token-service）：`shapeBookingRoom` 透出 `imageUrls`（逗号串原样透，不在代理层拆）；
@@ -41,13 +48,13 @@
 
 ## 还没做（下一轮从这里起）
 
-1. 工单 1499 批准后回查 `image_urls` 已回填 27 行（`.tmp/q-check-col.mjs` 可复用），并把桩的兜底逻辑撤掉。
-2. 收尾删除一次性产物：`.tmp/` 下 `incoming/`、`room-imgs/`、`room-imgs-manifest.json`、`room-imgs-urls.json`、
-   `pack-room-imgs.mjs`、`upload-room-imgs.mjs`、`probe-one.mjs`、`gen-dml.mjs`、`submit-ticket.mjs`、
-   `fetch-room-imgs.mjs`、`roomreport.json`、`one.img`、`q-*.mjs`、`check-24018.jpg`、`mint-and-check.mjs`、
-   `mint-redirect.cjs`。
-   （`room-imgs-urls.json` 与 `mint-redirect.cjs` 留到第 1 步做完再删：前者是桩兜底的数据源，
-   后者是本机进这三页的入口。）
+1. 作废 Bytebase 工单 **1499**（缺行括号的同题回填语句，执行必失败），只保留 **1897** 那单。
+2. 本仓侧的部署动作：在服务器 `backend/token-service/.env` 配齐 `PORTAL_DB_HOST` /
+   `PORTAL_DB_USER` / `PORTAL_DB_PASSWORD` 三项并重建 `token-service` 容器 —— 这三页由 token-service
+   直连门户库取数（判据见 `room-booking-direct-db-cutover-20261124.md`），不等 silan-public-page 发版。
+   核对项逐条见 `.trae/skills/livekit-release/SKILL.md` 的「会议室三页的发版核对项」。
+   public-page 侧是否发版由它自己的统一资源台账页决定，与本仓这三页无关。
 3. 「会议室管理」台账的「照片」列做浏览器目测（该列的接口数据与悬停卡同源、已实测透出，缩略图本身
    未逐项取证）。
-4. 生产库（SilanPortalPrd）执行同一对 DDL 与 DML：走工单，口径见脚本头部时序前置项（先加列、再回填、后发后端）。
+4. 生产库（SilanPortalPrd）执行同一套 DDL 与 DML：走工单，口径见脚本头部时序前置项
+   （先加 `image_urls` 列 → 建 `meeting_room_local` → 回填直链 → 发后端）。
