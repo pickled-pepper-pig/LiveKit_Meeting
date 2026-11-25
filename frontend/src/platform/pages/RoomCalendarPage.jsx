@@ -775,7 +775,10 @@ function WeekGrid({ groups, occRes, anchor, busyIds, mineOf, onPick, tip, occCou
  * 让"占多长"直接由 left/width 表达。
  *
  * 网格线画在轨道背景上(repeating-linear-gradient)而不是逐格出 DOM：一百多间房 × 三十格 = 四千多个
- * 只为画线而存在的空白 div，不值得。
+ * **只为画线而存在**的空白 div，不值得。
+ * 但"一格能被 hover、能被点"不是只为画线 —— 那是三件真实行为，所以可订的那天确实逐格出 DOM
+ * （见 .rb-dcells）：线仍由背景画，格子本身透明，只在悬停时染灰。代价是当天最多 28 间 × 48 格
+ * ≈ 1300 个透明 div，且只在日档这一天里存在，切走就没了。
  */
 function DayGrid({ groups, occRes, day, busyIds, mineOf, onPick, tip, occCount, spanLabel, onBook }) {
   if (occRes.loading && !occRes.data) return <TableSkeleton cols={[LABEL_W, 600]} rows={8} />;
@@ -801,6 +804,17 @@ function DayGrid({ groups, occRes, day, busyIds, mineOf, onPick, tip, occCount, 
     );
     for (const r of g.rooms) {
       const rail = layoutRail(byRoom.get(r.id) ?? [], axis);
+      // 这一行里被占用条压住的格子（半小时为粒度）。算这份集合不是为了少画几条线，
+      // 而是为了让"空着"这件事既看得见也点得着：占用条只占轨道上部那几行（lane），
+      // 它底下的格子照样露在外面，不给它标起来就会出现"格子明明在一条会底下、点下去却说空着"。
+      const covered = new Set();
+      if (bookable) {
+        for (const { s, e } of rail.vis) {
+          const a = Math.max(0, Math.floor((s - axis.start) / SLOT_MIN));
+          const b = Math.min(axis.slots - 1, Math.ceil((e - axis.start) / SLOT_MIN) - 1);
+          for (let i = a; i <= b; i++) covered.add(i);
+        }
+      }
       rows.push(
         <div className="rb-drow" key={r.id}>
           <div className="rb-dlabel"><RoomLabel room={r} tip={tip} count={occCount?.get(r.id) ?? 0} span={spanLabel} /></div>
@@ -811,16 +825,28 @@ function DayGrid({ groups, occRes, day, busyIds, mineOf, onPick, tip, occCount, 
               minHeight: rail.height,
               backgroundSize: `${SLOT_PX * 2}px 100%, ${SLOT_PX}px 100%`,
             }}
-            onClick={bookable ? (e) => {
-              // 块与「当前时刻」线各有自己的手势（前者看详情、后者是零宽的参照线），不抢
-              if (e.target.closest(".rb-blk, .rb-now")) return;
-              const { left: x } = e.currentTarget.getBoundingClientRect();
-              // 落点折回**半小时格子的起点**而不是鼠标那一个分钟：人对着网格线点，
-              // 得到一个 09:37 这种数还得再改一遍，等于没预填
-              const slot = Math.floor((e.clientX - x) / SLOT_PX);
-              onBook(r.id, day, Math.min(axis.start + slot * SLOT_MIN, 23 * 60 + 30));
-            } : undefined}
           >
+            {/* 逐格铺出来的空白格子（一格 = 半小时，铺满整条轨道的高度，画在占用条**下面**）：
+                悬停变灰、点击登记。这三件事原本靠轨道级的鼠标坐标换算做，能用但没有边界感 ——
+                人看不出自己点到的是哪一格、也看不出一格到底空不空，hover 是整条轨道一起亮。
+                有了格子之后落点不必换算（第几格就是第几个半小时），已被占的格子直接不参与。 */}
+            {bookable ? (
+              <div className="rb-dcells">
+                {Array.from({ length: axis.slots }, (_, i) => {
+                  const m = axis.start + i * SLOT_MIN;
+                  if (covered.has(i)) return <div key={m} className="rb-dcell occ" style={{ left: i * SLOT_PX, width: SLOT_PX }} />;
+                  return (
+                    <div
+                      key={m}
+                      className="rb-dcell"
+                      style={{ left: i * SLOT_PX, width: SLOT_PX }}
+                      title={`${fmtMinute(m)}–${fmtMinute(m + SLOT_MIN)} 空着，点击登记`}
+                      onClick={() => onBook(r.id, day, m)}
+                    />
+                  );
+                })}
+              </div>
+            ) : null}
             {now !== null && !allPast ? (
               <div className="rb-now" style={{ left: left(Math.min(Math.max(now, axis.start), axis.end)) }} />
             ) : null}
