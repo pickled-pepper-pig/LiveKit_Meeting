@@ -105,11 +105,11 @@ export default function RoomFormModal({ open, room, area, onClose, onSaved }) {
       onCancel={() => !busy && onClose?.()}
       footer={
         <div className="row" style={{ justifyContent: "space-between" }}>
-          <span className="muted" style={{ fontSize: 12 }}>
+          {/* <span className="muted" style={{ fontSize: 12 }}>
             {editing
               ? (dirty ? "保存后这一间以本侧登记值为准" : "改动会覆盖本侧登记值")
               : "本侧登记，泛微侧不产生改动"}
-          </span>
+          </span> */}
           <span className="row" style={{ gap: 8 }}>
             <Button onClick={onClose} disabled={busy}>取消</Button>
             <Button type="primary" disabled={!dirty || busy} onClick={submit}>
@@ -148,7 +148,7 @@ export default function RoomFormModal({ open, room, area, onClose, onSaved }) {
           <TextArea rows={2} value={f.imageUrls} onChange={(e) => set("imageUrls")(e.target.value)} placeholder="https://…" />
         </Field>
 
-        <Field label="备注" hint="为什么覆盖泛微的值，随本侧登记留档">
+        <Field label="备注" hint="">
           <Input size="small" maxLength={500} value={f.remark} onChange={(e) => set("remark")(e.target.value)} />
         </Field>
 
