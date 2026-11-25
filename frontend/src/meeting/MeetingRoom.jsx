@@ -50,17 +50,19 @@ import { rememberLiveMeeting, forgetLiveMeeting } from "../core/liveMeeting.js";
  * 这里要跟着改 —— 与会议应用相邻的 invite() 注释是同一件事的另一面。
  *
  * 格式是门户 2026-11 起的 `/frame/<应用标识>/<入口标识>/<一级菜单名>-<页面名>`
- * (应用标识 meeting、入口号 meeting_summary_v1)。旧格式 `/frame/<入口号>/…` 门户虽然
- * 还兜着(搬家到新路径), 但那条路要多一跳 replace, 别的新接入方也没理由再走它。
+ * (应用标识 meeting、入口号 meeting_summary —— 门户侧 2026-11-24 把这套系统上的
+ *  meeting_summary_v1 / summary 两个号统一收敛成了它, 见门户仓库
+ *  infra/migration/rename-entry-unify-meeting-summary.mjs)。旧格式 `/frame/<入口号>/…`
+ * 门户虽然还兜着(搬家到新路径), 但那条路要多一跳 replace, 别的新接入方也没理由再走它。
  *
  * 中文段必须逐段 percent-encode: 邀请链接多半经微信转出去, 微信识别 URL 一碰到
- * 非 ASCII 字符即截断, 裸中文链接点开只剩 `/frame/meeting/meeting_summary_v1`。
+ * 非 ASCII 字符即截断, 裸中文链接点开只剩 `/frame/meeting/meeting_summary`。
  * 编码后全串 ASCII, 转发无碍; 门户侧拿 route.path 与菜单路径比对前一律先解码
  * (门户 nav.ts 的 normPath), 编码串与裸中文两种写法完全等价, 门户无需任何改动。
  * 逐段编码而不是整段: 路径分隔符 `/` 保持原义, 不发 %2F 出去(部分链路会拒收或改写)。
  */
 const PORTAL_JOIN_FRAME_PATH =
-  "/frame/meeting/meeting_summary_v1/" +
+  "/frame/meeting/meeting_summary/" +
   ["会议-发起", "加入会议"].map(encodeURIComponent).join("/");
 
 function portalInviteBase() {

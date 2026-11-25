@@ -287,8 +287,10 @@ const PORT = Number(process.env.TOKEN_SERVICE_PORT ?? 18890); // 18881 留给 Li
 //   那是容器自己。宿主机上的门户后端要用 http://host.docker.internal:<端口>/...
 const PORTAL_EXCHANGE_URL = (process.env.PORTAL_EXCHANGE_URL ?? "").trim();
 // PORTAL_APP_KEY(S) 取的是门户那一侧的**入口标识**(portal_menu 分组行的 entry_id, 门户按它签票),
-// 不是应用标识 meeting_summary —— 这个号会被门户**换掉**且界面上创建后不可改: 09-29 从
-// meeting-sys 改成 meeting_summary, 10-16 门户把「会议纪要」重建为新应用后又换成 meeting_summary_v1。
+// 不是应用标识 meeting —— 这个号会被门户**换掉**且界面上创建后不可改: 09-29 从
+// meeting-sys 改成 meeting_summary, 10-16 门户把「会议纪要」重建为新应用后又换成 meeting_summary_v1,
+// 11-24 门户把这套系统(10010)上的 meeting_summary_v1 与遗留的 summary 两个号统一收敛回 meeting_summary
+// (改库脚本见门户仓 infra/migration/rename-entry-unify-meeting-summary.mjs)。
 // 两边必须逐字相同, 否则兑换一律被拒、嵌入模式静默退化成匿名态。两种拒法值得分清:
 // 号在门户查无此入口 → portalCode=40103; 号有效但手上这张票是别的入口号签的 → 40102
 // 「appKey 与票据绑定不符」(40102 不烧票, 换对号仍可兑)。
@@ -311,8 +313,9 @@ const PORTAL_APP_KEYS = [
       .filter(Boolean),
   ),
 ];
-// secret **可选**: 门户把本入口登记成免凭证档(现值 meeting_summary_v1 走 portal_menu 自动登记,
-// 不在 env 名单里), 该头门户不校验。早期这里要求三项齐(即必须配一个占位 secret), 表现是
+// secret **可选**: 门户把本入口登记成免凭证档(现值 meeting_summary 既走 portal_menu 自动登记,
+// 也已在门户测试后端 PORTAL_IDENTITY_APPS 里以裸号登记 —— 两层命中任意一层即可), 该头门户不校验。
+// 早期这里要求三项齐(即必须配一个占位 secret), 表现是
 // "照文档配完仍 503 未配置"—— 与门户口径不符, 已于 2026-10-14 放宽成两项。将来门户若给本入口
 // 改回 `appKey:appSecret`, 填上此值即可, 非空才发头(见兑换处), 空则一个头都不带 —— 免凭证档下
 // "不带头"才是准确的表现。
