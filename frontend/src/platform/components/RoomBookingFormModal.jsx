@@ -593,20 +593,9 @@ export default function RoomBookingFormModal({ open, rooms = [], preset, onClose
             value={picked.map((p) => p.name).join("、")}
             onClick={() => setPickerOpen(true)}
           />
-          {/* 选了谁摊在框下面（不只藏在输入框那一行顿号串里）：框宽有限，七个人以上就被截断，
-              人得悬停才知道自己选满了没有。这里一枚一枚摆出来，带 × 就地摘人 ——
-              不必为去掉一个人再开一趟选人弹窗。样式复用选人器那套 .inv-chip（同一形态只有一份 CSS），
-              只把它的左右内边距收掉，好与上面的输入框对齐。 */}
-          {!!picked.length && (
-            <div className="inv-picked in-field">
-              {picked.map((p) => (
-                <span key={p.key} className="inv-chip" title={p.deptName ? `${p.name}（${p.deptName}）` : p.name}>
-                  {p.name}
-                  <button type="button" aria-label={`移除 ${p.name}`} onClick={() => setPicked((x) => x.filter((y) => y.key !== p.key))}>×</button>
-                </span>
-              ))}
-            </div>
-          )}
+          {/* 这一栏外面只留"几个 + 清空"，不摊名单：选的是谁在选人弹窗里逐枚看清（chips 在
+              OrgPickerDialog 内），表单这边八栏本来就满，再挂一排 chip 会把备注与提交按钮顶下去。
+              输入框那行顿号串受框宽限制，七人以上会截断，故另给一句总数兜底。 */}
           {!!picked.length && (
             <span className="muted" style={{ fontSize: 11.5 }}>
               已选 {picked.length} 人

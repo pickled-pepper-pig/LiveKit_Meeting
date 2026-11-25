@@ -255,12 +255,6 @@
   background-repeat: repeat-x, repeat-x;
 }
 .plf .rb-page .rb-drail.past { background-color: #fbfbfc; }
-/* 表单里「选了谁」那一排（复用选人器的 .inv-picked / .inv-chip）。
-   收掉它原本 16px 的左右内边距与最小高度 —— 那两样是给选人面板用的，落在表单项里会让
-   这一排比上面的输入框缩进一截，看着像另一个层级。
-   另给一个 88px 的上限（约三排）：上限是 50 人，全摊开会把备注与「登记会议」按钮顶出弹窗，
-   超出就在这排里自己滚，总数另由下面那行「已选 N 人」兜着。 */
-.plf .inv-picked.in-field { padding: 6px 0 0; min-height: 0; max-height: 88px; overflow-y: auto; }
 /* 日视图的可订格子：一格 = 半小时，铺满轨道高度、画在占用条下面（DOM 顺序在前，色块在后）。
    格子本身透明，网格线仍由轨道背景画；只有**空着**的那几格参与 hover 与点击，
    被占用条压住的格子（.occ）不染灰也不给手型 —— 点它只会换来一句"这一时段已被占用"。 */

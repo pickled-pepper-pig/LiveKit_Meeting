@@ -61,13 +61,16 @@ export default function OrgPickerDialog({
       {/* 这层壳是样式作用域：OrgPicker 画的是 .inv-cols / .inv-pane 那一组裸类名，
           没有 .inv-picker 就取不到浅色主题下的配色与定高（platform.css） */}
       <div className="inv-picker">
+        {/* 已选名单摊在弹窗里（列表下方那一排 chips，带 × 就地摘人）：勾完要能在点「确定」之前
+            看清"到底选的是谁"，否则选错人得关掉重开。
+            它限高自滚（platform.css 的 .inv-picker .inv-picked），不会把上面两列列表挤矮 ——
+            理由写在那段注释里。 */}
         <OrgPicker
           picked={draft}
           onChange={setDraft}
           max={max}
           excludeKeys={excludeKeys}
           blockedLabel={blockedLabel}
-          showPicked={false}
           onNotice={onNotice}
         />
       </div>
