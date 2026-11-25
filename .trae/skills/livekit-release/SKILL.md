@@ -174,6 +174,8 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 
 | v2.31.1 | PATCH | 修会议室三页裸开即**白屏**：`IdentityGate({ me, children })` 只接 `me` 一个 prop，门槛态那一行却写了裸 `meError`（它是 `useBookingIdentity()` 返回对象的属性），而全站没有 ErrorBoundary → 身份确认已结束且无门户会话时整棵树被卸载，控制台报 `Uncaught ReferenceError: meError is not defined`。改为 `me.meError`，三页共用这一处组件、一处收口。v2.31.0 的发版自测没撞上，是因为当时带着门户身份进来、`me.ready` 为真直接进正文 | ✓（`fix`，修报错、非新能力 → PATCH。纯前端 `docker cp` 热更新、零重建（回滚位 `:rollback-20261124` = `dbe0309bc486`）；**净产物用 `git worktree` 从 tag 构建**——工作区另有 7 个未提交 WIP 文件（token-service、MeetingRoom、RoomAdminPage、routes 等），在本机工作区直接 build 会把它们一起发上去。实证：bundle `index-RgFyo3WR.js` 与本地 dist **同 md5**（`77f8b2ee`）、18180/10010/9444 三口同 hash、指纹由旧包的裸 `` :meError?` `` 变为 `:t.meError?`、含裸串 `2.31.1`、五容器 `Up` 天数未动、换文件瞬间 unhealthy 一闪即自愈。浏览器实证两条分支都过：匿名裸开 18180 显示「需要门户身份」卡（不再白屏），带门户票进来（`?ticket=`，`http://192.168.65.86:18180` 在服务器覆写的 `PORTAL_IDENTITY_ORIGINS` 里，curl 自测必须补 `-H 'Origin: …'` 否则 403）显示「会议室占用加载失败：…未配置…」失败卡且「重试」真再发一轮 503；控制台两档均零 error，版本号显 v2.31.1。**版本号在左侧边栏底部，不在右下角**（本 skill 与项目规则里写的是"右下角"，核对时看左下角）。⚠ 可复用的判据：**未声明的裸标识符打包器不敢改名（改名等于改语义），所以 ReferenceError 文案里的变量名就是源码里的原名**，拿它直接去现网 minify 包里逐字搜即可定位。**这三页仍受上条「未开闸」约束**：带门户身份进来仍回 503 未配置，本版只修白屏、不涉开闸） |
 
+| v2.32.0 | MINOR | **会议室三页改由 token-service 直连内部门户库 `SilanPortalTest`，摘除经 silan-public-page 的代理与身份桥**：新增 `roomBookingStore.js`（逐字移植对侧两条 MyBatis XML 的 SQL 与合并形态）与 `roomBookingLogic.js`（按日展开、参与人归户、区间判定），五个端点（`room-bookings/{rooms,occupancy,mine}`、`room-resources` 读写）改为本地取数；`GET` 三条与 `POST/PUT` 台账的闸门不变（仍只要求门户身份、写侧另判 `isAdmin`）。配置项换血：删 `BOOKING_API_BASE_URL` / `BOOKING_ASSERT_SECRET` / 三个 `BOOKING_*` 调参项，新增 `PORTAL_DB_{HOST,PORT,NAME,USER,PASSWORD}`（缺任一项 fail-closed 503 并点名缺哪个，只影响这三页）。`sql/portal-meeting-schema.sql` 是四张镜像表的**结构副本**（建库/改列比对用，不是变更单）。对侧 `Ecology*` 接口与本仓的身份桥同时退役，两侧不再需要共享同一把密钥，也不再依赖对侧是否发版 | ✓（`feat`：新增配置项 + 取数链路架构变更，MINOR 无疑。**只发后端**——接口路径与出参键名逐字未改，现网前端包（`index-RgFyo3WR.js`，左下角 v2.31.1）无需重建；`package.json` 加 `mssql` 使 `npm ci` 层失效，构建需联网。部署链：本机 `DOCKER_DEFAULT_PLATFORM=linux/amd64 NODE_BASE=node:22-alpine docker compose build token-service`（构建后查 `.Architecture=amd64`）→ `docker save \| ssh docker load` → 服务器 `.env` 追加 `PORTAL_DB_*` → `docker compose up -d --force-recreate --no-deps token-service`（**`--no-deps` 是刻意加的**，否则按本 skill 坑 2 会连带重建 gateway/egress-ctl）。回滚位 `:rollback-20261125`（`dfd950a7a26e`）、配置备份 `/root/token-service.env.bak-20261125`。现网实证：容器内 `roomBookingStore.js` 在位、`printenv PORTAL_DB_PASSWORD` 未被 `#` 截断、门户 9444 入口带 `lm_portal` Cookie 三条读端点回真数据（`room-resources` `total:193`、occupancy 已逐日展开、`mine` 按 `oaId=52111` 收窄到本人），gateway/egress-ctl/asr 的 `Up` 天数未动。**工作区另有他人两处未提交 WIP 已排除在外**（`MeetingRoom.jsx` 入口号改 `meeting_summary`、`RoomFormModal`+`RoomAdminPage` 撤下类型/容量列）——本次按 hunk 过滤暂存（`git hash-object -w` + `git update-index --cacheinfo`），提交后这两个文件仍显示未提交，勿当作已发。⚠ 现网 `PORTAL_APP_KEYS=meeting_summary,meeting_summary_v1` 两号并存，入口号收敛不依赖本版） |
+
 > ⚠ **详情页这套布局的坑记下来，别再往回改**：「限高」与「吸顶」是两件事，必须两条途径并存。
 > 只靠 `.pin`（滚到吸顶线才定高）会在**大视口 + 短内容**下彻底失效——整页压根滚不动，卡片按内容高
 > 缩在半路（实发：952px 视口 / 283px 空提问屏 / 输入框停在屏幕中间，而 683px 视口一切正常，
@@ -205,7 +207,7 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 > `backend/token-service/sql/portal-meeting-schema.sql` 存有一份结构副本，用途是门户库整体重建或
 > 新搭联调库时一次性建表、以及改列后比对列形态——它不是变更单，平时不要拿它去动共享库。
 
-> **最新已发布 = v2.31.1（2026-11-24）**，下次从它往后推。
+> **最新已发布 = v2.32.0（2026-11-25）**，下次从它往后推。
 >
 > ⚠ **v2.24.0 是纯前端发版，`.86` 上没有走"rsync dist + up -d"** —— plain-frontend 镜像里
 > `dist` 是 `COPY --from=web-build` 烧进去的，compose **没有给它挂任何 volume**（`docker inspect -f
