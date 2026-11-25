@@ -255,6 +255,12 @@
   background-repeat: repeat-x, repeat-x;
 }
 .plf .rb-page .rb-drail.past { background-color: #fbfbfc; }
+/* 日视图轨道的「点空白登记」：整条给手型、悬停描一圈内边，与周视图 .rb-cell.free、
+   月视图 .rb-mc.bk 同一个表示法。指针用 crosshair 而不是 pointer —— 这一格落点**决定时刻**
+   （折回半小时格子的起点），十字线比手型更说得清"点在哪儿就是几点"。
+   块自己带 .clk 的手型与高亮，不被这条影响。 */
+.plf .rb-page .rb-drail.bk { cursor: crosshair; }
+.plf .rb-page .rb-drail.bk:hover { box-shadow: inset 0 0 0 1px var(--pri-b); }
 
 /* 当前时刻线：只画一条竖线、不刷底色。刷底色的版本会把线与它左边那半格一起染掉，
    看着像"那半小时已经被占了"，而它其实只是现在。 */

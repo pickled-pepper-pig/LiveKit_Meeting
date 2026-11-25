@@ -498,7 +498,7 @@ function CalendarBody({ view, range, anchorYMD, date, onPickDay }) {
       );
     }
     return view === "day"
-      ? <DayGrid groups={groups} occRes={occRes} day={anchorYMD} busyIds={busyIds} mineOf={mineOf} onPick={setPicked} tip={tip} occCount={occCount} spanLabel={spanLabel} />
+      ? <DayGrid groups={groups} occRes={occRes} day={anchorYMD} busyIds={busyIds} mineOf={mineOf} onPick={setPicked} tip={tip} occCount={occCount} spanLabel={spanLabel} onBook={(roomId, ymd, beginMin) => setBooking({ roomId, date: ymd, beginMin })} />
       : <WeekGrid groups={groups} occRes={occRes} anchor={fromYMD(range.from) || new Date()} busyIds={busyIds} mineOf={mineOf} onPick={setPicked} tip={tip} occCount={occCount} spanLabel={spanLabel} onBook={(roomId, ymd) => setBooking({ roomId, date: ymd })} />;
   };
 
@@ -598,17 +598,16 @@ function roomNote(r) {
 /**
  * 左列房间名的悬停卡行（与会议详情卡同一张 useDetailHoverTip，样式同源）。
  *
- * 取的都是清单接口已经给到的列: 区域、容纳人数、说明原文（左列折短显示的那句在这里给全）；
+ * 取的都是清单接口已经给到的列: 区域、说明原文（左列折短显示的那句在这里给全）；
  * 占用条数是本页区间内现算的，不为悬停另发请求。
- * 容量空串是"台账未登记"（实测 130 间在用房里只有 21 间登记了数字容量），分开写「未登记」，
- * 不拿说明里的人数冒充容量那一行 —— 那两个字段的出处不同。
+ * 不展示容量那一列：台账里绝大多数房间未登记数字容量，一排「未登记」只是噪音，
+ * 需要看容量的场景走会议室管理页。说明里的人数由 roomNote 折进左列第二行。
  * 照片不在这些行里，走 tip.show 的第二个参数单独渲染成卡顶的一张图（判据见 useDetailHoverTip）。
  */
 function roomLines(room, count, span) {
   return [
     `会议室名：${room.name || "—"}`,
     `区域：${room.groupName || "未登记"}`,
-    `容纳人数：${room.capacity || "未登记"}`,
     room.desc ? `说明：${room.desc}` : "",
     `${span}占用：${count} 条`,
   ].filter(Boolean);
@@ -778,7 +777,7 @@ function WeekGrid({ groups, occRes, anchor, busyIds, mineOf, onPick, tip, occCou
  * 网格线画在轨道背景上(repeating-linear-gradient)而不是逐格出 DOM：一百多间房 × 三十格 = 四千多个
  * 只为画线而存在的空白 div，不值得。
  */
-function DayGrid({ groups, occRes, day, busyIds, mineOf, onPick, tip, occCount, spanLabel }) {
+function DayGrid({ groups, occRes, day, busyIds, mineOf, onPick, tip, occCount, spanLabel, onBook }) {
   if (occRes.loading && !occRes.data) return <TableSkeleton cols={[LABEL_W, 600]} rows={8} />;
   const items = occRes.data ?? [];
   const axis = computeAxis(items);
@@ -787,6 +786,10 @@ function DayGrid({ groups, occRes, day, busyIds, mineOf, onPick, tip, occCount, 
   const now = nowMinutesIn(day);
   const allPast = isWholeDayPast(day);
   const left = (min) => ((min - axis.start) / SLOT_MIN) * SLOT_PX;
+  // 「点轨道空白登记」：日视图一行是一间房，点在哪一格就同时定了**房间 + 日期 + 那一刻**，
+  // 是三档视图里预填得最全的一条入口（周视图只给房间+日期、月视图只给日期）。
+  // 整日已过去的那天不给 —— 服务端那六道判据同样会拒，给了手势只会换来一句红字。
+  const bookable = Boolean(onBook) && !allPast;
 
   const rows = [];
   for (const g of groups) {
@@ -802,12 +805,21 @@ function DayGrid({ groups, occRes, day, busyIds, mineOf, onPick, tip, occCount, 
         <div className="rb-drow" key={r.id}>
           <div className="rb-dlabel"><RoomLabel room={r} tip={tip} count={occCount?.get(r.id) ?? 0} span={spanLabel} /></div>
           <div
-            className={`rb-drail${allPast ? " past" : ""}`}
+            className={`rb-drail${allPast ? " past" : ""}${bookable ? " bk" : ""}`}
             style={{
               width: railPx + 8,
               minHeight: rail.height,
               backgroundSize: `${SLOT_PX * 2}px 100%, ${SLOT_PX}px 100%`,
             }}
+            onClick={bookable ? (e) => {
+              // 块与「当前时刻」线各有自己的手势（前者看详情、后者是零宽的参照线），不抢
+              if (e.target.closest(".rb-blk, .rb-now")) return;
+              const { left: x } = e.currentTarget.getBoundingClientRect();
+              // 落点折回**半小时格子的起点**而不是鼠标那一个分钟：人对着网格线点，
+              // 得到一个 09:37 这种数还得再改一遍，等于没预填
+              const slot = Math.floor((e.clientX - x) / SLOT_PX);
+              onBook(r.id, day, Math.min(axis.start + slot * SLOT_MIN, 23 * 60 + 30));
+            } : undefined}
           >
             {now !== null && !allPast ? (
               <div className="rb-now" style={{ left: left(Math.min(Math.max(now, axis.start), axis.end)) }} />

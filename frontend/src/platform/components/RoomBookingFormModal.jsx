@@ -64,6 +64,22 @@ const ymdToDayjs = (s) => {
 };
 
 /**
+ * 从某一格点进来时那一刻预填成什么时刻。
+ *
+ * 日视图那一行同时定了房间、日期与**那一刻**，所以这里额外收一个 beginMin（当日 0 点起的分钟数）；
+ * 周/月视图的格子答不出时刻，不传就是原来的两个空栏，形态与本栏加进来之前一致。
+ * 默认开一小时 —— 订会议室的缺省时长就是这个数，点一下格子就能直接挑人写主题，不用再敲两个时刻；
+ * 给到 23:30 那种只剩 29 分钟的，结束时刻收在 23:59（本平台不支持跨零点，服务端同一判据）。
+ */
+function presetTimes(beginMin) {
+  if (!Number.isInteger(beginMin) || beginMin < 0 || beginMin > 23 * 60 + 59) {
+    return { beginTime: null, endTime: null };
+  }
+  const at = (m) => dayjs().startOf("day").hour(Math.floor(m / 60)).minute(m % 60);
+  return { beginTime: at(beginMin), endTime: at(Math.min(beginMin + 60, 23 * 60 + 59)) };
+}
+
+/**
  * 服务端那句中文原因该落在哪一栏，按关键词认领；认不出来给空串 = 走通栏提示。
  *
  * 顺序是有讲究的：时段冲突那句「…这一时段已被「X」占用，请换个时段或另选会议室」里同时出现
@@ -90,7 +106,8 @@ function fieldOfError(msg) {
  * @param {boolean} p.open
  * @param {Array<{id:string,name:string,groupName:string,capacity:string,desc:string}>} p.rooms
  *   房间清单，**调用方已经按可见区域筛过**（本页只画 VISIBLE_AREA 那一区），这里不再筛第二遍
- * @param {{roomId?:string,date?:string}} [p.preset] 从哪一格点进来的：预先填好的房间与日期
+ * @param {{roomId?:string,date?:string,beginMin?:number}} [p.preset] 从哪一格点进来的：预先填好的
+ *   房间与日期；日视图那一行还能多给一个 beginMin（当日 0 点起的分钟数），见 presetTimes
  * @param {() => void} p.onClose
  * @param {() => void} [p.onSaved] 登记成功后的刷新回调（由页面重取占用与「我的会议」两份数）
  */
@@ -110,6 +127,7 @@ export default function RoomBookingFormModal({ open, rooms = [], preset, onClose
   useEffect(() => {
     if (!open) return;
     const begin = ymdToDayjs(preset?.date);
+    const t = presetTimes(preset?.beginMin);
     setF({
       roomId: preset?.roomId ?? "",
       topic: "",
@@ -117,8 +135,8 @@ export default function RoomBookingFormModal({ open, rooms = [], preset, onClose
       beginDate: begin,
       // 截止日期默认同起始日期，且「无」周期下它不参与：跨天要说的是"每天同一时段"，那是「按天」
       endDate: begin,
-      beginTime: null,
-      endTime: null,
+      beginTime: t.beginTime,
+      endTime: t.endTime,
       // 表单不收楼宇与楼层: 位置是会议室自己的属性(meeting_room 的列，实测 193 间房里只有
       // 39 间登记了楼栋、40 间登记了楼层)，而预约镜像表根本没有那两列。订哪间房即人在哪间房，
       // 页面靠下方候选里的「区域 · 房名」认房，不给人一个填了也不落库、还和台账可能不一致的框。
