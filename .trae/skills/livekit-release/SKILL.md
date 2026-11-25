@@ -180,6 +180,8 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 
 | v2.34.0 | MINOR | **「预约日历」能添加与取消会议**（此前这三页只能读泛微镜像，看着格子空着也订不进去）：`POST /api/platform/room-bookings/{add,cancel}` 两条写直接往 `dbo.meeting_booking(+_member)` 插**本侧自造的负数编号行**（编号 = `min(本表最小编号,0)-1`），与两条读同表，故刷新即见、零 DDL；`scripts/sync-ecology-bookings.mjs` 的两条下架语句加 `oa_booking_id > 0` 守卫放过本侧行；**不回写泛微**（使用者裁定），弹窗页脚把这一句写给人看；取消是软删、入口只对「负编号 + 登记人是本人」开放；登记的占用闸口与日历画的那一格同源 `buildOccurrences`，撞上回 409 点名是哪一场、哪个时段、谁登记的；表单**不收楼宇与楼层**（预约镜像表实测无该列，`meeting_room.building/floor_name` 实测 193 间只有 39/40 间有值——位置是房间台账属性、由所选房间唯一决定） | ✓（`feat`：新增接口 + 以前做不到的能力，MINOR 无疑；不是 UI 打磨。**双镜像链**：`DOCKER_DEFAULT_PLATFORM=linux/amd64 NODE_BASE=node:22-alpine docker compose build token-service plain-frontend`（本机依赖层全命中缓存，零联网）→ `docker save \| ssh docker load` → `cd infra/app && docker compose up -d --force-recreate --no-deps token-service plain-frontend`（`--no-deps` 是刻意的，实测 gateway `Up 43 hours` / egress-ctl `Up 2 weeks` 未动）。回滚位 `:rollback-20261125b` 指向发版前那两份 `:local`（token `6a75f354d484` / frontend `4d4dfddde0e5`；更早的 v2.32.0 那侧仍留成 `:rollback-20261125`）。**随版必须 rsync `scripts/sync-ecology-bookings.mjs`**——见下方那条更正。实证：本地容器 + 浏览器走通四条路径（带票进页面渲染出 28 间房与格子占用、点空格子预填登记成功且刷新后仍在、重复时段 409 且红字落在「结束时刻」栏并点名既有会议、详情弹窗「取消会议」二次确认后格子回到空白态且「我的会议」不再列出，预约编号实测 `-1`/`-2`）；现网 18180 与 9444 同 bundle `index-D0l03swW.js`（与本机 dist 同名）、含裸串 `2.34.0`、两容器 `.Image` 与本机构建 ID 逐字相同、容器内 `insertBooking`/`room_booking.create` 指纹命中、`POST .../add` 不带身份回 **401 而非 404**、真票兑换后 `room-resources` 回 `total:193`、token-service 零 error。库里两条测试行按设计留成 `del_flag='2'`（取消即软删，行不删））
 
+| v2.34.1 | PATCH | 修 v2.34.0 那条**静默的取号缺陷**：「取号 → 插预约 → 插名单」收进同一事务，读 `MIN` 那句带 `UPDLOCK, HOLDLOCK` 且只看负号区（与 `Math.min(0, MIN(全表))` 等价，只把锁范围从整表收到几行）。旧实现假定"并发由唯一索引兜底"，而 `uk_oa_booking_room` 是 (编号, 房间) —— **不同房间不违例**，实测两发并发落在同一个 `-3` 上（A=200/房24004、B=409/房24005 两行同时入库），随后一次取消把两间房的会一起带走；名单表那条 `uk_oa_booking_person(oa_booking_id, person_id)` 更把 B 伪装成「两人同时登记，请刷新后重试」，而它的会议行其实已经提交，人照提示再登一次就是重复订房。顺带把「时段不得已经过去」补到服务端（原先六道形态判据里唯独它落在浏览器，实测服务端直接收下三天前的预约 `200/-5`，而那行在「我的会议」里看得见却没有取消入口）——时钟取门户库 `GETDATE()` 而非进程钟，容器默认 UTC、这些日期是东八区墙钟，用进程钟会把"过去"判到八小时之后反而拦掉正当登记 | ✓（两条都是 `fix`、无新能力 → PATCH。真库回归新增第 7 组钉住本缺陷（并发两发编号不重号 + 取消其一不带走另一场），逻辑单测新增 5 条过去时段判据、`nowText` 由调用方注入使单测不随当天时间漂移。本地容器 + 现网各跑一次：过去 400、未来 200/`-14`(本地)、`-15`(现网)、取消 200。**双镜像链**同 v2.34.0，回滚位 `:rollback-20261125c`（token `61de54904c57` / frontend `c4a6fe16ff31`，即 v2.34.0 那两份）。现网实证：18180 与 9444 同 bundle `index-BOsjMR2T.js`、含裸串 `2.34.1`、容器指纹 `SQL_ALLOC_LOCAL_BOOKING_ID`×3 / `portalNowText`×1 / `nextLocalBookingId`×0、gateway `Up 43 hours` 与 egress-ctl `Up 2 weeks` 未动。⚠ `ssh` 上去记得 `cd /home/livekit-meeting/infra/app` 用绝对路径——本次第一次 recreate 因登录目录是 `/root` 而 `cd infra/app` 失败，容器实际没换，靠 `docker ps` 的 `Up 19 minutes` 才看出来） |
+
 > ⚠ **本版实证中撞到的两条本机环境坑（都不是产品缺陷，但都会把人带走偏）**：
 > ① **`fetchPortalDirectory` 只取 `PORTAL_APP_KEYS[0]`，不像 `/api/portal-identity` 那样逐号重试**。
 > 门户入口号收敛后，若把旧号 `meeting_summary_v1` 排在第一个，症状是「添加会议」弹窗里
@@ -237,7 +239,7 @@ description: "确定并推进思澜智能会议(livekit_meeting)的版本号并�
 > `backend/token-service/sql/portal-meeting-schema.sql` 存有一份结构副本，用途是门户库整体重建或
 > 新搭联调库时一次性建表、以及改列后比对列形态——它不是变更单，平时不要拿它去动共享库。
 
-> **最新已发布 = v2.34.0（2026-11-25）**，下次从它往后推。
+> **最新已发布 = v2.34.1（2026-11-25）**，下次从它往后推。
 >
 > ⚠ **v2.24.0 是纯前端发版，`.86` 上没有走"rsync dist + up -d"** —— plain-frontend 镜像里
 > `dist` 是 `COPY --from=web-build` 烧进去的，compose **没有给它挂任何 volume**（`docker inspect -f
