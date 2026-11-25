@@ -4891,12 +4891,14 @@ async function requireNameAvailable(store, roomName, excludeRoomId) {
  *
  * 六道校验依次收口在这里与 normalizeBookingForm 里，顺序是有讲究的:
  *   1. 本人须绑定泛微人员编号 —— 它是这场会的归属键，也是取消时唯一的凭据；
- *   2. 表单形态(名称、房间、日期时刻、名单上限) —— 纯函数判定，无库；
+ *   2. 表单形态(名称、房间、日期时刻、时段不得已经过去、名单上限) —— 纯函数判定，无库；
+ *      其中"已经过去"这条原先只有前端挡，实测服务端照收，绕进去的行在界面上取消不掉；
  *   3. 房间在册且启用 —— 停用房间画在日历上只会有历史占用，不该成为新的去处；
  *   4. 与会人员逐个反查门户目录 —— 只收工号、姓名与编号都由服务端取，查不到人就整单拒绝，
  *      绝不静默把某人从名单里抹掉(名单少一个人，那个人自己不会知道)；
  *   5. 时段占用闸口 —— 与日历同一套展开判据，撞上即拒绝并点名是哪一场会、谁登记的；
- *   6. 编号由服务端按本表最小值减一分配 —— 允许前端指定就等于允许把会挂到别人的单号上。
+ *   6. 编号由服务端在事务里取(本表最小负号减一) —— 允许前端指定就等于允许把会挂到别人的单号上，
+ *      而取号与插入不同事务则会让并发两发分到同一个号，那两行会随后被一次取消一起带走。
  *
  * @param {object} actor platformActor 的产物(须带门户会话)
  * @param {object} raw 请求体
@@ -4918,8 +4920,11 @@ async function dbBookingAdd(actor, raw) {
         data: { error: "你的门户账号还没有绑定泛微人员编号，无法登记会议。请先在门户「个人中心」补全工号对应关系后重试" },
       };
     }
+    // 当前时间取门户库钟: "时段是否已经过去"这条判据必须与那些日期落库用的是同一把钟，
+    // 取进程钟会把东八区墙钟的预约按 UTC 判，八小时的偏差足以拦掉正当的登记
+    const nowText = await store.portalNowText();
     const form = normalizeBookingForm(raw, {
-      personId, bookerName: actor?.viewer, selfEmployeeId: actor?.employeeId, log,
+      personId, bookerName: actor?.viewer, selfEmployeeId: actor?.employeeId, nowText, log,
     });
     if ((await store.countActiveRoom(form.roomId)) <= 0) {
       return { status: 400, data: { error: "这间会议室不在册或已停用，请刷新页面后重新选择" } };
@@ -4953,13 +4958,13 @@ async function dbBookingAdd(actor, raw) {
       updatedBy: String(actor?.viewer ?? "").trim().slice(0, 64),
       updatedById: String(actor?.employeeId ?? "").trim().slice(0, 64),
     };
-    const oaBookingId = await store.nextLocalBookingId();
-    log.info("会议登记开始: 预约编号:{}, 会议室:{}, 区间:{} ~ {}, 时刻:{} ~ {}, 登记人:{}, 与会:{} 人",
-      oaBookingId, form.roomId, form.beginDate, form.endDate, form.beginTime, form.endTime,
+    log.info("会议登记开始: 会议室:{}, 区间:{} ~ {}, 时刻:{} ~ {}, 登记人:{}, 与会:{} 人",
+      form.roomId, form.beginDate, form.endDate, form.beginTime, form.endTime,
       audit.updatedBy, members.list.length);
+    // 取号在 store 的事务里做(与本条预约、与会名单同提交同回滚)，返回的就是分配到的负编号
+    let bookingId;
     try {
-      await store.insertBooking({
-        oaBookingId,
+      bookingId = await store.insertBooking({
         oaRoomId: form.roomId,
         topic: form.topic,
         beginDate: form.beginDate,
@@ -4972,13 +4977,14 @@ async function dbBookingAdd(actor, raw) {
         remark: form.remark,
       }, members.list, audit);
     } catch (e) {
+      // 走到这里事务已回滚，库里不会留下"会议行在、名单没在"的半条预约
       if (isUniqueViolation(e)) {
         return { status: 409, data: { error: "两人同时登记这场会议，请刷新后重试" } };
       }
       throw e;
     }
-    log.info("会议登记完成: 预约编号:{}, 会议室:{}, 名称:{}", oaBookingId, form.roomId, form.topic);
-    return { status: 200, data: { bookingId: oaBookingId } };
+    log.info("会议登记完成: 预约编号:{}, 会议室:{}, 名称:{}", bookingId, form.roomId, form.topic);
+    return { status: 200, data: { bookingId } };
   } catch (e) {
     return mapRoomDbError(e);
   }

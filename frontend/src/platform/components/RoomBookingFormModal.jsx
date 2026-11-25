@@ -154,9 +154,9 @@ export default function RoomBookingFormModal({ open, rooms = [], preset, onClose
     if (f.beginTime && f.endTime && f.endTime.format("HH:mm") <= f.beginTime.format("HH:mm")) {
       missing.endTime = "结束时刻必须晚于开始时刻（本平台不支持跨零点占用）";
     }
-    // 已经结束的时段不给提交：服务端不判这一条（它只保证不与既有占用相撞），
-    // 放任登记就得到一条日历上画在过去、既不会发生也取消不掉的记录。
-    // 判据落在**末日的那条结束时刻**上 —— 跨天预约的最后一天才是它结束的地方。
+    // 已经结束的时段不给提交。服务端也判这一条（normalizeBookingForm 用门户库钟判），
+    // 这里挡是为了让人不必提交一次才知道改哪一栏；两边判据同形：都取**末日的那条结束时刻**，
+    // 因为跨天预约的最后一天才是它结束的地方。
     if (!missing.endDate && !missing.endTime && f.endDate && f.endTime) {
       const endAt = f.endDate.hour(f.endTime.hour()).minute(f.endTime.minute()).second(0);
       if (endAt.isBefore(dayjs())) missing.endTime = "这个时段已经过去，登记它没有意义，请改到往后的日期或时刻";

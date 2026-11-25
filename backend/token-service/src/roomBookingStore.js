@@ -274,13 +274,29 @@ const SQL_UPDATE_LOCAL = `
         WHERE del_flag = '0' AND oa_room_id = @oaRoomId`;
 
 /**
- * 本表已用的最小泛微预约编号。
+ * 本侧下一张预约编号的取值来源: 本表已用的最小**负**编号。
  *
  * 实测取值是 7.5e7 这种量级(e-cology 的单号不是从 1 起的小整数)，所以"取本表最小值减一"
  * 落在正数区、随时可能撞上一条尚未进入同步窗口的真实泛微单号 —— 本平台这条通路靠的是
- * "负数即本侧登记"这一约定，编号必须真负。分配规则收在 nextLocalBookingId 里，不在别处重述。
+ * "负数即本侧登记"这一约定，编号必须真负。分配规则收在 insertBooking 里，不在别处重述。
+ *
+ * 两个限定条件都是为了让这把锁尽量窄(它必须持有到事务提交，见 insertBooking):
+ *   WHERE oa_booking_id < 0  只看负号区。与原式 `Math.min(0, MIN(全表))` 等价(无负号行时
+ *     ISNULL 取 0，同样得到 -1)，但把加锁范围从整表收到几行上;
+ *   WITH (UPDLOCK, HOLDLOCK)  分配序列号的常规做法 —— 读的同时把这段区间锁住，
+ *     并发第二发必须等第一发提交后才读到 MIN，于是必然拿到更小的那个号。
+ *     没有这把锁时两个并发请求会分到同一个号(2026-11-25 实测: 两间房同时登记，
+ *     库里落下两行同号的会，随后一次取消把两间房的会一起带走)。
  */
-const SQL_MIN_LOCAL_BOOKING_ID = `SELECT ISNULL(MIN(oa_booking_id), 0) AS minId FROM dbo.meeting_booking`;
+const SQL_ALLOC_LOCAL_BOOKING_ID = `
+        SELECT ISNULL(MIN(oa_booking_id), 0) AS minId
+        FROM dbo.meeting_booking WITH (UPDLOCK, HOLDLOCK)
+        WHERE oa_booking_id < 0`;
+
+/** 门户库墙钟: 日期与时刻分开取，拼成与预约行同格式的 'YYYY-MM-DD HH:mm' 便于直接比大小 */
+const SQL_PORTAL_NOW = `
+        SELECT CONVERT(char(10), GETDATE(), 23)        AS d,
+               SUBSTRING(CONVERT(varchar(8), GETDATE(), 14), 1, 5) AS t`;
 
 /**
  * 这间会议室是否在册且启用(镜像行 + 本侧登记行合并判定)。
@@ -532,6 +548,31 @@ export class RoomBookingStore {
     return this.pool.request();
   }
 
+  /**
+   * 门户库的墙钟('YYYY-MM-DD HH:mm')，给"不得登记已过去的时段"这条判据用。
+   *
+   * 取库钟而不是进程钟: 容器默认 UTC、而预约行的 begin_date/begin_time 是东八区墙钟，
+   * 用 `new Date()` 的本地分量会把"已经过去"判到八小时之后，反过来拦掉正当的预约。
+   * 门户库同时也是这些日期的落库地，两件事在同一把钟上判才不会有这种口径差。
+   */
+  async portalNowText() {
+    const [row] = (await (await this._req()).query(SQL_PORTAL_NOW)).recordset ?? [];
+    if (!row?.d || !row?.t) throw new Error("门户库当前时间取不到，无法判定预约时段是否已经过去");
+    return `${row.d} ${row.t}`;
+  }
+
+  /**
+   * 在门户池上开一个事务(登记用)。
+   * 走 _req() 是为了复用它的懒建池与池级 error 监听，那个丢弃的 Request 对象不发出任何语句。
+   * @returns {Promise<import("mssql").Transaction>}
+   */
+  async _tx() {
+    await this._req();
+    const tx = new sql.Transaction(this.pool);
+    await tx.begin(sql.ISOLATION_LEVEL.READ_COMMITTED);
+    return tx;
+  }
+
   /** 进程退出时收尾: 连接池不关会让优雅停机多等一个 idleTimeout */
   async close() {
     if (!this.pool) return;
@@ -653,19 +694,6 @@ export class RoomBookingStore {
     return Number(res.recordset?.[0]?.rows ?? res.rowsAffected?.[0] ?? 0);
   }
 
-  /**
-   * 本侧登记的下一张预约编号: 恒为负数且比本表已用的最小值更小。
-   *
-   * 不能照抄台账那侧的"最小值减一": 实测 meeting_booking 的 oa_booking_id 最小值已在 7.5e7 量级，
-   * 减一仍落在正数区，既破坏"负数即本平台登记"这一约定，也可能撞上一条本轮不在窗口内的真实泛微单号。
-   * 并发下两次分配会撞唯一索引 uk_oa_booking_room，由调用方折成 409 让人重试。
-   */
-  async nextLocalBookingId() {
-    const r = await (await this._req()).query(SQL_MIN_LOCAL_BOOKING_ID);
-    const min = Number(r?.recordset?.[0]?.minId ?? 0);
-    return (Number.isFinite(min) ? Math.min(0, min) : 0) - 1;
-  }
-
   /** 这间会议室是否在册且启用(0 = 不存在或已停用, 不接受在这样的房间上登记会议) */
   async countActiveRoom(oaRoomId) {
     const req = await this._req();
@@ -674,42 +702,75 @@ export class RoomBookingStore {
   }
 
   /**
-   * 落一条会议预约与其与会名单。
+   * 分配本侧预约编号并落一条会议预约与其与会名单; 返回用到的那个负编号。
    *
-   * 两条写之间没有事务: 本仓的连接池是共享池, 为一行预约挂住一条连接不划算, 而失败的后果是
-   * 「会议已登记、名单少几个人」这种看得见的偏差(页面上应到人数与名单不符), 不是静默丢数据。
-   * 真要把两步原子化, 得先给这个池加事务支持, 那是跨整个会议室链路的改动, 不在本次范围内。
-   * @param {Record<string, unknown>} row 归一后的预约行(编号已由服务端分配)
+   * 三件事必须在同一个事务里，这是被实测教出来的: 上一版把"读 MIN"与"插行"分开在事务外，
+   * 并且假定并发会由唯一索引兜底 —— 而 uk_oa_booking_room 是 (oa_booking_id, oa_room_id)，
+   * 两个并发请求分到同一个 -N 时，**不同房间根本不违例**，库里就落下两行同号的会。
+   * 同号的代价在后面那两条取消语句上: SQL_CANCEL_BOOKING 按 oa_booking_id + creater_id 定位，
+   * 一个人在两间房登记的会会被一次取消一起带走; SQL_CANCEL_BOOKING_MEMBERS 连 creater_id 都不判，
+   * 还会连带清掉另一场的与会名单。(2026-11-25 复现: A→200/-3(房 24004) 与 B→409(房 24005)
+   * 两行同号同时落库，随后一次取消把两间房的会一起置成 del_flag='2'。)
+   *
+   * 另一层代价是名单表那条 uk_oa_booking_person(oa_booking_id, person_id): 同号时 B 的会议行
+   * 已经提交、只有名单行违例，于是用户看到一句「两人同时登记这场会议」，日历上却已经有他那场 ——
+   * 照提示再登一次就是重复订房。预约与名单不同事务才会出现这种半条，故两条写一并收进本事务。
+   *
+   * 锁的口径见 SQL_ALLOC_LOCAL_BOOKING_ID: 只在负号区加 UPDLOCK/HOLDLOCK，
+   * 事务本身用 READ_COMMITTED(名单与预约的插入不需要额外范围锁)。
+   * 这是人工在页面上点出来的低频写，同一时刻抢这把锁的最多几个人，为一个号挂住一条连接的
+   * 成本与台账读侧刻意不走事务的取舍不在同一量级上 —— 读侧那 12 条语句一个都不在这个分支里。
+   *
+   * @param {Record<string, unknown>} row 归一后的预约行(编号由本方法分配，行里没有 oaBookingId)
    * @param {Array<{personId:number,personName:string}>} members 与会人(已按工号反查过编号)
+   * @returns {Promise<number>} 本次登记使用的负预约编号
    */
   async insertBooking(row, members, audit) {
-    const req = await this._req();
-    req.input("oaBookingId", sql.Int, row.oaBookingId);
-    req.input("oaRoomId", sql.Int, row.oaRoomId);
-    req.input("topic", sql.NVarChar(WIDTHS.topic), row.topic);
-    req.input("beginDate", sql.NVarChar(10), row.beginDate);
-    req.input("endDate", sql.NVarChar(10), row.endDate);
-    req.input("beginTime", sql.Char(5), row.beginTime);
-    req.input("endTime", sql.Char(5), row.endTime);
-    req.input("createrId", sql.Int, row.createrId);
-    req.input("bookerName", sql.NVarChar(200), row.bookerName);
-    req.input("memberCount", sql.Int, row.memberCount);
-    req.input("remark", sql.NVarChar(500), row.remark);
-    req.input("createdBy", sql.NVarChar(64), audit.updatedBy);
-    req.input("createdById", sql.NVarChar(64), audit.updatedById);
-    req.input("updatedBy", sql.NVarChar(64), audit.updatedBy);
-    req.input("updatedById", sql.NVarChar(64), audit.updatedById);
-    await req.query(SQL_INSERT_BOOKING);
-    for (const m of members) {
-      const mr = await this._req();
-      mr.input("oaBookingId", sql.Int, row.oaBookingId);
-      mr.input("personId", sql.Int, m.personId);
-      mr.input("personName", sql.NVarChar(200), m.personName);
-      mr.input("createdBy", sql.NVarChar(64), audit.updatedBy);
-      mr.input("createdById", sql.NVarChar(64), audit.updatedById);
-      mr.input("updatedBy", sql.NVarChar(64), audit.updatedBy);
-      mr.input("updatedById", sql.NVarChar(64), audit.updatedById);
-      await mr.query(SQL_INSERT_BOOKING_MEMBER);
+    const tx = await this._tx();
+    try {
+      // 1) 取号: 这把锁要一直持有到本事务提交，所以取号与插入之间不给并发第二发插队的位置
+      const alloc = new sql.Request(tx);
+      const min = Number((await alloc.query(SQL_ALLOC_LOCAL_BOOKING_ID)).recordset?.[0]?.minId ?? 0);
+      const oaBookingId = (Number.isFinite(min) ? Math.min(0, min) : 0) - 1;
+
+      // 2) 预约行
+      const req = new sql.Request(tx);
+      req.input("oaBookingId", sql.Int, oaBookingId);
+      req.input("oaRoomId", sql.Int, row.oaRoomId);
+      req.input("topic", sql.NVarChar(WIDTHS.topic), row.topic);
+      req.input("beginDate", sql.NVarChar(10), row.beginDate);
+      req.input("endDate", sql.NVarChar(10), row.endDate);
+      req.input("beginTime", sql.Char(5), row.beginTime);
+      req.input("endTime", sql.Char(5), row.endTime);
+      req.input("createrId", sql.Int, row.createrId);
+      req.input("bookerName", sql.NVarChar(200), row.bookerName);
+      req.input("memberCount", sql.Int, row.memberCount);
+      req.input("remark", sql.NVarChar(500), row.remark);
+      req.input("createdBy", sql.NVarChar(64), audit.updatedBy);
+      req.input("createdById", sql.NVarChar(64), audit.updatedById);
+      req.input("updatedBy", sql.NVarChar(64), audit.updatedBy);
+      req.input("updatedById", sql.NVarChar(64), audit.updatedById);
+      await req.query(SQL_INSERT_BOOKING);
+
+      // 3) 名单行(空名单这里什么都不做)
+      for (const m of members) {
+        const mr = new sql.Request(tx);
+        mr.input("oaBookingId", sql.Int, oaBookingId);
+        mr.input("personId", sql.Int, m.personId);
+        mr.input("personName", sql.NVarChar(200), m.personName);
+        mr.input("createdBy", sql.NVarChar(64), audit.updatedBy);
+        mr.input("createdById", sql.NVarChar(64), audit.updatedById);
+        mr.input("updatedBy", sql.NVarChar(64), audit.updatedBy);
+        mr.input("updatedById", sql.NVarChar(64), audit.updatedById);
+        await mr.query(SQL_INSERT_BOOKING_MEMBER);
+      }
+
+      await tx.commit();
+      return oaBookingId;
+    } catch (e) {
+      // 回滚失败不覆盖原始错误: 号没落上、行也没落上，调用方按 e 分类就够了
+      await tx.rollback().catch(() => {});
+      throw e;
     }
   }
 

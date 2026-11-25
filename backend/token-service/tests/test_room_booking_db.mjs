@@ -356,6 +356,43 @@ await startTk("ledger-admin", { ADMIN_IDENTITIES: "zhangsan" });
     ok("被拒的新增不留痕(台账行数不变)", after.body.length === rooms.length,
       `${after.body.length} vs ${rooms.length}`);
   }
+
+  // ---- 7. 并发登记的取号 ----
+  // 钉的是一个静默缺陷(2026-11-25 实测复现): 取号原先在事务之外，两发并发都读到同一个 MIN，
+  // 于是**两间不同房**的预约共用同一个负编号 —— uk_oa_booking_room 是(编号, 房间)，不同房间
+  // 根本不违例，库上没有任何东西拦得住。同号的代价落在取消上: SQL_CANCEL_BOOKING 按编号定位，
+  // 一次取消把两间房的会一起置成已取消；名单表那条 uk_oa_booking_person 还会把后发那一发
+  // 伪装成"两人同时登记"，而它的会议行其实已经提交。
+  // 修法是取号、插预约、插名单收进同一事务，读 MIN 那句带 UPDLOCK/HOLDLOCK 锁住负号区。
+  // 这一组会真的写两行再取消(留两行 del_flag='2' 的本侧行)，与台账那组的"拒绝不留痕"不同。
+  if (!DB_READY || rooms.length < 2) {
+    skip("并发取号不重号", DB_READY ? "可用房间不足两间" : "未配置门户库");
+  } else {
+    const day = "2027-01-04"; // 远在同步窗口之外的未来日，不会与真实预约撞时段
+    const mk = (r, tag) => ({
+      roomId: r.id, topic: `并发取号回归${tag}`, beginDate: day, endDate: day,
+      beginTime: "03:00", endTime: "04:00", joiners: ["SL104475"], remark: "自检写入，随即取消",
+    });
+    const [ra, rb] = await Promise.all([
+      sendReq("POST", "/api/platform/room-bookings/add", c, mk(rooms[0], "A")),
+      sendReq("POST", "/api/platform/room-bookings/add", c, mk(rooms[1], "B")),
+    ]);
+    const ida = ra.body?.bookingId;
+    const idb = rb.body?.bookingId;
+    ok("并发两发都登记成功(不同房间不算冲突)", ra.status === 200 && rb.status === 200,
+      `A=${ra.status}/${JSON.stringify(ra.body).slice(0, 60)} B=${rb.status}/${JSON.stringify(rb.body).slice(0, 60)}`);
+    ok("两间房分到不同的负编号", typeof ida === "number" && typeof idb === "number" && ida !== idb && ida < 0 && idb < 0,
+      `A=${ida} B=${idb}`);
+    const ca = await sendReq("POST", "/api/platform/room-bookings/cancel", c, { bookingId: ida });
+    const occ = await get(`/api/platform/room-bookings/occupancy?from=${day}&to=${day}`, c);
+    const stillThere = JSON.stringify(occ.body ?? "").includes("并发取号回归B");
+    ok("取消其一不会带走另一间房的那场", ca.status === 200 && stillThere,
+      `取消 A=${ca.status}，B 仍在册=${stillThere}`);
+    const cb = await sendReq("POST", "/api/platform/room-bookings/cancel", c, { bookingId: idb });
+    const occ2 = await get(`/api/platform/room-bookings/occupancy?from=${day}&to=${day}`, c);
+    ok("收尾: 两场都已取消", cb.status === 200
+      && !JSON.stringify(occ2.body ?? "").includes("并发取号回归"), `取消 B=${cb.status}`);
+  }
 }
 stopTk();
 

@@ -249,7 +249,9 @@ console.log("\n[8] 台账写侧的形态判定(normalizeRoomLocal，纯函数、
 // 24:00 落进库里会让这条预约在日历上整条消失，跨天登记少摊一天会让某天被双重预订。
 // 这些用例钉的是"什么形态根本不该落库"与"该摊成哪几天"。
 console.log("\n[9] 登记会议: 表单归一");
-const ctx = { personId: 43358, bookerName: "戴佳佳", selfEmployeeId: "SL100001" };
+// nowText 由服务端从门户库取（portalNowText），单测里显式钉死一个"当前时间"——
+// 判"时段是否已经过去"这条不能用进程钟，否则用例结果会随跑测试的当天时间漂移。
+const ctx = { personId: 43358, bookerName: "戴佳佳", selfEmployeeId: "SL100001", nowText: "2026-11-25 09:00" };
 const form = (over = {}) => ({
   roomId: 1501, topic: "产品评审会", beginDate: "2026-12-01", endDate: "2026-12-01",
   beginTime: "09:00", endTime: "10:00", joiners: [], remark: "", ...over,
@@ -259,6 +261,29 @@ const reject = (over, want) => {
   try { normalizeBookingForm(form(over), ctx); } catch (e) { msg = e.message; }
   ok(want[0], msg !== "(未抛错)" && msg.includes(want[1]), `「${msg}」`);
 };
+// 已经过去的时段服务端必须自己挡一次（2026-11-25 实测这条原先只有前端挡，
+// 绕开前端订出来的行在「我的会议」里看得见却没有取消入口）。
+reject({ beginDate: "2026-11-20", endDate: "2026-11-20", endTime: "10:00" }, ["过去整天被拒", "已经过去"]);
+reject({ beginDate: "2026-11-25", endDate: "2026-11-25", beginTime: "08:00", endTime: "08:59" },
+  ["末日结束时刻早于当前时间被拒", "已经过去"]);
+ok("末日结束时刻正好等于当前时间仍放行", (() => {
+  try {
+    normalizeBookingForm(form({ beginDate: "2026-11-25", endDate: "2026-11-25", beginTime: "08:00", endTime: "09:00" }), ctx);
+    return true;
+  } catch { return false; }
+})());
+ok("跨天预约看的是末日而不是首日", (() => {
+  try {
+    normalizeBookingForm(form({ beginDate: "2026-11-24", endDate: "2026-11-26", endTime: "10:00" }), ctx);
+    return true;
+  } catch { return false; }
+})());
+ok("取不到库钟时不猜、直接拒单", (() => {
+  try {
+    normalizeBookingForm(form(), { ...ctx, nowText: "" });
+    return false;
+  } catch (e) { return String(e.message).includes("当前时间"); }
+})());
 reject({ topic: "   " }, ["空名称被拒", "会议名称不能为空"]);
 reject({ topic: "题".repeat(201) }, ["名称超长被拒", "不能超过 200 个字"]);
 reject({ roomId: "" }, ["未选房间被拒", "请选择要预约的会议室"]);

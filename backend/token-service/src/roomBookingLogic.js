@@ -421,7 +421,7 @@ export function buildOccurrences(scene, rows, range, personId, log = {}) {
  *            joiners:string[],memberCount:number}}
  * @throws {RoomBookingParamError} 任一项形态不符，message 即递给表单的那句中文原因
  */
-export function normalizeBookingForm(raw, { personId, bookerName, selfEmployeeId, log = {} }) {
+export function normalizeBookingForm(raw, { personId, bookerName, selfEmployeeId, nowText, log = {} }) {
   const text = (v, max, label) => {
     const s = String(v ?? "").trim();
     if (s.length > max) throw new RoomBookingParamError(`${label}不能超过 ${max} 个字`);
@@ -464,6 +464,21 @@ export function normalizeBookingForm(raw, { personId, bookerName, selfEmployeeId
     throw new RoomBookingParamError("本平台不支持跨零点占用，结束时刻请填到 23:59 为止");
   }
   if (endMin <= startMin) throw new RoomBookingParamError("结束时刻必须晚于开始时刻");
+
+  // 已经结束的时段不落库。判据取**末日的那条结束时刻**(跨天预约在最后一天才结束)，两边都是
+  // 定宽的 'YYYY-MM-DD HH:mm'，比大小即字典序，不必造 Date 也不必碰时区。
+  // 这一条原先只在浏览器里挡: 实测服务端直接收下三天前的预约，而绕进去的行在「我的会议」里
+  // 看得见却没有取消入口，要回预约日历手动翻到那一周才够得着 —— 前面的形态判据全在服务端，
+  // 唯独这条落在前端，等于闸门可绕，故补到这里。
+  // 时钟由调用方注入(门户库 GETDATE()，见 store.portalNowText)，这里刻意不 new Date():
+  // 容器默认 UTC、而这些日期是东八区墙钟，用进程钟会把"过去"判到八小时之后，反而拦掉正当的预约。
+  const nowStamp = String(nowText ?? "").trim();
+  if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(nowStamp)) {
+    throw new RoomBookingParamError("没能取到门户库的当前时间，为避免误判时段，请稍后重试");
+  }
+  if (`${end.text} ${minutesToClock(endMin)}` < nowStamp) {
+    throw new RoomBookingParamError("这个时段已经过去（末日结束时刻早于当前时间），请改到往后的日期或时刻");
+  }
 
   const seen = new Set();
   const joiners = [];
