@@ -1,7 +1,7 @@
 // 登记一场会议的表单（「预约日历」页顶的「添加会议」按钮与周视图的空格子唤起）
 //
 // 为什么做成弹窗而不是像「发起 / 加入会议」那样独立成页：这一件事只在"看着这一格空着"的当口发生，
-// 换页会把人从那一间房、那一天上摘下来，回来还得重新翻到那一格；而表单八栏、一次提交就走，
+// 换页会把人从那一间房、那一天上摘下来，回来还得重新翻到那一格；而表单已经排满、一次提交就走，
 // 为此长出路由、地址栏参数与第二条返回路径不值。同目录的 RoomFormModal 是同一个判断。
 //
 // 这一场会**不回写泛微 e-cology**（页脚那句由用户裁定必须写出来）：登记只影响本平台的日历与
@@ -581,8 +581,9 @@ export default function RoomBookingFormModal({ open, rooms = [], preset, onClose
         <div className="f full">
           <label>与会人员<span className="muted" style={{ fontWeight: 400 }}>（可留空，最多 {MAX_JOINERS} 人）</span></label>
           {/* 只读输入框 + 点击开选人弹窗（形态照门户侧的「选择参与人」）。
-              不再内嵌两列列表: 这张表单本身已有七栏，再塞一块定高的树 + 名单会把备注与提交按钮
-              顶到看不见的位置，而选人弹窗自己的宽度才够那两列舒展。
+              不再内嵌两列列表: 这张表单本身已经排满（刻意不写栏数——它随需求在长，写死必然过期），
+              再塞一块定高的树 + 名单会把备注与提交按钮顶到看不见的位置，
+              而选人弹窗自己的宽度才够那两列舒展。
               显示的是姓名顿号串，真正提交的是 picked 里那些**工号**（姓名只是给人看的快照）。 */}
           <Input
             readOnly
@@ -594,7 +595,7 @@ export default function RoomBookingFormModal({ open, rooms = [], preset, onClose
             onClick={() => setPickerOpen(true)}
           />
           {/* 这一栏外面只留"几个 + 清空"，不摊名单：选的是谁在选人弹窗里逐枚看清（chips 在
-              OrgPickerDialog 内），表单这边八栏本来就满，再挂一排 chip 会把备注与提交按钮顶下去。
+              OrgPickerDialog 内），表单这边本来就排得满，再挂一排 chip 会把备注与提交按钮顶下去。
               输入框那行顿号串受框宽限制，七人以上会截断，故另给一句总数兜底。 */}
           {!!picked.length && (
             <span className="muted" style={{ fontSize: 11.5 }}>
